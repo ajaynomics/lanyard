@@ -16,6 +16,7 @@ import { claudeRouter, claudeRouteList, validRouteName } from './claude-routes.m
 import { chatgptProvider, chatgptCustody, CHATGPT_PROVIDER } from './chatgpt-subscription.mjs';
 import { borrowedChatgptProvider, borrowedChatgptCustody, BORROWED_CHATGPT_PROVIDER } from './chatgpt-lending.mjs';
 import { apiKeyProvider, apiKeyCustody, API_KEY_PROVIDER } from './claude-api-key.mjs';
+import { kongProvider, wrapKongModels, KONG_PROVIDER } from './kong.mjs';
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { Harness, createRegistry, ProviderDoc, LiveDoc, UsageDoc, InboxDoc, DEFAULT_COMPACTION_POLICY,
   defineExtension, hook, ToolTask, GenerationTask, CompactionTask, UserEntry, ConversationBusy } from '@earendil-works/pi-durable';
@@ -314,8 +315,8 @@ const validSubscription = setting => isAbsolute(setting.file ?? '') && /^[a-f0-9
 // back to the next route at a usage limit. Never with claudeBorrow. With
 // claudeSubscription too, the install's own grant stays `lendable`: how its
 // own calls are routed has no bearing on what it lends.
-export function productionModels({ openaiApiKey, anthropicApiKey, claudeSubscription, claudeBorrow, claudeRoutes, claudeLend, chatgptSubscription, chatgptBorrow, modelMode, now } = {}) {
-  const keys = { openai: openaiApiKey, anthropic: anthropicApiKey };
+export function productionModels({ openaiApiKey, kongApiKey, kongBaseUrl, kongWorkspaceCredentials, anthropicApiKey, claudeSubscription, claudeBorrow, claudeRoutes, claudeLend, chatgptSubscription, chatgptBorrow, modelMode, now } = {}) {
+  const keys = { openai: openaiApiKey, anthropic: anthropicApiKey, kong: kongApiKey };
   for (const [provider, key] of Object.entries(keys)) if (key !== undefined && key !== null && key !== '') requiredString(key, `${provider}_key`);
   if ((claudeSubscription || claudeBorrow || claudeRoutes) && anthropicApiKey) throw new Error('anthropic_credential_ambiguous');
   if (claudeRoutes && claudeBorrow) throw new Error('claude_routes_ambiguous');
@@ -357,6 +358,7 @@ export function productionModels({ openaiApiKey, anthropicApiKey, claudeSubscrip
     list: async () => [...Object.keys(credentials), ...Object.keys(subscriptions), ...Object.keys(apiKeys)].map(providerId => ({ providerId, type: 'api_key' })) } });
   const offer = provider => models.setProvider(currentInstructions(provider));
   if (credentials.openai) offer(openaiProvider());
+  if (credentials.kong || kongWorkspaceCredentials) offer(kongProvider(kongBaseUrl || 'http://localhost'));
   if (credentials.anthropic) offer(anthropicProvider());
   if (subscriptions.anthropic) offer(subscriptionProvider());
   if (subscriptions[CHATGPT_PROVIDER]) offer(chatgptProvider());
@@ -711,7 +713,7 @@ function failure(model, category) {
 // replies are often minutes apart, and a lapsed cache reads the whole thread
 // again. Writing it costs 2x the input price instead of 1.25x; the subscription
 // honours it (docs/prompt-cache.md). A call that asks for none (compaction) keeps none.
-export const cacheRetention = (model, opts) => opts.cacheRetention ?? (model.api === 'anthropic-messages' ? 'long' : undefined);
+export const cacheRetention = (model, opts) => opts.cacheRetention ?? (model.api === 'anthropic-messages' ? (model.provider === KONG_PROVIDER ? 'short' : 'long') : undefined);
 
 // The tools in the order the conversation already has them, new and changed
 // ones last. pi-durable re-declares every tool when a change would leave them in
@@ -1099,7 +1101,20 @@ export async function createRuntime(config, dependencies = {}) {
       const stored = await harness.snapshot(Definitions, context);
       return stored?.byDigest[stored.conversations[owner]]?.claudeRoute;
     };
-    const safeModels = guardedModels(claude ? claude.wrap(models, claudeRouteOf) : models, async sessionId => {
+    const kongScopeOf = async sessionId => {
+      const id = sessionId && (await harness.snapshot(Admission, context))?.sessions[sessionId];
+      if (!id) return undefined;
+      const own = await harness.snapshot(App, id, context);
+      const owner = own?.root?.conversationId ? await harness.snapshot(App, own.root.conversationId, context) : own;
+      if (!owner?.actorId || !owner?.workspaceId) return undefined;
+      return { actorId: owner.actorId, workspaceId: owner.workspaceId };
+    };
+    const kongLookup = dependencies.kongCredentials ?? config.kongCredentials;
+    const routedModels = claude ? claude.wrap(models, claudeRouteOf) : models;
+    const tenantModels = kongLookup
+      ? wrapKongModels(routedModels, kongScopeOf, kongLookup, { apiKey: config.kongApiKey, baseUrl: config.kongBaseUrl })
+      : routedModels;
+    const safeModels = guardedModels(tenantModels, async sessionId => {
       if (!sessionId) throw new Error('scope_missing');
       const id = (await harness.snapshot(Admission, context))?.sessions[sessionId];
       if (!id) throw new Error('scope_missing');
@@ -1256,7 +1271,8 @@ export async function createRuntime(config, dependencies = {}) {
     // shadow none of the sidecar's own. A new digest reconfigures the
     // conversation from its next request.
     async function configureAs(conversation, definition, extension = installDefinition(definition), notes = null) {
-      const [provider, modelId] = definition.model.split('/');
+      const [provider, ...rest] = definition.model.split('/');
+      const modelId = rest.join('/');
       // Rails offers each model's own levels, but an agent saved before may name
       // another; the model runs at its nearest supported level.
       const thinkingLevel = clampThinkingLevel(modelOf({ provider, modelId }), definition.thinkingLevel);

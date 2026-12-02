@@ -1,0 +1,92 @@
+# Reference Docker Compose / Portainer stack for Lanyard with Kong AI Gateway
+# (install-wide and/or per-workspace credentials) and optional Slack Socket Mode.
+# See docs/kong.md for step-by-step setup instructions.
+
+services:
+  web:
+    image: lanyard:latest
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      RAILS_ENV: production
+      SECRET_KEY_BASE: "${SECRET_KEY_BASE:?set SECRET_KEY_BASE}"
+      ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY: "${ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY:?set ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY}"
+      ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY: "${ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY:?set ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY}"
+      ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT: "${ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT:?set ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT}"
+      APP__URL: "${APP__URL:-http://localhost:3000}"
+      PI_DURABLE__SIDECAR_URL: "http://agent:4397"
+      PI_DURABLE__SIDECAR_TOKEN: "${PI_DURABLE__SIDECAR_TOKEN:?set PI_DURABLE__SIDECAR_TOKEN}"
+      PI_DURABLE__RAILS_TOKEN: "${PI_DURABLE__RAILS_TOKEN:?set PI_DURABLE__RAILS_TOKEN}"
+      # Optional: set if using an install-wide Kong fallback so Workspace Settings displays fallback status
+      KONG_VIRTUAL_KEY: "${KONG_VIRTUAL_KEY:-}"
+      KONG_BASE_URL: "${KONG_BASE_URL:-}"
+      # Optional: Slack real-time auto-reply integration
+      LANYARD_HOOK_SECRET: "${LANYARD_HOOK_SECRET:-}"
+      SLACK_USER_TOKEN: "${SLACK_USER_TOKEN:-}"
+      SLACK_AGENT_ID: "${SLACK_AGENT_ID:-}"
+    volumes:
+      - lanyard_storage:/rails/storage
+    depends_on:
+      - agent
+
+  jobs:
+    image: lanyard:latest
+    restart: unless-stopped
+    command: bundle exec bin/jobs
+    environment:
+      RAILS_ENV: production
+      SECRET_KEY_BASE: "${SECRET_KEY_BASE:?set SECRET_KEY_BASE}"
+      ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY: "${ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY:?set ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY}"
+      ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY: "${ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY:?set ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY}"
+      ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT: "${ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT:?set ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT}"
+      APP__URL: "${APP__URL:-http://localhost:3000}"
+      PI_DURABLE__SIDECAR_URL: "http://agent:4397"
+      PI_DURABLE__SIDECAR_TOKEN: "${PI_DURABLE__SIDECAR_TOKEN:?set PI_DURABLE__SIDECAR_TOKEN}"
+      PI_DURABLE__RAILS_TOKEN: "${PI_DURABLE__RAILS_TOKEN:?set PI_DURABLE__RAILS_TOKEN}"
+      SLACK_USER_TOKEN: "${SLACK_USER_TOKEN:-}"
+    volumes:
+      - lanyard_storage:/rails/storage
+    depends_on:
+      - agent
+
+  agent:
+    image: lanyard:latest
+    restart: unless-stopped
+    entrypoint: ["/rails/bin/agent"]
+    environment:
+      AGENT_PORT: "4397"
+      AGENT_STORE: "/rails/storage/agent/durable.sqlite"
+      AGENT_RAILS_URL: "http://web:3000"
+      APP__URL: "${APP__URL:-http://localhost:3000}"
+      PI_DURABLE__SIDECAR_TOKEN: "${PI_DURABLE__SIDECAR_TOKEN:?set PI_DURABLE__SIDECAR_TOKEN}"
+      PI_DURABLE__RAILS_TOKEN: "${PI_DURABLE__RAILS_TOKEN:?set PI_DURABLE__RAILS_TOKEN}"
+      # Mode 1 (Install fallback + per-workspace override): set KONG_VIRTUAL_KEY & KONG_BASE_URL.
+      # Mode 2 (Per-workspace only): leave KONG_VIRTUAL_KEY empty and set KONG_WORKSPACE_CREDENTIALS=true.
+      KONG_VIRTUAL_KEY: "${KONG_VIRTUAL_KEY:-}"
+      KONG_BASE_URL: "${KONG_BASE_URL:-}"
+      KONG_WORKSPACE_CREDENTIALS: "${KONG_WORKSPACE_CREDENTIALS:-true}"
+    volumes:
+      - lanyard_storage:/rails/storage
+
+  # Optional: start with `docker compose --profile slack up -d`
+  slack-listener:
+    profiles: ["slack"]
+    build:
+      context: ./slack-sidecar
+    image: lanyard-slack-sidecar:latest
+    restart: unless-stopped
+    environment:
+      SLACK_APP_TOKEN: "${SLACK_APP_TOKEN:-}"
+      SLACK_USER_TOKEN: "${SLACK_USER_TOKEN:-}"
+      SLACK_AGENT_USER_ID: "${SLACK_AGENT_USER_ID:-}"
+      SLACK_AGENT_ID: "${SLACK_AGENT_ID:-}"
+      SLACK_AGENT_NAME: "${SLACK_AGENT_NAME:-Assistant}"
+      LANYARD_HOOK_SECRET: "${LANYARD_HOOK_SECRET:-}"
+      LANYARD_HOOK_URL: "http://web:3000/internal/slack_events"
+      LANYARD_HOOK_HOST: "localhost:3000"
+    depends_on:
+      - web
+
+volumes:
+  lanyard_storage:

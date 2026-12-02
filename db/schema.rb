@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
+ActiveRecord::Schema[8.2].define(version: 2026_11_27_000000) do
   create_table "action_mailbox_inbound_emails", force: :cascade do |t|
     t.integer "status", default: 0, null: false
     t.string "message_id", null: false
@@ -1143,6 +1143,8 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.json "asks_every", default: [], null: false
     t.boolean "own_instruction_approval"
     t.string "passbolt_url"
+    t.string "kong_base_url"
+    t.text "kong_virtual_key"
     t.index ["payer_id"], name: "index_workspaces_on_payer_id"
   end
 

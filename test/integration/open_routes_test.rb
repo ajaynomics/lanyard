@@ -33,6 +33,7 @@ class OpenRoutesTest < ActionDispatch::IntegrationTest
     "POST /agent/uploads" => "inside the host only, and RAILS_TOKEN",
     "POST /agent/helpers" => "inside the host only, and RAILS_TOKEN",
     "POST /agent/held_posts" => "inside the host only, and RAILS_TOKEN",
+    "POST /agent/kong_credentials" => "inside the host only, and RAILS_TOKEN",
     "GET /up" => "says the app booted, nothing more",
     "GET /manifest" => "the app's name and icon",
     "GET /service-worker" => "a static script",

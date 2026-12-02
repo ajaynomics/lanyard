@@ -1,0 +1,41 @@
+<%# locals: (workspace:) -%>
+<section class="ui-group" id="kong_gateway" aria-labelledby="kong_gateway_title">
+  <h2 class="ui-group__title" id="kong_gateway_title">Kong AI Gateway</h2>
+  <p class="ui-group__help">
+    <% if workspace.kong_base_url_in_database.present? && workspace.kong_virtual_key_in_database.present? %>
+      Using this workspace's own Kong gateway at <strong><%= workspace.kong_base_url_in_database %></strong>
+      (key ending in <code><%= workspace.kong_virtual_key_hint %></code>).
+    <% elsif ENV["KONG_VIRTUAL_KEY"].present? %>
+      Using the install's default Kong AI Gateway. Set a base URL and virtual key below to route this workspace's agents through its own Kong gateway instead.
+    <% else %>
+      Not configured. Set a Kong base URL and virtual key below so agents in this workspace can use Kong AI Gateway models.
+    <% end %>
+  </p>
+  <% if workspace.owner == Current.user %>
+    <%= form_with model: workspace, url: workspace_kong_gateway_path(workspace), method: :patch, class: "form" do |form| %>
+      <% (workspace.errors.full_messages_for(:kong_base_url) + workspace.errors.full_messages_for(:kong_virtual_key)).each do |message| %>
+        <p class="field__error"><%= message %></p>
+      <% end %>
+      <div class="field">
+        <%= form.label :kong_base_url, "Kong Base URL" %>
+        <%= form.url_field :kong_base_url, class: "input", autocomplete: "off", spellcheck: false,
+              placeholder: "https://gateway.example.com/bedrock" %>
+      </div>
+      <div class="field">
+        <%= form.label :kong_virtual_key, "Kong Virtual Key" %>
+        <%= form.password_field :kong_virtual_key, value: nil, class: "input", autocomplete: "off",
+              placeholder: workspace.kong_virtual_key_in_database.present? ? "Saved (••••#{workspace.kong_virtual_key_hint}); paste a new one to replace it" : "Paste your Kong virtual key" %>
+      </div>
+      <div class="form__actions">
+        <%= form.submit "Save Kong credentials", class: "button" %>
+      </div>
+    <% end %>
+    <% if workspace.kong_base_url_in_database.present? || workspace.kong_virtual_key_in_database.present? %>
+      <div class="page__actions">
+        <%= button_to "Remove Kong credentials", workspace_kong_gateway_path(workspace), method: :delete,
+              class: "button", form_class: "inline",
+              data: { variant: "outline", turbo_confirm: "Remove this workspace's Kong AI Gateway credentials?" } %>
+      </div>
+    <% end %>
+  <% end %>
+</section>

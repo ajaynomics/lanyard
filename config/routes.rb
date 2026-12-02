@@ -50,6 +50,7 @@ Rails.application.routes.draw do
     resources :connectors, only: :index
     resources :helpers, only: :index
     scope module: :workspaces do
+      resource :kong_gateway, only: %i[ update destroy ]
       resources :memberships, only: :destroy do
         resource :ownership, only: :create
       end
@@ -315,6 +316,7 @@ Rails.application.routes.draw do
     resources :uploads, only: :create
     resources :helpers, only: :create
     resources :held_posts, only: :create
+    resources :kong_credentials, only: :create
   end
 
   # Reveal health status on /up that returns 200 if the app boots with no exceptions, otherwise 500.

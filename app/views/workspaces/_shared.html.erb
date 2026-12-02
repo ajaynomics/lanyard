@@ -9,6 +9,7 @@
 </section>
 
 <%= render "workspaces/billing", workspace: workspace %>
+<%= render "workspaces/kong_gateway", workspace: workspace %>
 <%= render "workspaces/instructions", workspace: workspace, proposal: proposal %>
 <%= render "workspaces/invitations", workspace: workspace, invitation: invitation if workspace.owner == Current.user %>
 <%= render "workspaces/approval_policy", workspace: workspace %>

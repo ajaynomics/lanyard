@@ -98,6 +98,7 @@ export function railsCallbacks(config, fetchTransport = fetch) {
     card: (data, signal) => call('/agent/cards', data, signal, config.signInWaitMs ?? SIGN_IN_WAIT_MS),
     helper: data => call('/agent/helpers', data),
     heldPost: (data, signal) => call('/agent/held_posts', data, signal),
+    kongCredentials: (scope, signal) => call('/agent/kong_credentials', scope, signal),
     forgeFiles: forgeFileCallbacks(base, config.railsToken, fetchTransport, fetchFile),
     // A file for a call, up to the tool's limit in base64: given a minute.
     uploadFile: (data, signal) => call('/agent/uploads', data, signal, 60000) };
@@ -333,6 +334,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     chatgptBorrow: process.env.CHATGPT_SUBSCRIPTION_BORROW_SOCKET ? { socketPath: process.env.CHATGPT_SUBSCRIPTION_BORROW_SOCKET,
       secret: process.env.CLAUDE_SUBSCRIPTION_LENDING_SECRET } : undefined,
     // `local` offers the free scripted stand-in model (agent/local-model.mjs).
+    kongApiKey: process.env.KONG_VIRTUAL_KEY ?? file.kongApiKey,
+    kongBaseUrl: process.env.KONG_BASE_URL ?? file.kongBaseUrl,
+    kongWorkspaceCredentials: /^(1|true|yes)$/i.test(process.env.KONG_WORKSPACE_CREDENTIALS ?? '') || file.kongWorkspaceCredentials === true,
     modelMode: process.env.AGENT_MODEL_MODE ?? file.modelMode, sidecarToken: process.env.SIDECAR_TOKEN,
     railsToken: process.env.RAILS_TOKEN, railsUrl: process.env.RAILS_URL ?? file.railsUrl,
     // The install's own address: links on it go through masking whole (secret-mask.mjs).

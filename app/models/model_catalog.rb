@@ -10,11 +10,11 @@ class ModelCatalog
   # "Lending a subscription"); an install has it or openai-codex, never both.
   PROVIDERS = { "anthropic" => "Claude subscription", "anthropic-api" => "Anthropic API key",
                 "openai" => "OpenAI API", "openai-codex" => "ChatGPT subscription",
-                "openai-chatgpt" => "ChatGPT subscription" }.freeze
+                "openai-chatgpt" => "ChatGPT subscription", "kong" => "Kong AI Gateway" }.freeze
 
   # Who pays, as a settings row says it under the model's name.
   SOURCES = { "anthropic" => "Subscription", "anthropic-api" => "API key", "openai" => "API key",
-              "openai-codex" => "Subscription", "openai-chatgpt" => "Subscription" }.freeze
+              "openai-codex" => "Subscription", "openai-chatgpt" => "Subscription", "kong" => "Kong" }.freeze
 
   Choice = Data.define(:id, :name, :thinking_levels) do
     def source = SOURCES[id.split("/").first]

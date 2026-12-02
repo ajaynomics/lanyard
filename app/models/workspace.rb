@@ -7,6 +7,7 @@ class Workspace < ApplicationRecord
   include VaultUser
   include SharedInstructions
   include ToolSwitches
+  include KongGateway
 
   has_many :memberships, dependent: :destroy
   has_many :invitations, dependent: :destroy

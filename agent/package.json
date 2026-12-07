@@ -9,7 +9,7 @@
     "@earendil-works/pi-ai": "1.6.1",
     "@earendil-works/pi-codemode": "1.6.1",
     "@earendil-works/pi-durable": "1.6.1",
-    "@earendil-works/pi-env": "1.6.1",
+    "@earendil-works/pi-env": "1.8.0",
     "@earendil-works/pi-schema": "1.6.1",
     "ws": "8.21.0"
   }

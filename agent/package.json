@@ -11,6 +11,6 @@
     "@earendil-works/pi-durable": "1.6.1",
     "@earendil-works/pi-env": "1.6.1",
     "@earendil-works/pi-schema": "1.6.1",
-    "ws": "8.21.0"
+    "ws": "8.23.1"
   }
 }

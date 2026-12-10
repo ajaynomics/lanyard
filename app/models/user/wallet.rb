@@ -9,7 +9,7 @@ module User::Wallet
 
   included do
     serialize :link_session, coder: JSON
-    encrypts :link_session
+    encrypts :link_session, support_unencrypted_data: false
   end
 
   def wallet_connected? = link_session&.key?("refresh_token") == true

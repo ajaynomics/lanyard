@@ -1,0 +1,17 @@
+<%# locals: (connector:, picker:) -%>
+<%# Google's Picker (McpServer#picker): its script loads on the first press, never with the page. -%>
+<section class="ui-group" aria-labelledby="picked_files_title" data-controller="drive-picker"
+    data-drive-picker-api-key-value="<%= picker[:api_key] %>" data-drive-picker-app-id-value="<%= picker[:app_id] %>"
+    data-drive-picker-token-url-value="<%= connector_picker_path(connector) %>">
+  <h2 class="ui-group__title" id="picked_files_title">Files you chose</h2>
+  <ul class="ui-group__rows" id="picked_files">
+    <% connector.picked_files.each do |file| %>
+      <li class="ui-row"><span class="ui-row__label"><%= file["name"].presence || file["id"] %></span></li>
+    <% end %>
+  </ul>
+  <p class="ui-group__help">Only the files you choose, and the ones your assistant makes, are open to it.</p>
+  <p class="ui-group__help" role="alert" data-drive-picker-target="problem" hidden></p>
+  <%= form_with url: connector_picked_files_path(connector), class: "page__actions", data: { drive_picker_target: "form" } do |form| %>
+    <%= form.button "Choose files", type: "button", class: "button", data: { variant: "outline", size: "sm", action: "drive-picker#open" } %>
+  <% end %>
+</section>

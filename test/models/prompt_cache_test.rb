@@ -33,7 +33,7 @@ class PromptCacheTest < ActiveSupport::TestCase
       "the count is this reply's own words not read from the cache")
     assert_equal "Cache missed: 20k tokens read again in full, after about 1 hour idle (the cache keeps an hour).",
       helper.cache_miss_line(late)
-    assert_includes render_message(late), "Cache missed: 20k tokens read again in full, after about 1 hour idle"
+    assert_not_includes render_message(late), "Cache missed", "it is said in Details, under the status line, not under the reply"
   end
 
   test "Anthropic's cache is kept an hour; another provider's lasts its few minutes" do

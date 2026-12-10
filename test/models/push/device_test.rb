@@ -120,11 +120,35 @@ class Push::DeviceTest < ActiveSupport::TestCase
   end
 
   test "Apple's provider token is an ES256 JWT of the key id and team, signed with the key, and kept for under an hour" do
+    with_apns { assert_minted_now }
+  end
+
+  # The token is kept for the whole process, so a notice another test sent a second earlier made one already.
+  test "a token a notice made a second earlier doesn't stand in for the one minted now" do
     with_apns do
+      DurableAssistants::Apns.singleton_class.alias_method :real_post, :post
+      DurableAssistants::Apns.define_singleton_method(:post) { |*| DurableAssistants::Apns::Response.new(200, nil) }
+      DurableAssistants::Apns.deliver(token: "ab" * 32, environment: "sandbox", payload: {})
+    ensure
+      DurableAssistants::Apns.singleton_class.alias_method :post, :real_post
+    end
+    travel(1.second) { with_apns { assert_minted_now } }
+  end
+
+  private
+    # A token minted now: its header, its claims at this second, its signature, and kept for under an hour.
+    # The token is kept for the process by its key, so under a key of its own: one another test's notice
+    # made (now, or at a time it named) is never taken for it.
+    def assert_minted_now
+      key_id = "KEY#{SecureRandom.alphanumeric(7).upcase}"
+      with_setting(:apns, :key_id, key_id) { assert_minted_now_as(key_id) }
+    end
+
+    def assert_minted_now_as(key_id)
       now = Time.current
       token = DurableAssistants::Apns.bearer(now: now)
       header, claims, signature = token.split(".")
-      assert_equal({ "alg" => "ES256", "kid" => "KEY1234567" }, JSON.parse(Base64.urlsafe_decode64(header)))
+      assert_equal({ "alg" => "ES256", "kid" => key_id }, JSON.parse(Base64.urlsafe_decode64(header)))
       assert_equal({ "iss" => "TEAM123456", "iat" => now.to_i }, JSON.parse(Base64.urlsafe_decode64(claims)))
 
       raw = Base64.urlsafe_decode64(signature)
@@ -135,9 +159,7 @@ class Push::DeviceTest < ActiveSupport::TestCase
       assert_equal token, DurableAssistants::Apns.bearer(now: now + 49.minutes)
       assert_not_equal token, DurableAssistants::Apns.bearer(now: now + 51.minutes)
     end
-  end
 
-  private
     # Apple's push service, answering as the test says.
     def with_apple(answer)
       Push::Device.apns = Struct.new(:deliver_with) { def deliver(**request) = deliver_with.(**request) }.new(answer)

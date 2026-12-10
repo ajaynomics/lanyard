@@ -30,9 +30,9 @@
     <% when "declined" %>
       You declined it in Link. Nothing was paid.
     <% when "expired" %>
-      <%= payment.card_last4 ? "The card ran out unused and is closed at Link." : "It wasn't approved within 30 minutes. Nothing was paid." %>
+      <%= payment.card_last4 ? "The card ran out unused and is closed at Link." : "It wasn’t approved within 30 minutes. Nothing was paid." %>
     <% when "canceled" %>
-      Cancelled by <%= payment.decided_by %>. <%= payment.card_last4 ? "The card is closed at Link, so it can't be charged." : "Nothing was paid." %>
+      Cancelled by <%= payment.decided_by %>. <%= payment.card_last4 ? "The card is closed at Link, so it can’t be charged." : "Nothing was paid." %>
     <% else %>
       <%= payment.failure_shown %> <%= "The card is closed at Link." if payment.card_last4 %>
     <% end %>
@@ -43,7 +43,7 @@
         <%= link_to "Open in Link", payment.approval_url, class: "button", target: "_blank", rel: "noopener" %>
       <% end %>
       <%= button_to payment.approved? ? "Cancel the card" : "Cancel", conversation_invocation_payment_path(invocation.conversation, invocation),
-            method: :delete, class: "button", data: { variant: "outline", turbo_confirm: ("Cancel the card? It is closed at Link, so it can't be charged." if payment.approved?),
+            method: :delete, class: "button", data: { variant: "outline", turbo_confirm: ("Cancel the card? It is closed at Link, so it can’t be charged." if payment.approved?),
               confirm_dismiss: ("Keep the card" if payment.approved?) },
             form_class: "inline" %>
     </div>

@@ -27,7 +27,15 @@ class FirstLoadBudgetTest < ActionDispatch::IntegrationTest
   # 2026-11-18: a phone's toast in the page above the heading, not over it (#241): about 0.4 KB.
   # 2026-11-20: reporting tree styles, branch controls and the move picker add about 7 KB to the thread's sidebar.
   # 2026-11-25: a confirm answers as its button is pressed, not a task later (#632): about 0.25 KB, with main 3 bytes under.
-  BUDGET = 292.kilobytes
+  # 2026-12-05: a part too large to broadcast fetched by the page that shows it (the refetch stream action), which
+  # keeps about 112 MB a day out of the cable database: about 1 KB.
+  # 2026-12-06: the paperwork look's tokens and its faces' declarations in tokens.css, for an install that opts in
+  # (APP__PAPERWORK_LOOK); the faces themselves download only there: about 2 KB.
+  # 2026-12-07: a self-serve owner's header on the ground and her rows on paper (tokens.css), and Concourse mail
+  # that starts folded with its toggle kept across a refresh (message_scroller_controller.js): about 1.5 KB.
+  # 2026-12-08: the bars, sidebars and tiles each read one token (tokens.css), set to the palette in the paperwork
+  # look, in place of a tile's own colour per icon: about 0.3 KB.
+  BUDGET = 298.kilobytes
 
   setup do
     install_sidecar_settings

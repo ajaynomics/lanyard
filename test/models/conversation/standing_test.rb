@@ -100,7 +100,7 @@ class Conversation::StandingTest < ActiveSupport::TestCase
     assert_equal [ "Tea or coffee?", "Needs you: Tea or coffee?" ], row_words
 
     @conversation.update!(status: "error", failure: "rate_limited")
-    assert_match(/\ACouldn't finish: /, row_words.first)
+    assert_match(/\ACouldn’t finish: /, row_words.first)
     assert_match(/\AStopped by an error: /, row_words.last)
   end
 

@@ -6,6 +6,6 @@
     <% else %>
       <p class="needs-you__card">Nothing is waiting in this thread.</p>
     <% end %>
-    <%= link_to "Back to the thread", conversation_path(@conversation), data: { turbo_frame: "_top" } %>
+    <%= link_to "Back to the thread", conversation_page_path(@conversation), data: { turbo_frame: "_top" } %>
   </div>
 <% end %>

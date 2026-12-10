@@ -16,13 +16,13 @@ class Conversation::StatusLine
     @conversation = conversation
   end
 
-  # "Opus 5.5" for the line, "Claude Opus 5.5" for Details.
-  def model_name = ModelCatalog.plain_name(agent.model)
+  # "Opus 5.5" for the line, "Claude Opus 5.5" for Details: the model its runs use (Agent#running_model).
+  def model_name = ModelCatalog.plain_name(agent.running_model)
   def short_model_name = model_name.delete_prefix("Claude ")
-  def effort = Agent::THINKING_LEVEL_NAMES.fetch(agent.thinking_level, agent.thinking_level)
+  def effort = Agent::THINKING_LEVEL_NAMES.fetch(agent.running_thinking_level, agent.running_thinking_level)
 
   # A subscription's turns are in its plan; an API key's are billed at the price.
-  def subscription? = ModelCatalog::SOURCES[agent.model.to_s.split("/").first] == "Subscription"
+  def subscription? = ModelCatalog::SOURCES[agent.running_model.to_s.split("/").first] == "Subscription"
   # The thread's own spend and its background helpers', which run apart from it.
   def cost
     costs = [ totals["cost"], *conversation.helpers.filter_map { it.usage&.dig("cost") } ].compact
@@ -33,8 +33,8 @@ class Conversation::StatusLine
 
   def context_tokens = (conversation.context_tokens unless summarised?)
   def summarised? = conversation.summarised_since_last_reply?
-  def context_window = ModelCatalog.context_window(agent.model)
-  def compact_at = ModelCatalog.compact_at(agent.model)
+  def context_window = ModelCatalog.context_window(agent.running_model)
+  def compact_at = ModelCatalog.compact_at(agent.running_model)
 
   # How full the context is, of the model's whole window where it is known,
   # else of the point where earlier messages are summarized.

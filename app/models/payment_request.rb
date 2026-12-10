@@ -10,6 +10,8 @@
 # out. A card that will not be used is closed at Link: on expiry, on a
 # failure, and when the person cancels.
 class PaymentRequest < ApplicationRecord
+  encrypts_content :payee, :checkout_url, :reason, :approval_url, :decided_by, :failure
+
   STATES = %w[ requested waiting approved declined expired canceled paid failed ].freeze
   OPEN = %w[ requested waiting approved ].freeze
   # How often the job asks Link: while the person decides, then while an

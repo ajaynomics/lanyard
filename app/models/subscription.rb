@@ -10,6 +10,10 @@ class Subscription
   PROVIDERS = { "anthropic" => "Claude", "openai-codex" => "ChatGPT", "openai-chatgpt" => "ChatGPT" }.freeze
   SIGN_IN_PAGES = { "anthropic" => "https://claude.ai/oauth/authorize", "openai-codex" => "https://auth.openai.com/oauth/authorize" }.freeze
 
+  # Where a sign-in ends when the owner pastes the address it ends on: the
+  # provider's own localhost callback, which a server can't receive.
+  CALLBACKS = { "openai-codex" => "http://localhost:1455/auth/callback" }.freeze
+
   # One row per service: ChatGPT's own sign-in or the borrowed one, whichever
   # this server has, and the first when it has neither.
   def self.all = super.group_by(&:service).flat_map { |_, same| same.select(&:configured?).presence || same.first(1) }
@@ -78,9 +82,14 @@ class Subscription
 
   def pending_expires_at = parse(pending&.dig("expiresAt"))
 
-  # ChatGPT's sign-in ends on Codex's own localhost address, which a server
-  # can't receive, so the owner pastes that address; Claude's shows a code.
-  def pastes_address? = provider == "openai-codex"
+  # ChatGPT's sign-in ends on its own localhost address, which a server can't
+  # receive, so the owner pastes that address; Claude's shows a code.
+  def pastes_address? = CALLBACKS.key?(provider)
+
+  def callback = CALLBACKS[provider]
+
+  # "http://localhost:1455", as the owner sees it in the address bar.
+  def callback_origin = callback && URI(callback).then { "#{it.scheme}://#{it.host}:#{it.port}" }
 
   private
     def parse(time) = time.present? ? Time.zone.parse(time.to_s) : nil

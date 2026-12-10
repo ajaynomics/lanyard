@@ -41,8 +41,7 @@ class Tool::Forge < Tool
   def refusal
     return FILES_UNAVAILABLE if Wire::VERBS.fetch(arguments["verb"]).delivery == :workspace
     # Invocation checks this under its SQLite write transaction before claiming the job.
-    BUSY if agent.conversations.joins(:invocations).merge(Invocation.running.where.not(id: invocation.id))
-      .where("invocations.tool_name = 'forge' OR (invocations.tool_name = 'use_tool' AND json_extract(invocations.arguments, '$.name') = 'forge')").exists?
+    BUSY if agent.conversations.joins(:invocations).merge(Invocation.running.where.not(id: invocation.id).with_call_name("forge")).exists?
   end
 
   def call(**input)

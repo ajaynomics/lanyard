@@ -3,6 +3,9 @@
 /* The list of agents (conversations/index), loaded with it alone: a thread
    never shows it, so its first load doesn't carry it. */
 @layer app {
+  /* Needs you, to a self-serve owner: her bar on the office's paper, and her assistant's face at an avatar's size. */
+  :root:has(.approvals--self-serve) .app-header { background: #faf6ee; }
+  .conversation-row .agent-face { flex: none; width: 2rem; height: 2rem; border-radius: 999px; }
   .page__header.agents-header {
     display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0.375rem;
     position: sticky; top: var(--header-height); z-index: 9; padding-block: 0.375rem; background: var(--background);
@@ -44,13 +47,37 @@
   .page .agent-group__title, .page .agent-group > .ui-marker { padding-inline: 0.25rem; }
   .page .agent-group__title { font-size: var(--text-sm); }
   .agent-groups__more { font-size: var(--text-sm); color: var(--muted-foreground); }
-  .agent-lenses { display: none; }
+  .agent-lenses { display: flex; align-items: center; gap: 0.25rem; }
+  .agent-lenses a { display: inline-flex; align-items: center; min-height: 2.75rem; padding-inline: 0.75rem; border-radius: 0.5rem; text-decoration: none; }
+  .agent-lenses [aria-current="page"] { color: var(--foreground); background: var(--accent); font-weight: 600; }
+
+  /* The directory (the cards lens, home on the web): a card per assistant, one column on a phone, as many as fit
+     beside each other wider. Open's hit area covers its card, so a tap anywhere on it opens her thread. */
+  .agent-directory__intro { margin: 0; color: var(--muted-foreground); }
+  .agent-directory, .agent-directory__group { display: grid; gap: var(--space-4); min-width: 0; }
+  .agent-directory__workspace { padding-inline: 0.25rem; font-size: var(--text-sm); }
+  .agent-directory__cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr)); gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+  .agent-card {
+    position: relative; display: grid; align-content: start; gap: 0.375rem; min-width: 0; padding: 1rem;
+    border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--card-foreground);
+  }
+  .agent-card:has(.agent-card__needs--waiting) { box-shadow: 0 0 0 2px var(--warning); }
+  .agent-card__header { display: flex; align-items: center; gap: 0.75rem; min-width: 0; margin-block-end: 0.25rem; }
+  .agent-card__name { font-size: 1rem; overflow-wrap: anywhere; }
+  .agent-card :is(p, h4, ul) { margin: 0; }
+  .agent-card__role, .agent-card__contact, .agent-card__week { font-size: var(--text-sm); color: var(--muted-foreground); overflow-wrap: anywhere; }
+  .agent-card__contact > span { color: var(--foreground); font-weight: 600; }
+  .agent-card__needs { font-size: var(--text-sm); }
+  .agent-card__needs--waiting { font-weight: 600; }
+  .agent-card__week h4 { color: var(--foreground); font-size: var(--text-sm); }
+  .agent-card__week ul { padding-inline-start: 1.25rem; }
+  .agent-card__open { justify-self: start; min-block-size: 44px; margin-block-start: 0.5rem; }
+  .agent-card__open::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
   .tree-manager { grid-column: 2; padding-inline: 3.5rem 0.375rem; font-size: var(--text-xs); color: var(--muted-foreground); }
 
   @media (min-width: 600px) {
-    .agent-lenses { display: flex; align-items: center; gap: 0.25rem; }
-    .agent-lenses a { display: inline-flex; align-items: center; min-height: 2.75rem; padding-inline: 0.75rem; border-radius: 0.5rem; text-decoration: none; }
-    .agent-lenses [aria-current="page"] { color: var(--foreground); background: var(--accent); font-weight: 600; }
+    /* A tree's rows draw no line of their own (reporting-tree.css), so its box closes itself. A phone's has no box. */
+    .page .conversation-list:has(.tree) { border-bottom: 1px solid var(--border); }
 
     /* A remembered Chart uses the same indented tree at phone widths. No reload or new preference on resize. */
     .tree--chart { display: grid; gap: 1rem; padding: 0.75rem; }
@@ -80,6 +107,9 @@
       gap: 0.5rem; padding-top: max(0.375rem, env(safe-area-inset-top)); padding-bottom: calc(1rem + env(safe-area-inset-bottom));
     }
     .agents-header .page__settings { display: inline-flex; }
+    /* A phone draws Chart as the indented List, so it offers Cards and List, and a remembered Chart reads as List. */
+    .agent-lenses [data-lens="chart"] { display: none; }
+    .agent-lenses:has([data-lens="chart"][aria-current]) [data-lens="list"] { color: var(--foreground); background: var(--accent); font-weight: 600; }
     .page .conversation-list { margin-inline: -1rem; border: 0; border-radius: 0; }
     .page .conversation-row { padding: 0.625rem 1rem; border-bottom: 0; }
     .page .conversation-row:active { background: var(--accent); }
@@ -87,6 +117,12 @@
     .page .conversation-row:last-child::before { content: none; }
     .page .conversation-row__actions { display: none; }
   }
+}
+
+/* After signing up (setups/show): her first two texts, as bubbles from her. */
+@layer app {
+  .setup__texts { display: grid; gap: .4rem; justify-items: start; margin-block: 1rem; }
+  .setup__bubble { max-inline-size: 22rem; margin: 0; padding: .6rem .9rem; border-radius: 1.1rem 1.1rem 1.1rem .3rem; background: #e9e9eb; color: #111; }
 }
 
 /* The phone's list has no bar (above), so nothing is kept clear for one. Unlayered, as the token is. */

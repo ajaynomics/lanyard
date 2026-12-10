@@ -42,7 +42,7 @@ class AgentDeploymentTest < ActiveSupport::TestCase
       tokens = %w[PI_DURABLE__SIDECAR_TOKEN PI_DURABLE__RAILS_TOKEN]
       [ web, job, agent ].each { |role| assert_empty tokens - role.dig("env", "secret"), destination }
       assert_not_includes agent.dig("env", "secret"), "RAILS_MASTER_KEY", "#{destination}: the sidecar never needs the app's credentials"
-      assert_not_includes web.dig("env", "secret"), "OPENAI_API_KEY", "#{destination}: the provider key is the sidecar's alone"
+      %w[ OPENAI_API_KEY GATEWAY_KEY ].each { assert_not_includes Array(web.dig("env", "secret")), it, "#{destination}: the provider key is the sidecar's alone" }
     end
   end
 
@@ -107,14 +107,30 @@ class AgentDeploymentTest < ActiveSupport::TestCase
   end
 
   # bin/agent starts Node with a clean environment, so a setting the sidecar
-  # reads that bin/agent does not pass is one nobody can set.
-  test "every setting the sidecar's server reads reaches it through bin/agent" do
-    read = Rails.root.join("agent/server.mjs").read.scan(/process\.env\.([A-Z][A-Z0-9_]*)/).flatten.uniq
+  # reads that bin/agent does not pass is one nobody can set. The Sprites
+  # bridge is the sidecar's child and inherits that same environment.
+  test "every setting the sidecar's server and Sprites bridge read reaches them through bin/agent" do
     passed = Rails.root.join("bin/agent").read.scan(/^\s+(?:\$\{[A-Z_]+\+)?([A-Z][A-Z0-9_]*)=/).flatten
 
-    # bin/agent-container owns the socket and forwards it to the sidecar's port.
-    assert_empty read - passed - %w[AGENT_SOCKET], "read by agent/server.mjs, never passed by bin/agent"
+    %w[agent/server.mjs agent/sprites-bridge.mjs].each do |file|
+      read = Rails.root.join(file).read.scan(/process\.env\.([A-Z][A-Z0-9_]*)/).flatten.uniq
+      # bin/agent-container owns the socket and forwards it to the sidecar's port.
+      assert_empty read - passed - %w[AGENT_SOCKET], "read by #{file}, never passed by bin/agent"
+    end
     assert_includes passed, "AGENT_SHELL_NETWORK", "the scan has stopped seeing what bin/agent passes"
+  end
+
+  # One setting names the computer image: Rails records it on each computer
+  # and bin/agent hands it to the sidecar as SPRITES_IMAGE, so the two can't
+  # drift. An install that still sets only SPRITES_IMAGE keeps working.
+  test "bin/agent makes Sprites from PI_DURABLE__COMPUTER_IMAGE" do
+    line = Rails.root.join("bin/agent").read[/^\s+(SPRITES_IMAGE=.*) \\$/, 1]
+    assert line, "bin/agent no longer passes SPRITES_IMAGE"
+    image = ->(env) { Open3.capture2(env, "bash", "-c", "env -i #{line} printenv SPRITES_IMAGE", unsetenv_others: true).first.chomp }
+
+    assert_equal "registry/app-agent:new", image.({ "PI_DURABLE__COMPUTER_IMAGE" => "registry/app-agent:new", "SPRITES_IMAGE" => "registry/app-agent:old" })
+    assert_equal "registry/app-agent:old", image.({ "SPRITES_IMAGE" => "registry/app-agent:old" })
+    assert_equal "", image.({})
   end
 
   # bin/agent-container copied beside a stand-in bin/agent that answers /up as
@@ -149,10 +165,13 @@ class AgentDeploymentTest < ActiveSupport::TestCase
   end
 
   private
-    def wait_for(seconds = 15)
+    # As long as the container itself waits for the store's owner
+    # (AGENT_OWNER_WAIT): on a busy host the stand-in sidecar can take
+    # seconds to start and answer.
+    def wait_for(seconds = 30)
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
       until yield
-        flunk "timed out" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        flunk "timed out after #{seconds} seconds" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
         sleep 0.05
       end
     end

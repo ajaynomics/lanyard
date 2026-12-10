@@ -6,6 +6,8 @@
 # unless all of it can be, the same copy never comes twice, and the import is
 # kept as the record of what came.
 class Workspace::Import < ApplicationRecord
+  encrypts_content :report
+
   # Why the copy cannot come in, said before anything is written.
   class Refused < StandardError; end
 

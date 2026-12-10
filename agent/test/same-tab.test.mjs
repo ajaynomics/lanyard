@@ -25,7 +25,11 @@ async function screen(t) {
   const browser = await realScreen(t);
   return { ...browser,
     visit: url => visitWebsite.execute({ url }, browser.api, ctx),
-    signIn: host => fillSignIn(async () => ({ host, username: 'maya', password: PASSWORD }), CALL, { signIn: 'Portal' }, browser.api, ctx),
+    signIn: host => {
+      const site = `https://${host}:${browser.port}/`;
+      return fillSignIn(async () => ({ sites: [site], username: 'maya', password: PASSWORD }), CALL,
+        { signIn: 'Portal', sites: [site], screenCheck: 'exact-origin-v1' }, browser.api, ctx);
+    },
     visitTab: async () => (await readFile(join(browser.home, '.visit-tab'), 'utf8')).trim() };
 }
 const near = (actual, expected) => actual?.every((value, i) => Math.abs(value - expected[i]) < 40);
@@ -52,15 +56,14 @@ test('the agent\'s tab crashed: visit_website replaces it, and the sign-in fills
   assert.equal(JSON.stringify(filled).includes(PASSWORD), false);
 });
 
-test('the agent\'s tab on another site: a sign-in there is refused naming the tab and host it saw; after visit_website it fills', async t => {
+test('the agent\'s tab on another origin refuses a sign-in; after visit_website it fills', async t => {
   const browser = await screen(t);
   await browser.visit(`https://other.example.com:${browser.port}/`);
   const other = await browser.visitTab();
 
   const refused = await browser.signIn('login.example.com');
   assert.equal(refused.isError, true);
-  assert.match(text(refused), /"Sign in to other\.example\.com", is on https:\/\/other\.example\.com,/, 'names the tab and host it saw');
-  assert.match(text(refused), /not on login\.example\.com over https, so nothing was filled/);
+  assert.match(text(refused), /no page or frame on the saved HTTPS origin/);
   assert.equal(JSON.stringify(refused).includes(PASSWORD), false);
 
   const visited = await browser.visit(`https://login.example.com:${browser.port}/`);

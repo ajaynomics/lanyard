@@ -15,7 +15,7 @@ class Workspace::Import::Refusal
   # Storage keeps for itself. Said in docs/import.md.
   STAYS = %w[
     schema_migrations ar_internal_metadata action_mailbox_inbound_emails active_storage_blobs active_storage_variant_records
-    ahoy_visits ahoy_events push_subscriptions push_devices push_attempts watches shares campfire_rooms
+    ahoy_visits ahoy_events push_subscriptions push_devices push_attempts agent_notification_preferences watches shares campfire_rooms
     conversation_submissions screen_passes sign_in_links workspaces workspace_memberships workspace_invitations workspace_imports
   ].freeze
 
@@ -24,7 +24,13 @@ class Workspace::Import::Refusal
   end
 
   def verify!
-    reasons = [ *copy, *(@source.exists? ? [ *imported, *release, *owner, *into, *connector_names, *taken, *people, *secrets, *files, *threads ] : []) ]
+    reasons = copy
+    if @source.exists?
+      unreadable = secrets
+      reasons += [ *imported, *release, *owner, *into, *connector_names, *people, *unreadable, *files, *threads ]
+      # Only what can be read can be compared with what is here.
+      reasons += taken if unreadable.empty?
+    end
     raise Workspace::Import::Refused, "The copy cannot come in:\n#{reasons.map { "- #{it}" }.join("\n")}" if reasons.any?
   end
 
@@ -86,16 +92,21 @@ class Workspace::Import::Refusal
 
     def where(connector)
       workspace = connector["workspace_id"] && @source.find("workspaces", connector["workspace_id"])
-      "#{workspace&.dig("name").presence || "workspace #{connector["workspace_id"]}"} (#{connector["url"] || connector["command"]})"
+      # Not its address or command: those are content, and may be sealed.
+      workspace&.dig("name").presence || "workspace #{connector["workspace_id"]}"
     end
 
     def taken
-      TAKEN.flat_map do |table, columns|
-        model = Workspace::Import::Table.named(table).model
+      TAKEN.flat_map do |name, columns|
+        table = Workspace::Import::Table.named(name)
+        model = table.model
         columns.filter_map do |column|
-          values = @source.values(table, column)
+          values = @source.values(name, column).map { table.read_source(column, it, @keys) }
           taken = values.each_slice(500).flat_map { model.where(column => it).pluck(column) } # tenancy-ok: a value unique across the install
-          "#{table}.#{column} already here: #{taken.join(", ")}#{already_imported(model, column, taken)}" if taken.any?
+          next if taken.empty?
+          # An encrypted value is not said, even to the owner.
+          label = table.encrypted?(column) ? "#{taken.size} protected value(s)" : taken.join(", ")
+          "#{name}.#{column} already here: #{label}#{already_imported(model, column, taken)}"
         end
       end
     end
@@ -119,14 +130,14 @@ class Workspace::Import::Refusal
     def secrets
       [ Workspace::Import::People::TABLE, *Workspace::Import::Table.all ].flat_map do |table|
         table.encrypted_columns(@source).filter_map do |column|
-          unreadable = @source.values(table.name, column).count { !readable?(it) }
+          unreadable = @source.values(table.name, column).count { !readable?(table, column, it) }
           "#{table.name}.#{column}: #{unreadable} value(s) cannot be read with the keys given; are they the other install's?" if unreadable.positive?
         end
       end
     end
 
-    def readable?(ciphertext)
-      @keys.decrypt(ciphertext)
+    def readable?(table, column, value)
+      table.read_source(column, value, @keys)
       true
     rescue ActiveRecord::Encryption::Errors::Decryption, ActiveRecord::Encryption::Errors::Encoding
       false

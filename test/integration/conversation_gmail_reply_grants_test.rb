@@ -181,6 +181,10 @@ class ConversationGmailReplyGrantsTest < ActionDispatch::IntegrationTest
     workspace_connector = workspace.mcp_servers.create!(name: "office_mail", user: @owner,
       **McpServer.gallery_attributes("gmail"), refreshed_at: Time.current, oauth_tokens: tokens("workspace"))
     workspace_grant = workspace_connector.gmail_reply_grants.create!(agent: @conversation.agent, address: ADDRESS)
+    other_agent = successor.personal_workspace.agents.sole
+    other_connector = other_agent.workspace.mcp_servers.create!(name: "gmail", user: successor, conversation: other_agent.conversation,
+      **McpServer.gallery_attributes("gmail"), refreshed_at: Time.current, oauth_tokens: tokens("other"))
+    other_grant = other_connector.gmail_reply_grants.create!(agent: other_agent, address: ADDRESS)
     call = invoke(REPLY, run: false)
     assert_predicate call, :checking_gmail_reply?
 
@@ -197,6 +201,7 @@ class ConversationGmailReplyGrantsTest < ActionDispatch::IntegrationTest
     assert_not_requested lookup
     assert_not @connector.gmail_reply_grants.exists?(old_grant.id)
     assert_equal workspace_grant, workspace_connector.gmail_reply_grants.sole
+    assert_equal other_grant, other_connector.gmail_reply_grants.sole
 
     sign_in_via_ajent(subject: successor.oidc_sub, email: successor.email, name: successor.name)
     post connector_gmail_reply_grants_path(@connector), params: { gmail_reply_grant: { address: ADDRESS } }

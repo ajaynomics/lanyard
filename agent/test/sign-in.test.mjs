@@ -31,128 +31,120 @@ function sprite(answer) {
   } } } };
 }
 
-test('the password goes to the fill command\'s environment, never its arguments or the model\'s result', async () => {
-  const { runs, api } = sprite({ ok: true, filled: ['username', 'password'], url: 'https://bank.example/login' });
-  const asked = [];
-  const signIn = async data => { asked.push(data); return { host: 'bank.example', username: 'maya', password: PASSWORD }; };
-  const result = await fillSignIn(signIn, CALL, { signIn: 'Bank' }, api, {});
+const SITE = 'https://bank.example/login';
+const CHECK = 'exact-origin-v1';
+const STEP = { signIn: 'Bank', sites: [SITE], step: 'sign_in', screenCheck: CHECK };
+const secret = (more = {}) => ({ sites: [SITE], host: 'bank.example', username: 'maya', password: PASSWORD, ...more });
 
-  assert.deepEqual(asked, [{ actorId: '1', workspaceId: '2', conversationId: '3', taskId: 7, callId: 'toolu_1' }]);
-  assert.deepEqual(runs[0].argv, ['node', '/opt/agent/fill.mjs']);
-  assert.deepEqual(Object.keys(runs[0].env), ['AGENT_SIGN_IN'], 'the computer is given the one sign-in and nothing that reaches the vault');
-  assert.deepEqual(JSON.parse(runs[0].env.AGENT_SIGN_IN), { host: 'bank.example', username: 'maya', password: PASSWORD });
+function screen(answer, probe) {
+  const { api, runs } = sprite(answer);
+  api.env.onScreen = async (argv, options) => {
+    if (argv[2] !== '--screen-tab') return api.env.exec(argv, options);
+    runs.push({ argv, env: options.env });
+    const [origin] = JSON.parse(options.env.AGENT_SCREEN_ORIGINS);
+    options.onOutput(JSON.stringify(probe ?? { ok: true, check: CHECK, target: { origin, tab: 'visit',
+      root: 'top/main', frames: ['top/main'] } }), {}, { stream: 'stdout' });
+    return { ok: true, value: { exitCode: 0 } };
+  };
+  return { api, runs };
+}
+const sent = (runs) => JSON.parse(runs[1].env.AGENT_SCREEN_SIGN_IN).signIn;
+
+test('the password goes to the checked screen command environment, never its arguments or the model result', async () => {
+  const { runs, api } = screen({ ok: true, filled: ['username', 'password'], url: SITE });
+  const asked = [];
+  const signIn = async data => { asked.push(data); return secret(); };
+  const result = await fillSignIn(signIn, CALL, STEP, api, {});
+
+  assert.deepEqual(asked, [{ actorId: '1', workspaceId: '2', conversationId: '3', taskId: 7, callId: 'toolu_1', screenCheck: CHECK }]);
+  assert.deepEqual(runs.map(run => run.argv), [['node', '/opt/agent/fill.mjs', '--screen-tab'], ['node', '/opt/agent/fill.mjs', '--screen-fill']]);
+  assert.deepEqual(runs[0].env, { AGENT_SCREEN_ORIGINS: '["https://bank.example"]' });
+  assert.deepEqual(Object.keys(runs[1].env), ['AGENT_SCREEN_SIGN_IN']);
+  assert.deepEqual(sent(runs), { username: 'maya', password: PASSWORD });
   assert.equal(result.isError, undefined);
   assert.match(text(result), /^Filled the username and password for Bank on https:\/\/bank\.example\/login\./);
   assert.equal(JSON.stringify(result).includes(PASSWORD), false);
 });
 
-test('a saved account goes to the fill command\'s environment with the password, and the model reads only which boxes were filled', async () => {
-  const ACCOUNT = '12345';
-  const both = sprite({ ok: true, filled: ['account', 'username', 'password'], url: 'https://bank.example/login' });
-  const secret = async () => ({ host: 'bank.example', username: 'maya', password: PASSWORD, account: ACCOUNT });
-  const filled = await fillSignIn(secret, CALL, { signIn: 'Bank' }, both.api, {});
-  assert.deepEqual(both.runs[0].argv, ['node', '/opt/agent/fill.mjs']);
-  assert.deepEqual(JSON.parse(both.runs[0].env.AGENT_SIGN_IN), { host: 'bank.example', username: 'maya', password: PASSWORD, account: ACCOUNT });
+test('a pinned saved-password fill sends a fresh target and its private invocation proof to Rails', async () => {
+  const { runs, api } = screen({ ok: true, filled: ['username', 'password'], url: SITE });
+  const proof = 'a'.repeat(64);
+  const expected = { origin: 'https://bank.example', tab: 'visit', root: 'top/main', frames: ['top/main'] };
+  const result = await fillSignIn(async data => {
+    assert.equal(data.screenProof, proof);
+    assert.deepEqual(data.screenTarget, expected);
+    return secret();
+  }, CALL, STEP, api, {}, proof);
+  assert.equal(result.isError, undefined);
+  assert.equal(JSON.stringify(result).includes(proof), false);
+  assert.deepEqual(JSON.parse(runs[1].env.AGENT_SCREEN_SIGN_IN).target, expected);
+});
+
+test('an account goes with the password, but the model reads only the filled fields', async () => {
+  const account = '12345';
+  const both = screen({ ok: true, filled: ['account', 'username', 'password'], url: SITE });
+  const filled = await fillSignIn(async () => secret({ account }), CALL, STEP, both.api, {});
+  assert.deepEqual(sent(both.runs), { username: 'maya', password: PASSWORD, account });
   assert.match(text(filled), /^Filled the account, username and password for Bank on https:\/\/bank\.example\/login\./);
 
-  const unneeded = sprite({ ok: true, filled: ['username', 'password'], url: 'https://bank.example/login', accountUnused: true });
-  const plain = await fillSignIn(secret, CALL, { signIn: 'Bank' }, unneeded.api, {});
+  const unneeded = screen({ ok: true, filled: ['username', 'password'], url: SITE, accountUnused: true });
+  const plain = await fillSignIn(async () => secret({ account }), CALL, STEP, unneeded.api, {});
   assert.equal(plain.isError, undefined);
-  assert.match(text(plain), /^Filled the username and password for Bank .*The page has no box for the saved account number, so it was not needed\./);
+  assert.match(text(plain), /The page has no box for the saved account number, so it was not needed\./);
 
-  const missing = sprite({ ok: false, error: 'Nothing was filled: the page also asks for an account number, and the saved sign-in has none.' });
-  const refused = await fillSignIn(async () => ({ host: 'bank.example', username: 'maya', password: PASSWORD }), CALL, {}, missing.api, {});
+  const missing = screen({ ok: false, error: 'Nothing was filled: the page also asks for an account number, and the saved sign-in has none.' });
+  const refused = await fillSignIn(async () => secret(), CALL, STEP, missing.api, {});
   assert.equal(refused.isError, true);
   assert.match(text(refused), /asks for an account number/);
-  assert.equal('account' in JSON.parse(missing.runs[0].env.AGENT_SIGN_IN), false, 'no account, none sent');
+  assert.equal('account' in sent(missing.runs), false);
 
-  for (const result of [filled, plain, refused]) {
-    assert.equal(JSON.stringify(result).includes(ACCOUNT), false);
-    assert.equal(JSON.stringify(result).includes(PASSWORD), false);
-  }
-  assert.equal(JSON.stringify(both.runs[0].argv).includes(ACCOUNT), false);
+  for (const result of [filled, plain, refused]) assert.doesNotMatch(JSON.stringify(result), new RegExp(`${account}|${PASSWORD}`));
+  assert.doesNotMatch(JSON.stringify(both.runs.map(run => run.argv)), new RegExp(account));
 });
 
-test('a computer made before the account fill fills only the username and password, and the model is told the account box was not filled', async () => {
-  const ACCOUNT = '12345';
-  // fill.mjs from an older image: it ignores the account and says neither that it filled one nor that none was needed.
-  const old = sprite({ ok: true, filled: ['username', 'password'], url: 'https://bank.example/login' });
-  const result = await fillSignIn(async () => ({ host: 'bank.example', username: 'maya', password: PASSWORD, account: ACCOUNT }), CALL, { signIn: 'Bank' }, old.api, {});
-  assert.equal(result.isError, undefined);
-  assert.match(text(result), /^Filled the username and password for Bank .*This computer was made before saved account numbers could be filled, so any account box on the page is still empty: type it with the desktop tool, or have the computer made again\./);
-  assert.equal(JSON.stringify(result).includes(ACCOUNT), false);
+test('an image without the exact-origin probe receives no password', async () => {
+  const old = screen({}, { ok: true, tab: 'visit' });
+  const result = await fillSignIn(() => assert.fail('do not redeem on an old image'), CALL, STEP, old.api, {});
+  assert.equal(result.isError, true);
+  assert.match(text(result), /image is older/);
+  assert.equal(old.runs.length, 1);
 });
 
-// The real case: an API password set from a saved entry, where the site
-// would not save until the Confirm Password box matched the New Password box.
-test('named password boxes go to the fill command with the password in its environment, and the model reads only the boxes', async () => {
+test('named password boxes use the same origin gate and receive only the password', async () => {
   const boxes = ['#new_password', '#confirm_password'];
-  const step = { signIn: 'Phone', step: 'sign_in', passwordFields: boxes };
-  const { runs, api } = sprite({ ok: true, filled: boxes.map(box => `password box ${box}`), url: 'https://phone.example/api' });
-  const result = await fillSignIn(async () => ({ host: 'phone.example', username: 'maya', password: PASSWORD, account: '12345' }), CALL, step, api, {});
-
-  assert.deepEqual(runs[0].argv, ['node', '/opt/agent/fill.mjs']);
-  assert.deepEqual(JSON.parse(runs[0].env.AGENT_SIGN_IN), { host: 'phone.example', boxes: { selectors: boxes, password: PASSWORD } },
-    'the password under a name an older fill.mjs does not read, and no username or account');
+  const step = { ...STEP, passwordFields: boxes };
+  const { runs, api } = screen({ ok: true, filled: boxes.map(box => `password box ${box}`), url: SITE });
+  const result = await fillSignIn(async () => secret({ account: '12345' }), CALL, step, api, {});
+  assert.deepEqual(runs[0].argv, ['node', '/opt/agent/fill.mjs', '--screen-tab']);
+  assert.deepEqual(sent(runs), { boxes: { selectors: boxes, password: PASSWORD } });
   assert.equal(result.isError, undefined);
-  assert.equal(text(result), 'Filled the password box #new_password and password box #confirm_password for Phone on https://phone.example/api. ' +
+  assert.equal(text(result), 'Filled the password box #new_password and password box #confirm_password for Bank on https://bank.example/login. ' +
     'Press the page\'s own button with the desktop tool.');
   assert.equal(JSON.stringify(result).includes(PASSWORD), false);
-
-  // fill.mjs from an image before named boxes finds no password it reads, and fills nothing.
-  const old = sprite({ ok: false, error: 'No sign-in was given.' });
-  const older = await fillSignIn(async () => ({ host: 'phone.example', password: PASSWORD }), CALL, step, old.api, {});
-  assert.equal(older.isError, true);
-  assert.match(text(older), /^This computer was made before password boxes could be named, so nothing was filled/);
-  assert.equal(JSON.stringify(older).includes(PASSWORD), false);
 });
 
-test('a used or refused sign-in, a page that will not fill, or no screen is an error with no secret in it', async () => {
-  const used = await fillSignIn(async () => { throw new Error(`rails_callback_failed ${PASSWORD}`); }, CALL, {}, sprite({}).api, {});
+test('a used or refused sign-in and a missing site or password are safe errors', async () => {
+  const used = await fillSignIn(async () => { throw new Error(`rails_callback_failed ${PASSWORD}`); }, CALL, STEP, screen({}).api, {});
   assert.equal(used.isError, true);
   assert.match(text(used), /already used/);
-
-  const elsewhere = sprite({ ok: false, error: 'The page is not on bank.example over https, so nothing was filled.' });
-  const refused = await fillSignIn(async () => ({ host: 'bank.example', username: 'u', password: PASSWORD }), CALL, {}, elsewhere.api, {});
-  assert.equal(refused.isError, true);
-  assert.match(text(refused), /not on bank\.example/);
-
-  const local = await fillSignIn(async () => ({ host: 'bank.example', password: PASSWORD }), CALL, {}, { env: { id: 'local' } }, {});
-  assert.match(text(local), /no screen/);
-
-  const noSite = await fillSignIn(async () => ({ host: null, username: 'u', password: PASSWORD }), CALL, {}, sprite({}).api, {});
+  const noSite = await fillSignIn(() => assert.fail('do not redeem a missing origin'), CALL, { ...STEP, sites: [] }, screen({}).api, {});
   assert.equal(noSite.isError, true);
-  assert.match(text(noSite), /no site: its web address/);
-  const noPassword = await fillSignIn(async () => ({ host: 'bank.example', username: 'u', password: '' }), CALL, {}, sprite({}).api, {});
+  assert.match(text(noSite), /no usable HTTPS site/);
+  const noPassword = await fillSignIn(async () => secret({ password: '' }), CALL, STEP, screen({}).api, {});
   assert.equal(noPassword.isError, true);
   assert.match(text(noPassword), /no password/);
-  for (const result of [used, refused, local, noSite, noPassword]) assert.equal(JSON.stringify(result).includes(PASSWORD), false);
+  for (const result of [used, noSite, noPassword]) assert.equal(JSON.stringify(result).includes(PASSWORD), false);
 });
 
-// A sandboxed agent's own browser needs no Sprite; with none at its socket, nothing is filled.
-test('without a desktop, a sign-in for an agent\'s own browser goes there, and a security question is not answered there', async () => {
-  const signIn = async () => ({ host: 'bank.example', username: 'avery', password: PASSWORD });
+test('without a screen neither an ordinary password nor a security answer goes to a headless browser', async () => {
+  const signIn = () => assert.fail('do not redeem a headless sign-in');
   for (const more of [{}, { passwordFields: ['#new_password'] }]) {
-    const result = await fillSignIn(signIn, CALL, { signIn: 'Bank', browser: 'avery', ...more }, { env: undefined }, {});
+    const result = await fillSignIn(signIn, CALL, { ...STEP, browser: 'avery', ...more }, {}, {});
     assert.equal(result.isError, true);
-    assert.equal(text(result), 'Your browser is not running, so nothing was filled.');
-    assert.equal(JSON.stringify(result).includes(PASSWORD), false);
+    assert.match(text(result), /screen.*could not be checked/);
   }
-  const question = await fillSignIn(signIn, CALL, { signIn: 'Bank', browser: 'avery', step: 'security_question' }, {}, {});
+  const question = await fillSignIn(signIn, CALL, { ...STEP, browser: 'avery', step: 'security_question' }, {}, {});
   assert.match(text(question), /not answered in this browser/);
-});
-
-// One browser per agent: with a desktop, its fill and its answer go to the tab
-// visit_website opened there, never to a sandbox browser nobody is looking at.
-test('with a desktop, a sign-in for an agent that also has its own browser goes to the desktop\'s visit tab', async () => {
-  const { runs, api } = sprite({ ok: true, filled: ['username', 'password'], url: 'https://bank.example/login' });
-  const signIn = async () => ({ host: 'bank.example', username: 'avery', password: PASSWORD, answers: [] });
-  const filled = await fillSignIn(signIn, CALL, { signIn: 'Bank', browser: 'avery' }, api, {});
-  assert.equal(filled.isError, undefined, text(filled));
-  assert.match(text(filled), /^Filled the username and password for Bank on https:\/\/bank\.example\/login\. Press the page's sign-in button with the desktop tool\./);
-  await fillSignIn(signIn, CALL, { signIn: 'Bank', browser: 'avery', step: 'security_question' }, api, {});
-  // On a Sprite with no relay, answer.mjs runs as its own source, through the agent's exec.
-  assert.deepEqual(runs.map(run => run.argv.slice(0, 3)), [['node', '/opt/agent/fill.mjs'], ['node', '--input-type=module', '-e']]);
 });
 
 // A fake browser with the agent's tab on `url`. The page's own answer to the

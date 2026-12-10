@@ -67,6 +67,18 @@ class VoipmsGreetingsTest < ActiveSupport::TestCase
     assert_equal existing.except(:new, :urgent, :read_only).merge(unavailable_message_recording: 8).stringify_keys.transform_values(&:to_s), sent
   end
 
+  test "a mailbox replacement converts provider read flags to yes and no only for transcription" do
+    existing = mailbox.merge(name: "Y", transcription: "Y", transcription_redaction: "N",
+      transcription_summary: "Y", transcription_sentiment: "N")
+    forms = mailbox_provider(existing)
+
+    assert_equal "8", greetings.set_unavailable_recording(mailbox: 101, expected_recording_id: 7, recording_id: 8)
+    assert_equal %w[ getVoicemails setVoicemail ], forms.pluck("method")
+    expected = existing.except(:new, :urgent, :read_only).merge(unavailable_message_recording: 8,
+      transcription: "yes", transcription_redaction: "no", transcription_summary: "yes", transcription_sentiment: "no")
+    assert_equal expected.stringify_keys.transform_values(&:to_s), forms.last.except("method", "api_username", "api_password")
+  end
+
   test "missing, masked or changed settings never reach a write" do
     [ mailbox.except(:email), mailbox.except(:transcription_delay), mailbox.merge(password: "****"),
       mailbox.merge(transcription_locale: "[redacted]"), mailbox.merge(unavailable_message_recording: 42),

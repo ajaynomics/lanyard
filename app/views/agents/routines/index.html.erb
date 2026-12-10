@@ -27,11 +27,11 @@
         </li>
       <% end %>
     </ul>
-    <p class="ui-group__help">Times are in <%= @agent.name %>'s time zone, <%= @agent.time_zone %>. Ask it to add or change one.</p>
+    <p class="ui-group__help">Times are in <%= @agent.name %>’s time zone, <%= time_zone_in_words(@agent.time_zone) %>. Ask it to add or change one.</p>
   </section>
 <% else %>
   <div class="settings__empty">
-    <p>None yet. Ask <%= @agent.name %> to do something on a schedule, such as "every weekday at 8am, brief me", or once, "Thursday at 3, remind me to call", and it sets one up.</p>
-    <%= link_to "Ask #{@agent.name}", conversation_path(@agent.conversation), class: "button" %>
+    <p>None yet. Ask <%= @agent.name %> to do something on a schedule, such as “every weekday at 8am, brief me”, or once, “Thursday at 3, remind me to call”, and it sets one up.</p>
+    <%= link_to "Ask #{@agent.name}", conversation_page_path(@agent.conversation), class: "button" %>
   </div>
 <% end %>

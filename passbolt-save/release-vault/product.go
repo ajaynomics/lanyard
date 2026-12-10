@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,7 +25,9 @@ var errProduct = errors.New("saved sign-in unavailable")
 var productReadPath = regexp.MustCompile(`^/(resources|resource-types|secrets/resource)/[a-f0-9-]{36}\.json$`)
 
 type productCall struct {
-	Operation, ID string
+	Operation, ID     string
+	IncludeVaultUser  bool   `json:"include_vault_user"`
+	ExpectedVaultUser string `json:"expected_vault_user"`
 }
 
 type productVault struct {
@@ -33,13 +36,23 @@ type productVault struct {
 }
 
 func (v productVault) call(req productCall) (any, error) {
+	// Rails names the hosts inside the install this HTTPS connection may reach.
+	wire := vaultdial.Transport(v.InternalHosts)
+	defer wire.CloseIdleConnections()
+	return v.callOver(req, wire)
+}
+
+func (v productVault) callOver(req productCall, wire http.RoundTripper) (any, error) {
 	switch req.Operation {
 	case "list":
-	case "read":
+	case "metadata", "read", "screen-read":
 		if !uuid.MatchString(req.ID) {
 			return nil, errProduct
 		}
 	default:
+		return nil, errProduct
+	}
+	if req.ExpectedVaultUser != "" && (req.Operation != "screen-read" || !uuid.MatchString(req.ExpectedVaultUser)) {
 		return nil, errProduct
 	}
 	origin, err := url.Parse(v.Origin)
@@ -47,11 +60,6 @@ func (v productVault) call(req productCall) (any, error) {
 		origin.Scheme != "https" || v.Key == "" || v.Passphrase == "" {
 		return nil, errProduct
 	}
-	// Only the configured HTTPS origin is in scope. No proxy, alternate
-	// origin, redirect or TLS fallback, and no connection inside unless
-	// Rails lists its host.
-	wire := vaultdial.Transport(v.InternalHosts)
-	defer wire.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	guard := productTransport{origin: origin, wire: wire, operation: req.Operation, id: req.ID}
@@ -65,74 +73,153 @@ func (v productVault) call(req productCall) (any, error) {
 		return nil, errProduct
 	}
 	defer func() { _ = client.Logout(ctx) }()
-	if !uuid.MatchString(client.GetUserID()) {
+	// Login already fetched the server's account ID. Check it before any
+	// resource or secret read in this session, not against the secret later.
+	user := client.GetUserID()
+	if !uuid.MatchString(user) || (req.ExpectedVaultUser != "" && req.ExpectedVaultUser != user) {
 		return nil, errProduct
+	}
+	metadataUser := ""
+	if req.IncludeVaultUser {
+		metadataUser = user
 	}
 	switch req.Operation {
 	case "list":
-		return productList(ctx, client)
-	case "read":
+		return productList(ctx, client, metadataUser)
+	case "metadata":
+		row, kind, err := productResource(ctx, client, req.ID)
+		if err != nil {
+			return nil, err
+		}
+		meta, err := productMetadata(ctx, client, row, kind)
+		meta.VaultUserID = metadataUser
+		return meta, err
+	case "read", "screen-read":
 		return productRead(ctx, client, req)
 	}
 	return nil, errProduct
 }
 
-func productList(ctx context.Context, client *api.Client) ([]map[string]string, error) {
+type resourceMetadata struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	URI         string   `json:"uri"`
+	URIs        []string `json:"uris"`
+	VaultUserID string   `json:"vault_user_id,omitempty"`
+}
+
+func productList(ctx context.Context, client *api.Client, vaultUser string) ([]resourceMetadata, error) {
 	rows, err := client.GetResources(ctx, nil)
 	if err != nil {
 		return nil, errProduct
 	}
-	out := make([]map[string]string, 0, len(rows))
+	out := make([]resourceMetadata, 0, len(rows))
 	for _, row := range rows {
 		if !uuid.MatchString(row.ID) {
 			return nil, errProduct
 		}
-		name, site := row.Name, row.URI
+		var kind *api.ResourceType
 		if row.Metadata != "" {
-			if !uuid.MatchString(row.ResourceTypeID) {
-				return nil, errProduct
+			kind, err = productResourceType(ctx, client, row.ResourceTypeID)
+			if err != nil {
+				return nil, err
 			}
-			kind, err := client.GetResourceType(ctx, row.ResourceTypeID)
-			if err != nil || kind.ID != row.ResourceTypeID {
-				return nil, errProduct
-			}
-			raw, err := helper.GetResourceMetadata(ctx, client, &row, kind)
-			var fields map[string]any
-			if err != nil || json.Unmarshal([]byte(raw), &fields) != nil {
-				return nil, errProduct
-			}
-			name, site = helper.GetStringField(fields, "name"), productURI(fields)
 		}
-		out = append(out, map[string]string{"id": row.ID, "name": name, "uri": site})
+		meta, err := productMetadata(ctx, client, &row, kind)
+		if err != nil {
+			return nil, err
+		}
+		meta.VaultUserID = vaultUser
+		out = append(out, meta)
 	}
 	return out, nil
 }
 
-func productRead(ctx context.Context, client *api.Client, req productCall) (any, error) {
-	row, err := client.GetResource(ctx, req.ID)
-	if err != nil || row.ID != req.ID || !uuid.MatchString(row.ResourceTypeID) {
+func productMetadata(ctx context.Context, client *api.Client, row *api.Resource, kind *api.ResourceType) (resourceMetadata, error) {
+	fields := map[string]any{"name": row.Name, "uri": row.URI}
+	if row.Metadata != "" {
+		raw, err := helper.GetResourceMetadata(ctx, client, row, kind)
+		fields = nil
+		if err != nil || json.Unmarshal([]byte(raw), &fields) != nil {
+			return resourceMetadata{}, errProduct
+		}
+	}
+	return productMetadataFields(row, fields), nil
+}
+
+func productMetadataFields(row *api.Resource, fields map[string]any) resourceMetadata {
+	uris := []string{}
+	if row.Metadata == "" {
+		if row.URI != "" {
+			uris = append(uris, row.URI)
+		}
+	} else if more, ok := fields["uris"].([]any); ok {
+		for _, value := range more {
+			if uri, ok := value.(string); ok && uri != "" && !slices.Contains(uris, uri) {
+				uris = append(uris, uri)
+			}
+		}
+	}
+	return resourceMetadata{ID: row.ID, Name: helper.GetStringField(fields, "name"), URI: productURI(fields), URIs: uris}
+}
+
+func productResourceType(ctx context.Context, client *api.Client, id string) (*api.ResourceType, error) {
+	if !uuid.MatchString(id) {
 		return nil, errProduct
 	}
-	kind, err := client.GetResourceType(ctx, row.ResourceTypeID)
-	if err != nil || kind.ID != row.ResourceTypeID {
+	kind, err := client.GetResourceType(ctx, id)
+	if err != nil || kind.ID != id {
 		return nil, errProduct
+	}
+	return kind, nil
+}
+
+func productResource(ctx context.Context, client *api.Client, id string) (*api.Resource, *api.ResourceType, error) {
+	row, err := client.GetResource(ctx, id)
+	if err != nil || row.ID != id || row.Deleted {
+		return nil, nil, errProduct
+	}
+	kind, err := productResourceType(ctx, client, row.ResourceTypeID)
+	return row, kind, err
+}
+
+func productRead(ctx context.Context, client *api.Client, req productCall) (any, error) {
+	var row *api.Resource
+	var kind *api.ResourceType
+	var err error
+	if req.Operation == "read" {
+		row, kind, err = productResource(ctx, client, req.ID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	secret, err := client.GetSecret(ctx, req.ID)
 	if err != nil || (secret.ResourceID != "" && secret.ResourceID != req.ID) || (secret.UserID != "" && secret.UserID != client.GetUserID()) {
 		return nil, errProduct
 	}
+	if req.Operation == "screen-read" {
+		// Rails checked fresh metadata before calling. Get it again after the
+		// secret request so Rails can reject changes during the two reads.
+		if secret.ResourceID != req.ID || secret.UserID != client.GetUserID() {
+			return nil, errProduct
+		}
+		row, kind, err = productResource(ctx, client, req.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	_, meta, values, err := helper.GetResourceFieldMaps(client, *row, *secret, *kind, true)
 	if err != nil {
 		return nil, errProduct
 	}
-	password := helper.GetStringField(values, "password")
+	metadata := productMetadataFields(row, meta)
 	description := helper.GetStringField(values, "description")
 	if description == "" {
 		description = helper.GetStringField(meta, "description")
 	}
 	return map[string]any{
-		"name": helper.GetStringField(meta, "name"), "uri": productURI(meta), "username": helper.GetStringField(meta, "username"),
-		"password": password, "description": description,
+		"id": metadata.ID, "name": metadata.Name, "uri": metadata.URI, "uris": metadata.URIs, "username": helper.GetStringField(meta, "username"),
+		"password": helper.GetStringField(values, "password"), "description": description,
 		"metadata": map[string]any{"custom_fields": meta["custom_fields"]},
 		"secret":   map[string]any{"custom_fields": values["custom_fields"]},
 	}, nil
@@ -163,6 +250,10 @@ func (t productTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	prefix := strings.TrimRight(path.Clean("/"+t.origin.Path), "/")
 	rel := strings.TrimPrefix(r.URL.Path, prefix+"/")
 	if rel == r.URL.Path || !t.allows(r.Method, "/"+rel) {
+		return nil, errProduct
+	}
+	// Metadata requests deliberately never ask resources to contain a secret.
+	if strings.HasPrefix(rel, "resources") && (r.URL.RawQuery != "" || r.URL.ForceQuery) {
 		return nil, errProduct
 	}
 	// Some SDK decode helpers use context.TODO. Every exchange still shares
@@ -199,7 +290,13 @@ func (t productTransport) allows(method, route string) bool {
 		if !productReadPath.MatchString(route) {
 			return false
 		}
-		return strings.HasPrefix(route, "/resource-types/") || route == "/resources/"+t.id+".json" || route == "/secrets/resource/"+t.id+".json"
+		if strings.HasPrefix(route, "/resource-types/") {
+			return true
+		}
+		if route == "/resources/"+t.id+".json" {
+			return t.operation == "metadata" || t.operation == "read" || t.operation == "screen-read"
+		}
+		return (t.operation == "read" || t.operation == "screen-read") && route == "/secrets/resource/"+t.id+".json"
 	case "POST":
 		return route == "/auth/login.json" || route == "/auth/logout.json"
 	}

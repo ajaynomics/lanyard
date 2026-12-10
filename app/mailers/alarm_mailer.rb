@@ -4,8 +4,13 @@
 # news and is dropped (AgentsMailbox, Agent::MailAccount::Inbox). It lands
 # as any other mail does, untrusted, so an alarm's words grant nothing. Its
 # Message-ID is the alarm's own, so the same alarm mailed twice reaches the
-# thread once (ReceivedMail).
+# thread once (ReceivedMail). HEADER carries a token the install signs for
+# that agent alone: ReceivedMail knows its own alarm by it, never by a From or
+# a Message-ID, which anyone may write. That alarm's turn answers no one: its
+# words stay in its thread, and its owner hears only what it sends.
 class AlarmMailer < ApplicationMailer
+  HEADER = "X-Agent-Alarm"
+
   layout false
   default from: -> { AlarmMailer.from }
 
@@ -16,13 +21,17 @@ class AlarmMailer < ApplicationMailer
   def self.address_of(agent) = agent.mail_primary? ? agent.mail_account.address : agent.email_address
 
   def due(agent, alarm)
-    headers["Message-ID"] = "<alarm.#{alarm.key}@#{domain}>"
-    mail(to: self.class.address_of(agent), subject: alarm.title) { it.text { render plain: alarm.text } }
+    message_id = "alarm.#{alarm.key}@#{domain}"
+    headers["Message-ID"] = "<#{message_id}>"
+    headers[HEADER] = agent.generate_token_for(:own_alarm)
+    headers[Agent::OwnersReminder::HEADER] = Agent::OwnersReminder.mail_seal(message_id) if alarm.owners?
+    mail(to: self.class.address_of(agent), subject: "Reminder: #{alarm.title}") { it.text { render plain: alarm.text } }
   end
 
   # Those that came due while nothing could read them, in one message.
   def missed(agent, alarms)
     headers["Message-ID"] = "<alarms.#{Digest::SHA256.hexdigest(alarms.map(&:key).join).first(32)}@#{domain}>"
+    headers[HEADER] = agent.generate_token_for(:own_alarm)
     body = alarms.map { "#{Conversation.stamp(it.at, agent.time_zone)}: #{it.text}" }.join("\n\n---\n\n")
     mail(to: self.class.address_of(agent), subject: "#{alarms.size} missed #{"reminder".pluralize(alarms.size)}") { it.text { render plain: body } }
   end

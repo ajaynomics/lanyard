@@ -119,6 +119,27 @@ class ComposerFilesTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # An unordered read gives back rows in whatever order the plan meets them: by the blobs' or the
+  # attachments' place on disk, or by blob id through an index. The first file sent gets a blob made
+  # after the second's, and its attachment row is rewritten, so each of those puts it last; only the
+  # order the files were sent in (the attachments' ids) puts it first, on SQLite and PostgreSQL alike.
+  test "the message shows its files in the order sent, however the database reads back what was sent" do
+    post conversation_submissions_path(@conversation), params: { content: "Both", request_id: "m-order",
+      files: [ upload("%PDF-1.4\n".b, "application/pdf", "first.pdf"), upload("PK\x03\x04".b, "application/zip", "second.zip") ] }, as: :turbo_stream
+    sent = @conversation.submissions.find_by!(request_id: "m-order")
+    first = sent.files.attachments.order(:id).first
+    later = ActiveStorage::Blob.create_and_upload!(io: StringIO.new(first.download), filename: first.filename.to_s, content_type: first.content_type)
+    first.update_column(:blob_id, later.id)
+    assert_operator later.id, :>, sent.files.attachments.order(:id).last.blob_id, "the first file's blob is now the newer"
+
+    @entries << { "id" => "e-1", "entryId" => 1, "role" => "user", "content" => @submissions.sole["content"], "requestId" => "m-order",
+      "author" => { "userId" => @agent.user_id.to_s } }
+    @conversation.sync!
+
+    message = @conversation.messages.find_by!(request_id: "m-order")
+    assert_equal [ "first.pdf", "second.zip" ], message.files.attachments.order(:id).map { it.filename.to_s }
+  end
+
   test "a file alone is a message, and pictures with it still go as pictures" do
     png = Base64.strict_decode64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
     post conversation_submissions_path(@conversation), params: { request_id: "m-both",

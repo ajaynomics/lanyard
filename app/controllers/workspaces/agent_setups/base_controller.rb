@@ -5,6 +5,7 @@ module Workspaces::AgentSetups
     private
       def set_setup
         @workspace = Current.user.workspaces.find(params[:workspace_id])
+        raise ActiveRecord::RecordNotFound if @workspace.self_serve? # Workspaces::AgentSetupsController
         @setup = @workspace.agent_setups.find(params[:agent_setup_id])
       end
 

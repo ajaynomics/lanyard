@@ -28,9 +28,10 @@ class InstructionRestorationsController < ApplicationController
     def set_target
       if params[:agent_id]
         @agent = find_in_workspace(:agents, params[:agent_id])
+        raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve?
         @target = @agent
         @history_path = agent_instruction_revisions_path(@agent)
-        @instructions_path = agent_instructions_path(@agent)
+        @instructions_path = agent_section_path(@agent, :instructions)
       else
         @target = Current.user.owned_workspaces.find(params[:workspace_id])
         work_in @target

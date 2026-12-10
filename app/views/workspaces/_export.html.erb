@@ -1,0 +1,17 @@
+<%# locals: (workspace:) -%>
+<%# Its owner's export (Workspace::Exportable): she asks for it here, and while it is under a day old its link is here too. -%>
+<section class="ui-group" id="export" aria-labelledby="export_title">
+  <h2 class="ui-group__title" id="export_title">Your data</h2>
+  <% if workspace.export_ready? %>
+    <p><%= link_to "Download your export", export_path(workspace.generate_token_for(:export)) %>, made <%= time_ago_in_words(workspace.export.created_at) %> ago.</p>
+  <% end %>
+  <%= button_to "Export your data", workspace_export_path(workspace), class: "button", data: { variant: "outline" } %>
+  <p class="ui-group__help">
+    <% if workspace.self_serve? %>
+      A zip of her instructions, her conversations, her notes, her documents and her own calendar. Pictures and files sent in conversations aren’t included. The download link works for 24 hours.
+    <% else %>
+      A zip of each assistant’s threads, notes, documents and calendar items. No passwords or keys go in it.
+      Its link works for 24 hours, for you alone.
+    <% end %>
+  </p>
+</section>

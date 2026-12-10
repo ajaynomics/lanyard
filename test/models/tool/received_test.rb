@@ -34,6 +34,14 @@ class Tool::ReceivedTest < ActiveSupport::TestCase
     assert_no_match(/no replies/i, received.to_s)
   end
 
+  test "a person's own message is never counted as received, whatever its words look like" do
+    arrive @conversation, "Email", "Sam <sam@example.com>", "Yes, Thursday works."
+    # Its person's id, without the request id a submission carries: words they wrote, laid out like mail.
+    @conversation.messages.last.update!(author_id: @agent.user_id, request_id: nil)
+
+    assert_equal "none", use(received_since: @since.iso8601)[:received][:channels].find { it[:channel] == "Email" }[:status]
+  end
+
   test "a Concourse check that failed says unverified with its count, never none" do
     @agent.concourse_agents.sole.update!(check_error: "Concourse answered 503")
     arrive @conversation, "Concourse mail", "acme/travel, task task-9, which you sent on network acme", "Booked."
@@ -167,9 +175,10 @@ class Tool::ReceivedTest < ActiveSupport::TestCase
   test "without received_since it is the time alone, and no agent has a tool more" do
     assert_equal %i[ now timeZone weekday ], use.keys
     assert_includes @conversation.tool("current_time").description, "received_since"
-    assert_equal 25, @agent.reload.own_tools.size,
+    assert_equal 26, @agent.reload.own_tools.size,
       "the starter on Concourse with email: 18 before #43, plus #36's check_helper and cancel_helper, #84's withdraw_question, " \
-      "#85's waiting_messages, #251's withdraw_card, and the canvas's list_documents and delete_document, looked up"
+      "#85's waiting_messages, #251's withdraw_card, and the canvas's list_documents and delete_document, and ask 15's link_to_connect and disconnect_connector, looked up; " \
+      "no add_routine without a calendar of its own"
     assert_equal 12 + @agent.sidecar_tool_names.size + @agent.lookup_sidecar_tool_names.size, @agent.tool_count,
       "of them, those in Tool::Catalog::CORE (#116), and the sidecar's own, tool_search among them"
     assert_includes @conversation.reload.definition.fetch(:lookup).pluck(:name), "concourse_find"

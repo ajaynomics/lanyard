@@ -11,6 +11,8 @@ module DurableAssistants
         @client, @suffix = client, "@#{host}"
       end
 
+      def strict_reads! = @client.strict_reads!
+
       # Another account's, whoever owns them there: never the agent's own, so
       # their alarms wake that account's owner and not this agent.
       def lists = @client.lists.map { it.merge(list: "#{it[:list]}#{@suffix}", name: "#{it[:name]} (read only)", own: false) }

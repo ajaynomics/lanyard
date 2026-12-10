@@ -10,7 +10,7 @@ module Agents
 
     def update
       if @agent.update(params.expect(agent: %i[ linked_calendar_server linked_calendar linked_calendar_entry ]))
-        saved agent_channels_path(@agent)
+        saved agent_section_path(@agent, :channels)
       else
         render "agents/channels/show", status: :unprocessable_entity
       end
@@ -18,7 +18,7 @@ module Agents
 
     def destroy
       @agent.update!(linked_calendar_server: nil, linked_calendar: nil, linked_calendar_entry: nil)
-      saved agent_channels_path(@agent)
+      saved agent_section_path(@agent, :channels)
     end
   end
 end

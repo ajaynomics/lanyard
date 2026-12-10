@@ -18,10 +18,11 @@ module ConcourseJoinSetup
       Rails.application.config.x.concourse.merge!(origin: server.base_url, token_url: "#{server.base_url}/oauth/token")
       Rails.application.config.x.campfire.merge!(url: "http://campfire.example.test")
     end
+    # Whatever cut the setup short, each is put back, the cache and the sign-in stand-in first.
     teardown do
       Rails.cache = @cache
-      @settings.each { |service, settings| Rails.application.config.x.public_send(service).replace(settings) }
       OmniAuth.config.mock_auth[:ajent] = nil
+      @settings&.each { |service, settings| Rails.application.config.x.public_send(service).replace(settings) }
     end
   end
 end
@@ -41,9 +42,11 @@ class ConcourseJoinTest < ApplicationSystemTestCase
     # One click, four requests in a row: the join, Concourse, the callback
     # (which trades the code with Concourse, server to server) and this page
     # again. On a busy machine they took two seconds, Capybara's whole wait
-    # (#61), so the test waits for the page they land on, then reads its notice.
-    assert_selector "#concourse .ui-status", text: "Waiting for approval", wait: 10
-    assert_text "Assistant asked to join acme as acme/assistant."
+    # (#61), so the test waits for the page they land on. Its notice comes with
+    # it and closes itself after six seconds (layouts/flash), so it is read
+    # first, in that same wait, then the status that stays.
+    assert_text "Assistant asked to join acme as acme/assistant.", wait: 10
+    assert_selector "#concourse .ui-status", text: "Waiting for approval"
     assert_selector "#concourse", text: "Waiting for an owner of acme to approve acme/assistant."
     assert_equal "Assistant", @concourse.authorizations.sole["name"]
 
@@ -89,4 +92,26 @@ class ConcourseJoinPhoneTest < ApplicationSystemTestCase
 
   private
     def rect(selector) = page.evaluate_script("document.querySelector(#{selector.to_json}).getBoundingClientRect().toJSON()")
+end
+
+# A setup cut short after the cache is swapped, as a browser that stops answering during sign-in cuts it, still
+# leaves Rails.cache and the sign-in stand-in as it found them for the next test, and fails for its own reason.
+class ConcourseJoinSetupTest < ActiveSupport::TestCase
+  test "a setup that fails after swapping the cache puts the cache back, and says why it failed" do
+    cut_short = Class.new(ActiveSupport::TestCase) do
+      include ConcourseJoinSetup
+      define_method(:sign_in_via_ajent) do
+        OmniAuth.config.mock_auth[:ajent] = OmniAuth::AuthHash.new(provider: "ajent", uid: "42")
+        raise Net::ReadTimeout, "the browser stopped answering"
+      end
+      define_method(:test_joins) { flunk "never reached" }
+    end
+    before = Rails.cache
+
+    result = cut_short.new("test_joins").run
+
+    assert_same before, Rails.cache
+    assert_nil OmniAuth.config.mock_auth[:ajent]
+    assert_equal [ "Net::ReadTimeout" ], result.failures.map { it.error.class.name }
+  end
 end

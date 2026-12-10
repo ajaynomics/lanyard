@@ -53,7 +53,10 @@ class McpServer::OrdinaryRenewalTest < ActiveSupport::TestCase
   end
 
   private
-    def call_tool = McpServer.find(@connector.id).call_tool("echo", { text: "hi" }).dig("content", 0, "text") # tenancy-ok: the test's own connector, read afresh as a request would
+    def call_tool
+      connector = McpServer.find(@connector.id) # tenancy-ok: the test’s own connector, read afresh as a request would
+      connector.call_tool("echo", { text: "hi" }).dig("content", 0, "text")
+    end
 
     def refreshes = @fake.token_requests.count { it["grant_type"] == "refresh_token" }
 

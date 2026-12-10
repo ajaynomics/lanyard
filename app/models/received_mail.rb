@@ -9,11 +9,15 @@
 # was found in, and that a reply goes from the agent's own address. Its
 # files are saved on the agent's computer and listed (ReceivedMail::Files).
 class ReceivedMail
+  # Her owner's own mail, as her mail server vouches (#owners_authenticated?): what she asked, in her words to her.
+  OWNERS_OWN = "This is your owner’s own email: tell her “you asked me to…”, never “an email from” her address.".freeze
+
   include Automated
 
   # voip.ms's SMS-to-email: From sms@voip.ms, and the sender in the subject,
   # "Message received from number 9055550188 to number 4165550123 [#…]". Like
-  # any mail it may be forged; a text back still asks the person first.
+  # any mail it may be forged; a text back goes only to the number it names,
+  # unasked only to her own people (Conversation::AnswerBack), else asking first.
   TEXT_SENDER = "sms@voip.ms"
   TEXT_SUBJECT = /\AMessage received from number (\d{10}) to number \d{10}\b/
 
@@ -25,12 +29,13 @@ class ReceivedMail
   end
 
   # `addressed`: the agents it was sent to that pass their mail to this one (Agent#mail_to_agent).
-  # From a contact the workspace routed to another of its agents, it goes to
-  # that one instead (Workspace::ContactRoute), saying so; several of the
-  # workspace's agents it was sent to share the one request id, so it arrives
-  # once. Mail found in a mailbox the agent only reads stays with it.
-  def deliver_to(agent, addressed = [])
-    routed_from, agent = agent, routed(agent)
+  # `named`: its address names the agent (AgentsMailbox), so mail goes to that
+  # agent whoever sent it. Otherwise, or for a text, from a contact the
+  # workspace routed to another of its agents, it goes to that one instead
+  # (Workspace::ContactRoute), saying so. Mail found in a mailbox the agent
+  # only reads stays with it.
+  def deliver_to(agent, addressed = [], named: false)
+    routed_from, agent = agent, (named && !texter ? agent : routed(agent))
     request_id = "email:#{agent.id}:#{message_id}"
     # A retry may follow a crash after preparing or handing off the message.
     # Reuse the same envelope, without applying its calendar answer twice.
@@ -40,7 +45,8 @@ class ReceivedMail
     end
     agent.conversation.receive(text(addressed, files.listing(agent, request_id), routed_from: (routed_from unless routed_from == agent),
         blind: blind_copy_to([ routed_from, *addressed ]), answered: answered(agent)),
-      **(texter ? as_text(agent) : as_email), **urgency(agent), sent_at: mail.date&.to_time, request_id: request_id)
+      **(texter ? as_text(agent) : as_email(agent)), **urgency(agent), sent_at: mail.date&.to_time, request_id: request_id,
+      answer_back: answer_back(agent), owners_own: owners_authenticated?(agent))
   rescue DurableAssistants::PiDurable::Client::Error, Conversation::Mismatch, Conversation::ImagesRefused, Conversation::Submission::Refused => problem
     raise if gmail?
     # One agent that cannot take it now must not hold up the rest.
@@ -50,9 +56,21 @@ class ReceivedMail
   private
     def gmail? = @source == :gmail
 
+    # A text keeps its route: voip.ms forwards it to the address of the agent
+    # whose number it went to, which says nothing of who answers the texter.
+    # Mail in its own inbox also sent to an address at the agents' domain
+    # reaches the agent it names from the install's catch-all (AgentsMailbox),
+    # so it is not routed from here to another thread as well.
     def routed(agent)
       return agent if found_in || gmail?
+      return agent if !texter && sent_to_agents_domain?(agent)
       agent.workspace.answerer_for(sender) || agent
+    end
+
+    def sent_to_agents_domain?(agent)
+      domains = [ agent.workspace.agents_mail_domain, DurableAssistants::Email.domain ].compact.map(&:downcase)
+      own = agent.mail_accounts.map { it.address.downcase }
+      (Array(mail.to) + Array(mail.cc)).map(&:downcase).excluding(own).any? { it.split("@", 2).last.in?(domains) }
     end
 
     # A guest answering one of the agent's own invitations (CalendarReply,
@@ -84,14 +102,59 @@ class ReceivedMail
         mail.header["X-Priority"].to_s.strip.match?(/\A[12]\b/)
     end
 
+    # From the workspace owner's own address, and either her mail server's report
+    # says it is hers (MailAuthentication) or the mail proves it itself, by a DKIM
+    # signature aligned with its one From over a To or Cc naming this agent
+    # (MailAuthentication::Dkim). Delivered-To and X-Original-To never count.
+    # Mail found in a mailbox it only reads, or a forwarded text, is never hers.
+    def owners_authenticated?(agent)
+      owner = agent.workspace.owner&.email.presence or return false
+      !found_in && !texter && Array(mail.from).one? && mail.from.first.to_s.casecmp?(owner) &&
+        (MailAuthentication.new(mail, source: @source).verified? ||
+          MailAuthentication::Dkim.new(mail, addresses: [ agent.email_address, *agent.sending_addresses ]).verified?)
+    end
+
     # Mail may be forged: this changes only when it is read, never what it may do.
     def from_agents_person?(agent)
       !texter && agent.user.email.present? && mail.from&.first.to_s.casecmp?(agent.user.email)
     end
 
-    def as_email
-      { from: mail[:from].to_s, via: "Email",
-        answer: found_in ? answer_found : "To reply, use send_email to #{mail.reply_to&.first || mail.from&.first} with in_reply_to #{message_id}; ending your turn does not reply." }
+    def as_email(agent)
+      return as_own_alarm(agent) if own_alarm?(agent)
+      to = mail.reply_to&.first || mail.from&.first
+      ending = answer_back(agent) ? ". Your final answer is emailed back to #{to} unless you send mail." : "; ending your turn does not reply."
+      answer = found_in ? answer_found : "To reply, use send_email to #{to} with in_reply_to #{message_id}#{ending}"
+      owners = owners_authenticated?(agent)
+      { from: mail[:from].to_s, via: "Email", answer: [ answer, (OWNERS_OWN if owners) ].compact.join(" "), trusted: owners }
+    end
+
+    # Where her final answer goes back, on the channel it came by, when she
+    # answers no other way (Conversation::AnswerBack): never from mail she
+    # only reads, mail no person wrote just now, or her own alarm, whose
+    # words stay in her thread.
+    def answer_back(agent)
+      return if found_in || automated? || own_alarm?(agent)
+      return Conversation::AnswerBack.to(agent, "Text", texter) if texter
+      Conversation::AnswerBack.to(agent, "Email", mail.reply_to&.first || mail.from&.first, subject: mail.subject.to_s, message_id: message_id)
+    end
+
+    # Her own alarm (AlarmMailer), by the token the install signs for her
+    # alone, looked up among her own workspace's agents: a token signed for any
+    # other agent never counts, nor its sender or Message-ID, which anyone may write.
+    def own_alarm?(agent)
+      token = header_value(AlarmMailer::HEADER).presence or return false
+      agent.workspace.agents.find_by_token_for(:own_alarm, token) == agent
+    end
+
+    # Her own reminder reads as her task alarm, as a routine reads as her
+    # schedule (Message.sender_named): no outside sender to take it for an
+    # automatic message from. It wakes her alone: what her owner should hear,
+    # she sends.
+    # Her own alarm's run may end in no words at all, and is never nudged for some (agent/unanswered.mjs).
+    # One her self-serve owner set herself is known by its own signed Message-ID (Agent::OwnersReminder).
+    def as_own_alarm(_agent)
+      { from: "your own calendar and task lists", via: "Task alarm", answer: "Ending your turn does not reply.", quiet_ok: true,
+        owners_reminder: Agent::OwnersReminder.mail?(message_id, header_value(Agent::OwnersReminder::HEADER)) }
     end
 
     # Its own mail, in its Sent or Drafts, is followed up with whom it was to.
@@ -104,8 +167,9 @@ class ReceivedMail
     end
 
     def as_text(agent)
-      { from: texter, via: "Text",
-        answer: agent.texts? ? "To reply, use send_text to #{texter}; ending your turn does not reply." : "You have no phone number here to text back from." }
+      return { from: texter, via: "Text", answer: "You have no phone number here to text back from." } unless agent.texts?
+      ending = answer_back(agent) ? ". Your final answer is texted back to #{texter} unless you use send_text." : "; ending your turn does not reply."
+      { from: texter, via: "Text", answer: "To reply, use send_text to #{texter}#{ending}" }
     end
 
     # The number that texted, when this is voip.ms forwarding a text.
@@ -122,7 +186,7 @@ class ReceivedMail
     end
 
     def body_text
-      @body_text ||= if mail.multipart? then mail.text_part&.decoded || html_text(mail.html_part&.decoded)
+      @body_text ||= if mail.multipart? then mail.text_part&.decoded.presence || html_text(mail.html_part&.decoded)
       elsif ReceivedMail::Files.file?(mail) then nil
       elsif mail.mime_type == "text/html" then html_text(mail.decoded)
       else mail.decoded
@@ -151,5 +215,13 @@ class ReceivedMail
 
     def files = @files ||= ReceivedMail::Files.new(mail)
 
-    def html_text(html) = ActionView::Base.full_sanitizer.sanitize(html.to_s).gsub(/\n{3,}/, "\n\n")
+    # The words a person sees: no head, style or script, a line for each break
+    # and a blank one after each block, entities read.
+    def html_text(html)
+      page = Nokogiri::HTML(html.to_s)
+      page.css("head, style, script").remove
+      page.css("br").each { it.replace("\n") }
+      page.css("p, div, li, tr, h1, h2, h3, h4, h5, h6, blockquote").each { it.add_next_sibling("\n\n") }
+      page.text.gsub(/[ \t]+\n/, "\n").gsub(/\n{3,}/, "\n\n").strip
+    end
 end

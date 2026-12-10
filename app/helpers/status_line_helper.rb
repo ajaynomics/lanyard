@@ -32,7 +32,7 @@ module StatusLineHelper
     words = if concourse_agent.connected? then "Concourse connected"
     elsif concourse_agent.awaiting_approval? || (concourse_agent.admitted? && concourse_agent.waiting_for_owner?) then "Concourse: waiting for approval"
     elsif concourse_agent.declined? then "Concourse declined this agent"
-    else "Concourse offline: mail can't arrive"
+    else "Concourse offline: mail can’t arrive"
     end
     named && !concourse_agent.connected? ? "#{words} in #{concourse_agent.organization}" : words
   end

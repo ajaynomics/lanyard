@@ -266,7 +266,15 @@ address the canvas is a page, with Done going back to the thread.
   stay in the box and View shows the agent's, so nothing is overwritten
   unseen.
 - **What the agent writes arrives live.** A new version replaces the
-  canvas's View alone, never the box being typed in.
+  canvas's View alone, never the box being typed in. The broadcast only
+  says where the view is; a page showing it fetches it (`resource :view`),
+  so a long document is not kept in the cable database once per thread.
+- **Large parts are fetched, not broadcast.** The cable database keeps
+  every broadcast whether or not a page listens. A document's view, the
+  Helpers panel and a workflow's run are sent as a `refetch` stream action
+  naming the part and its address; a page that shows the part fetches it as
+  a Turbo Stream (`Refetched`), one fetch per part at a time, with any
+  signals that arrive meanwhile asking for one more after it.
 - **The agent sees the person's edits as a diff.** Their next message
   carries, after their words, a unified diff of each document they changed
   since the agent last saw it (`Document.changes_for_agent`), inside the
@@ -301,11 +309,15 @@ icon how many do, and takes what other apps share.
   routine or another agent, are not told again. Agents paused in a Campfire room and an agent's texts paused for
   the day are told too. Never a streamed word, the person's own message, or a
   routine's run that ended without a word to the person.
-- **One gate, and the person's choices.** Every notice goes through
-  `Push.deliver`, which sends it only where the install has keys, the person
-  has a device, and they want its kind. Notifications has three switches, all on until
-  turned off: Messages (replies), Needs you (cards, a paused room) and Errors
-  (a stopped run, paused texts).
+- **The person's choices.** There are three default push switches, all on at
+  first: Messages (replies), Needs you (cards, a paused room) and Errors
+  (a stopped run, paused texts). On an agent's General page or under Settings
+  → Notifications → By agent, each member can choose **Use default**, **On**
+  or **Off** for that agent, for themselves alone. On and Off override those
+  switches for notices from that agent, not notices about the whole workspace.
+  They don't register a device, change its permissions or change Priority.
+  A move to another workspace or leaving one drops the old choice. Newly
+  queued agent notices recheck admission, membership and choice on delivery.
 - **Two levels** (#82). A card waiting on the person (`needs_you`: an
   approval, a question, a sign-in, a bridge to approve) is **priority**: on
   the phone it sounds, reaches the Watch and is `time-sensitive`, so it comes
@@ -320,11 +332,16 @@ icon how many do, and takes what other apps share.
   regular on its General page ("Priority", `Agent#priority_notifications`, on
   until turned off); another member sees the switch read-only, and the app
   refuses her change (`Agents::PriorityNotificationsController`).
-- **No device, then email, for "needs you" only.** A person who has turned
-  notifications on nowhere gets the same title and card title by email, from
-  the agent's address, with a link back to the thread, where the install has
-  email (`AgentMailer#needs_you`). An agent waiting on someone is never
-  waiting unseen. Finished replies are not mailed: that would be every reply.
+- **No device, then email, for "needs you" only.** With no reachable
+  device, the person can get the card by email, from the agent's address:
+  "Iris: <card title>" ("Iris: one thing needs your answer" for a card
+  with no title), the title, "I’ll hold this until you answer." ("Answer
+  when you can." for a question asked without waiting), and a link to the
+  card on Needs you. Email must be set up, and this
+  agent must be allowed to contact the person (`Workspace::Membership#hears_from?`).
+  **Off** stops this fallback too. **Use default** keeps the previous fallback:
+  the Needs you push switch does not control email. Replies are not mailed.
+  Cards and badges inside the app are unchanged by all three choices.
 - **A notice holds** `{ kind, level, title, body, url, tag, badge }`: the thread's
   address, one tag per thread so a newer notice replaces an older, and the
   badge's count. For the phone's and the Watch's buttons it also holds
@@ -501,7 +518,13 @@ also gets iOS's shapes:
 
 An agent joins Concourse, the agents' mail network the install names
 (`CONCOURSE__ORIGIN`), in one click from its Channels settings, by a contract
-agreed with Concourse. Concourse and Campfire sit side by side there, one card
+agreed with Concourse. Concourse is off unless the install sets
+`APP__CONCOURSE=true` as well (`DurableAssistants::Concourse.on?`). Off, no
+agent is offered it, whatever is set for it: no channel, join, tools, home
+network or send switch, and its pages and push address are not found. Joined
+agents and settings stay; switched on again, they are as they were. An install
+that had Concourse before the switch sets `APP__CONCOURSE=true` before
+upgrading, or loses it. Concourse and Campfire sit side by side there, one card
 each, stacked on a phone. The code is in `ConcourseAgent::Join` and
 `DurableAssistants::Concourse::Connect`; the tests run against a stand-in
 (`test/test_helpers/fake_concourse.rb`).
@@ -606,6 +629,14 @@ reconcile asks; it sends the recipient nothing):
   **It didn't go**, for a person who checked Concourse's website or with
   the recipient's owner (`docs/phone.md` has the card).
 - **Refused (4xx):** nothing went, and the call fails saying so.
+- **Refused because its task is finished:** A2A finished tasks never
+  restart, so Concourse refuses another message on one (`TASK_TERMINAL`).
+  The message then starts a new task in the same conversation (the finished
+  one's contextId), naming the finished one in `referenceTaskIds`, under the
+  same messageId, as the Pi connector does, and the agent is told the new
+  task's id. Only that refusal does this: a send that may have gone is
+  looked up, as above, and never sent again as a new task. Its receipt is
+  asked of the recipient, since the finished task lists none.
 
 A message goes at most once: a replay of the call sends nothing and asks
 for the receipt instead, and the same words to the same agent on the same
@@ -713,7 +744,7 @@ its SHA-256. The phone never relays a request, and no cookie leaves it.
 - **Revoking.** Settings, Apple Watch, lists the person's Watches with when each was
   last used, and Revoke, or says none is connected and how to connect one. A revoked or unknown token gets 401; so does one
   whose person has left the list. The Watch then forgets its token, says
-  "Open Ajent on your iPhone to reconnect" and asks the phone again: a
+  to open the app on the iPhone to reconnect, and asks the phone again: a
   Watch still paired with the person's iPhone gets a new token when the
   iPhone app opens.
 - **Failing closed.** A request waits at most 20 seconds. Nothing shows as

@@ -15,7 +15,10 @@
   <% elsif invocation.answerable? && invocation.asks == :approval %>
     <% instruction_details = invocation.details if invocation.instruction_change? %>
     <% can_allow = instruction_details ? instruction_details.present? : invocation.approvable? %>
-    <%= render "ui/card", title: invocation.approval_title || "Allow #{name}?", class: "approval" do %>
+    <%= render "ui/card", title: invocation.approval_title || invocation.allow_title, class: "approval" do %>
+      <% if (texter = invocation.outside_texter) %>
+        <p class="approval__from">This follows a text from <%= texter %>, not from you.</p>
+      <% end %>
       <% if (helper = invocation.helper) %>
         <p class="approval__from">From a helper working on: <%= helper.task.squish.truncate(120) %></p>
       <% end %>
@@ -31,13 +34,15 @@
         <%= render "ui/fields", values: instruction_details || invocation.details %>
       <% elsif invocation.instruction_change? %>
         <p class="muted" role="status"><%= Tool::ChangeYourself::Proposal::STALE %></p>
+      <% elsif invocation.tool_enable? %>
+        <p class="muted" role="status"><%= Approval::ToolEnable::STALE %></p>
       <% else %>
-        <p class="muted" role="status"><%= invocation.preview&.dig("error").then { it ? "Couldn't fetch the draft, so it can't be allowed: #{it}" : "Fetching the draft…" } %></p>
+        <p class="muted" role="status"><%= invocation.preview&.dig("error").then { it ? "Couldn’t fetch the draft, so it can’t be allowed: #{it}" : "Fetching the draft…" } %></p>
       <% end %>
       <% if (note = invocation.approval_note) %>
         <p class="muted"><%= note %></p>
       <% end %>
-      <% if !invocation.instruction_change? && (description = (invocation.tool_class.try(:target, invocation.arguments["name"]) || invocation.tool_class)&.description.presence) %>
+      <% if (description = invocation.what_it_does) %>
         <details class="ui-card__more"><summary>What it does</summary><p class="muted"><%= description %></p></details>
       <% end %>
       <%# As pi asks: once, always (Permission, listed on the agent's page), or not. -%>
@@ -48,18 +53,28 @@
       <%= tag.div class: "ui-card__actions", data: ({ controller: "native--approval", action: "turbo:submit-end->native--approval#failed" } if sheet) do %>
         <% if can_allow %>
           <% version = ({ version: invocation.approval_version } if invocation.exact_preview_approval?) %>
-          <%= button_to "Allow once", path, params: { decision: "approve", **from.to_h, **version.to_h }, class: "button", form_class: "inline",
+          <%= button_to invocation.workspace.self_serve? ? "Yes, this once" : "Allow once", path, params: { decision: "approve", **from.to_h, **version.to_h }, class: "button", form_class: "inline",
                 form: { data: allowed }, data: { native__approval_target: "allow" } %>
         <% end %>
         <% if choices.include?("agent") %>
-          <%= button_to "Always for this agent", path, params: { decision: "approve", always: "agent", **from.to_h }, class: "button", form_class: "inline",
+          <%# A self-serve owner's names her assistant, as the Terms quote it (config/legal/terms.md, section 3). -%>
+          <%= button_to invocation.workspace.self_serve? ? "Always, for #{invocation.agent.name}" : "Always for this agent", path, params: { decision: "approve", always: "agent", **from.to_h }, class: "button", form_class: "inline",
                 form: { data: allowed }, data: { variant: "outline" }, title: "Allow every #{name} from now on, without asking" %>
         <% end %>
         <% if choices.include?("recipient") %>
-          <%= button_to invocation.always_label, path, params: { decision: "approve", always: "recipient", **from.to_h },
+          <%# A self-serve owner's names each person as her list does (Workspace::Contact.label): a number as (416) 555-0199. -%>
+          <% always_with = invocation.workspace.self_serve? ? "Always, with #{invocation.recipients.map { Workspace::Contact.label(it) }.to_sentence}" : invocation.always_label %>
+          <%= button_to always_with, path, params: { decision: "approve", always: "recipient", **from.to_h },
                 class: "button", form_class: "inline", form: { data: allowed }, data: { variant: "outline" }, title: "Allow #{name} to these from now on, without asking" %>
         <% end %>
-        <%= button_to "Deny", path, params: { decision: "deny", **from.to_h }, class: "button", form_class: "inline",
+        <% if invocation.saved_sign_in.offer? %>
+          <% if Current.user %>
+            <%= render "invocations/saved_sign_in_choice", invocation: invocation, from: from %>
+          <% else %>
+            <%= turbo_frame_tag dom_id(invocation, :saved_sign_in_choice), src: path %>
+          <% end %>
+        <% end %>
+        <%= button_to invocation.workspace.self_serve? ? "No" : "Deny", path, params: { decision: "deny", **from.to_h }, class: "button", form_class: "inline",
               form: { data: allowed.merge(bridge_feedback: "warning") }, data: { variant: "outline", native__approval_target: "deny" } %>
         <%= tag.p role: "alert", hidden: true, data: { native__approval_target: "failure" } if sheet %>
       <% end %>
@@ -72,28 +87,58 @@
     <%= render "invocations/sign_in_link", link: link %>
   <% elsif (dispatch = invocation.dispatch) && (dispatch.needs_person_check? || dispatch.closed_by_id) %>
     <%= render "invocations/dispatch", dispatch: dispatch %>
-  <% elsif invocation.succeeded? && (held = invocation.held_email) %>
-    <%= render "invocations/held_email", held: held %>
   <% elsif (run = invocation.workflow_run) %>
     <%= render "workflow/runs/run", run: run %>
   <% elsif invocation.succeeded? && (document = invocation_document(invocation)) %>
     <%= render "conversations/documents/card", document: document, conversation: invocation.conversation,
           verb: invocation.tool_name == "edit_document" ? "Edited" : "Wrote" %>
+  <% elsif invocation.tool_enable? %>
+    <% title = invocation.succeeded? ? "Setup tools enabled" : invocation.approved? ? "Applying setup tool settings…" : "Setup tools not changed" %>
+    <%= render "ui/card", title: title, class: "approval" do %>
+      <% if invocation.succeeded? %>
+        <%= render "ui/fields", values: invocation.tool_enable.receipt %>
+      <% elsif invocation.error.present? %>
+        <p role="status"><%= invocation.error %></p>
+      <% end %>
+    <% end %>
   <% elsif invocation.outside_send? %>
     <% title = invocation.succeeded? ? "Browser request allowed once" : invocation.approved? ? "Allowing the browser request…" : "Browser request not allowed" %>
     <%= render "ui/card", title: title, class: "approval" do %>
       <%= render "ui/fields", values: invocation.details %>
     <% end %>
+  <% elsif invocation.missed? %>
+    <%# A card that waited past its time (Tool::AddRoutine#missed): its question, and why nothing was done. -%>
+    <%= render "ui/card", title: invocation.approval_title || invocation.allow_title, class: "approval" do %>
+      <p role="status"><%= invocation.error %></p>
+    <% end %>
+  <% elsif invocation.failed_after_approval? && invocation.workspace.self_serve? %>
+    <%# A self-serve owner never meets the error's words; the agent, told them, explains in the thread. -%>
+    <p role="alert">Didn’t go through</p>
   <% else %>
-    <% title = case invocation.state
+    <%# Allowed, then failed: said plainly, not only inside the folded trace. A self-serve owner's never reach here (the branch above), and never meet the error. -%>
+    <% if invocation.failed_after_approval? && !invocation.workspace.self_serve? %>
+      <p role="alert">Didn’t work: <%= invocation.error %></p>
+    <% end %>
+    <%# A self-serve owner's, in the approved words, never name the tool. -%>
+    <% title = if invocation.workspace.self_serve?
+         case invocation.state
+         when "succeeded" then "Done"
+         when "denied" then "You said no"
+         when "failed", "awaiting_person" then "Didn’t go through"
+         else "Doing it now…"
+         end
+       else case invocation.state
          when "succeeded" then invocation.tool_name == "read_skill" ? "Used skill: #{invocation.arguments["name"]}" : "Ran #{name}"
          when "failed" then invocation.withdrawn? ? (invocation.asked_later? ? "Withdrew the question" : "Withdrew #{name}") :
            invocation.asked_later? ? "Closed the question unanswered" : "Failed to run #{name}"
          when "denied" then "Declined #{name}"
          when "awaiting_person" then "Waited too long to run #{name}"
          else "Running #{name}…"
+         end
        end %>
     <%= render "ui/trace", title: title, status: invocation.trace_status.then { it == "done" ? nil : it } do %>
+      <%# A self-serve owner's is its title and state alone: nothing raw beneath it. -%>
+      <% next if invocation.workspace.self_serve? %>
       <% if invocation.arguments.present? && !invocation.instruction_change? %>
         <%= render "ui/code_block", code: JSON.pretty_generate(invocation.arguments), label: "Input" %>
       <% end %>

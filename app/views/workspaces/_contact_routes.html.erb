@@ -3,7 +3,7 @@
 <section class="ui-group" aria-labelledby="contact_routes_title">
   <h2 class="ui-group__title" id="contact_routes_title">Contact routing</h2>
   <p class="ui-group__help">
-    Mail or a text from a contact listed here, to any of <%= workspace %>'s agents, goes to the agent that answers them, and to no other.
+    Mail or a text from a contact listed here, to any of <%= workspace %>’s agents, goes to the agent that answers them, and to no other.
     <%= "No contact is routed yet." unless workspace.contact_routes.exists? %>
   </p>
   <ul class="ui-group__rows" id="contact_routes">

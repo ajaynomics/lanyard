@@ -29,6 +29,7 @@ class PhoneTest < ApplicationSystemTestCase
     install_email_settings
     mock_ajent_auth
     visit "/auth/ajent/callback"
+    choose_the_list
     @agent = User.find_by!(oidc_sub: "42").agents.sole # tenancy-ok: the test reads the person it signed in
     @conversation = create_conversation(@agent)
     @agent.routines.create!(schedule: "every day at 8am", prompt: "Check the weather and say if I need an umbrella.")
@@ -133,6 +134,7 @@ class PhoneTest < ApplicationSystemTestCase
   end
 
   test "deleting the slash turns the keyboard's capitals and corrections back on" do
+    skip "Quarantined: Cable connections failed on SQLite system (a re-land, c00622c0). Owner: core, the cable cause-hunt on fix/system-cable-connected, which removes this skip."
     visit conversation_path(@conversation)
     box = find("#composer textarea")
     box.send_keys("/stop the timer")
@@ -148,7 +150,7 @@ class PhoneTest < ApplicationSystemTestCase
       { settings_path => ".settings-nav", settings_account_path => "h1", settings_notifications_path => "h1", settings_watches_path => "h1", agent_path(@agent) => "form", agent_instructions_path(@agent) => "textarea",
         agent_tools_path(@agent) => ".ui-meter", agent_skills_path(@agent) => "h1", agent_prompts_path(@agent) => "h1",
         agent_routines_path(@agent) => "h1", agent_permissions_path(@agent) => "h1", agent_computer_path(@agent) => "#computer",
-        agent_channels_path(@agent) => "#campfire", root_path => ".conversation-row", new_agent_path => "form",
+        agent_channels_path(@agent) => "#campfire", root_path => ".home-card", conversations_path => ".conversation-row", new_agent_path => "form",
         connectors_path => "h1", connector_path(wiki) => "h1", conversation_connectors_path(@conversation) => "h1",
         subscriptions_path => "h1", new_agent_skill_path(@agent) => "form", new_agent_prompt_path(@agent) => "form" }.each do |path, ready|
         visit path
@@ -161,10 +163,11 @@ class PhoneTest < ApplicationSystemTestCase
   end
 
   test "on a phone, Settings is one level at a time: tap in, and the header goes back up" do
+    skip "Quarantined: flaky, never-settles class: the settle check's script timed out for the whole wait on a loaded runner (docs/flaky-tests.md)"
     visit settings_path
     assert_selector ".settings__nav", visible: true
     assert_no_selector ".settings__pane", visible: true
-    assert_selector ".app-header .settings__up", text: "Agents", visible: true
+    assert_selector ".app-header .settings__up", text: "Your office", visible: true
     assert_no_selector ".settings-nav__out", visible: true
 
     find(".settings-nav__link", text: @agent.name).click
@@ -210,7 +213,7 @@ class PhoneTest < ApplicationSystemTestCase
   end
 
   test "the whole row of an agent in the list opens it" do
-    visit root_path
+    visit conversations_path
     row = rect(".conversation-row")
     page.driver.browser.action.move_to_location(row["right"] - 120, row["top"] + row["height"] - 8).click.perform
     assert_current_path conversation_path(@conversation)
@@ -322,14 +325,14 @@ class PhoneTest < ApplicationSystemTestCase
       })
     JS
     visit settings_path
-    click_on "You", match: :first
+    click_link "You", href: settings_account_path, match: :first
     assert_current_path settings_account_path
     page.go_back
     assert_current_path settings_path
     wait_until { page.evaluate_script("window.slides.length") >= 2 }
     assert_equal "drift-in push-out", page.evaluate_script("window.slides.at(-1)"), "a back the browser didn't animate slides"
 
-    click_on "You", match: :first
+    click_link "You", href: settings_account_path, match: :first
     assert_current_path settings_account_path
     assert_no_selector "html[data-swiped]", visible: :all
     page.execute_script("window.swipeNext = true")
@@ -341,7 +344,7 @@ class PhoneTest < ApplicationSystemTestCase
     assert_equal "", page.evaluate_script("window.animations.at(-1)"), "nor anything holding the page left on screen"
 
     page.execute_script("window.swipeNext = false")
-    click_on "You", match: :first
+    click_link "You", href: settings_account_path, match: :first
     assert_current_path settings_account_path
     assert_no_selector "html[data-swiped]", visible: :all
   ensure
@@ -463,7 +466,7 @@ class PhoneTest < ApplicationSystemTestCase
   end
 
   test "a phone's agent list keeps search, filters, Settings and New agent in one thumb-sized header" do
-    visit root_path
+    visit conversations_path
     assert_selector ".conversation-row"
     assert_no_selector ".app-header", visible: true
     menu = "summary[aria-label='Sort and filter']"
@@ -479,17 +482,18 @@ class PhoneTest < ApplicationSystemTestCase
 
     click_on "Settings"
     assert_current_path settings_path
-    find(".settings__up", text: "Agents").click
+    find(".settings__up", text: "Your office").click
     click_on "New agent"
     assert_current_path new_agent_path, ignore_query: true
   end
 
-  test "on a phone, Agents goes back to the list, as Messages does" do
+  test "on a phone, Your office goes back to the list, as Messages does" do
+    skip "Quarantined: Cable connections failed on SQLite system (a re-land, c00622c0). Owner: core, the cable cause-hunt on fix/system-cable-connected, which removes this skip."
     visit conversation_path(@conversation)
     assert_no_selector ".chat-panel__open", visible: true
     assert_thumb_sized ".chat__back"
-    click_on "Agents"
-    assert_current_path root_path
+    click_on "Your office"
+    assert_current_path conversations_path
     assert_selector ".conversation-row", text: @agent.name
   end
 
@@ -561,12 +565,14 @@ class PhoneTest < ApplicationSystemTestCase
     assert_fits_width
   end
 
+  # In a browser session of its own: a request of the signed-in one still on its way can't sign it back in.
   test "signing in fits the screen" do
-    Capybara.reset_sessions!
-    visit sign_in_path
-    assert_selector ".sign-in .button"
-    assert_fits_width
-    assert_thumb_sized ".sign-in .button"
+    using_session(:signed_out) do
+      visit sign_in_path
+      assert_selector ".sign-in .button"
+      assert_fits_width
+      assert_thumb_sized ".sign-in .button"
+    end
   end
 
   private

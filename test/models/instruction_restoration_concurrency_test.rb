@@ -47,14 +47,13 @@ class InstructionRestorationConcurrencyTest < ActiveSupport::TestCase
       source = approve_edit(target, find: "short", replace: "plain")
       write(target, "Write direct replies.")
       review = restoration(target).preview(source.id).token
-      table = target.revisions.klass.table_name
       target.class.with_connection do |db|
-        db.execute("CREATE TEMP TRIGGER fail_restored_revision BEFORE INSERT ON #{table} WHEN NEW.restored_from_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'revision write failed'); END")
-        assert_no_difference -> { target.revisions.count } do
-          assert_raises(ActiveRecord::StatementInvalid) { restore(target, source.id, review) }
+        with_failing_revision_insert(db, target.revisions.klass.table_name) do
+          assert_no_difference -> { target.revisions.count } do
+            failure = assert_raises(ActiveRecord::StatementInvalid) { restore(target, source.id, review) }
+            assert_match "revision write failed", failure.message
+          end
         end
-      ensure
-        db.execute("DROP TRIGGER IF EXISTS fail_restored_revision")
       end
       assert_equal "Write direct replies.", target.reload.instructions
       assert_equal :restored, restore(target, source.id, review)
@@ -62,6 +61,39 @@ class InstructionRestorationConcurrencyTest < ActiveSupport::TestCase
   end
 
   private
+    def with_failing_revision_insert(db, table)
+      table = db.quote_table_name(table)
+      postgres = db.adapter_name == "PostgreSQL"
+      if postgres
+        db.execute(<<~SQL)
+          CREATE FUNCTION pg_temp.fail_restored_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            RAISE EXCEPTION 'revision write failed';
+          END;
+          $$
+        SQL
+        db.execute(<<~SQL)
+          CREATE TRIGGER fail_restored_revision BEFORE INSERT ON #{table}
+            FOR EACH ROW WHEN (NEW.restored_from_id IS NOT NULL)
+            EXECUTE FUNCTION pg_temp.fail_restored_revision()
+        SQL
+      else
+        db.execute(<<~SQL)
+          CREATE TEMP TRIGGER fail_restored_revision BEFORE INSERT ON #{table}
+            WHEN NEW.restored_from_id IS NOT NULL
+            BEGIN SELECT RAISE(ABORT, 'revision write failed'); END
+        SQL
+      end
+      yield
+    ensure
+      if postgres
+        db.execute("DROP TRIGGER IF EXISTS fail_restored_revision ON #{table}")
+        db.execute("DROP FUNCTION IF EXISTS pg_temp.fail_restored_revision()")
+      else
+        db.execute("DROP TRIGGER IF EXISTS temp.fail_restored_revision")
+      end
+    end
+
     def restoration(target)
       InstructionRestoration.new(target: target, workspace: @workspace, by: @owner)
     end

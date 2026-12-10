@@ -86,7 +86,7 @@ class Agents::ConcourseJoinsControllerTest < ActionDispatch::IntegrationTest
     assert_nil session[:concourse_join]
     assert_not pending.consume, "the server-side pending join was also used"
     get callback
-    assert_match(/doesn't match a join you started/, flash[:alert])
+    assert_match(/doesn’t match a join you started/, flash[:alert])
     assert_nil @agent.reload.concourse_agent
     assert_not_requested :post, "#{ORIGIN}/connect/token"
   end
@@ -98,7 +98,7 @@ class Agents::ConcourseJoinsControllerTest < ActionDispatch::IntegrationTest
     travel 10.minutes + 1.second do
       get callback
     end
-    assert_match(/doesn't match a join you started/, flash[:alert])
+    assert_match(/doesn’t match a join you started/, flash[:alert])
     assert_nil @agent.reload.concourse_agent
     assert_not_requested :post, "#{ORIGIN}/connect/token"
   end
@@ -112,7 +112,7 @@ class Agents::ConcourseJoinsControllerTest < ActionDispatch::IntegrationTest
 
     get superseded_callback
 
-    assert_match(/doesn't match a join you started/, flash[:alert])
+    assert_match(/doesn’t match a join you started/, flash[:alert])
     assert_not_requested :post, "#{ORIGIN}/connect/token"
     get current_callback
     assert_redirected_to agent_channels_path(second_agent)
@@ -127,7 +127,7 @@ class Agents::ConcourseJoinsControllerTest < ActionDispatch::IntegrationTest
 
     get callback
 
-    assert_match(/doesn't match a join you started/, flash[:alert])
+    assert_match(/doesn’t match a join you started/, flash[:alert])
     assert_nil @agent.reload.concourse_agent
     assert_not_requested :post, "#{ORIGIN}/connect/token"
   end
@@ -142,7 +142,7 @@ class Agents::ConcourseJoinsControllerTest < ActionDispatch::IntegrationTest
 
     get callback
 
-    assert_match(/doesn't match a join you started/, flash[:alert])
+    assert_match(/doesn’t match a join you started/, flash[:alert])
     assert_equal [ identity ], @agent.reload.concourse_agents.to_a
     assert_requested :post, "#{ORIGIN}/connect/token", times: 1
   end
@@ -159,7 +159,7 @@ class Agents::ConcourseJoinsControllerTest < ActionDispatch::IntegrationTest
     get callback
 
     assert_redirected_to settings_path
-    assert_match(/doesn't match a join you started/, flash[:alert])
+    assert_match(/doesn’t match a join you started/, flash[:alert])
     assert_nil @agent.reload.concourse_agent
     assert_not_requested :post, "#{ORIGIN}/connect/token"
   end
@@ -325,7 +325,7 @@ class Agents::ConcourseJoinsControllerTest < ActionDispatch::IntegrationTest
 
     join_and_approve
 
-    assert_equal "Assistant joined acme as acme/assistant. acme is outside Team's home network, home, so it waits for Carol to approve it.", flash[:notice]
+    assert_equal "Assistant joined acme as acme/assistant. acme is outside Team’s home network, home, so it waits for Carol to approve it.", flash[:notice]
     bridge = @agent.reload.concourse_agents.sole
     assert bridge.admitted?, "Concourse admitted it"
     assert bridge.waiting_for_owner?
@@ -369,7 +369,7 @@ class Agents::ConcourseJoinsControllerTest < ActionDispatch::IntegrationTest
 
     @concourse.organization = "example"
     join_and_approve
-    assert_equal "Assistant joined example as example/assistant, a bridge outside Team's home network, which you approved.", flash[:notice]
+    assert_equal "Assistant joined example as example/assistant, a bridge outside Team’s home network, which you approved.", flash[:notice]
     bridge = @agent.concourse_agents.find_by!(organization: "example")
     assert_equal carol, bridge.bridge_approved_by
     assert_equal 2, @agent.reload.concourse_networks.size

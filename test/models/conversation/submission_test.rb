@@ -6,7 +6,7 @@ class Conversation::SubmissionTest < ActiveSupport::TestCase
 
   setup do
     install_sidecar_settings
-    @agent = create_user.agents.sole
+    @agent = create_user(email: "operator@example.com").agents.sole
     @conversation = create_conversation(@agent)
     @url = "#{SIDECAR}/v1/conversations/12/submissions"
     stub_request(:get, "#{SIDECAR}/v1/conversations/12/entries").with(query: hash_including({}))
@@ -56,19 +56,21 @@ class Conversation::SubmissionTest < ActiveSupport::TestCase
   end
 
   test "a phone submission never falls back to the ordinary route, even on an older sidecar" do
-    phone_url = @url.sub(/submissions\z/, "phone-submissions")
+    phone_url = @url.sub(/submissions\z/, "phone-chat-submissions")
     unavailable = stub_request(:post, phone_url).to_return(status: 404, body: { error: "not_found" }.to_json)
     ordinary = stub_request(:post, @url).to_return(status: 202, body: { id: 63 }.to_json)
     input = { from: "your phone line's caller", via: "Phone call", request_id: "voice-call:1" }
 
-    assert_raises(DurableAssistants::PiDurable::Client::Error) { @conversation.receive("A question", **input, phone: true) }
-    assert_requested unavailable
-    assert_not_requested ordinary
-
-    stub_request(:post, phone_url).with(body: hash_including("whenBusy" => "followUp"))
-      .to_return(status: 202, body: { id: 64, status: "queued" }.to_json)
-    @conversation.receive("A question", **input, phone: true)
-    assert_requested :post, phone_url, times: 2
+    member = @agent.workspace.owner_membership
+    member.update!(phone_number: "4165550100")
+    call = @agent.voice_calls.create!(delivery_id: "test", body_digest: "digest", outcome: "accepted",
+      caller_assertion_digest: "fixture", matched_workspace_id: member.workspace_id, matched_membership_id: member.id)
+    call.create_post_call_report!(workspace_id: member.workspace_id, actor_id: @agent.user_id, matched_at_answer: true)
+    voice = input.merge(voice_call: call, phone_current: -> { true })
+    assert_raises(DurableAssistants::PiDurable::Client::Error) { @conversation.receive("A question", **voice) }
+    assert_raises(Conversation::Submission::Refused) { @conversation.receive("A question", **voice) }
+    assert_raises(Conversation::Submission::Refused) { @conversation.submissions.find_by!(request_id: "voice-call:1").deliver! }
+    assert_requested unavailable, times: 1
     assert_not_requested ordinary
     assert_raises(Conversation::Submission::Conflict) { @conversation.receive("A question", **input, when_busy: "followUp") }
   end
@@ -160,6 +162,27 @@ class Conversation::SubmissionTest < ActiveSupport::TestCase
     error = assert_raises(DurableAssistants::PiDurable::Client::Error) { @conversation.submit("Hi", request_id: "refused") }
     assert_not error.unanswered?
     assert_requested sent, times: 1
+  end
+
+  # SQLite's write lock, busy past its wait, refused the send's publishing; its
+  # request id makes trying again safe. A second refusal is the caller's.
+  test "a send the write lock refused once is published once when tried again under its id" do
+    sent = stub_request(:post, @url).to_return(status: 202, body: { id: 61 }.to_json)
+    refusals = 1
+    @conversation.define_singleton_method(:with_lock) do |*arguments, &block|
+      next super(*arguments, &block) unless refusals.positive?
+      refusals -= 1
+      raise ActiveRecord::StatementTimeout, "SQLite3::BusyException: database is locked"
+    end
+
+    @conversation.submit("Busy", request_id: "busy")
+
+    assert_equal 1, @conversation.submissions.where(request_id: "busy").count
+    assert_requested sent, times: 1
+
+    refusals = 2
+    assert_raises(ActiveRecord::StatementTimeout) { @conversation.submit("Twice", request_id: "twice") }
+    assert_not @conversation.submissions.exists?(request_id: "twice")
   end
 
   test "an accepted retry returns its receipt without dispatching or reviving idle work" do

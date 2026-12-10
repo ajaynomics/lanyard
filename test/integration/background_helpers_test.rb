@@ -97,10 +97,14 @@ class BackgroundHelpersTest < ActionDispatch::IntegrationTest
       .with { sent << JSON.parse(it.body)["definition"] }
       .to_return({ status: 422, body: { error: "invalid_definition" }.to_json }, { status: 202, body: { id: 1 }.to_json })
     stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [ { id: "local/stand-in", name: "Stand In", thinkingLevels: [ "off" ] } ] }.to_json)
+    @agent.create_computer!(provider: "ssh", state: "on", ssh_host: "work.example.test", ssh_user: "runner", folder: "/srv/work")
 
-    @conversation.submit("Any news?", request_id: "m-1")
+    with_setting(:pi_durable, :computers, %w[ ssh sprites ]) do
+      @conversation.submit("Any news?", request_id: "m-1")
+    end
 
     assert_equal [ [ { "id" => "local/stand-in", "name" => "Stand In", "label" => "Stand In" } ], nil ], sent.map { it["helperModels"] }
+    assert_equal [ true, true ], sent.map { it.dig("computer", "retainedBrowser") }
     assert_equal Agent::Canonical.digest(sent.last.except("digest")), sent.last["digest"]
     assert_equal sent.last["digest"], @conversation.reload.definition_digest
   end
@@ -113,12 +117,12 @@ class BackgroundHelpersTest < ActionDispatch::IntegrationTest
     sign_in_as @alice
     post conversation_helper_messages_path(@conversation, helper), params: { text: "Only ones with a pool." }
     assert_redirected_to conversation_path(@conversation)
-    assert_equal "That helper had already finished, so it didn't get your message.", flash[:alert]
+    assert_equal "That helper had already finished, so it didn’t get your message.", flash[:alert]
     assert_empty helper.reload.messages
 
     report state: "done", answer: "Done."
     post conversation_helper_messages_path(@conversation, helper), params: { text: "And breakfast?" }
-    assert_equal "That helper had already finished, so it didn't get your message.", flash[:alert]
+    assert_equal "That helper had already finished, so it didn’t get your message.", flash[:alert]
     assert_requested :post, "#{SIDECAR}/v1/conversations/12/helper_messages", times: 1
 
     post conversation_helper_messages_path(@conversation, helper), params: { text: "" }
@@ -334,7 +338,7 @@ class BackgroundHelpersTest < ActionDispatch::IntegrationTest
     sign_in_as @alice
     get conversation_path(@conversation)
     assert_select "#tool_call_#{digest("toolu_h")}_helper[data-state=failed]" do
-      assert_select ".ui-trace__title", "Helper didn't start: Find three hotels near the venue."
+      assert_select ".ui-trace__title", "Helper didn’t start: Find three hotels near the venue."
       assert_select "p", "3 helpers are already working in this conversation, the most at once. Wait for one to finish, or do it yourself."
     end
     assert_empty @conversation.helpers

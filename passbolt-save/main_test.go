@@ -41,3 +41,42 @@ func TestASaveReachesInsideOnlyAListedHost(t *testing.T) {
 		t.Error("the listed host was never reached, or signed in with a certificate no one trusts")
 	}
 }
+
+// Security answers join any custom fields the entry has: the question in its
+// metadata, the answer in its secret, the two matched by a fresh id.
+func TestWithAnswers(t *testing.T) {
+	metadata := map[string]any{"custom_fields": []any{map[string]any{"id": "kept", "metadata_key": "Old?"}}}
+	secret := map[string]any{"custom_fields": []any{map[string]any{"id": "kept", "secret_value": "old"}}}
+	withAnswers(metadata, secret, []answer{{"First pet?", "otter"}, {"Street?", "Quay"}})
+
+	questions, values := metadata["custom_fields"].([]any), secret["custom_fields"].([]any)
+	if len(questions) != 3 || len(values) != 3 {
+		t.Fatalf("got %d questions and %d answers, want 3 of each", len(questions), len(values))
+	}
+	for i, want := range []answer{{"First pet?", "otter"}, {"Street?", "Quay"}} {
+		question, value := questions[i+1].(map[string]any), values[i+1].(map[string]any)
+		if question["id"] != value["id"] || question["metadata_key"] != want.Question || value["secret_value"] != want.Answer {
+			t.Errorf("field %d: %v and %v, want %v", i, question, value, want)
+		}
+		if _, leaked := question["secret_value"]; leaked {
+			t.Errorf("an answer is in the metadata: %v", question)
+		}
+	}
+
+	fresh, freshSecret := map[string]any{}, map[string]any{}
+	withAnswers(fresh, freshSecret, []answer{{"First pet?", "otter"}})
+	if len(fresh["custom_fields"].([]any)) != 1 || len(freshSecret["custom_fields"].([]any)) != 1 {
+		t.Error("an entry with no custom fields gets one")
+	}
+}
+
+func TestCheckLines(t *testing.T) {
+	for _, bad := range [][]answer{{{"Pet?", ""}}, {{"", "otter"}}, {{"Pet?\n", "otter"}}, {{"Pet?", "ot\rter"}}} {
+		if checkLines("", bad) == nil {
+			t.Errorf("%q was taken", bad)
+		}
+	}
+	if checkLines("1\n2", nil) == nil || checkLines("12345", []answer{{"Pet?", "otter"}}) != nil {
+		t.Error("an account is one line, and a whole answer is taken")
+	}
+}

@@ -10,8 +10,10 @@
 # models on the Anthropic API key pasted at /subscriptions (billed per token,
 # never a fallback for the subscription), openai-codex/* the ChatGPT
 # subscription, openai-chatgpt/* a ChatGPT sign-in borrowed from a lender
-# (docs/agent.md), openai/* an OpenAI API key. ChatGPT's models are offered only
-# once someone has signed in to it at /subscriptions, or the loan works: GPT-6.2
+# (docs/agent.md), openai/* an OpenAI API key, gateway/* the install's AI
+# gateway: only a client workspace's agents use those, and only those (GATEWAY__WORKSPACE_IDS, AiGateway).
+# ChatGPT's models are offered only once someone has signed in to it at
+# /subscriptions, or the loan works: for ChatGPT, GPT-6.2
 # Sol, GPT-6.2 Astra, GPT-6.1 Terra and GPT-6 Luna (#272). openai/* offers none
 # until a key confirms GPT-6.2 there. An agent keeps a model taken off this list,
 # and it runs as before; it just can't be chosen again.
@@ -44,6 +46,9 @@ shared:
     - anthropic/claude-opus-5-5
     - anthropic/claude-sonnet-5-5
     - anthropic/claude-haiku-5-5
+    - gateway/bedrock/claude-opus-5-5
+    - gateway/bedrock/claude-sonnet-5-5
+    - gateway/bedrock/claude-haiku-5-5
     - anthropic-api/claude-fable-5-2
     - anthropic-api/claude-opus-5-5
     - anthropic-api/claude-sonnet-5-5
@@ -57,6 +62,10 @@ shared:
     - openai-chatgpt/gpt-6.1-terra
     - openai-chatgpt/gpt-6-luna
   default_model: anthropic/claude-opus-5-5
+  # What each model may do, as JSON: words in its route, and "off" or the most
+  # it may think (ModelLimits). A person's, which only an admin sets, stands in
+  # for this; a workspace's and an agent's only narrow it.
+  model_limits: <%= JSON.parse(Rails.app.creds.option(:pi_durable, :model_limits).to_s.presence || "{}").to_json %>
   capabilities:
     - codemode
     - subagents
@@ -72,6 +81,14 @@ shared:
   sprite_prefix: <%= (Rails.app.creds.option(:pi_durable, :sprite_prefix) || "durable-assistants").to_json %>
   # Comma separated, e.g. "local"; none unless a destination says so.
   computers: <%= Rails.app.creds.option(:pi_durable, :computers).to_s.split(",").map(&:strip).compact_blank.to_json %>
+  # The image new Sprites are made from: the sidecar's SPRITES_IMAGE, which
+  # Rails can't see, set the same here. A computer records it when it is made
+  # (Computer#image); blank records nothing, which reads as an older image.
+  computer_image: <%= Rails.app.creds.option(:pi_durable, :computer_image).to_json %>
+  # The lowest image a computer may run, then any later ones made since,
+  # comma separated; blank checks nothing. Tags are commits, which have no
+  # order here, so the list is the order (Computer::ImageFloor).
+  computer_image_floor: <%= Rails.app.creds.option(:pi_durable, :computer_image_floor).to_s.split(",").map(&:strip).compact_blank.to_json %>
   named_computer_agent_id: <%= Rails.app.creds.option(:pi_durable, :named_computer_agent_id).to_json %>
   named_computer: <%= Rails.app.creds.option(:pi_durable, :named_computer).to_json %>
   configured_ssh:
@@ -100,6 +117,9 @@ development:
     - anthropic/claude-opus-5-5
     - anthropic/claude-sonnet-5-5
     - anthropic/claude-haiku-5-5
+    - gateway/bedrock/claude-opus-5-5
+    - gateway/bedrock/claude-sonnet-5-5
+    - gateway/bedrock/claude-haiku-5-5
     - anthropic-api/claude-fable-5-2
     - anthropic-api/claude-opus-5-5
     - anthropic-api/claude-sonnet-5-5
@@ -122,6 +142,8 @@ test:
     - anthropic/claude-sonnet-5-5
     - openai-codex/gpt-6.1-sol
     - openai-chatgpt/gpt-6.1-sol
+    - gateway/bedrock/claude-opus-5-5
+    - gateway/bedrock/claude-sonnet-5-5
   default_model: local/stand-in
   computers:
     - local

@@ -19,8 +19,6 @@ class ReadmeScreenshotsTest < ApplicationSystemTestCase
     install_sidecar_settings
     install_email_settings
     Rails.application.config.x.mail[:domain] = "example.org"
-    @emails = Rails.application.config.x.access[:emails]
-    Rails.application.config.x.access[:emails] = @emails + [ "sam@example.com" ]
     mock_ajent_auth(subject: "sam", email: "sam@example.com", name: "Sam")
     visit "/auth/ajent/callback"
     @user = User.find_by!(oidc_sub: "sam") # tenancy-ok: the test's own sign-in
@@ -41,7 +39,6 @@ class ReadmeScreenshotsTest < ApplicationSystemTestCase
   end
 
   teardown do
-    Rails.application.config.x.access[:emails] = @emails
     remove_email_settings
     remove_sidecar_settings
     OmniAuth.config.mock_auth[:ajent] = nil

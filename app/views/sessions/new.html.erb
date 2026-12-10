@@ -1,20 +1,40 @@
 <% content_for :title, "Sign in" %>
+<% content_for :head, stylesheet_link_tag("sign_in") %>
 
-<section class="sign-in">
-  <img src="/icons/app.svg" alt="" class="sign-in__mark" width="64" height="64">
-  <h1><%= app_name %></h1>
+<section class="sign-in sign-in--door">
+  <%= sign_in_mark %>
+  <%# In the office's paperwork (APP__PAPERWORK_LOOK) the door speaks of her, and the install's line gives way to it. -%>
+  <% if paperwork_look? %>
+    <h1>Your assistant is at her desk.</h1>
+    <p class="sign-in__lede">Sign in to see what she’s done, brief her, or hand her a new job.</p>
+  <% else %>
+    <h1><%= app_name %></h1>
+  <% end %>
+  <% if flash[:alert] == SessionsController::UNCONFIRMED %>
+    <p class="sign-in__small"><%= link_to "Send it again", DurableAssistants::Oidc.confirmation_url %></p>
+  <% end %>
+  <% line = ("#{app_description} " unless paperwork_look?) %>
   <% if native_sign_in_app? && sign_in_offered? %>
     <%# The phone app opens this in its own browser sheet, where every way of signing in works (NativeSignIn). -%>
-    <p>Your agents, each with its own computer. Sign in with your <%= DurableAssistants::Oidc.label %> account.</p>
-    <%= link_to "Sign in with #{DurableAssistants::Oidc.label}", new_native_sign_in_path, class: "button" %>
+    <p class="sign-in__small"><%= line %>Sign in with your <%= DurableAssistants::Oidc.label %> account.</p>
+    <%= link_to "Continue with #{DurableAssistants::Oidc.label}", new_native_sign_in_path, class: "button sign-in__door" %>
   <% elsif DurableAssistants::Oidc.configured? %>
-    <p>Your agents, each with its own computer. Sign in with your <%= DurableAssistants::Oidc.label %> account.</p>
-    <%= button_to "Sign in with #{DurableAssistants::Oidc.label}", ajent_auth_path, data: { turbo: false }, class: "button" %>
+    <p class="sign-in__small"><%= line %>Sign in with your <%= DurableAssistants::Oidc.label %> account.</p>
+    <%= button_to "Continue with #{DurableAssistants::Oidc.label}", ajent_auth_path, data: { turbo: false }, class: "button sign-in__door" %>
   <% elsif !Rails.env.development? %>
     <p>Sign-in is not set up here, so nobody can get in.</p>
+  <% end %>
+  <%# Someone new signs in the same way, then signs the card (SignUp), which sign-in brings them back to. The card
+      itself sends a signed-out visitor back here, so this starts the provider's sign-in, asking it to
+      open its sign-up (prompt=create), never links to the card. -%>
+  <% if SignUp.on? && DurableAssistants::Oidc.configured? && !native_sign_in_app? %>
+    <div class="sign-in__new">New here? <%= button_to "Hire yours →", ajent_auth_path, params: { prompt: "create" }, data: { turbo: false }, form: { class: "sign-in__new-form" }, class: "sign-in__new-link" %></div>
   <% end %>
   <% if Rails.env.development? %>
     <%# In the phone app's sign-in sheet, through Turbo, so the app sees the signed-in page proposed and closes the sheet. -%>
     <%= button_to "Sign in as a local developer", development_session_path, data: { turbo: hotwire_native_app?, variant: "outline" }, class: "button" %>
   <% end %>
 </section>
+<%= render layout: "sessions/footer" do %>
+  <%= link_to "Pricing", pricing_path if site_pages? %>
+<% end %>

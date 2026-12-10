@@ -101,12 +101,27 @@ class WorkflowTest < ActiveSupport::TestCase
     assert_empty @conversation.workflows.create!(name: "Later", kind: "fan_out", steps: [ { "task" => "One." } ]).start(call_id: "toolu_x").working_helpers
   end
 
-  test "a run is drawn as the database has it, not as a job's older copy" do
-    run = @conversation.workflows.create!(name: "Hotels", kind: "fan_out", steps: [ { "task" => "One." }, { "task" => "Two." } ]).start(call_id: "toolu_w")
-    run.steps.load
-    Workflow::Step.where(id: run.steps.first.id).update_all(state: "done", answer: "Found.") # tenancy-ok: a report, in another process
-    shown = capture_turbo_stream_broadcasts(@conversation) { run.show }
-    assert_includes shown.sole.to_html, "1. Done: One."
+  # The page fetches the run as the database has it then, so a job's older copy is never what it shows; nor is
+  # the run, or either Helpers panel, sent whole to be kept in the cable database whether or not a page listens.
+  test "a run that moves tells its thread and both Helpers panels to fetch it, and sends none of it" do
+    run = @conversation.workflows.create!(name: "Hotels", kind: "fan_out", steps: [ { "task" => "Find hotels in Lisbon." } ]).start(call_id: "toolu_w")
+    agent, workspace = @conversation.agent, @conversation.workspace
+    routes = Rails.application.routes.url_helpers
+
+    on_thread = on_agent = nil
+    on_workspace = capture_turbo_stream_broadcasts([ workspace, :helpers ]) do
+      on_agent = capture_turbo_stream_broadcasts([ agent, :helpers ]) do
+        on_thread = capture_turbo_stream_broadcasts(@conversation) { run.show }
+      end
+    end
+
+    assert_equal [ [ "refetch", "workflow_run_#{run.id}", routes.conversation_workflow_run_path(@conversation, run) ] ], signals(on_thread)
+    assert_equal [ [ "refetch", "helpers_panel", routes.agent_helpers_panel_path(agent) ] ], signals(on_agent)
+    assert_equal [ [ "refetch", "helpers_panel", routes.workspace_helpers_panel_path(workspace) ] ], signals(on_workspace)
+    [ on_thread, on_agent, on_workspace ].flatten.each do
+      assert_not_includes it.to_html, "Lisbon"
+      assert_operator it.to_html.bytesize, :<, 1.kilobyte
+    end
   end
 
   test "a cancelled run's note is for the agent, never the person's bubble" do
@@ -117,4 +132,7 @@ class WorkflowTest < ActiveSupport::TestCase
     message = @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "user", content: "Hi#{note}")
     assert_equal "Hi", message.content
   end
+
+  private
+    def signals(streams) = streams.map { [ it["action"], it["target"], it["src"] ] }
 end

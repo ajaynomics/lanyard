@@ -1,0 +1,84 @@
+@layer reset, base, components, app;
+
+/* Home (home/show): each assistant as a card, in the site's paper and type, light only. Loaded with home alone,
+   so a thread's first load doesn't carry it or its two faces (FirstLoadBudgetTest). */
+@font-face { font-family: "Redaction"; src: url("redaction-bold.woff2") format("woff2"); font-weight: 700; font-display: swap; }
+@font-face {
+  font-family: "Atkinson Hyperlegible Next"; src: url("atkinson-hyperlegible-next-var.woff2") format("woff2");
+  font-weight: 200 800; font-display: swap;
+}
+@font-face {
+  font-family: "Redaction Fallback"; src: local("Georgia Bold"), local("Georgia-Bold"); font-weight: 700;
+  size-adjust: 93.62%; ascent-override: 96.13%; descent-override: 32.04%; line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Atkinson Hyperlegible Next Fallback"; src: local("Arial"), local("ArialMT");
+  ascent-override: 98.4%; descent-override: 31.6%; line-gap-override: 0%;
+}
+
+@layer app {
+  :root:has(.home) {
+    color-scheme: light;
+    --home-ground: #faf6ee; --home-paper: #fffdf8; --home-ink: #1c2420; --home-muted: #55605a;
+    --home-line: #e6e2da; --home-accent: #c2501a; --home-green: #1e3b2f; --home-green-light: #e4eee8;
+  }
+  body:has(.home) {
+    background: var(--home-ground); color: var(--home-ink);
+    font: 17px/1.5 "Atkinson Hyperlegible Next", "Atkinson Hyperlegible Next Fallback", Arial, sans-serif;
+  }
+  .home { display: grid; gap: 1rem; max-width: 32rem; margin: 0 auto; padding: 1rem max(1rem, env(safe-area-inset-left)) 2rem; }
+  .home__step {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; padding: 1rem 1.25rem; border-radius: 1rem;
+    background: var(--home-green-light); color: var(--home-green);
+    & p { margin: 0; flex: 1 1 14rem; text-wrap: pretty; }
+  }
+  .home-card {
+    display: grid; gap: 0.75rem; padding: 1.25rem; border: 1px solid var(--home-line); border-radius: 1rem;
+    background: var(--home-paper); box-shadow: 0 1px 2px oklch(0.3 0.03 80 / 8%);
+    & p { margin: 0; text-wrap: pretty; }
+    & :focus-visible { outline: 2px solid var(--home-accent); outline-offset: 3px; }
+  }
+  .home-card__face {
+    display: flex; align-items: center; gap: 1rem;
+    & img { border-radius: 999px; }
+    & .ui-avatar { width: 88px; height: 88px; font-size: 2rem; }
+    & h2 {
+      margin: 0; font: 700 2rem/1.1 "Redaction", "Redaction Fallback", Georgia, serif;
+      overflow-wrap: anywhere; text-wrap: balance;
+      & a { color: inherit; text-decoration: none; }
+    }
+  }
+  .home-card__reach {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem;
+    & span { overflow-wrap: anywhere; font-variant-numeric: tabular-nums lining-nums; }
+    & .button {
+      min-height: 44px; padding-inline: 1.25rem; border: 0;
+      background: var(--home-accent); color: #fff; font-weight: 600; text-decoration: none;
+    }
+  }
+  .home-card__chips {
+    display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0; padding: 0; list-style: none;
+    & a {
+      display: inline-flex; align-items: center; min-height: 44px; padding-inline: 0.875rem; border-radius: 999px;
+      border: 1px solid var(--home-line); color: var(--home-muted); font-size: 0.9375rem; font-weight: 600; text-decoration: none;
+    }
+    & a[data-connected="true"] { border-color: transparent; background: var(--home-green-light); color: var(--home-green); }
+  }
+  .home-calendar {
+    display: grid; gap: 0.5rem; padding-block-start: 0.75rem; border-block-start: 1px solid var(--home-line);
+    & :is(h3, h4) { margin: 0; font-size: 0.9375rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--home-muted); }
+    & turbo-frame { display: grid; gap: 0.5rem; min-height: 1.5rem; }
+    & ul { display: grid; gap: 0.375rem; margin: 0; padding: 0; list-style: none; }
+    & li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 0.75rem; }
+    & li span { color: var(--home-muted); font-variant-numeric: tabular-nums lining-nums; }
+  }
+  .home-card__waiting {
+    justify-self: start; display: inline-flex; align-items: center; min-height: 44px;
+    color: var(--home-accent); font-weight: 600;
+  }
+  .home-card__more {
+    justify-self: start; display: inline-flex; align-items: center; min-height: 44px;
+    color: var(--home-muted); font-size: 0.9375rem;
+  }
+  @media (min-width: 640px) { .home { padding-block-start: 2rem; } }
+}

@@ -33,7 +33,7 @@ class WorkspaceBrandTest < ActionDispatch::IntegrationTest
   test "its owner sets its name and colour on its page, and its pages show them; their other workspace is untouched" do
     get workspace_path(@field)
     assert_select "#brand input[name='workspace[app_name]'][maxlength='40']"
-    assert_select "#brand select[name='workspace[accent_hue]'] option[value='']", text: /The install's/
+    assert_select "#brand select[name='workspace[accent_hue]'] option[value='']", text: /The install’s/
     assert_select "#brand [name='workspace[link_host]']", count: 0
 
     with_setting(:app, :redirects, LINK_HOST) do
@@ -93,11 +93,13 @@ class WorkspaceBrandTest < ActionDispatch::IntegrationTest
     with_setting(:app, :redirects, LINK_HOST) do
       @field.update!(link_host: LINK_HOST)
 
-      field = AgentMailer.needs_you(@agent.conversation, to: "owner@example.com", title: "Scout needs you", body: "Allow?").deliver_now
-      assert_match %r{Answer it here: http://#{Regexp.escape(LINK_HOST)}/conversations/#{@agent.conversation.id}\n}, field.body.to_s
+      card = @agent.conversation.invocations.create!(task_id: "7", call_id: "notice", tool_name: "send_email", arguments: {}, digest: "d")
+      field = AgentMailer.needs_you(card, to: "owner@example.com").deliver_now
+      assert_match %r{Answer here: http://#{Regexp.escape(LINK_HOST)}/approvals/#{card.id}\n}, field.body.to_s
 
-      own = AgentMailer.needs_you(@own_agent.conversation, to: "owner@example.com", title: "Mine needs you", body: "Allow?").deliver_now
-      assert_match %r{Answer it here: http://example\.com/conversations/#{@own_agent.conversation.id}\n}, own.body.to_s
+      card = @own_agent.conversation.invocations.create!(task_id: "7", call_id: "notice", tool_name: "send_email", arguments: {}, digest: "d")
+      own = AgentMailer.needs_you(card, to: "owner@example.com").deliver_now
+      assert_match %r{Answer here: http://example\.com/approvals/#{card.id}\n}, own.body.to_s
     end
   end
 

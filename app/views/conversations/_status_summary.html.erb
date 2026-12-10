@@ -1,6 +1,7 @@
-<%# The status line itself (conversations/_status_line): what is said always, and in colour what needs the person. -%>
+<%# The status line itself (conversations/_status_line): what is said always, and in colour what needs the person.
+    Cache and token notices are never here, only in Details (conversations/_status_details). -%>
 <%# locals: (status:) -%>
-<% conversation, reply = status.conversation, status.conversation.latest_reply %>
+<% conversation = status.conversation %>
 <p id="<%= dom_id(conversation, :status_summary) %>" class="status-line__summary">
   <span><%= status.short_model_name %> · <%= effort_words(status.effort) %></span>
   <% if (billing = billing_words(status)) %><span><%= billing %></span><% end %>
@@ -11,14 +12,14 @@
   <% if status.nearly_full? %>
     <span class="status-line__attention" data-level="near">Getting full: summarizes soon</span>
   <% end %>
-  <% if (expires = reply&.cache_expires_at) %>
-    <%= render "conversations/cache_timer", reply: reply, expires: expires %>
-  <% end %>
   <% if (working = status.helpers_working).positive? %>
-    <%= link_to "#{pluralize(working, "helper")} working", agent_helpers_path(status.agent), class: "status-line__helpers" %>
+    <%# A self-serve owner has no Helpers page (SettingsHelper#agent_sections): the words alone. -%>
+    <%= link_to_unless status.agent.workspace.self_serve?, "#{pluralize(working, "helper")} working", agent_section_path(status.agent, :helpers), class: "status-line__helpers" do |words| %>
+      <%= tag.span words, class: "status-line__helpers" %>
+    <% end %>
   <% end %>
   <% if status.concourse? %>
-    <%= link_to concourse_words(status.concourse_agent, named: status.networks?), agent_channels_path(status.agent), class: "status-line__concourse",
+    <%= link_to concourse_words(status.concourse_agent, named: status.networks?), agent_section_path(status.agent, :channels), class: "status-line__concourse",
           data: { state: concourse_state(status) } %>
   <% end %>
 </p>

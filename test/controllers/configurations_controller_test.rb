@@ -21,7 +21,7 @@ class ConfigurationsControllerTest < ActionDispatch::IntegrationTest
     get "/configurations/ios_v2.json"
     rules = response.parsed_body["rules"]
 
-    %w[ /agents/new /agents/3/skills/9/edit /settings /settings/account /agents/3 /agents/3/tools /connectors /subscriptions ].each do |path|
+    %w[ /agents/new /agents/3/skills/9/edit /settings /settings/account /agents/3 /maya/agents/ada /agents/3/tools /connectors /subscriptions ].each do |path|
       sheet = properties(rules, path)
       assert_equal [ "modal", "large", false ], sheet.values_at("context", "modal_style", "pull_to_refresh_enabled"), path
     end
@@ -74,7 +74,7 @@ class ConfigurationsControllerTest < ActionDispatch::IntegrationTest
     v3 = response.parsed_body["rules"]
 
     assert_equal [ "default", true ], properties(v3, "/settings").values_at("context", "pull_to_refresh_enabled"), "the tab starts here"
-    %w[ /agents/new /settings/account /settings/notifications /settings/watches /agents/3 /connectors /subscriptions /workspaces ].each do |path|
+    %w[ /agents/new /settings/account /settings/notifications /settings/watches /agents/3 /maya/agents/ada /connectors /subscriptions /workspaces ].each do |path|
       assert_equal properties(v2, path), properties(v3, path), path
     end
     %w[ / /approvals /conversations/4 /approvals/12 /sign_in /conversations/4/screen ].each do |path|

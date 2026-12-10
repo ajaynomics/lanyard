@@ -15,7 +15,7 @@ class Tool::PayByCard < Tool
   argument :currency, :string, pattern: "^[A-Za-z]{3}$", description: "The checkout's currency, as three letters: usd."
   argument :payee, :string, min_length: 1, max_length: 200, description: "Who is paid, as the checkout names them."
   argument :checkout_url, :string, pattern: "^https://[^/\\s]+", max_length: 2_048,
-    description: "The checkout page's https address. The card goes only to a page on its site."
+    description: "The checkout page's full HTTPS address. The visited page must still be in front on this exact HTTPS origin, including its port."
   argument :reason, :string, min_length: 10, max_length: 1_000, description: "What it pays for, in a sentence or two the person reads before approving."
   asks :payment
   reaches_others

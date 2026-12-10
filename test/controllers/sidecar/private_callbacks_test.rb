@@ -10,7 +10,7 @@ class Sidecar::PrivateCallbacksTest < ActionDispatch::IntegrationTest
 
   setup do
     install_sidecar_settings
-    @alice = create_user(name: "Alice")
+    @alice = create_user(name: "Alice", email: "operator@example.com")
     @agent = @alice.agents.sole
     @conversation = create_conversation(@agent)
   end
@@ -21,6 +21,99 @@ class Sidecar::PrivateCallbacksTest < ActionDispatch::IntegrationTest
 
     assert_response :ok
     assert_equal({ "allowed" => true, "actorId" => @alice.id.to_s, "workspaceId" => @agent.id.to_s, "cwd" => @agent.workdir }, response.parsed_body)
+  end
+
+  test "voice verification requires the exact submission and checks its original member afresh" do
+    speaker = create_user(name: "Speaker", email: "member@example.com")
+    workspace = @agent.workspace
+    member = workspace.memberships.create!(user: speaker, role: "member", phone_number: "4165550100")
+    proof = voice_proof_for(member)
+    check = ->(voice_proof, thread = @conversation) do
+      post "/agent/accesses", params: scope.merge(conversationId: thread.durable_id, voiceProof: voice_proof, voiceSpeaker: true), headers: rails_bearer, as: :json
+      assert_response :ok
+      response.parsed_body
+    end
+
+    assert_equal({ "name" => "Speaker", "role" => "member" }, check.call(proof)["voiceSpeaker"])
+    assert_equal({ "allowed" => false }, check.call(proof.merge(membershipId: workspace.owner_membership.id.to_s)))
+    assert_equal({ "allowed" => false }, check.call(proof.merge(submissionDigest: "0" * 64)))
+    assert_equal({ "allowed" => false }, check.call(proof.merge(submissionId: (proof.fetch(:submissionId).to_i + 1).to_s)))
+    assert_equal({ "allowed" => false }, check.call(proof.merge(callerText: "fake")))
+    assert_equal({ "allowed" => false }, check.call(nil))
+    unrelated = @agent.conversations.create!(parent: @conversation, durable_id: "13", request_id: "r-13")
+    assert_equal({ "allowed" => false }, check.call(proof, unrelated))
+
+    post "/agent/accesses", params: scope.merge(conversationId: @conversation.durable_id, voiceProof: proof, voiceSpeaker: true), as: :json
+    assert_response :unauthorized
+    post "/agent/accesses", params: scope.merge(actorId: speaker.id.to_s, conversationId: @conversation.durable_id, voiceProof: proof, voiceSpeaker: true),
+      headers: rails_bearer, as: :json
+    assert_response :forbidden
+
+    call = @agent.voice_calls.sole
+    call.update!(outcome: "rejected")
+    assert_equal({ "allowed" => false }, check.call(proof))
+    call.update!(outcome: "accepted")
+    call.post_call_report.destroy!
+    assert_equal({ "allowed" => false }, check.call(proof))
+    call.reload.create_post_call_report!(workspace_id: workspace.id, actor_id: @alice.id, matched_at_answer: true)
+    assert_equal true, check.call(proof)["voiceVerified"]
+
+    member.destroy!
+    assert_equal({ "allowed" => false }, check.call(proof))
+  end
+
+  test "an opted-in verified owner is named without changing the access grant" do
+    owner = @agent.workspace.owner_membership
+    owner.update!(phone_number: "4165550101")
+    payload = scope.merge(conversationId: @conversation.durable_id, voiceProof: voice_proof_for(owner))
+    ordinary = { "allowed" => true, "actorId" => @alice.id.to_s, "workspaceId" => @agent.id.to_s, "cwd" => @agent.workdir }
+    grant = ordinary.merge("voiceVerified" => true)
+
+    post "/agent/accesses", params: payload.merge(voiceSpeaker: true), headers: rails_bearer, as: :json
+    assert_response :ok
+    assert_equal grant.merge("voiceSpeaker" => { "name" => "Alice", "role" => "owner" }), response.parsed_body
+
+    [ {}, { voiceSpeaker: false }, { voiceSpeaker: "true" }, { voiceSpeaker: 1 } ].each do |selection|
+      post "/agent/accesses", params: payload.merge(selection), headers: rails_bearer, as: :json
+      assert_response :ok
+      assert_equal grant, response.parsed_body
+    end
+
+    post "/agent/accesses?voiceSpeaker=true", params: payload, headers: rails_bearer, as: :json
+    assert_response :ok
+    assert_equal grant, response.parsed_body
+
+    post "/agent/accesses", params: scope.merge(voiceSpeaker: true), headers: rails_bearer, as: :json
+    assert_response :ok
+    assert_equal ordinary, response.parsed_body
+  end
+
+  test "each voice access reads the current name and omits unusable names without invalidating the proof" do
+    person = create_user(name: "Speaker", email: "member@example.com")
+    member = @agent.workspace.memberships.create!(user: person, role: "member", phone_number: "4165550100")
+    payload = scope.merge(conversationId: @conversation.durable_id, voiceProof: voice_proof_for(member), voiceSpeaker: true)
+
+    check = ->(expected) do
+      post "/agent/accesses", params: payload, headers: rails_bearer, as: :json
+      assert_response :ok
+      assert_equal true, response.parsed_body["voiceVerified"]
+      assert_equal({ "name" => expected, "role" => "member" }, response.parsed_body["voiceSpeaker"])
+    end
+
+    [ [ "É" * 100, "É" * 100 ], [ "É" * 101, nil ], [ "", nil ], [ "　", nil ], [ "member@example.com", nil ],
+      [ "Speaker Ⅳ", nil ], [ "+1 (416) 555-0100", nil ], [ "Line\nbreak", nil ], [ "Line\u2028break", nil ],
+      [ "Paragraph\u2029break", nil ], [ "Hidden\u202Econtrol", nil ] ].each do |name, expected|
+      # Old or imported rows may bypass the current name validation.
+      person.update_column(:name, name)
+      check.call(expected)
+    end
+
+    # The database can hold the encrypted envelope even when the name it decodes to is not valid UTF-8.
+    name_type = User.type_for_attribute("name")
+    sealed = ActiveRecord::Encryption::Encryptor.new.encrypt("\xFF", key_provider: name_type.key_provider)
+    person.update_column(:name, sealed)
+    assert_not person.reload.name.valid_encoding?
+    check.call(nil)
   end
 
   test "a paused agent is refused, so the sidecar makes no tool call and no model request for it, until it is resumed" do
@@ -61,7 +154,7 @@ class Sidecar::PrivateCallbacksTest < ActionDispatch::IntegrationTest
 
     [ { "X-Forwarded-For" => "203.0.113.9" }, { "Cf-Connecting-Ip" => "203.0.113.9" }, { "Cf-Ray" => "8a1b2c3d4e5f-YYZ" },
       { "X-Forwarded-Host" => "assistants.example" } ].each do |outside|
-      %w[ accesses invocations frames syncs sign_ins cards files uploads helpers held_posts ].each do |callback|
+      %w[ accesses invocations frames syncs sign_ins cards files uploads helpers held_posts sprite_images ].each do |callback|
         post "/agent/#{callback}", params: scope, headers: rails_bearer.merge(outside), as: :json
         assert_response :not_found, "#{callback} #{outside.keys.sole}"
       end
@@ -164,7 +257,7 @@ class Sidecar::PrivateCallbacksTest < ActionDispatch::IntegrationTest
   test "a failed summary's frame passes on a reason it knows, and drops one it does not" do
     stub_request(:get, "#{SIDECAR}/v1/conversations/12/entries").with(query: hash_including({}))
       .to_return(body: { entries: [], cursor: nil, more: false }.to_json)
-    [ [ "refused", "the model's provider refused (safety filter)" ], [ "provider words", "Couldn't summarize earlier messages. Type /compact" ] ].each_with_index do |(reason, shown), index|
+    [ [ "refused", "the model’s provider refused (safety filter)" ], [ "provider words", "Couldn't summarize earlier messages. Type /compact" ] ].each_with_index do |(reason, shown), index|
       streams = capture_turbo_stream_broadcasts(@conversation) do
         post "/agent/frames", params: scope.merge(conversationId: "12", seq: 20 + index, busy: false, tail: "", failure: nil,
           compactionFailed: { trigger: "threshold", reason: reason }), headers: rails_bearer, as: :json
@@ -215,6 +308,15 @@ class Sidecar::PrivateCallbacksTest < ActionDispatch::IntegrationTest
 
   private
     def scope = { actorId: @alice.id.to_s, workspaceId: @agent.id.to_s }
+
+    def voice_proof_for(member)
+      call = @agent.voice_calls.create!(delivery_id: "voice-fixture", body_digest: "digest", outcome: "accepted",
+        caller_assertion_digest: "fixture", matched_workspace_id: member.workspace_id, matched_membership_id: member.id)
+      call.create_post_call_report!(workspace_id: member.workspace_id, actor_id: @alice.id, matched_at_answer: true)
+      turn = Conversation::Submission.prepare(@conversation, "A fixture question", request_id: "phone-fixture", when_busy: "reject", voice_call: call)
+      turn.update!(durable_id: @conversation.durable_id)
+      { membershipId: member.id.to_s, submissionId: turn.id.to_s, submissionDigest: turn.payload_digest }
+    end
 
     def with_forgery_protection
       original = ActionController::Base.allow_forgery_protection

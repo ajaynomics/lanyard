@@ -83,11 +83,20 @@
   /* What floats over the page (a bar, a sheet, the search at a phone's foot): see-through, blurred behind. */
   --glass: color-mix(in oklch, var(--card) 72%, transparent);
   --glass-blur: blur(20px) saturate(1.8);
+  /* The bars (.app-header, a thread's header) and the sidebars (a thread's, Settings'): glass over the ground. */
+  --bar: color-mix(in oklch, var(--background) 78%, transparent);
+  --sidebar: color-mix(in oklch, var(--muted) 65%, transparent);
+  /* A tile (AvatarsHelper#settings_tile, #connector_tile): an icon or an initial on it. */
+  --tile: var(--brand);
+  --tile-foreground: var(--brand-foreground);
   --shadow-float: 0 0 0 0.5px oklch(0 0 0 / 8%), 0 8px 28px oklch(0 0 0 / 14%);
 }
 
+/* Light only where the page's meta says so (layouts/application); :where keeps each rule's weight. */
+:root:has(meta[name=color-scheme][content=light]) { color-scheme: light; }
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not(:where(:has(meta[name=color-scheme][content=light]))) {
     --background: oklch(0.141 0.005 285.8);
     --foreground: oklch(0.985 0 0);
     --card: oklch(0.21 0.006 285.9);
@@ -104,6 +113,61 @@
     --link: oklch(0.8 0.12 var(--accent-hue));
   }
 }
+
+/* APP__PAPERWORK_LOOK: the sign-in's ground, ink, faces and green (sign_in.css),
+   self-hosted with their OFL texts; a face downloads only where used. */
+@font-face { font-family: "Redaction"; src: url("redaction-bold.woff2") format("woff2"); font-weight: 700; font-display: swap; }
+@font-face { font-family: "Atkinson Hyperlegible Next"; src: url("atkinson-hyperlegible-next-var.woff2") format("woff2"); font-weight: 200 800; font-display: swap; }
+
+:root.paperwork {
+  --brand: #1f3d2f;
+  --brand-foreground: #faf6ee;
+  --background: #faf6ee;
+  --foreground: #1d211e;
+  --card: #fffdf8;
+  --muted: #f3ede1;
+  --muted-foreground: #5d655f;
+  --accent: #f3ede1;
+  --secondary: #f3ede1;
+  --border: #e4ddcf;
+  --bubble: #dfe7d8;
+  --link: #1f3d2f;
+  --ring: #1f3d2f;
+  --destructive: #b84f1f;
+  --font-sans: "Atkinson Hyperlegible Next", Arial, sans-serif;
+  --font-heading: "Redaction", Georgia, serif;
+  --glass: color-mix(in oklch, var(--card) 72%, transparent);
+  /* The ground itself: oklch mixed with transparent loses the paper's hue and reads pink. */
+  --bar: var(--background);
+  --sidebar: var(--background);
+  --tile: var(--bubble);
+  --tile-foreground: var(--brand);
+  --shadow-float: 0 0 0 0.5px oklch(0.3 0.02 80 / 12%), 0 8px 28px oklch(0.3 0.03 80 / 14%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root.paperwork:not(:where(:has(meta[name=color-scheme][content=light]))) {
+    --brand: #9cc3a8;
+    --brand-foreground: #1d211e;
+    --background: #1d211e;
+    --foreground: #faf6ee;
+    --card: #252b27;
+    --muted: #2e3530;
+    --muted-foreground: #b9bfb6;
+    --accent: #2e3530;
+    --secondary: #2e3530;
+    --border: oklch(1 0 0 / 10%);
+    --bubble: #2e3530;
+    --link: #9cc3a8;
+    --ring: #9cc3a8;
+  }
+}
+
+:root.paperwork :is(h1, h2, h3) { text-wrap: balance; }
+:root.paperwork h1 { font-family: var(--font-heading); }
+
+/* A self-serve owner's signed-in pages: setting rows sit on paper, as Settings' do. */
+:root.paperwork.self-serve { --group: var(--card); }
 
 /* A thread has no bar of the app's own: its header is the bar (layout.css),
    but for the installed app's title-bar strip beside the sidebar. Here,

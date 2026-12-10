@@ -10,7 +10,11 @@ module Sidecar
       data = request.request_parameters
       tool = conversation.tool(data["tool"].to_s)
       limits = tool&.files_limits or return render(json: { error: "no_files" }, status: :unprocessable_content)
-      Upload.store(conversation, task_id: data["taskId"].to_s, call_id: data["callId"].to_s, path: data["path"].to_s,
+      path = data["path"].to_s
+      if tool.try(:drive_upload?) && !Upload.in_agent_home?(conversation, path)
+        return render json: { error: "outside_agent_home" }, status: :unprocessable_content
+      end
+      Upload.store(conversation, task_id: data["taskId"].to_s, call_id: data["callId"].to_s, path: path,
         bytes: Base64.strict_decode64(data["bytes"].to_s), **limits)
       head :no_content
     rescue ArgumentError, ActiveRecord::RecordInvalid

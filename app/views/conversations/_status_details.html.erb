@@ -5,10 +5,18 @@
   <h3>Model</h3>
   <dl>
     <dt>Using</dt>
-    <dd><%= status.model_name %>, <%= effort_words(status.effort).downcase %> · <%= link_to "Change", agent_path(agent) %></dd>
+    <dd><%= status.model_name %>, <%= effort_words(status.effort).downcase %> · <%= link_to "Change", agent_page_path(agent) %></dd>
     <% if (cost = cost_words(status)) %>
       <dt>Cost</dt>
       <dd><%= cost %></dd>
+    <% end %>
+    <% if (usage = usage_line(reply&.usage)) %>
+      <dt>Last reply</dt>
+      <dd title="Cost is an estimate at API prices: an API key is billed this way; a subscription is not billed per token."><%= usage %></dd>
+    <% end %>
+    <% if reply && (miss = cache_miss_line(reply)) %>
+      <dt>Cache missed</dt>
+      <dd><%= miss.delete_prefix("Cache missed: ").upcase_first %></dd>
     <% end %>
   </dl>
 
@@ -56,13 +64,13 @@
           <% if concourse_agent.connected? %>
             <%= concourse_agent.pushed? ? "Instant (push on)" : "Checked each minute" %>
           <% else %>
-            <%= link_to concourse_words(concourse_agent), agent_channels_path(agent) %>
+            <%= link_to concourse_words(concourse_agent), agent_section_path(agent, :channels) %>
           <% end %>
           <% if index.zero? && (at = status.last_mail_at) %><span class="status-line__aside">· last mail <%= time_ago_in_words(at) %> ago</span><% end %>
         </dd>
       <% end %>
       <dt>Today</dt>
-      <dd><%= status.mail_today.zero? ? "No mail yet" : "#{pluralize(status.mail_today, "message")} in" %> · <%= link_to_if status.open_tasks.any?, open_tasks_words(status.open_tasks), agent_peer_tasks_path(agent) %></dd>
+      <dd><%= status.mail_today.zero? ? "No mail yet" : "#{pluralize(status.mail_today, "message")} in" %> · <%= link_to_if status.open_tasks.any?, open_tasks_words(status.open_tasks), agent_section_path(agent, :peer_tasks) %></dd>
     </dl>
   <% end %>
 </div>

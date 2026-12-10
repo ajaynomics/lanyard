@@ -45,7 +45,7 @@ class Agents::ReportingControllerTest < ActionDispatch::IntegrationTest
     assert_nil @middle.reload.parent_id
 
     sign_in_via_ajent(subject: "sub-bob", email: @member.email, name: "Bob")
-    get root_path
+    get conversations_path
     assert_select "#group_workspace_#{@team.id} a", text: "Move in reporting tree…", count: 0
     get edit_agent_reporting_path(@middle)
     assert_response :not_found
@@ -68,11 +68,12 @@ class Agents::ReportingControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "narrow lists show flat matches with their actual manager and archived ancestors remain in the active tree" do
+    choose_the_list
     @middle.update!(parent_id: @top.id)
     @leaf.update!(parent_id: @middle.id)
     @middle.conversation.archive
 
-    get root_path
+    get conversations_path
     assert_select ".tree-children .conversation-row__badge", text: "Archived"
     assert_select ".tree-children .tree-children .conversation-row__name", text: "Pip"
     get conversations_path(q: "Pip")
@@ -82,28 +83,30 @@ class Agents::ReportingControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "initial HTML renders authorized reporting groups from a bounded cookie" do
+    choose_the_list
     @middle.update!(parent_id: @top.id)
     @leaf.update!(parent_id: @middle.id)
-    get root_path
+    get conversations_path
     assert_select "details[data-group=?][open]", @top.id.to_s
     assert_select "details[data-group=?][open]", @middle.id.to_s
 
     cookies[:collapsed_agents] = [ @top.id, @leaf.id, @foreign.id, "9" * 19, "0#{@middle.id}", "bad" ].join("|")
-    get root_path
+    get conversations_path
     assert_select "details[data-group=?]:not([open])", @top.id.to_s
     assert_select "details[data-group=?][open]", @middle.id.to_s
     assert_select "details[data-group=?]", @leaf.id.to_s, count: 0
     assert_select "details[data-group=?]", @foreign.id.to_s, count: 0
 
     cookies[:collapsed_agents] = "#{@top.id}|#{'9' * 1920}"
-    get root_path
+    get conversations_path
     assert_select "details[data-group=?][open]", @top.id.to_s
   end
 
   test "even an older release that left a dangling or cross-workspace parent cannot hide an agent" do
+    choose_the_list
     [ 999_999, @foreign.id ].each do |invalid_id|
       @middle.update_columns(parent_id: invalid_id)
-      get root_path
+      get conversations_path
       assert_select "#group_workspace_#{@team.id} .tree > .tree-branch > .tree-row > #row_conversation_#{@middle.conversation.id}"
       assert_select "#row_conversation_#{@middle.conversation.id}", text: /Rill/
     end

@@ -1,17 +1,14 @@
 # The caller's question and its spoken answer share the transcript's sideband.
-# Caller ID can be faked: give the question to the thread as untrusted phone
-# input, never as a written request with the agent's ordinary authority.
+# Only a current, verified workspace member may reach the agent's own thread.
 class Agent::VoiceCall::Relay
   TOOL = { type: "function", name: "ask_agent",
-    description: "Ask the agent to look something up, and get its answer. This cannot send or change anything.",
+    description: "Give the verified caller's request to the agent in its main chat, and return its reply.",
     parameters: { type: "object", properties: { question: { type: "string", description: "The caller's question or request, in their words." } },
       required: [ "question" ], additionalProperties: false } }.freeze
 
-  INSTRUCTIONS = "You relay a phone call. For each question or request, call ask_agent once with the caller's words, " \
-    "and return its answer as it is. Never call it twice for the same request, and never say something was done unless the answer says so.".freeze
-
-  ANSWER = "They hear the reply that ends your turn, read aloud: a sentence or two, in plain words. " \
-    "From a call you can only look things up. If asked to send, book, pay or change something, say it must be asked in writing.".freeze
+  ASK_INSTRUCTIONS = "call ask_agent once with the caller's words, " \
+    "and return its answer as it is. If the answer is unavailable, say so plainly instead of guessing. " \
+    "Never call it twice for the same request, and never say something was done unless the answer says so.".freeze
 
   # A caller waits in silence; past this, they hear that no answer came.
   WAIT = 20.seconds
@@ -20,58 +17,167 @@ class Agent::VoiceCall::Relay
     "tell the caller the answer will come in writing.".freeze
   UNAVAILABLE = "I couldn’t ask the agent from this call. Ask in writing.".freeze
   SPOKEN = 2_000
+  STAGED_DIAGNOSTIC_LIMIT = 100
+  DiagnosticSubmission = Data.define(:member_id, :conversation_id, :request_id, :receipt_id)
 
-  def self.delegation(model)
-    { type: "responses", responses: { model:, instructions: INSTRUCTIONS, tools: [ TOOL ], tool_choice: "auto", parallel_tool_calls: false } }
+  def self.delegation(model, end_call: false)
+    requests = end_call ? "#{Agent::VoiceCall::EndCall::INSTRUCTIONS} For each other question or request" : "For each question or request"
+    instructions = "You relay a phone call. #{requests}, #{ASK_INSTRUCTIONS}"
+    tools = end_call ? [ TOOL, Agent::VoiceCall::EndCall::TOOL ] : [ TOOL ]
+    { type: "responses", responses: { model:, instructions:, tools:, tool_choice: "auto", parallel_tool_calls: false } }
   end
 
-  def initialize(call, wait: WAIT)
-    @call, @wait, @answered = call, wait, Set.new
+  def initialize(call, report:, wait: WAIT, ending: nil)
+    @call, @report, @wait, @answered, @ending = call, report, wait, Set.new, ending
+    @diagnostics = {}
   end
 
   # The sideband replays events on attach. Answer each once without holding up the transcript.
   def handle(event, sideband)
-    return unless @call.reach_owner?
-    item = asked(event)
-    return unless item && @answered.add?(item["call_id"])
+    @ending&.handle(event, sideband)
+    return if @ending&.closing?
+
+    item = DurableAssistants::Live.function_call(event)
+    return unless item
+    return trace("invalid_event") unless supported?(item)
+    return trace("not_current") unless current_member
+    return trace("replayed_event") unless @answered.add?(item["call_id"])
     sideband.async do
-      sideband.write(type: "response.item.create", item: { type: "function_call_output", call_id: item["call_id"], output: answer(item) })
-      sideband.write(type: "response.create")
+      evidence = { polls: Set.new }
+      output = answer(item, evidence)
+      next if @ending&.closing?
+      sideband.write(type: "response.item.create", item: { type: "function_call_output", call_id: item["call_id"], output: })
+      next if @ending&.closing?
+      sideband.write(type: "response.create").tap do
+        keep_diagnostics(evidence, output)
+      end
     end
   end
 
+  # Only the drained collector can write. The live handoff keeps bounded counts in memory.
+  def flush_diagnostics
+    polls, @diagnostics = @diagnostics, nil
+    return if polls.blank?
+
+    @report.record_diagnostics(polls, &method(:diagnostic_submissions))
+  rescue StandardError
+    Rails.logger.warn("Voice diagnostics stage=persistence_failed")
+    nil
+  end
+
   private
-    def asked(event)
-      item = event.dig("event", "item") if event["type"] == "response.event" && event.dig("event", "type") == "response.output_item.done"
-      item if item.is_a?(Hash) && item["type"] == "function_call" && item["name"] == TOOL[:name] &&
-        item["call_id"].is_a?(String) && item["call_id"].bytesize.between?(1, 128)
+    def supported?(item)
+      item["name"] == TOOL[:name] && item["call_id"].is_a?(String) && item["call_id"].bytesize.between?(1, 128)
     end
 
-    def answer(item)
+    def current_member = @call.relay_member(@report)
+
+    def trace(stage) = Rails.logger.info("Voice relay stage=#{stage}")
+
+    def answer(item, evidence)
+      receiving = false
       arguments = JSON.parse(item["arguments"].to_s)
       question = arguments["question"].strip if arguments.is_a?(Hash) && arguments["question"].is_a?(String)
-      return UNAVAILABLE if question.blank?
+      if question.blank?
+        trace("invalid_arguments")
+        return UNAVAILABLE
+      end
 
-      conversation = @call.agent.conversation
+      member = current_member
+      conversation = @call.agent.conversation if member
+      current = -> { conversation && current_member&.id == member.id && @call.agent_id == conversation.agent_id }
+      unless conversation && current.call
+        trace("not_current")
+        return UNAVAILABLE
+      end
+
       request_id = "call:#{@call.session_id}:#{item["call_id"]}"
       Async::Task.current.with_timeout(@wait.to_f) do
-        receipt = conversation.receive(question, from: Agent::VoiceCall::FROM, via: Agent::VoiceCall::VIA, answer: ANSWER,
-          request_id:, when_busy: "reject", phone: true)
-        receipt ? reply(conversation, receipt.fetch("id")) : UNAVAILABLE
-      end
+        receiving = true
+        trace("submission_attempted")
+        receipt = conversation.receive(question, from: Agent::VoiceCall::FROM, via: Agent::VoiceCall::VIA,
+          request_id:, when_busy: "reject", trusted: true, voice_call: @call, phone_current: current)
+        receiving = false
+        trace(receipt ? "submission_confirmed" : "submission_refused")
+        if receipt
+          id = receipt.fetch("id")
+          binding = DiagnosticSubmission.new(member.id, conversation.id, request_id, id)
+          reply(conversation, current, binding, evidence)
+        end
+      end || UNAVAILABLE
     rescue Async::TimeoutError
-      NO_ANSWER
-    rescue JSON::ParserError, Conversation::Submission::Refused, DurableAssistants::PiDurable::Client::Error
+      trace("submission_unknown") if receiving
+      current&.call ? NO_ANSWER : UNAVAILABLE
+    rescue JSON::ParserError
+      trace("invalid_arguments")
+      UNAVAILABLE
+    rescue ActiveRecord::RecordNotFound, Conversation::Submission::Refused, DurableAssistants::PiDurable::Client::Error => problem
+      if receiving
+        unknown = problem.is_a?(DurableAssistants::PiDurable::Client::Error) && (problem.unanswered? || problem.status >= 500)
+        trace(unknown ? "submission_unknown" : "submission_refused")
+      end
       UNAVAILABLE
     end
 
-    def reply(conversation, id)
+    def reply(conversation, current, binding, evidence)
       client = DurableAssistants::PiDurable::Client.new
       loop do
-        receipt = client.phone_reply(conversation.access, conversation.durable_id, id)
-        return Message.plain_text(receipt["answer"]).truncate(SPOKEN, separator: /\s/).presence || UNAVAILABLE if receipt["status"] == "done"
-        return UNAVAILABLE if receipt["status"] == "unanswered"
+        return UNAVAILABLE unless current.call
+        durable_id = conversation.durable_id
+        receipt = client.phone_reply(conversation.access, durable_id, binding.receipt_id)
+        status, data = receipt.values_at("status", "diagnostics")
+        poll = stage_diagnostics(evidence[:polls], binding, durable_id, status, data)
+        if status == "done"
+          return UNAVAILABLE unless current.call
+
+          spoken = Agent::VoiceCall::Speech.prepare(receipt["answer"]).truncate(SPOKEN, separator: /\s/).presence
+          evidence[:speech_poll] = poll if spoken && poll&.last&.key?("replyGeneration")
+          return spoken || UNAVAILABLE
+        end
+        return UNAVAILABLE if status == "unanswered"
         sleep POLL
+      end
+    end
+
+    def stage_diagnostics(polls, binding, durable_id, status, data)
+      return unless @diagnostics && status.in?(%w[ placed done ])
+      # Leave space for the exact completed reply, not just earlier dispatches.
+      reserve = status == "done" ? 0 : 1
+      return if @diagnostics.size + polls.size + reserve >= STAGED_DIAGNOSTIC_LIMIT
+      return unless Agent::VoiceCall::Report.valid_diagnostic?(data, status)
+
+      [ binding, durable_id, data ].tap { polls.add(it) }
+    end
+
+    def keep_diagnostics(evidence, output)
+      last, polls = evidence.values_at(:speech_poll, :polls)
+      return unless @diagnostics && last && @diagnostics.size + polls.size <= STAGED_DIAGNOSTIC_LIMIT
+
+      # Never give the collector any observations from an unfinished handoff.
+      binding, durable_id, data = last
+      polls.each do |poll|
+        submission, polled_id, snapshot = poll
+        next unless submission == binding && polled_id == durable_id && snapshot["submissionId"] == data["submissionId"]
+
+        @diagnostics[poll] = poll == last ? { "characters" => output.length, "line_feeds" => output.count("\n") } : nil
+      end
+    end
+
+    def diagnostic_submissions(bindings)
+      member = current_member
+      linked = @call.agent.conversation if member
+      return {} unless linked&.durable_id.present?
+
+      scoped = bindings.select { |binding| binding.member_id == member.id && binding.conversation_id == linked.id }
+      submissions = linked.submissions.select(:id, :request_id, :accepted_at, :receipt, :context, :durable_id)
+        .where(request_id: scoped.map(&:request_id)).index_by(&:request_id)
+
+      scoped.index_with do |binding|
+        submission = submissions[binding.request_id]
+        next unless submission&.accepted_at && submission.receipt&.fetch("id", nil).eql?(binding.receipt_id) &&
+          submission.phone? && submission.context["voice_call_id"] == @call.id && submission.durable_id == linked.durable_id
+
+        [ submission.id.to_s, submission.durable_id ]
       end
     end
 end

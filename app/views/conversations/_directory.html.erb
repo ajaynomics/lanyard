@@ -1,0 +1,24 @@
+<%# The home page's directory: every workspace the person is in, their own first, with a card for each of its
+    assistants (Agent::Card). A workspace with none has no heading; with none anywhere, the first to hire. -%>
+<%# locals: (groups:) -%>
+<% shown = groups.map { [ it, it.agent_cards ] }.select { |_, cards| cards.any? } %>
+<div id="agent_directory" class="agent-directory">
+  <% shown.each do |group, cards| %>
+    <% workspace = group.workspace %>
+    <%= tag.section class: "agent-directory__group", aria: { labelledby: dom_id(workspace, :directory_title) } do %>
+      <h2 class="agent-directory__workspace" id="<%= dom_id(workspace, :directory_title) %>">
+        <%= link_to (workspace.personal? ? "Yours" : workspace), workspace_path(workspace), title: "#{workspace} settings" %>
+      </h2>
+      <ul class="agent-directory__cards">
+        <%= render partial: "conversations/card", collection: cards, as: :card %>
+      </ul>
+    <% end %>
+  <% end %>
+  <% if shown.none? %>
+    <div class="agent-directory__empty">
+      <h2>No one works here yet.</h2>
+      <p>Brief your first assistant once, like a new hire. She keeps your notes, drafts your replies and asks before anything new.</p>
+      <%= link_to "Hire your first", new_agent_path(workspace_id: Current.workspace&.id), class: "button" %>
+    </div>
+  <% end %>
+</div>

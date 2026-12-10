@@ -2,7 +2,7 @@
   <h2 class="ui-group__title" id="subscription_<%= subscription.provider.underscore %>_title"><%= subscription.name %></h2>
 
   <% if !subscription.configured? %>
-    <p class="muted">This server isn't set up for a <%= subscription.name %>.</p>
+    <p class="muted">This server isn’t set up for a <%= subscription.name %>.</p>
   <% else %>
     <ul class="ui-group__rows">
       <li class="ui-row">
@@ -10,16 +10,16 @@
           <span class="ui-row__detail">
             <% if subscription.borrowed? %>
               <%= subscription.connected? ? "Uses the sign-in of #{subscription.lender || "another install"}, which renews it." :
-                    "Uses the sign-in of #{subscription.lender || "another install"}, which can't be reached or is signed out. Agents on its models can't run until it is back." %>
+                    "Uses the sign-in of #{subscription.lender || "another install"}, which can’t be reached or is signed out. Agents on its models can’t run until it is back." %>
               Sign in or out there.
             <% elsif subscription.connected? %>
               <% if subscription.expires_at %>The sign-in renews itself after <%= l subscription.expires_at, format: :short %>.<% end %>
             <% elsif subscription.sealed_elsewhere? %>
-              The saved sign-in can't be opened: this install's name or vault scope changed since. Sign in again.
+              The saved sign-in can’t be opened: this install’s name or vault scope changed since. Sign in again.
             <% elsif subscription.reconnect_required? %>
-              The last sign-in or renewal didn't complete. Sign in again.
+              The last sign-in or renewal didn’t complete. Sign in again.
             <% else %>
-              Agents on its models can't run until it is connected.
+              Agents on its models can’t run until it is connected.
             <% end %>
           </span>
         </span>
@@ -61,14 +61,14 @@
       <ol class="steps">
         <li>
           <% if subscription.authorization_url %>
-            <%= link_to "Open #{subscription.service}'s sign-in page", subscription.authorization_url, target: "_blank", rel: "noopener noreferrer", class: "button" %>, sign in with the subscription's account, and approve.
+            <%= link_to "Open #{subscription.service}'s sign-in page", subscription.authorization_url, target: "_blank", rel: "noopener noreferrer", class: "button" %>, sign in with the subscription’s account, and approve.
           <% else %>
             Sign in on the <%= subscription.service %> page you opened, and approve. Lost it? Start again below.
           <% end %>
         </li>
         <li>
           <% if subscription.pastes_address? %>
-            Sign in, then copy the address your browser ends up on (it starts with http://localhost:1455) and paste it here. That page won't load; that's expected.
+            Sign in, then copy the address your browser ends up on (it starts with <%= subscription.callback_origin %>) and paste it here. That page won’t load; that’s expected.
           <% else %>
             Paste the code Anthropic shows.
           <% end %>
@@ -79,7 +79,7 @@
             <div class="field">
               <%= form.label :code, subscription.pastes_address? ? "Address" : "Code", for: "login_code_#{subscription.provider.underscore}" %>
               <%= form.text_field :code, id: "login_code_#{subscription.provider.underscore}", class: "input", autocomplete: "off", spellcheck: false, required: true,
-                    placeholder: subscription.pastes_address? ? "http://localhost:1455/auth/callback?code=…" : "code#state" %>
+                    placeholder: subscription.pastes_address? ? "#{subscription.callback}?code=…" : "code#state" %>
             </div>
             <div class="form__actions"><%= form.submit "Connect", class: "button" %></div>
           <% end %>

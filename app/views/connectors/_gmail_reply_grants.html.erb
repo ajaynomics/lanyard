@@ -3,7 +3,7 @@
 <% agents = connector.workspace.agents.where.not(id: grants.map(&:agent_id)).order(:name) %>
 <section class="ui-group" id="gmail_reply_grants" aria-labelledby="gmail_reply_grants_title">
   <h2 class="ui-group__title" id="gmail_reply_grants_title">Gmail replies without asking</h2>
-  <p class="ui-group__help">Allow one address per agent on this connector. It must be the only recipient, appear in To or Cc, and already be in the Gmail thread. New email, drafts, and other writes still follow their usual approval rules.</p>
+  <p class="ui-group__help">Allow one address per agent on this <%= connector.workspace&.self_serve? ? "connection" : "connector" %>. It must be the only recipient, appear in To or Cc, and already be in the Gmail thread. New email, drafts, and other writes still follow their usual approval rules.</p>
   <% if grants.any? %>
     <ul class="ui-group__rows">
       <% grants.each do |grant| %>

@@ -1,28 +1,37 @@
 <%# locals: (workspace:) -%>
 <%= javascript_import_module_tag "settings" %>
+<%# A self-serve workspace has no iMessage, Concourse or the rest of Tool::Catalog::SELF_SERVE_OFF: no switch for them. -%>
+<% unavailable = workspace.self_serve? ? Tool::Catalog::SELF_SERVE_OFF : [] %>
 <section class="ui-group" id="tool_switches" aria-labelledby="tool_switches_title">
   <h2 class="ui-group__title" id="tool_switches_title">Tool switches</h2>
-  <p class="ui-group__help">These switches apply to every agent in <%= workspace %>. An agent can add restrictions but cannot undo these.</p>
+  <% if workspace.self_serve? %>
+    <p class="ui-group__help">These switches apply to every assistant in <%= workspace %>. An assistant can add limits but can’t undo these.</p>
+  <% else %>
+    <p class="ui-group__help">These switches apply to every agent in <%= workspace %>. An agent can add restrictions but cannot undo these.</p>
+  <% end %>
   <ul class="ui-group__rows">
-    <% Tool::AsksEverySend::SETTINGS.each do |name, (_, label)| %>
+    <% Tool::AsksEverySend::SETTINGS.except(*unavailable).each do |name, (_, label)| %>
       <% locked = workspace.install_asks_every?(name) %>
       <%= render "settings/switch_row", id: "workspace_asks_every_#{name}",
             url: workspace_tool_switches_path(workspace, tool: name, setting: "asks_every"), label: label,
             on: workspace.asks_every?(name), disabled: locked, note: ("Set for this install" if locked) %>
     <% end %>
   </ul>
+  <%# Not for a self-serve owner (Workspaces::ToolSwitchesController). -%>
+  <% unless workspace.self_serve? %>
   <details id="workspace_disabled_tools">
     <summary class="ui-group__body">Turn tools off for this workspace</summary>
     <%= turbo_frame_tag "workspace_disabled_tool_switches" do %>
       <ul class="ui-group__rows">
-        <% workspace.tool_switch_names.sort.each do |name| %>
-          <% locked = workspace.install_tool_off?(name) %>
+        <% (workspace.tool_switch_names - unavailable).sort.each do |name| %>
+          <% source = workspace.fixed_tool_off_source(name) %>
           <%= render "settings/switch_row", id: "workspace_disabled_#{name}",
                 url: workspace_tool_switches_path(workspace, tool: name, setting: "disabled_tools"),
                 label: "Turn off #{tool_label(name)}",
-                on: workspace.tool_off?(name), disabled: locked, note: ("Set for this install" if locked) %>
+                on: workspace.tool_off?(name), disabled: source.present?, note: ("Set for #{source}" if source) %>
         <% end %>
       </ul>
     <% end %>
   </details>
+  <% end %>
 </section>

@@ -17,28 +17,26 @@ class VoiceWebhooksController < ActionController::API
       return head :unprocessable_content
     end
 
+    case offer.timing
+    when :stale then return head :ok
+    when :future then return head :unprocessable_content
+    end
+
     agent_id = Integer(config.agent_id.to_s, 10, exception: false)
     agent = Agent.find_by(id: agent_id) if agent_id&.positive? # tenancy-ok: the install binds one signed endpoint to one agent
-    # Decided here, from the number, and only the answer kept (Agent::VoiceCall::Reach).
-    status = agent ? Agent::VoiceCall.record_offer(agent, identity.merge(reach: Agent::VoiceCall::Reach.of(agent, offer.calling_number))) : :not_found
+    return turn_away(identity[:session_id], config, :not_found) unless agent
+
+    digest = offer.caller_assertion_digest(secret: config.caller_assertion_secret, target: config.project_id)
+    status, stage = Agent::VoiceCall.record_offer(agent, identity, calling_numbers: offer.calling_numbers, caller_assertion_digest: digest)
     return turn_away(identity[:session_id], config, status) unless status == :ok
 
     call = agent.voice_calls.find_by(session_id: identity[:session_id])
-    if call && call.outcome.nil?
-      log_offer(call, offer)
-      VoiceAnswerJob.perform_later(call)
-    end
+    Rails.logger.info("Voice offer stage=#{stage}")
+    VoiceAnswerJob.perform_later(call) if call && call.outcome.nil?
     head :ok
   end
 
   private
-    def log_offer(call, offer)
-      headers = offer.caller_header_presence
-      Rails.logger.info("Voice call #{call.id} offer: From=#{presence_of(headers[:from])} P-Asserted-Identity=#{presence_of(headers[:asserted_identity])}")
-    end
-
-    def presence_of(header) = header ? "present" : "absent"
-
     # No offer to answer: decline at once, unless its session waits to be answered.
     def turn_away(session_id, config, status)
       recorded = Agent::VoiceCall.exists?(session_id:) # tenancy-ok: one session ID, install-wide

@@ -18,20 +18,47 @@
                 aria: { describedby: "user_name_help", invalid: (Current.user.errors[:name].any? || nil) } %>
         </span>
       </li>
+      <li class="ui-row">
+        <span class="ui-row__label">Username</span>
+        <span class="ui-row__value"><%= link_to Current.user.username ? "@#{Current.user.username}" : "Choose one", edit_username_path %></span>
+      </li>
       <li class="ui-row"><span class="ui-row__label">Email</span><span class="ui-row__value"><%= Current.user.email %></span></li>
     </ul>
   <% end %>
-  <p class="ui-group__help" id="user_name_help">What this app calls you. Your email comes from your <%= DurableAssistants::Oidc.label %> account; change it there.</p>
+  <%# A self-serve owner's by her assistant's name; Lanyard keeps its words. -%>
+  <% starter = Current.user.starter %>
+  <p class="ui-group__help" id="user_name_help"><%= starter&.workspace&.self_serve? ? "The name #{starter.name} uses for you." : "What this app calls you." %> Your email comes from your <%= DurableAssistants::Oidc.label %> account; change it there.</p>
+</section>
+
+<section class="ui-group">
+  <%# A plain save, not autosave: saving it takes the zone it names (User#take_address_time_zone), said in a notice. -%>
+  <%= form_with model: Current.user, url: settings_account_path, method: :patch, id: "user_address_form" do |form| %>
+    <ul class="ui-group__rows">
+      <li class="ui-row">
+        <%= form.label :address, "Your street address", class: "ui-row__label" %>
+        <span class="ui-row__value">
+          <%= form.text_field :address, maxlength: SignUp::ADDRESS_LIMIT, class: "ui-row__input", autocomplete: "street-address",
+                aria: { describedby: "user_address_help", invalid: (Current.user.errors[:address].any? || nil) } %>
+        </span>
+      </li>
+      <li class="ui-row"><%= form.submit "Save", class: "button" %></li>
+    </ul>
+  <% end %>
+  <p class="ui-group__help" id="user_address_help">For a Canadian address, this also sets your time zone.<% if (starter = Current.user.starter) %> If you change it, <%= starter.name %> keeps her number.<% end %></p>
 </section>
 
 <%= render "settings/accounts/owner_sign_ins", owner: Current.user if Admission.owner %>
+
+<% if (texting_agent = Current.user.texting_agent) %>
+  <%= render "settings/accounts/approval_phone", user: Current.user, agent: texting_agent %>
+<% end %>
 
 <%# The phone app signs out from its own Settings, which takes its Watch's token and notifications too. -%>
 <% unless hotwire_native_app? %>
 <section class="ui-group">
   <ul class="ui-group__rows">
     <li class="ui-row">
-      <%= button_to "Sign out", sign_out_path, method: :delete, class: "button", data: { variant: "ghost" }, form_class: "inline",
+      <%= button_to "Sign out", sign_out_path, method: :delete, class: "button", data: { turbo: hotwire_native_app?, variant: "ghost" }, form_class: "inline",
             form: { data: { controller: "drafts", action: "submit->drafts#clear" } } %>
     </li>
   </ul>

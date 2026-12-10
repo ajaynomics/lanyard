@@ -2,8 +2,8 @@
 # check=error=true
 
 # An agent's computer: the image of its Sprite on a Sprites platform
-# (docs/agent.md). Published
-# as <repository>-agent:<sha> (.github/workflows/ci.yml, publish). The platform runs the
+# (docs/agent.md). The operator pushes it as <repository>-agent:<sha>
+# (docs/deployments.md). The platform runs the
 # ENTRYPOINT once the Sprite is ready; Dockerfile ENV is not sourced there, so
 # everything the guest needs arrives in the create-time env or is defaulted
 # by the entrypoint.
@@ -30,6 +30,14 @@ COPY agent/package.json agent/package-lock.json ./
 RUN npm ci --ignore-scripts --omit=dev --no-audit --no-fund && \
     arch=$([ "$TARGETARCH" = arm64 ] && echo arm64 || echo x64) && \
     cp "node_modules/@earendil-works/pi-env/bin/pi-env-linux-$arch/pi-env" /pi-env && chmod 755 /pi-env
+
+# The guest files' version (agent/guest-files.mjs), from the very files the
+# computer below copies, so a Sprite made from this image already has it and
+# is not restarted to refresh them at its first start.
+FROM daemon AS guest-version
+COPY agent/guest-files.mjs agent/sprite-relay.mjs ./
+COPY agent/guest/ ./guest/
+RUN node guest-files.mjs --version > /guest-version
 
 # The platform lays the image over its Alpine base, so the image is Alpine
 # too, at the base's release: a Debian
@@ -68,13 +76,18 @@ COPY agent/guest/openbox-rc.xml /etc/xdg/openbox/rc.xml
 # Chromium has no policy for gestures alone). A popup without a size opens as
 # a tab of the window it came from. Chromium never offers to save, nor shows,
 # a password or card just filled: the agent drives this screen (docs/agent.md).
+# A restarted Chromium opens a New Tab, never its old tabs, whatever its
+# profile says (a profile from an image before #476 says to restore them).
 COPY agent/guest/chromium-policy.json /etc/chromium/policies/managed/agent.json
 COPY agent/sprite-relay.mjs agent/guest/server.js agent/guest/spawner.mjs agent/guest/cdp.mjs agent/guest/visit.mjs agent/guest/fill.mjs agent/guest/pay.mjs agent/guest/answer.mjs agent/guest/upload.mjs agent/guest/pdf-text.mjs /opt/agent/
+COPY agent/guest/payment-target.mjs /opt/agent/
 COPY --chmod=644 agent/guest/forge-file.py /opt/agent/
 COPY --chmod=755 agent/guest/entrypoint.sh /opt/agent/entrypoint.sh
 # server.js is an ES module with a .js name.
 RUN echo '{"type":"module"}' > /opt/agent/package.json && \
     chmod 644 /etc/xdg/openbox/rc.xml /etc/chromium/policies/managed/agent.json /opt/agent/*.js /opt/agent/*.mjs /opt/agent/package.json && fc-cache -f >/dev/null
+# Last of the guest files, so it is a version of all of them as they lie.
+COPY --from=guest-version --chmod=644 /guest-version /opt/agent/.guest-version
 WORKDIR /home/agent
 EXPOSE 8080
 ENTRYPOINT ["/opt/agent/entrypoint.sh"]

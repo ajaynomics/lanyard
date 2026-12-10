@@ -26,7 +26,7 @@ class Agents::MailAccountsControllerTest < ActionDispatch::IntegrationTest
 
   test "the owner sets the account by its vault entry's name, never a password, and saving reads nothing from the vault" do
     get agent_channels_path(@agent)
-    assert_select "#mail_account", /An address of .+'s own to send from/
+    assert_select "#mail_account", /An address of .+’s own to send from/
     assert_select "#mail_account input[type=password]", count: 0
     assert_select "#mail_account input[name='mail_account[smtp_port]'][value='587']"
 
@@ -54,7 +54,7 @@ class Agents::MailAccountsControllerTest < ActionDispatch::IntegrationTest
 
     @agent.mail_account.update!(inbox_error: "imap.mail.example.com refused the saved sign-in or the inbox.")
     get agent_channels_path(@agent)
-    assert_select "#mail_account [role=status]", /Couldn't read its inbox: imap.mail.example.com refused the saved sign-in or the inbox. It tries again every minute./
+    assert_select "#mail_account [role=status]", /Couldn’t read its inbox: imap.mail.example.com refused the saved sign-in or the inbox. It tries again every minute./
     assert_empty passbolt_calls
 
     patch agent_mail_account_path(@agent), params: { mail_account: { imap_host: "imap.elsewhere.example" } }
@@ -106,7 +106,22 @@ class Agents::MailAccountsControllerTest < ActionDispatch::IntegrationTest
   test "a mailbox it only reads can't be its only address" do
     mailbox = @agent.mail_accounts.new(address: "old@example.com", imap_host: "imap.example.com", vault_entry: "Old", read_only: true, primary: true)
     assert_not mailbox.valid?
-    assert_includes mailbox.errors[:primary], "can't be a mailbox it only reads"
+    assert_includes mailbox.errors[:primary], "can’t be a mailbox it only reads"
+  end
+
+  # A self-serve owner has no own mail account. Her page shows no form, and a direct request to
+  # either action (the only two routed: update, destroy) is not found and changes nothing.
+  test "not there for a self-serve owner: a direct update or destroy is not found and changes nothing" do
+    @agent.workspace.update!(self_serve: true)
+
+    patch agent_mail_account_path(@agent), params: { mail_account: ACCOUNT.merge(primary: "1") }
+    assert_response :not_found
+    assert_nil @agent.reload.mail_account
+
+    account = @agent.create_mail_account!(ACCOUNT.except(:smtp_port))
+    delete agent_mail_account_path(@agent)
+    assert_response :not_found
+    assert_equal account, @agent.reload.mail_account
   end
 
   test "not there without a password manager" do

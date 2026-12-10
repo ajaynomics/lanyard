@@ -105,6 +105,41 @@ class Tool::DocumentToolsTest < ActiveSupport::TestCase
     assert_equal [], call("list_documents", { "title" => "100%_" }, call_id: "c4")[:result][:documents]
   end
 
+  test "list_documents matches a title in any language's case, a batch at a time" do
+    @agent.documents.create!(title: "ÉTÉ plans")
+    # Timestamps written as a record writes them: SQLite's own clock keeps fewer digits.
+    Document.insert_all!((1..ContentSearch::BATCH).map { { agent_id: @agent.id, title: "Note #{it}", created_at: Time.current, updated_at: Time.current } })
+
+    first = call("list_documents", { "title" => "été" })[:result]
+    assert_empty first[:documents]
+    before = first[:more][/before: ([\d-]+)/, 1]
+    assert_equal [ "ÉTÉ plans" ], call("list_documents", { "title" => "été", "before" => before }, call_id: "c2")[:result][:documents].pluck(:title)
+  end
+
+  test "list_documents goes on with a title search exactly where it stopped, the latest change first, across batches" do
+    edited = @agent.documents.create!(title: "Trip 0")
+    start = Time.utc(2026, 1, 1)
+    # Ids rise while changes are shuffled, so neither order is the other.
+    Document.insert_all!((1..ContentSearch::BATCH + 100).map do |n|
+      { agent_id: @agent.id, title: n.odd? ? "Trip #{n}" : "Note #{n}", updated_at: start + (n * 7 % 600).minutes, created_at: start }
+    end)
+    edited.update_columns(updated_at: start + 1.day)
+    matches = @agent.documents.select { it.title.start_with?("Trip") }.sort_by { [ it.updated_at, it.id ] }.reverse.map(&:title)
+
+    listed, before = [], nil
+    10.times do |n|
+      outcome = call("list_documents", { "title" => "trip", "limit" => 100, "before" => before }.compact, call_id: "c#{n}")
+      assert_not outcome[:isError], outcome.to_json
+      result = outcome[:result]
+      assert_operator result[:documents].size, :<=, 100
+      listed += result[:documents].pluck(:title)
+      assert_equal "Trip 0", listed.first, "the one changed last comes first, though its id is the oldest" if n.zero?
+      break unless (before = result[:more]&.[](/before: ([\d-]+)/, 1))
+    end
+
+    assert_equal matches, listed, "every match once, in the order of its last change"
+  end
+
   test "delete_document deletes softly: gone from list, read and edit, and a person may restore it" do
     document = @agent.documents.create!(title: "Packing list").tap { it.revise("- hat", by: "agent") }
 

@@ -17,7 +17,7 @@ class Agent::CoreConnector < ApplicationRecord
   private
     def the_persons_own
       return if agent && mcp_server && mcp_server.workspace_id == agent.workspace_id && mcp_server.conversation_id.nil?
-      errors.add(:mcp_server, "is not one of the workspace's connectors")
+      errors.add(:mcp_server, "is not one of the workspace’s connectors")
     end
 
     # Against this agent's limit alone, never another's.

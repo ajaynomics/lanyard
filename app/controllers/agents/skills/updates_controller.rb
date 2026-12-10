@@ -5,6 +5,8 @@ module Agents
     # version has files, the skill waits for review again (Skill::Review).
     class UpdatesController < ApplicationController
       include AgentSettings
+      # Not found for a self-serve owner (SettingsHelper#agent_sections).
+      before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
       before_action { @skill = @agent.skills.find(params[:skill_id]) }
       before_action { head :not_found unless @skill.github? }
 
@@ -20,11 +22,11 @@ module Agents
 
       def create
         sha = params[:sha].to_s
-        return redirect_to agent_skill_update_path(@agent, @skill), status: :see_other, alert: "That isn't a commit." unless sha.match?(/\A\h{40}\z/)
+        return redirect_to agent_skill_update_path(@agent, @skill), status: :see_other, alert: "That isn’t a commit." unless sha.match?(/\A\h{40}\z/)
         folder, source = Skill::Github.for(@skill).fetch(sha: sha, known: @skill.files)
         @skill.replace_with(folder, github_sha: source[:github_sha])
         redirect_to agent_skill_path(@agent, @skill), status: :see_other, notice: @skill.needs_review? ?
-          "Updated the #{@skill} skill to #{sha.first(7)}. #{@agent} can't use it until you review it again." :
+          "Updated the #{@skill} skill to #{sha.first(7)}. #{@agent} can’t use it until you review it again." :
           "Updated the #{@skill} skill to #{sha.first(7)}."
       rescue Skill::Folder::Invalid, ActiveRecord::RecordInvalid => error
         redirect_to agent_skill_update_path(@agent, @skill), status: :see_other, alert: "Nothing was changed: #{error.message}"

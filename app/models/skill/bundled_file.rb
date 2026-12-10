@@ -2,6 +2,8 @@
 # (docs/skills.md). Rails only stores and shows it; it runs, if at all, on the
 # agent's computer.
 class Skill::BundledFile < ApplicationRecord
+  encrypts_content :content
+
   belongs_to :skill
 
   before_validation { self.size = content.to_s.bytesize }

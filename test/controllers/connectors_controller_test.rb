@@ -97,6 +97,44 @@ class ConnectorsControllerTest < ActionDispatch::IntegrationTest
     assert_select "#connectors .ui-status", "Connected"
   end
 
+  test "a sign-in started from a thread's Connect comes back to that thread once the service lets the person in, saying so" do
+    post connectors_path, params: { connector: { name: "gmail", url: OAUTH_URL }, return_to_conversation_id: @conversation.id }
+    connector = @user.mcp_servers.global.sole
+    approved = Rack::MockRequest.new(@fake).get(response.location).location
+
+    assert_enqueued_with(job: McpServerRefreshJob, args: [ connector ]) { get URI(approved).request_uri }
+    assert_redirected_to conversation_path(@conversation)
+    assert connector.reload.signed_in?
+
+    stub_request(:get, "#{SIDECAR}/v1/conversations/#{@conversation.durable_id}/entries").with(query: hash_including({}))
+      .to_return(body: { entries: [], cursor: nil, more: false }.to_json)
+    stub_request(:get, "#{SIDECAR}/v1/conversations/#{@conversation.durable_id}").with(query: hash_including({})).to_return(body: { status: "idle" }.to_json)
+    follow_redirect!
+    assert_select "#flash .flash[role=status] .flash__message", "Signed in to Gmail. Getting it ready…"
+
+    delete connector_sign_in_path(connector)
+    post connector_sign_in_path(connector)
+    get URI(Rack::MockRequest.new(@fake).get(response.location).location).request_uri
+    assert_redirected_to connector_path(connector), "a later sign-in from its own page stays there"
+    assert_equal "Signed in to gmail. Listing its tools…", flash[:notice]
+  end
+
+  test "a connector the thread's Connect doesn't name comes back to the thread signed in, unnamed" do
+    post connectors_path, params: { connector: { name: "fake", url: OAUTH_URL }, return_to_conversation_id: @conversation.id }
+    get URI(Rack::MockRequest.new(@fake).get(response.location).location).request_uri
+
+    assert_redirected_to conversation_path(@conversation)
+    assert_equal "Signed in. Getting it ready…", flash[:notice]
+  end
+
+  test "a Connect naming a thread in a workspace the person isn't in is not found, and adds nothing" do
+    their_conversation = create_conversation(create_user(name: "Mallory").agents.sole, durable_id: "66")
+
+    post connectors_path, params: { connector: { name: "fake", url: OAUTH_URL }, return_to_conversation_id: their_conversation.id }
+    assert_response :not_found
+    assert_empty @user.mcp_servers
+  end
+
   test "a callback whose state matches no sign-in of this person's is refused" do
     post connectors_path, params: { connector: { name: "fake", url: OAUTH_URL } }
     approved = URI(Rack::MockRequest.new(@fake).get(response.location).location)
@@ -104,10 +142,10 @@ class ConnectorsControllerTest < ActionDispatch::IntegrationTest
 
     get connectors_callback_path(code: query["code"], state: "forged")
     assert_redirected_to connectors_path
-    assert_match(/doesn't match one you started/, flash[:alert])
+    assert_match(/doesn’t match one you started/, flash[:alert])
 
     get connectors_callback_path(code: query["code"])
-    assert_match(/doesn't match one you started/, flash[:alert])
+    assert_match(/doesn’t match one you started/, flash[:alert])
     assert_not @user.mcp_servers.sole.signed_in?
   end
 
@@ -272,7 +310,7 @@ class ConnectorsControllerTest < ActionDispatch::IntegrationTest
     stub_command_connector(@conversation, name: "files", tools: [ mcp_tool("read") ])
     perform_enqueued_jobs
     get conversation_connectors_path(@conversation)
-    assert_select "#connectors article", /files.*npx -y files-mcp.*Runs on the agent's own computer, with the agent's files and logins, once for each agent that uses it.*read/m
+    assert_select "#connectors article", /files.*npx -y files-mcp.*Runs on the agent’s own computer, with the agent’s files and logins, once for each agent that uses it.*read/m
 
     get connector_path(connector)
     assert_select "form[action=?]", connector_refresh_path(connector), count: 0
@@ -309,7 +347,7 @@ class ConnectorsControllerTest < ActionDispatch::IntegrationTest
     saved, x.connectors = x.connectors, x.connectors.to_h.deep_merge(apps: { google: { client_id: "instance-id", client_secret: "instance-secret" } })
     get connectors_path
     assert_select "#gallery_gmail input[name='connector[client_id]']:not([required])"
-    assert_select "#gallery_gmail summary", /instead of this instance's app/
+    assert_select "#gallery_gmail summary", /instead of this instance’s app/
     assert_select "#gallery_gmail", text: /instance-secret/, count: 0
 
     stub_request(:post, "https://gmailmcp.googleapis.com/mcp/v1").to_return(status: 503)

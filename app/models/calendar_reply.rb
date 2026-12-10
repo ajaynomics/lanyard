@@ -6,8 +6,10 @@
 #   * that event is one this agent organises (its ORGANIZER is one of the
 #     agent's addresses, Agent#invitation_addresses), so an answer never
 #     rewrites someone else's meeting;
-#   * the message's From matches the ATTENDEE in the body, and the receiving
-#     mail server verified its domain (MailAuthentication).
+#   * the message's From matches the ATTENDEE in the body, and either the
+#     receiving mail server verified its domain (MailAuthentication) or the
+#     mail proves it by DKIM, signed to one of those addresses
+#     (MailAuthentication::Dkim).
 #
 # Anything else is only shown to the agent in words, never applied: mail is
 # forgeable, and a stranger must not be able to answer for a guest.
@@ -41,7 +43,8 @@ class CalendarReply
   def apply(agent, source: nil)
     return unless agent.calendar?
     return if (addresses = agent.invitation_addresses).empty?
-    unless MailAuthentication.new(@mail, source: source).verified? && @mail.from&.first.to_s.downcase == attendee
+    unless @mail.from&.first.to_s.downcase == attendee &&
+        (MailAuthentication.new(@mail, source: source).verified? || MailAuthentication::Dkim.new(@mail, addresses: addresses).verified?)
       return "The calendar answer was not applied because the sender could not be verified."
     end
     return "#{named} names no event of yours (#{uid}), so nothing was changed." unless (found = event_for(agent, addresses))

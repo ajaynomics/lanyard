@@ -15,6 +15,11 @@ export default class extends Controller {
     this.onScroll = () => this.update()
     // The thread scrolls in its own box on a wide screen, and as the page itself on a phone (layout.css).
     this.viewportTarget.addEventListener("scroll", this.onScroll, { passive: true })
+    // A summary clicked (or keyed) in the thread opens or closes its block in place (#keepToggle).
+    this.onToggleClick = event => this.holdToggle(event)
+    this.onToggle = event => this.keepToggle(event)
+    this.viewportTarget.addEventListener("click", this.onToggleClick, true)
+    this.viewportTarget.addEventListener("toggle", this.onToggle, true)
     window.addEventListener("scroll", this.onScroll, { passive: true })
     this.observer = new MutationObserver(() => {
       if (!this.pinned) return this.update()
@@ -24,7 +29,8 @@ export default class extends Controller {
     this.observer.observe(this.viewportTarget, { childList: true, subtree: true, characterData: true })
     // The thread also grows with no change to its messages: the phone's text
     // size applied after the page laid out, or a picture loading.
-    this.resized = new ResizeObserver(() => { if (this.pinned) this.scrollToEnd() })
+    // A block the reader opened or closed is not new content to follow.
+    this.resized = new ResizeObserver(() => { if (this.pinned && !this.toggled) this.scrollToEnd() })
     this.resized.observe(this.messagesTarget)
     // The thread opens at its end; only then may an earlier page above load
     // when it comes into view.
@@ -42,6 +48,8 @@ export default class extends Controller {
   disconnect() {
     this.viewportTarget.removeEventListener("scroll", this.onScroll)
     window.removeEventListener("scroll", this.onScroll)
+    this.viewportTarget.removeEventListener("click", this.onToggleClick, true)
+    this.viewportTarget.removeEventListener("toggle", this.onToggle, true)
     this.observer.disconnect()
     this.resized.disconnect()
   }
@@ -65,6 +73,24 @@ export default class extends Controller {
     if (!this.earlierRenders.delete(event.target)) return
     this.scroller.scrollTop = this.scroller.scrollHeight - this.fromEnd
     this.lastTop = this.scroller.scrollTop
+  }
+
+  // A thought, or a peer's mail, opened or closed under the reader's pointer
+  // is read where it is: its line stays where it was, and the thread is not
+  // taken to its end for it, nor stuck back there (#connect's ResizeObserver).
+  holdToggle(event) {
+    const summary = event.target.closest("summary")
+    if (!summary || !this.messagesTarget.contains(summary)) return
+    this.toggled = { summary, top: summary.getBoundingClientRect().top }
+  }
+
+  keepToggle(event) {
+    const toggled = this.toggled
+    if (!toggled || event.target !== toggled.summary.parentElement) return
+    this.scroller.scrollTop += toggled.summary.getBoundingClientRect().top - toggled.top
+    this.lastTop = this.scroller.scrollTop
+    // The resize it caused is observed in the next frames; only then follow growth again.
+    requestAnimationFrame(() => requestAnimationFrame(() => { if (this.toggled === toggled) this.toggled = null }))
   }
 
   update() {

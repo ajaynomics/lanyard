@@ -42,7 +42,7 @@ class NativeOverflowTest < ApplicationSystemTestCase
     install_sidecar_settings
     mock_ajent_auth
     visit "/sign_in"
-    click_button "Sign in with Ajent"
+    click_button "Continue with SSO"
     assert_current_path "/refresh_historical_location"
     @user = User.find_by!(oidc_sub: "42") # tenancy-ok: the test reads the person it signed in
     @agent = @user.agents.sole
@@ -113,7 +113,7 @@ class NativeOverflowTest < ApplicationSystemTestCase
 
     failures = (FIELD_TEXT_SIZES + TEXT_SIZES.values).uniq.flat_map do |pixels|
       page.visit conversation_path(@conversation)
-      assert_selector ".status-line .chat__cache", text: "Cache lapsed: your next message reads all 104k tokens again."
+      assert_no_selector ".status-line__summary .chat__cache"
       execute_script(DYNAMIC_TYPE, pixels)
       [ "before", "focused" ].filter_map do |moment|
         find(".composer__input").click if moment == "focused"

@@ -33,6 +33,8 @@ class McpServer::Authorization
   # A fresh Gmail sign-in can replace the account even without signing out
   # first (an outside sign-in link). It cannot inherit a conversation grant.
   def save_tokens(tokens, renewing: false)
+    # A new direct Google sign-in is distinct even if the provider reuses its tokens.
+    tokens = tokens.merge("_google_sign_in" => SecureRandom.uuid) if tokens && @server.google && !renewing
     @server.ordinary_oauth_write do
       @server.gmail_reply_grants.delete_all if tokens && !renewing && @server.conversation_id? && @server.google == :gmail
       # New tokens end any claim on the old refresh token (McpServer::Renewal); a connector never claimed has none to end.

@@ -39,7 +39,7 @@ class Push::SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     assert_equal [ "failed", "Sending failed (HTTP 403). Try again later; if it keeps failing, tell whoever runs this app." ], response.parsed_body.values_at("outcome", "message")
     assert phone.reload.persisted?
     post push_subscription_test_path(phone), as: :json
-    assert_equal [ "expired", "This device's subscription had expired (HTTP 410) and was removed. Turn notifications on again." ], response.parsed_body.values_at("outcome", "message")
+    assert_equal [ "expired", "This device’s subscription had expired (HTTP 410) and was removed. Turn notifications on again." ], response.parsed_body.values_at("outcome", "message")
     assert_empty @robin.push_subscriptions.reload
     assert_requested :post, ENDPOINT, times: 3
 
@@ -47,6 +47,24 @@ class Push::SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     post push_subscription_test_path(sams), as: :json
     assert_response :not_found
     assert_not_requested :post, "#{ENDPOINT}-sam"
+  end
+
+  test "in a self-serve workspace, a failed test notification says “Write to support@example.com and we’ll sort it out.”" do
+    @robin.personal_workspace.update!(self_serve: true)
+    phone = subscribe(@robin)
+    stub_request(:post, ENDPOINT).to_return(status: 403)
+
+    post push_subscription_test_path(phone), as: :json
+    assert_equal [ "failed", "Sending failed (HTTP 403). Try again later. Write to support@example.com and we’ll sort it out." ], response.parsed_body.values_at("outcome", "message")
+  end
+
+  test "the failed test notification gives the install's support address" do
+    @robin.personal_workspace.update!(self_serve: true)
+    phone = subscribe(@robin)
+    stub_request(:post, ENDPOINT).to_return(status: 403)
+
+    with_setting(:app, :support_address, "help@office.example") { post push_subscription_test_path(phone), as: :json }
+    assert_equal "Sending failed (HTTP 403). Try again later. Write to help@office.example and we’ll sort it out.", response.parsed_body["message"]
   end
 
   test "an address that is not a browser's push service is refused" do
@@ -94,7 +112,7 @@ class Push::SubscriptionsControllerTest < ActionDispatch::IntegrationTest
 
     with_setting(:web_push, :public_key, nil) { get settings_notifications_path }
     assert_select "#notifications[data-state=unconfigured]:not([data-controller])" do
-      assert_select "[data-when=unconfigured]", text: /isn't set up to send notifications/
+      assert_select "[data-when=unconfigured]", text: /isn’t set up to send notifications/
       assert_select "input#notifications_switch[disabled]"
     end
     assert_select "#devices_title", count: 0

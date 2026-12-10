@@ -16,6 +16,14 @@ class Icon
 
   def self.for(hue) = (@icons ||= {})[hue] ||= new(hue)
 
+  # The approved brand mark instead (APP__ICON=ak), drawn elsewhere and kept as
+  # files: lib/durable_assistants/icon/ak/<variant>.<format>. Read once, by
+  # name, so what a request asks for only ever picks one of them.
+  AK = MASKS.join("ak")
+  def self.ak? = DurableAssistants.config(:app, :icon) == "ak"
+  def self.ak(variant, format) = ak_files["#{variant}.#{format}"]
+  def self.ak_files = @ak_files ||= AK.children.select(&:file?).to_h { [ it.basename.to_s, it.binread.freeze ] }.freeze
+
   attr_reader :hue
 
   def initialize(hue)

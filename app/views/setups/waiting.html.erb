@@ -1,0 +1,17 @@
+<% content_for :title, "#{@phone.agent.name} is getting her phone number." %>
+<% content_for :head, stylesheet_link_tag("handle") %>
+<%# Signed up, her number still being bought (PhoneNumberOrder): the page looks again every few seconds, and moves on
+    to the code box once it lands (SetupsController). The code is texted when it lands either way (Agent#take_ordered_number),
+    and the welcome email links this page. -%>
+<% content_for :head, tag.meta("http-equiv": "refresh", content: "5") %>
+<section class="handle">
+  <div class="handle__intro">
+    <h1><%= @phone.agent.name %> is getting her phone number.</h1>
+    <% if @phone.code_sent_at < 90.seconds.ago %>
+      <p>Still setting up her number. The code will come by text either way.</p>
+    <% else %>
+      <p>When it’s ready, she’ll text a code to <%= @phone.label %>, and a box to type it in will appear here.</p>
+    <% end %>
+    <p>You can close this page. The link to come back is in your email.</p>
+  </div>
+</section>

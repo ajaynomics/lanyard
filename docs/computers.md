@@ -43,7 +43,6 @@ summary of it. The image (`Dockerfile.agent`) carries what that takes:
 
 The image installs each, rather than an operator by hand, because a Sprite
 made again from the image keeps only what the image installs.
-`bin/check-computer-image` runs each, as the agent, in a built image.
 
 ## A Sprite's size
 
@@ -73,6 +72,108 @@ before the install lowered it is made at the maximum.
   make the Sprite, only when it is not the default; the bridge makes a
   Sprite at it (`wake --size`), else at the default. Only a Sprite has a size.
 
+## An older image
+
+A Sprite keeps the image it was made with until it is remade, which deletes
+its home folder (`docs/agent.md`). So a fix in the image's packages reaches
+only Sprites made after it; one in its guest files (a New Tab on restart,
+say, in Chromium's policy) reaches the others at their next start ("Guest
+files", below).
+
+- **What is recorded.** A computer records `PI_DURABLE__COMPUTER_IMAGE`, the
+  image new Sprites are made from, when it is made (`Computer#image`).
+  `bin/agent` hands the same setting to the sidecar as `SPRITES_IMAGE`, so set
+  it on the web, job and agent roles alike; an install that sets only
+  `SPRITES_IMAGE` still gets Sprites, but records nothing. A local computer
+  records none; an SSH one records it for the Sprite it keeps for its screen.
+  One made before this, or with the setting blank, has none: unknown, so older.
+- **What it is a record of.** The agent's computer is a template: each
+  conversation's Sprite is made the first time it is used, from the image
+  then. The record is the image when the computer was made, so the oldest its
+  Sprites can be, not each one's. A computer switched to a Sprite later keeps
+  none.
+- **What each Sprite runs.** Whenever the sidecar makes or starts a
+  conversation's Sprite, it tells Rails (`POST /agent/sprite_images`) the
+  image the Sprites platform says it was made from, and the conversation keeps
+  it (`Conversation#sprite_image`); a remade one says its new image at its next
+  start. The sidecar wakes the Sprite an SSH computer keeps for its screen
+  only to bring its guest files ("Guest files"), so that one, and any Sprite
+  not started since, is covered by
+  `bin/rails computers:images`: a lookup through the sidecar, which wakes
+  nothing, for every conversation. Run it after a remake of a kept Sprite. It
+  prints how many it recorded, found nothing for, or could not ask, and is
+  safe to run again.
+- **The floor.** `PI_DURABLE__COMPUTER_IMAGE_FLOOR` lists the lowest image a
+  computer may run, then any later ones, comma separated. Images are tagged
+  with their commit, which has no order the app can read, so an image is
+  below the floor when it is neither on that list nor the current image, or
+  is unknown. A computer is below it when any of its Sprites' known images
+  is; until one is known, when the image it was made with is. Blank, the
+  default, checks nothing.
+- **What happens.** Only while the computer has a Sprite (`Computer#screen?`),
+  its agent's next message carries, once: "This computer runs an older image.
+  Its next start brings the newer agent files, such as the new-tab fix. Kept
+  computers don't get them; ask the owner to remake those." It is the
+  model's, not the thread's. When the sidecar takes that message, the
+  workspace's owner is told, in the owner's terms: "Your agent's
+  computer was made from an older version and is missing some fixes, such as
+  reopening tabs after a restart. Remaking it brings it up to date, but files
+  and sign-ins on it are not kept." It comes as a notification, if
+  they allow error notices; `image_told_at` keeps it from being said again.
+  Nothing waits on it and nothing is remade: that needs the owner's yes and
+  an operator (`docs/agent.md`, "Holding a computer").
+- **Keeping one as it is.** A computer an operator marks `keep_image` is
+  never said to be older, to the agent or the owner; by name (b1 is agent 1's,
+  `Computer.named_after`),
+  `bin/rails runner '[1, 2].each { Computer.find_by!(name: Computer.named_after(it)).update!(keep_image: true) }'`
+  marks b1 and b2, and `false` clears it. Its guest files are left as
+  its image made them too (below).
+
+## Guest files
+
+The scripts and settings the image installs reach a Sprite made before them
+at its next start, without a remake (`agent/guest-files.mjs`):
+
+- **What.** Everything `Dockerfile.agent` copies to `/opt/agent/` (the relay,
+  `server.js`, the spawner, the screen's scripts, `forge-file.py`,
+  `entrypoint.sh`), Chromium's managed policy
+  (`/etc/chromium/policies/managed/agent.json`) and openbox's `rc.xml`, from
+  the same repository files, owned by root at the image's modes:
+  `entrypoint.sh` 0755, the rest 0644. Nothing outside `/opt/agent`,
+  `/etc/chromium/policies/managed` and `/etc/xdg/openbox` is ever written, and
+  never the platform's ready file.
+- **When.** Only when the sidecar's wake starts or makes the Sprite, for a
+  run, a command connector, saved files, the screen, or a desktop action or
+  screen script on the conversation's own Sprite (which wakes it first, as it
+  may be what starts it again after it slept), before anything uses it. A
+  running Sprite is never touched, and nor is one whose computer is marked
+  `keep_image` (Rails says so in its definition and on the screen's request).
+  A Sprite kept beside an SSH computer for its screen ("A screen beside
+  SSH") is woken first the same way by its screen, desktop tool and screen
+  scripts, by name and never made (the bridge's `wake --existing`), but only
+  when Rails says its computer's `keep_image` is false, on the retained
+  grant and the screen's request. Unsaid (an older Rails), it is left as it is.
+- **How.** `/opt/agent/.guest-version` holds a digest of the files. Missing
+  or different from the sidecar's, the files go through the platform's
+  `files:batch`, eight a call, then the version file alone, then the Sprite
+  is stopped and started once so the relay, desktop server and Chromium load
+  them. The image writes the same digest at build (`node
+  agent/guest-files.mjs --version`, after every guest file), so a Sprite
+  made from the current image is not restarted.
+- **What it cuts.** A desktop action or screen script asked for while a
+  wake refreshes waits for the restart; a wake that finds one under way
+  leaves the files to the Sprite's next start. Both hold within one sidecar
+  process only.
+- **When it fails.** A failed write is one line in the sidecar's log naming
+  the Sprite; no version is written and the Sprite starts on its old files.
+  So is a refresh skipped for an action under way, or a wake that found the
+  Sprite in a state it did not start it from (another start in progress, say).
+  Its next start sends the whole set again, which is safe to repeat.
+- **Not covered.** A Sprite kept beside an SSH computer that Rails does not
+  say `keep_image` for, an operator's remake (made from the image), the
+  proof image's extra files, and `/opt/agent/package.json`, which the image
+  writes from no file and never changes.
+
 ## A Sprite's internet
 
 The app sets no network policy on a Sprite, so it reaches anywhere. Should
@@ -89,9 +190,9 @@ needed:
 
 1. The install lists it: `PI_DURABLE__COMPUTERS=sprites,ssh`.
 2. The person chooses "A machine over SSH" for one agent, and gives the
-   machine, the user and the folder. The agent's Computer page then says
-   plainly where it works and that it is not isolated, and deleting the agent
-   says its folder is left.
+   machine, the user and the folder. Leave **SSH port** blank for 22, or enter
+   an integer from 1 to 65535. The agent's Computer page says where it works
+   and that it is not isolated; deleting the agent leaves its folder.
 3. The machine lets the agent in: the person adds the agent's own key,
    shown on that page, to the user's `~/.ssh/authorized_keys`, and trusts the
    machine's host key there once, after comparing its fingerprint with one
@@ -99,6 +200,17 @@ needed:
    /etc/ssh/ssh_host_ed25519_key.pub`). A host key that changes is refused,
    never trusted from the page: whoever runs the install removes the old one
    from that agent's `known_hosts` by hand.
+
+A host key is trusted for one host and SSH port. Port 22 keeps the original
+`pi-env-<host>` alias, including for existing computers; other ports use
+`pi-env-<host>:<port>` in the same keyring. Verify each new endpoint even when
+it presents the same fingerprint. The guest screen still forwards only to
+its own loopback screen port; that is not the SSH port.
+
+Existing rows need no backfill. Update Rails and the sidecar together before
+assigning a non-default port. If rolling back to Rails without this setting,
+first turn off any computers using a non-default port: older Rails would
+describe them as port 22.
 
 Keys and trust are each agent's own (issue #59). Every agent has its own key
 pair and its own list of trusted hosts, so a machine set up for one agent is
@@ -116,7 +228,7 @@ group: on a Docker host that group is root.
 pi-env does the SSH (`agent/ssh-computers.mjs`): no prompts, no forwarding,
 strict host keys against the person's own `known_hosts` under a fixed alias,
 and its small daemon copied to the user's `~/.pi/mobile/tools/`, checked by its
-hash before every start. Connections are kept per keyring, user and machine.
+hash before every start. Connections are kept per keyring, user, host and port.
 Rails names a computer's keyring (`computers.ssh_keyring`, `Computer#ssh_keyring`);
 empty means the agent's own, `agent-<agent id>`. Each agent's key pair and
 trusted hosts live in `storage/agent/ssh/agents/agent-<agent id>/`, beside the
@@ -184,27 +296,28 @@ unprivileged account with no access to install secrets or other workspaces.
 
 ## A screen beside SSH
 
-Every agent whose computer is SSH, either kind, in any workspace, keeps its
-Sprite for the screen: shell and file tools run on the SSH machine, the
-browser and desktop on the conversation's Sprite (`Computer#retains_browser?`).
-The install must offer `sprites`; a held computer or a paused agent has no
-screen.
+Both kinds of SSH keep the conversation's existing Sprite for the screen by
+default: shell and file tools run on the SSH machine; the browser and desktop
+stay on the Sprite (`Computer#retains_browser?`). The install must offer
+`sprites`; a held computer or a paused agent has no screen.
 
 The agent's `desktop` and the workspace owner's **Open screen** use the
 conversation's existing Sprite name. So do a saved sign-in's fill and a
 card's (`list_saved_sign_ins`, `sign_in_with_saved_password`,
 `ask_for_sign_in`, `pay_by_card`): the secret goes to that Sprite's
 `browser` user, never to the SSH machine. If that name is missing, opening it
-fails; Ajent never creates a Sprite on this path. An independently created
+fails; the app never creates a Sprite on this path. An independently created
 replacement with the same name will be accepted. No guest passes, browser
 file transfers or `ask_outside_for_sign_in` are available.
 Shell and file tools stay on the SSH machine, and no profile data is copied.
 
 A Sprite stopped while idle is woken by the next screen call, and its relay
 answers seconds before its browser does. So a desktop action or a visit on a
-Sprite just woken first waits, up to 20 seconds, for the browser's DevTools to
-answer, and otherwise fails with "The screen's browser did not start within
-20 s" rather than visit nothing or capture a black screen. A check that could
+Sprite just woken, or restarted for its guest files or relay key, whether by
+its own call or by the wake before it, first waits, up to 20 seconds, for the
+browser's DevTools to answer, and otherwise fails with "The screen's browser
+did not start within 20 s" rather than visit nothing or capture a black
+screen. A check that could
 not run at all (no node on the guest, say), or that never answered before its
 socket timed out, is never taken for an answer: it fails with "The screen's
 browser could not be checked". Only a relay that hangs up without a byte is
@@ -215,9 +328,72 @@ Ask an operator to update it." Waiting never helps there, and making the
 computer again would lose its browser's sign-ins, so an operator updates its
 image instead.
 
-One rule decides which agents get a tool whose answer goes to the screen's
-browser (`Tool.on_screen?`): only one whose computer has a screen
-(`Computer#screen?`), a Sprite that is on or a retained browser.
+### Use a standard SSH machine's screen
+
+In **Computer** settings, set the guest display (for example `:0`) and the
+guest's loopback websockify port (1–65535), then turn on **Use this machine's
+screen**. Only standard SSH with this agent's own key can opt in. Turning it
+off returns **Open screen** to the retained Sprite if there is one; it does
+not turn off the computer or move its files.
+
+Only the workspace owner can open the guest screen. The private Rails relay
+uses a separate SSH connection with the existing agent key and pinned host
+key. It connects only to the configured loopback screen port, with no
+listener or shell. Holding the computer, losing access, or replacing the
+target closes the old screen. The relay never looks up or wakes a Sprite for
+an opted-in guest.
+
+This is a screen to watch and type on, not a connection to the guest's
+browser-user tools. `visit_website` and saved-password fills report
+“This machine's browser-user launcher isn't set up.” They do not use another
+screen or look up or redeem a saved password. Payment and sign-in cards that
+require a screen browser are not offered on this path.
+
+### A browser behind a relay
+
+A standard SSH computer can send its agent's browser to a relay of its own,
+at the relay's own address: an SSH account whose forced command hands one
+request to a machine's browser-user spawner (`agent/guest/spawner.mjs`). It
+is a setting of that one computer, never of the install, and install-managed
+SSH computers never take it. There is no field for it on the Computer page;
+whoever runs the install sets all three columns from a console:
+
+```shell
+bin/rails runner 'Agent.find(<agent id>).computer.update!(ssh_browser_relay_user: "relay", ssh_browser_relay_host: "<relay host>", ssh_browser_relay_port: <port>)'
+```
+
+One or two alone are refused, and so is a relay on any computer but standard
+SSH with this agent's own key (`agent-<id>`) and without **Use this
+machine's screen**. Setting all three to `nil` removes it. A relay set means
+the contract `kali-browser/1`, the only one known.
+
+With one set, `visit_website` and a saved sign-in's fill go to the relay, and
+no Sprite is kept beside the computer. Rails grants the relay's address
+afresh for each call (`Computer#browser_relay`); it is never in the agent's
+definition. Each request is one line, `AGENT-COMMAND`, then
+`{"command":"node","args":["/opt/agent/<ready|visit|fill>.mjs", ...],"env":{"AGENT_*": ...}}`;
+the script's output streams back and ends with the spawner's `agent/exit`
+line. Before every visit and fill the sidecar runs `ready.mjs` and stops,
+without retrying, unless it exits 0, names `kali-browser/1`, runs as a user
+of its own (neither the computer's SSH user nor uid 0), and reports
+`devtools.held: true`. A fill also stops before Rails reads the vault unless
+the page `visit_website` last opened is https, and before the password is
+read unless that page is on the saved sign-in's site. The relay's `fill.mjs`
+checks the tab again itself, and never presses a button. `ready.mjs` is the
+relay's own script, not part of this app; the client is tested against a live
+relay's captured output (`agent/test/fixtures/kali-ready.out`).
+
+The relay has its own key, `relay_ed25519`, in the computer's keyring
+(`storage/agent/ssh/agents/agent-<agent id>/`, beside `id_ed25519` and
+`known_hosts`). Whoever runs the install places it there, service-readable
+only (mode `0600`), and adds the relay's host key to that `known_hosts`, after
+checking its fingerprint, under `pi-env-<relay host>:<port>`
+(`pi-env-<relay host>` on port 22). Rails never touches the key; the sidecar
+only checks that the file is there and hands its path to ssh, and never falls
+back to `id_ed25519`: ssh is given only
+`relay_ed25519`, with no config file, no agent, no forwarding, no `HOME` and
+strict host keys. Without `relay_ed25519` or the trusted relay host, nothing
+is run.
 
 ## boxd
 

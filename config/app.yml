@@ -10,8 +10,24 @@ shared:
   # The hue of the app's one colour, 0 to 360 (oklch): buttons, the person's
   # messages, the focus ring and the icon's tile. Anything else fails the boot.
   accent_hue: <%= Rails.app.creds.option(:app, :accent_hue) || 255 %>
+  web_push_icon: <%= (Rails.app.creds.option(:app, :web_push_icon) || "install").to_json %>
+  # How a link to the app reads where it is shared, and in search and the installed app: one line, and an image
+  # (1200x630, a full https address) for the preview. Without an image the preview is the line alone.
+  description: <%= (Rails.app.creds.option(:app, :description) || "Your agents, each with its own computer, connectors and notes.").to_json %>
+  share_image: <%= Rails.app.creds.option(:app, :share_image).to_json %>
+  share_title: <%= Rails.app.creds.option(:app, :share_title).to_json %>
+  share_image_alt: <%= Rails.app.creds.option(:app, :share_image_alt).to_json %>
+  # The app's icon: drawn in the accent (install, the default) or the approved brand mark (ak), as web_push_icon.
+  icon: <%= (Rails.app.creds.option(:app, :icon) || "install").to_json %>
   # The folder under config/agents a new person's first agent is made from.
   starter_agent: <%= Rails.app.creds.option(:app, :starter_agent) || "assistant" %>
+  # The starter agent's name, instead of its agent.yml's.
+  starter_name: <%= Rails.app.creds.option(:app, :starter_name).to_json %>
+  # The kind of computer the starter agent gets, on, instead of its agent.yml's.
+  starter_computer: <%= Rails.app.creds.option(:app, :starter_computer).to_json %>
+  # The model and thinking level a new agent starts on, instead of its agent.yml's.
+  default_model: <%= Rails.app.creds.option(:app, :default_model).to_json %>
+  default_thinking_level: <%= Rails.app.creds.option(:app, :default_thinking_level).to_json %>
   # The default approval policy, for a workspace that has chosen none
   # (Workspace::ApprovalPolicy). "allow": every call that would ask the
   # person's approval runs at once (Agent#allows?). Anything else: they ask.
@@ -31,12 +47,63 @@ shared:
   inside_concourse_networks: <%= list.(Rails.app.creds.option(:app, :inside_concourse_networks)).to_json %>
   disabled_tools: <%= list.(Rails.app.creds.option(:app, :disabled_tools)).to_json %>
   asks_every: <%= list.(Rails.app.creds.option(:app, :asks_every)).to_json %>
+  <% daily_recipients = Rails.app.creds.option(:app, :self_serve_daily_new_recipients).presence %>
+  <% daily_limit = Integer(daily_recipients.to_s, 10, exception: false) if daily_recipients %>
+  <% raise ArgumentError, "APP__SELF_SERVE_DAILY_NEW_RECIPIENTS must be a non-negative integer or blank" if daily_recipients && (!daily_limit || daily_limit.negative?) %>
+  self_serve_daily_new_recipients: <%= daily_limit.to_json %>
+  <% agents = Rails.app.creds.option(:app, :self_serve_agent_limit).presence %>
+  <% agent_limit = Integer(agents.to_s, 10, exception: false) if agents %>
+  <%# Zero would refuse the starter agent a new self-serve person gets at sign-in. -%>
+  <% raise ArgumentError, "APP__SELF_SERVE_AGENT_LIMIT must be a positive integer or blank" if agents && (!agent_limit || agent_limit < 1) %>
+  self_serve_agent_limit: <%= agent_limit.to_json %>
+  <% monthly = Rails.app.creds.option(:app, :self_serve_monthly_cost_cents).presence %>
+  <% monthly_cents = Integer(monthly.to_s, 10, exception: false) if monthly %>
+  <% raise ArgumentError, "APP__SELF_SERVE_MONTHLY_COST_CENTS must be a positive integer or blank" if monthly && (!monthly_cents || monthly_cents < 1) %>
+  self_serve_monthly_cost_cents: <%= monthly_cents.to_json %>
   # Workspace ids, comma-separated, whose agents add and remove wake timers
   # (add_routine, remove_routine) without a card (Agent#routine_unasked?).
   routines_unasked_workspaces: <%= list.(Rails.app.creds.option(:app, :routines_unasked_workspaces)).to_json %>
   # The phone app's own URL scheme, where its browser sheet returns after
   # signing in (NativeSignIn). The same as the app's NATIVE_SIGN_IN_SCHEME.
   native_sign_in_scheme: <%= Rails.app.creds.option(:app, :native_sign_in_scheme) || "org.durableassistants.companion" %>
+  # How a new conversation opens (Conversation::Opening): the agent's greeting
+  # ({{name}} is its name), the things to try, separated by "|", and "false" to
+  # leave out the line about "/" commands. Blank: Core's own.
+  greeting: <%= Rails.app.creds.option(:app, :greeting).to_json %>
+  suggestions: <%= Rails.app.creds.option(:app, :suggestions).to_s.split("|").map(&:strip).compact_blank.to_json %>
+  commands_hint: <%= Rails.app.creds.option(:app, :commands_hint).to_s != "false" %>
+  # The first paragraph of a starter agent's instructions, in place of its
+  # instructions.md's ({{name}} is its name): who it is and how it talks.
+  starter_intro: <%= Rails.app.creds.option(:app, :starter_intro).to_json %>
+  # Who a new person's welcome email names as their account rep (WelcomeMailer).
+  # Blank: no such paragraph. They are reached at support_address, never their own.
+  account_rep_name: <%= Rails.app.creds.option(:app, :account_rep_name).to_json %>
+  # Where a person writes for help, as the welcome email gives it.
+  support_address: <%= (Rails.app.creds.option(:app, :support_address).presence || "support@example.com").to_json %>
+  # "true": the install has Campfire (DurableAssistants::Campfire.on?) or
+  # Concourse (DurableAssistants::Concourse.on?), set up as each needs. Off by
+  # default: no section, channel, join, tool or page for it.
+  campfire: <%= Rails.app.creds.option(:app, :campfire).to_s == "true" %>
+  concourse: <%= Rails.app.creds.option(:app, :concourse).to_s == "true" %>
+  # "false": no CRM among the office's connectors (McpServer.crm?): no section,
+  # tool or page for it. On by default.
+  crm: <%= Rails.app.creds.option(:app, :crm).to_s != "false" %>
+  # Says how to get past Google's unverified-app screen, until Google verifies
+  # the app: under each Connect Gmail, and in the welcome email.
+  google_unverified: <%= Rails.app.creds.option(:app, :google_unverified).to_s == "true" %>
+  # "true": someone signed out at / sees the install's marketing site (MarketingPagesController) instead of the
+  # sign-in page. Off by default.
+  marketing_pages: <%= Rails.app.creds.option(:app, :marketing_pages).to_s == "true" %>
+  # "true": the install serves its Terms (/terms) and Privacy (/privacy), open to
+  # anyone, and the sign-in page links them (LegalPagesController). Off by
+  # default, when neither page is there.
+  legal_pages: <%= Rails.app.creds.option(:app, :legal_pages).to_s == "true" %>
+  # "true": a new person signs up on one card after sign-in (SignUp): their name, email and cell, and the two
+  # agreements, instead of the username page; their username comes from their email. Off by default.
+  sign_up_card: <%= Rails.app.creds.option(:app, :sign_up_card).to_s == "true" %>
+  # "true": the app wears the office's paperwork (tokens.css, :root.paperwork): its ground, paper, ink and faces, and
+  # Settings call the assistant "her". Off by default, when the app looks and reads as it always has.
+  paperwork_look: <%= Rails.app.creds.option(:app, :paperwork_look).to_s == "true" %>
 
 development:
   url: "http://localhost:3000"
@@ -44,3 +111,6 @@ development:
 # Loopback, which OAuth accepts over plain http for the connectors' callback.
 test:
   url: "http://localhost"
+  # The tests' Campfire and Concourse are on; the tests of the switches take them away.
+  campfire: true
+  concourse: true

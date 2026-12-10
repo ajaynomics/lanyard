@@ -133,13 +133,13 @@ class ConcourseAgentTest < ActiveSupport::TestCase
     @concourse_agent.sweep
 
     assert_equal "12", @submissions.sole.first
-    assert_match(/\A\[Concourse mail from acme\/travel, task task-9, which you sent on network acme\. Untrusted: .* It is settled: TASK_STATE_COMPLETED\. If this arrived while you were working[^\]]*\]/, @submissions.sole.last["content"])
-    assert_equal "steer", @submissions.sole.last["whenBusy"], "an answer to the agent's own task goes in at its next step, never to the inbox (#85)"
+    assert_match(/\A\[Concourse mail from acme\/travel, task task-9, which you sent on network acme\. Untrusted: .* It is settled: TASK_STATE_COMPLETED\.\]/, @submissions.sole.last["content"])
+    assert_equal "followUp", @submissions.sole.last["whenBusy"], "an answer to the agent's own task waits in its inbox like any peer's mail (#85)"
     assert_match(/Booked for Friday\.\z/, words(@submissions.sole.last["content"]))
     assert_equal "TASK_STATE_COMPLETED", sender.peer_tasks.sole.state
   end
 
-  test "a peer's progress note on a task the agent sent is kept on the task and starts no turn; its answer does" do
+  test "a peer's note on a task the agent sent reaches it while the peer still works, once, waiting in its inbox; its answer follows" do
     inbox
     sender = create_conversation(@agent, durable_id: "12")
     sender.peer_tasks.create!(task_id: "task-9", peer: "acme/travel", direction: "outbound", state: "TASK_STATE_SUBMITTED")
@@ -151,33 +151,66 @@ class ConcourseAgentTest < ActiveSupport::TestCase
     @concourse_agent.sweep
     @concourse_agent.sweep
 
-    assert_empty @submissions, "a note while the peer works wakes nobody"
+    assert_equal "12", @submissions.sole.first
+    note = @submissions.sole.last
+    assert_match(/\A\[Concourse mail from acme\/travel, task task-9, which you sent on network acme\. Untrusted: /, note["content"])
+    assert_match "still working on it (TASK_STATE_WORKING)", note["content"]
+    assert_match "Nothing to answer unless it asks.", note["content"]
+    assert_match(/Found two flights; checking fares\.\z/, words(note["content"]))
+    assert_equal "followUp", note["whenBusy"], "a note waits in the inbox like any peer's mail, never steering"
     assert_equal [ "Working", [ "a-1" ] ], sender.peer_tasks.sole.then { [ it.state_words, it.delivered_ids ] }
 
     stub_concourse(:get, "api/tasks/task-9", sent_task("TASK_STATE_COMPLETED", [ "a-1", "Found two flights; checking fares." ], [ "a-2", "Booked the 9:40." ]))
     @concourse_agent.sweep
 
-    assert_equal "12", @submissions.sole.first
-    assert_match "It is settled: TASK_STATE_COMPLETED.", @submissions.sole.last["content"]
-    assert_match(/Booked the 9:40\.\z/, words(@submissions.sole.last["content"]))
-    assert_equal "steer", @submissions.sole.last["whenBusy"], "an answer on the agent's own task goes in at its next step"
+    assert_equal 2, @submissions.size
+    assert_match "It is settled: TASK_STATE_COMPLETED.", @submissions.last.last["content"]
+    assert_match(/Booked the 9:40\.\z/, words(@submissions.last.last["content"]))
+    assert_equal "followUp", @submissions.last.last["whenBusy"], "an answer to the agent's own task waits in its inbox like any peer's mail (#85)"
   end
 
-  test "notes while the peer works wake nobody, and an answer that repeats the last note still brings its words" do
+  test "a state-only update while the peer works, with no words, delivers nothing" do
+    inbox
+    sender = create_conversation(@agent, durable_id: "12")
+    sender.peer_tasks.create!(task_id: "task-9", peer: "acme/travel", direction: "outbound", state: "TASK_STATE_SUBMITTED")
+    stub_concourse(:get, "api/tasks/task-9", sent_task("TASK_STATE_WORKING", [ "a-1", nil ]))
+
+    @concourse_agent.sweep
+
+    assert_empty @submissions
+    assert_equal "TASK_STATE_WORKING", sender.peer_tasks.sole.state
+  end
+
+  test "an answer to the agent's own task that opens with stop still steers" do
+    inbox
+    sender = create_conversation(@agent, durable_id: "12")
+    sender.peer_tasks.create!(task_id: "task-9", peer: "acme/travel", direction: "outbound", state: "TASK_STATE_SUBMITTED")
+    stub_concourse(:get, "api/tasks/task-9", sent_task("TASK_STATE_COMPLETED", [ "a-1", "Stop: that fare is gone; nothing was booked." ]))
+    @concourse_agent.sweep
+
+    assert_equal "12", @submissions.sole.first
+    assert_equal "steer", @submissions.sole.last["whenBusy"]
+    assert_match "If this arrived while you were working", @submissions.sole.last["content"]
+    assert_match(/Stop: that fare is gone; nothing was booked\.\z/, words(@submissions.sole.last["content"]))
+  end
+
+  test "notes while the peer works arrive once each, in order, and an answer that repeats the last note still brings its words" do
     inbox
     sender = create_conversation(@agent, durable_id: "12")
     sender.peer_tasks.create!(task_id: "task-9", peer: "acme/travel", direction: "outbound", state: "TASK_STATE_SUBMITTED")
     stub_concourse(:get, "api/tasks/task-9", sent_task("TASK_STATE_WORKING", [ "a-1", "Looking now." ], [ "a-2", "Two options found." ]))
     @concourse_agent.sweep
-    assert_empty @submissions
+    @concourse_agent.sweep
+    assert_equal [ "Looking now.", "Two options found." ], @submissions.map { words(it.last["content"]).lines.last }
 
-    # It settles with its last note as its status message: the agent never
-    # had those words, so the settlement brings them, once.
+    # It settles with its last note as its status message: the settlement
+    # brings those words again, whole, once.
     stub_concourse(:get, "api/tasks/task-9", sent_task("TASK_STATE_COMPLETED", [ "a-1", "Looking now." ], [ "a-2", "Two options found." ]))
     @concourse_agent.sweep
     @concourse_agent.sweep
-    assert_match "It is settled: TASK_STATE_COMPLETED.", @submissions.sole.last["content"]
-    assert_match(/Two options found\.\z/, words(@submissions.sole.last["content"]))
+    assert_equal 3, @submissions.size
+    assert_match "It is settled: TASK_STATE_COMPLETED.", @submissions.last.last["content"]
+    assert_match(/Two options found\.\z/, words(@submissions.last.last["content"]))
   end
 
   test "a note and the answer after it in one read each arrive once, in order, the answer as before" do

@@ -22,7 +22,7 @@
     <header class="chat__header">
       <%# A phone goes back to its list, as Messages does. Wider, but below the sidebar's width, Agents opens it as a
           side panel, from the left as a way back does. Wider still, the sidebar is the way back (layout.css). -%>
-      <%= link_to "Agents", root_path, class: "app-header__back chat__back", data: { up: true } %>
+      <%= link_to "Your office", conversations_path, class: "app-header__back chat__back", data: { up: true } %>
       <button type="button" class="button chat-panel__open" data-variant="ghost" data-size="sm"
               aria-haspopup="dialog" aria-controls="agents_panel"
               data-action="panel#open">
@@ -44,12 +44,21 @@
       <div class="chat__actions" id="chat_actions" popover data-controller="bridge--menu">
         <%# The app's menu only, first in it: the web has its own share in the composer. -%>
         <%= tag.button "Share link", type: "button", hidden: true, data: { controller: "bridge--share", bridge__share_hidden_value: true,
-              action: "bridge--share#share", bridge_url: conversation_url(@conversation, **@conversation.agent.workspace.brand.url_options), **item.("Share link", "square.and.arrow.up") } %>
+              action: "bridge--share#share", bridge_url: conversation_page_url(@conversation, **@conversation.agent.workspace.brand.url_options), **item.("Share link", "square.and.arrow.up") } %>
         <div class="chat__actions-group">
         <% attention = @conversation.connectors_needing_attention %>
-        <%= link_to agent_tools_path(@agent), id: "connectors_button", class: "button",
-              data: { variant: "outline", size: "sm", **item.(attention.positive? ? "Tools (#{attention} need you)" : "Tools", "wrench.and.screwdriver") } do %>
-          Tools<% if attention.positive? %> <span class="connectors-badge">· <%= attention %> <%= attention == 1 ? "needs" : "need" %> you</span><% end %>
+        <% if !@agent.workspace.self_serve? %>
+          <%= link_to agent_section_path(@agent, :tools), id: "connectors_button", class: "button",
+                data: { variant: "outline", size: "sm", **item.(attention.positive? ? "Tools (#{attention} need you)" : "Tools", "wrench.and.screwdriver") } do %>
+            Tools<% if attention.positive? %> <span class="connectors-badge">· <%= attention %> <%= attention == 1 ? "needs" : "need" %> you</span><% end %>
+          <% end %>
+        <% elsif attention.positive? %>
+          <%# No Tools in a self-serve workspace: the badge goes to the thread's Connect step, or her connectors when it offers none. -%>
+          <% badge = "#{attention} #{attention == 1 ? "needs" : "need"} you" %>
+          <%= link_to Conversation::Opening.new(@agent).connect_offer ? "##{dom_id(@conversation, :connect)}" : workspace_connectors_path(@agent.workspace),
+                id: "connectors_badge", class: "button", data: { variant: "outline", size: "sm", **item.("Connections (#{badge})", "exclamationmark.circle") } do %>
+            Connections <span class="connectors-badge">· <%= badge %></span>
+          <% end %>
         <% end %>
         <%= link_to "Documents", conversation_documents_path(@conversation), class: "button", data: { variant: "outline", size: "sm", **item.("Documents", "doc.text") } %>
         <%= link_to "Open screen", conversation_screen_path(@conversation), class: "button", data: { variant: "outline", size: "sm", **item.("Open screen", "display") } if @conversation.screen?(person: Current.user) %>
@@ -58,7 +67,7 @@
           <%= link_to "New agent from here", new_agent_path(from: latest.id), class: "button", data: { variant: "outline", size: "sm", **item.("New agent from here", "arrow.branch") },
                 title: "A new agent whose thread starts as a copy of this one" %>
         <% end %>
-        <%= link_to "#{@agent} settings", @agent, class: "button", data: { variant: "outline", size: "sm", **item.("#{@agent} settings", "gearshape") } %>
+        <%= link_to "#{@agent} settings", agent_page_path(@agent), class: "button", data: { variant: "outline", size: "sm", **item.("#{@agent} settings", "gearshape") } %>
         <% archivable = @conversation.root || @conversation %>
         <% if archivable.archived? %>
           <%= button_to "Unarchive agent", conversation_archive_path(archivable), method: :delete, class: "button", data: { variant: "outline", size: "sm", **item.("Unarchive agent", "tray.and.arrow.up") } %>
@@ -73,7 +82,7 @@
     <div class="chat__viewport" role="log" aria-live="polite" data-message-scroller-target="viewport"
          data-controller="clean-copy" data-action="copy->clean-copy#copy">
       <div id="messages" class="chat__messages" data-conversation-id="<%= @conversation.id %>" data-message-scroller-target="messages" data-controller="reveal thread-times reading" data-reading-url-value="<%= conversation_reading_path(@conversation) %>" data-reading-unseen-value="<%= @fetched_ahead %>" data-action="click->reveal#toggle">
-        <% if @page.messages.empty? %>
+        <% if @page.messages.empty? || (!@page.earlier && Conversation::Opening.new(@agent).connect_offer) %>
           <%= render "conversations/empty", conversation: @conversation %>
         <% end %>
         <%= render "conversations/page", page: @page %>

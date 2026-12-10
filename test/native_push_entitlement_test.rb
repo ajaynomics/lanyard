@@ -59,6 +59,29 @@ class NativePushEntitlementTest < ActiveSupport::TestCase
     end
   end
 
+  # #82: a priority notice is time-sensitive, which iOS lets through a Focus
+  # only for an app signed with Apple's Time Sensitive entitlement. Without
+  # it the notice still arrives, as active, so the check says so and goes on.
+  test "the push entitlements ask for time-sensitive notices, and the check says whether the signed app has them" do
+    entitlements = Rails.root.join("ios/Phone/Push.entitlements").read
+    assert_match %r{<key>com\.apple\.developer\.usernotifications\.time-sensitive</key>\s*<true/>}, entitlements
+    assert_match %r{<key>aps-environment</key>}, entitlements
+
+    key = "com.apple.developer.usernotifications.time-sensitive"
+    signed = { "aps-environment" => "production", "get-task-allow" => false }
+    out, error, status = check_ipa({ "LanyardPhone.app" => signed.merge(key => true) })
+    assert status.success?, error
+    assert_match "LanyardPhone.app: time-sensitive=true", out
+    assert_empty error
+
+    [ [ signed, "missing" ], [ signed.merge(key => "true"), "missing" ], [ signed.merge(key => false), "false" ] ].each do |values, diagnostic|
+      out, error, status = check_ipa({ "LanyardPhone.app" => values })
+      assert status.success?, error
+      assert_match "LanyardPhone.app: time-sensitive=#{diagnostic}", out
+      assert_includes error, "priority notices arrive as active"
+    end
+  end
+
   test "it refuses a missing or unreadable .ipa, and wrong arguments" do
     Dir.mktmpdir do |folder|
       _out, error, status = Open3.capture3(CHECK.to_s, File.join(folder, "absent.ipa"))
@@ -83,12 +106,38 @@ class NativePushEntitlementTest < ActiveSupport::TestCase
       Dir.mktmpdir do |folder|
         targets.each do |path, entitlements|
           FileUtils.mkdir_p(bundle = File.join(folder, "Payload", path))
-          File.write(File.join(bundle, "signed-entitlements"), entitlements.map { |key, value| "#{key}=#{value}\n" }.join)
+          entries = entitlements.map do |key, value|
+            xml = case value
+            when true, false then "<#{value}/>"
+            else "<string>#{ERB::Util.html_escape(value)}</string>"
+            end
+            "<key>#{ERB::Util.html_escape(key)}</key>#{xml}"
+          end
+          File.write(File.join(bundle, "signed-entitlements"), %(<plist version="1.0"><dict>#{entries.join}</dict></plist>))
         end
         bin = File.join(folder, "bin")
         FileUtils.mkdir_p(bin)
         File.write(File.join(bin, "codesign"), "#!/bin/sh\nfor last; do :; done\ncat \"$last/signed-entitlements\"\n")
-        File.write(File.join(bin, "plutil"), "#!/bin/sh\n# plutil -extract KEY raw -o - FILE\ngrep \"^$2=\" \"$6\" | cut -d= -f2 | grep . || exit 1\n")
+        File.write(File.join(bin, "plutil"), <<~'PYTHON')
+          #!/usr/bin/env python3
+          import plistlib
+          import sys
+
+          _, mode, key, format, *options, path = sys.argv
+          assert mode == "-extract" and format == "raw"
+          with open(path, "rb") as file:
+              entitlements = plistlib.load(file)
+          key = key.replace(r"\.", ".")
+          if key not in entitlements:
+              sys.exit(1)
+          value = entitlements[key]
+          if options == ["-expect", "bool", "-o", "-"]:
+              if type(value) is not bool:
+                  sys.exit(1)
+          else:
+              assert options == ["-o", "-"]
+          print(str(value).lower() if type(value) is bool else value)
+        PYTHON
         File.chmod(0o755, File.join(bin, "codesign"), File.join(bin, "plutil"))
         ipa = File.join(folder, "Lanyard.ipa")
         system("cd #{folder.shellescape} && zip -qr #{ipa.shellescape} Payload", exception: true)

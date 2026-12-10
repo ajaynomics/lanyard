@@ -35,18 +35,18 @@ class LiveTest < ActiveSupport::TestCase
 
   test "answers on the same connection, as JSON, and work beside the events stops when the call does" do
     sent = [ { type: "response.event" }.to_json, { type: "session.input_transcript.delta", delta: "Hi" }.to_json, { type: "session.closed" }.to_json ]
-    waited, heard, started = nil, [], Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    waited, heard, started = false, [], Process.clock_gettime(Process::CLOCK_MONOTONIC)
     following(sent) do
       DurableAssistants::Live.attach(KEY, "live_fixture") do |event, sideband|
         heard << event["type"]
         next unless event["type"] == "response.event"
         sideband.write(type: "response.create")
-        sideband.async { waited = :waiting; sleep 30; waited = :done }
+        sideband.after(30) { waited = true }
       end
     end
     assert_equal [ { "type" => "response.create" } ], @written.map { JSON.parse(it.to_str) }
     assert_equal %w[ response.event session.input_transcript.delta session.closed ], heard, "the wait held up no event"
-    assert_equal :waiting, waited
+    refute waited, "a grace timer cannot survive sideband closure"
     assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 10
   end
 

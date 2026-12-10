@@ -2,7 +2,7 @@
     the built-ins, the agent's saved prompts and skills, and the choices /model and /thinking take. -%>
 <%# locals: (conversation:) -%>
 <% agent = conversation.agent %>
-<% choices = ModelCatalog.choices(including: agent.model) %>
+<% choices = ModelCatalog.choices(including: agent.model, workspace: agent.workspace, agent: agent) %>
 <% levels = (choices.find { it.id == agent.model }&.thinking_levels || Agent::THINKING_LEVELS) %>
 <% options = built_in_commands.map { |command| { name: command.name, hint: command.hint, kind: "command", label: command.label,
       form: command.form, run: command.run, missing: command.missing } } +

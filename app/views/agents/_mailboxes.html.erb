@@ -11,7 +11,7 @@
           <span class="ui-row__value">
             <%= each.imap_host %>:<%= each.imap_port %>, reading <%= each.folder_names %>
             <% if each.inbox_error %>
-              <span class="flash" data-kind="alert" role="status">Couldn't read it: <%= each.inbox_error %> It tries again every minute.</span>
+              <span class="flash" data-kind="alert" role="status">Couldn’t read it: <%= each.inbox_error %> It tries again every minute.</span>
             <% end %>
             <%= button_to "Remove", agent_mailbox_path(agent, each), method: :delete, class: "button", form_class: "inline",
                   data: { variant: "outline", turbo_confirm: "Stop #{agent.name} reading #{each.address}?" } %>
@@ -49,6 +49,6 @@
     <div class="form__actions"><%= form.submit "Add a read-only mailbox", class: "button" %></div>
   <% end %>
   <p class="ui-group__help">
-    A mailbox <%= agent.name %> reads and never sends, drafts or changes anything in, such as a colleague's whose work it took over. New mail in each folder, by the server's names for them, reaches it every minute as untrusted mail, saying where it was found; what is there already is not. Its replies go from its own address. The username and password are saved in the password manager, with the incoming server's name as its address, and shared with <%= agent.name %>. Only you see this.
+    A mailbox <%= agent.name %> reads and never sends, drafts or changes anything in, such as a colleague’s whose work it took over. New mail in each folder, by the server’s names for them, reaches it every minute as untrusted mail, saying where it was found; what is there already is not. Its replies go from its own address. The username and password are saved in the password manager, with the incoming server’s name as its address, and shared with <%= agent.name %>. Only you see this.
   </p>
 </section>

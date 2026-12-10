@@ -44,6 +44,7 @@ class ConversationsControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "the list is every one of the person's agents, by its thread, not its branches" do
+    choose_the_list
     lisbon = create_conversation(@agent)
     name_agent(lisbon.agent, "Lisbon trip")
     @agent.conversations.create!(parent: lisbon, root: lisbon, request_id: "b", durable_id: "13", title: "A branch")
@@ -55,6 +56,42 @@ class ConversationsControllerTest < ActionDispatch::IntegrationTest
     assert_select "#conversations .conversation-row__name", text: "Lisbon trip"
     assert_select "#conversations .conversation-row__name", text: "Groceries"
     assert_select "#conversations .conversation-row__name", text: "A branch", count: 0
+  end
+
+  test "the signed-in list and thread keep the newest words past blank and tool-only legacy replies" do
+    choose_the_list
+    conversation = create_conversation(@agent)
+    conversation.messages.create!(entry_key: "1", entry_id: 1, role: "assistant", content: "Your plan is ready.")
+    blank = conversation.messages.create!(entry_key: "2", entry_id: 2, role: "assistant", content: " \t\n")
+    tool_only = conversation.messages.create!(entry_key: "3", entry_id: 3, role: "assistant", content: "[tool: read]",
+      tool_calls: [ { "id" => "call_3", "name" => "read", "arguments" => {} } ])
+    # From before the marks and sealing: plaintext, unmarked.
+    [ blank, tool_only ].each { Message.where(id: it.id).update_all([ "content = ?, list_preview = NULL", it.content ]) }
+
+    row = "#row_conversation_#{conversation.id} .conversation-row__preview"
+    get conversations_path
+    assert_response :ok
+    assert_select row, text: "Your plan is ready."
+
+    get conversation_path(conversation)
+    assert_response :ok
+    assert_select "#messages .ui-markdown", text: "Your plan is ready."
+
+    get conversations_path
+    assert_response :ok
+    assert_select row, text: "Your plan is ready."
+  end
+
+  # A web Sign out leaves Turbo, to follow the provider's sign-out on another site; the phone app's stays in it, as its Settings one does.
+  test "the thread's Sign out leaves Turbo on the web and stays in it in the phone app" do
+    choose_the_list
+    conversation = create_conversation(@agent)
+
+    get conversation_path(conversation)
+    assert_select ".chat-sidebar__account button[data-turbo='false']", text: "Sign out"
+
+    get conversation_path(conversation), headers: { "User-Agent" => "Hotwire Native iOS; Turbo Native iOS; bridge-components: [button]" }
+    assert_select ".chat-sidebar__account button[data-turbo='true']", text: "Sign out"
   end
 
   test "another person's agent and conversations are not found" do
@@ -217,6 +254,31 @@ class ConversationsControllerTest < ActionDispatch::IntegrationTest
     assert_response :unprocessable_entity
     assert_select "turbo-stream[action=update][target=flash] template", /computer is not available here/
     assert_select "turbo-stream[target=composer]", count: 0
+  end
+
+  test "a self-serve person whose agent's computer is refused is told to write to support@example.com" do
+    @agent.workspace.update!(self_serve: true)
+    conversation = create_conversation(@agent)
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 422, body: { error: "computer_unavailable" }.to_json)
+
+    post conversation_submissions_path(conversation), params: { content: "Run ls", request_id: "req-9" }, as: :turbo_stream
+
+    assert_select "turbo-stream[action=update][target=flash] template",
+      text: "This agent’s computer is not available here. Write to support@example.com and we’ll sort it out."
+  end
+
+  test "the refusal gives the install's support address" do
+    @agent.workspace.update!(self_serve: true)
+    conversation = create_conversation(@agent)
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 422, body: { error: "computer_unavailable" }.to_json)
+
+    with_setting(:app, :support_address, "help@office.example") do
+      post conversation_submissions_path(conversation), params: { content: "Run ls", request_id: "req-9" }, as: :turbo_stream
+    end
+
+    assert_select "turbo-stream[action=update][target=flash] template",
+      text: "This agent’s computer is not available here. Write to help@office.example and we’ll sort it out."
+    assert_match "Write to help@office.example and we’ll look into it.", with_setting(:app, :support_address, "help@office.example") { Conversation::Failure.computer_stopped("Jane") }
   end
 
   # A 1x1 PNG, made here rather than kept as a fixture.

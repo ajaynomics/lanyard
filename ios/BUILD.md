@@ -265,7 +265,7 @@ wait; tail -40 "$R/answered-elsewhere.log"
 
 # Revoked: on the Linux host, in this worktree, revoke every Watch token:
 #   bin/rails runner 'Watch.active.find_each(&:revoke!)'
-# The phone's app must not be running. The Watch says "Open Ajent on your
+# The phone's app must not be running. The Watch says "Open Lanyard on your
 # iPhone to reconnect." and logs READY; opening the phone's app then hands it
 # a new token and the list loads again.
 xcrun simctl terminate "$PHONE_UDID" org.durableassistants.companion
@@ -371,7 +371,7 @@ xcodebuild test-without-building "${COMMON[@]}" -scheme LanyardPhone -destinatio
 
 # 2. Sign in through the sheet. The app starts signed out (its Debug-only
 # launch argument clears its cookies), shows the sign-in page, opens the sheet
-# on "Sign in with Ajent", accepts iOS's "Wants to Use … to Sign In" prompt,
+# on "Sign in with Lanyard", accepts iOS's "Wants to Use … to Sign In" prompt,
 # taps "Sign in as a local developer" in the sheet, comes back signed in, and
 # is still signed in after a relaunch. Screenshots: phone-native-01-sign-in-page,
 # -02-permission, -03-sheet-open, -04-signed-in, -05-after-relaunch.

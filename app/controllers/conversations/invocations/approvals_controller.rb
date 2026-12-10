@@ -8,19 +8,29 @@ class Conversations::Invocations::ApprovalsController < ApplicationController
   include InvocationScoped
   allow_watch_access only: :create
 
+  before_action :require_setup_owner_session, if: -> { @invocation.tool_enable? }
   before_action :answer_shown_card, if: -> { request.format.json? }
   rescue_from Invocation::NotTheApprover, with: :not_the_approver
   rescue_from Invocation::StaleApproval, with: :stale_approval
+
+  def show
+    response.set_header("Cache-Control", "no-store")
+    render partial: "invocations/saved_sign_in_choice", locals: { invocation: @invocation, from: nil }
+  end
 
   def create
     case params.expect(:decision)
     when "approve"
       # A sign-in is approved only by saving it (SignInsController), and a
-      # question only by its answer.
-      raise Invocation::Conflict unless @invocation.asks == :approval
+      # question only by its answer: Invocation#approve! checks.
       always = params[:always].presence
-      raise ActionController::BadRequest if always && !@invocation.always_choices.include?(always)
-      @invocation.approve!(by: Current.user, always: always, version: params[:version])
+      if always == Invocation::SavedSignIn::CHOICE
+        raise Invocation::NotTheApprover if watch_request?
+        @invocation.saved_sign_in.grant!(by: Current.user, verified_email: Current.session&.email)
+      else
+        raise ActionController::BadRequest if always && !@invocation.always_choices.include?(always)
+        @invocation.approve!(by: Current.user, always: always, version: params[:version])
+      end
     when "deny"
       # The sign-in card's Decline comes here too.
       raise Invocation::Conflict unless @invocation.asks.in?(%i[ approval sign_in ])
@@ -33,17 +43,24 @@ class Conversations::Invocations::ApprovalsController < ApplicationController
     elsif params[:from] == "approvals"
       answered_from_needs_you
     else
-      redirect_to @conversation, status: :see_other
+      redirect_to conversation_page_path(@conversation), status: :see_other
     end
   end
 
   private
+    # A shared install sign-in may use the owner's account, but cannot make
+    # this settings decision for the owner. A Watch carries no verified email.
+    def require_setup_owner_session
+      email = Current.session&.email.presence
+      raise Invocation::NotTheApprover unless !watch_request? && email && email.casecmp?(Current.user.email.to_s)
+    end
+
     def stale_approval
       if request.format.json?
         render json: Invocation::Card.new(@invocation.reload).as_json.merge(error: "changed"), status: :conflict
       else
         message = @invocation.instruction_change? ? @invocation.error : "This preview changed. Review it before allowing it."
-        redirect_to @conversation, alert: message, status: :see_other
+        redirect_to conversation_page_path(@conversation), alert: message, status: :see_other
       end
     end
 
@@ -53,7 +70,12 @@ class Conversations::Invocations::ApprovalsController < ApplicationController
       if request.format.json?
         render json: Invocation::Card.new(@invocation.reload).as_json.merge(error: "not_the_approver"), status: :forbidden
       else
-        redirect_back_or_to @conversation, alert: "Only #{@invocation.approver} can allow this.", status: :see_other
+        alert = if params[:always] == Invocation::SavedSignIn::CHOICE
+          "Only the current workspace owner, signed in with their own verified email, can grant this."
+        else
+          "Only #{@invocation.approver} can allow this."
+        end
+        redirect_back_or_to @conversation, alert:, status: :see_other
       end
     end
 

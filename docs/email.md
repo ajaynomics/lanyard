@@ -3,6 +3,16 @@
 Every agent has an address, `<email name>@MAIL__DOMAIN`, made from its name
 when it is made (`travel@example.com`) and changed on its settings page. Mail to
 that address reaches the agent's thread; the agent answers with `send_email`.
+Mail from her own people (the workspace's members and the contacts it routes
+to her) that she answers in words alone, sending no mail in that run, gets
+those words back as a reply in its thread, once, unasked, the way `send_email`
+sends it (`Conversation::AnswerBack`; a text gets them back by text,
+`docs/phone.md`). Anyone else gets no such reply: she answers with
+`send_email`, which asks first. Neither does an agent set to ask before every
+email. Mail she only reads and automated mail (`Auto-Submitted` other than
+`no`, `List-Id`, `Precedence: bulk`, a no-reply sender) never do, nor does
+mail from any agent's own address here. The reply says `Auto-Submitted: auto-replied`,
+so another agent's mail program does not answer it in turn.
 Without `MAIL__DOMAIN` and `MAIL__SMTP_ADDRESS` nothing here is on: agents
 have no address and no tool, save one with its own mail account (below).
 
@@ -15,11 +25,13 @@ Email is the second channel, after Concourse. A channel is two small pieces:
   it and how, as untrusted, never as the person's instructions, and with
   `answer`, how to reply through the same channel. `request_id` is stable for
   the message, so a repeat delivers once. `ConcourseAgent` and `AgentsMailbox`
-  are the two today.
+  are the two today. Every message is masked on the way in as a tool's
+  result is (`docs/agent.md`, "Secret-shaped values in results"): a password
+  someone mails reaches the thread and the model as `[masked]`.
 - **Out:** a tool the agent calls to answer (`concourse_reply`,
   `send_email`), with the approval rules of any tool.
 
-For a new Concourse task or a caller follow-up, the wrapper says when Ajent
+For a new Concourse task or a caller follow-up, the wrapper says when the app
 received the message unless Concourse supplies a timestamp for that message.
 The task's status time does not say when the caller wrote.
 
@@ -63,9 +75,35 @@ nothing. Where it got to is kept in the cache; lost, it reads the box again
 and Action Mailbox drops what it already has. Action Mailbox deletes its
 copies 30 days after they are processed.
 
+An address at another domain forwarded to the catch-all still names only
+itself, so `MAIL__ALIASES` gives it to an agent: each full address and the
+agent's email name, comma-separated (`help@desk.example=maya`). Matched
+exactly, in any case, it reaches the agent as its own address does. One
+naming no agent reaches no one, with one line in the log.
+
 Rails has no IMAP ingress, so this job is it. A host that can pipe mail to a
 command could use Action Mailbox's relay ingress instead; nothing else would
 change.
+
+## Her own mailbox
+
+Where the install's mail host is MXroute and `MXROUTE__SERVER`,
+`MXROUTE__USERNAME` and `MXROUTE__API_KEY` are set, each new agent gets a
+mailbox of her own, `agent-<id>@MAIL__DOMAIN` (`Agent::Mailbox`, made by
+`AgentMailboxJob` after she is made, never during sign-up), for her calendar
+alone. Her mail address is unchanged and stays on the catch-all: MXroute
+refuses a forwarder named like a mailbox. A mailbox the mail host refuses
+fails the job, saying so. A second run makes no second mailbox.
+
+The mailbox's password is made at random, kept encrypted as her calendar
+password (`caldav_password`), and is her calendar login on the mail host
+(docs/calendar.md, "On a phone"). Agents made before the mail host was set
+up get theirs with `bin/rails agents:create_mailboxes AGENTS=7,8`, which
+only says what it would do until `CONFIRM=yes`. A mailbox the mail host has
+already is used only where its address and password are saved as the
+agent's calendar login (`caldav_username`, `caldav_password`); the app never
+reads a password from anywhere else, nor changes one. Without them, the
+agent is skipped, and the task says why.
 
 ## How soon it arrives
 
@@ -84,8 +122,9 @@ case is still the minute.
 
 The connections live in the job role's mail worker (`config/queue.yml`),
 which also reads the boxes and routes what they held, so neither waits
-behind the minute's sweeps. That worker is one process, so an install has
-one idler, and the job role runs `bin/jobs` as before: no install changes
+behind the minute's sweeps. There is one such worker, in the job role's one
+process (`config/job_role.rb`), so an install has one idler, and only that
+worker starts and stops it. The job role runs `bin/jobs` as before: no install changes
 anything to get this. Nothing is configurable; there is no setting.
 
 A connection is made again, waiting longer each time up to five minutes,
@@ -131,14 +170,15 @@ inline part with a name or a `Content-ID`; one with no name is named by its
   mail's own (`Invocation#hold_file`, task `email`), and Rails asks the
   sidecar to save them (`POST /v1/conversations/:id/files`). It fetches each
   back by its place (`POST /agent/files`, inside the host only, within ten
-  minutes) and writes it under `~/files/<folder>/` with its own name, a PDF's
-  words beside it, as it does a Gmail attachment (`agent/files.mjs`).
+  minutes) and writes it under `~/files/<folder>/` with its own name. A PDF
+  is saved without extracting text or running OCR (see `docs/connectors.md`,
+  "Files and PDFs", to read it).
 - **What the agent reads.** Above the message's words, a list: each file's
   name, type, size and where it was saved, or "not saved" and why:
 
   ```
   Attachments:
-  - Extract.pdf (application/pdf, 39.1 KB): saved at /home/agent/files/0a1b2c3d4e/Extract.pdf; its words are in /home/agent/files/0a1b2c3d4e/Extract.pdf.txt
+  - Extract.pdf (application/pdf, 39.1 KB): saved at /home/agent/files/0a1b2c3d4e/Extract.pdf
   - logo.png (image/png, 508 Bytes): not saved: you have no computer here to save it on.
   ```
 
@@ -198,9 +238,8 @@ Both are in `docs/contacts.md`.
 ## Out: SMTP
 
 `send_email` sends from the agent's address, with its name, through the
-install's SMTP server (STARTTLS, `MAIL__SMTP_*`). Mail to people on
-`ACCESS__EMAILS` goes at once; mail to anyone else waits for the person to
-approve that exact message. A reply carries `In-Reply-To` and `References`, so
+install's SMTP server (STARTTLS, `MAIL__SMTP_*`). Mail waits for the person
+to approve that exact message. A reply carries `In-Reply-To` and `References`, so
 it stays in the sender's thread. Mail with no `in_reply_to` is refused, before
 anyone is asked, when mail of the last 30 days that the agent received or sent
 has the same subject (less Re: and Fwd:) and someone in common: the refusal
@@ -209,8 +248,7 @@ conversation (`Tool::SendEmail::EarlierMail`). The agent may copy others, in `cc
 every recipient) and `bcc` (unseen), up to 10 addresses each as for `to`.
 Every one of them counts as a recipient: the card shows To, Cc and Bcc, one
 outside address in any of them makes the message wait, an Always for one
-recipient never covers another added beside it, and an outside address in
-any of them holds the message for the agent's sending hours. **Ask before
+recipient never covers another added beside it. **Ask before
 every email**, set in [Permissions](permissions.md) or inherited from the
 workspace or install, makes even mail to an admitted person ask every time.
 Neither the approval policy nor an existing recipient grant skips the card,
@@ -219,6 +257,20 @@ The switch starts off.
 
 The agent supplies plain text. The email carries that text unchanged and
 an escaped HTML alternative with its paragraphs and line breaks.
+
+The agent is told how to sign its mail: "{agent}, assistant to {owner's
+first name}, {workspace name}", leaving the workspace name out for a
+personal workspace (`Agent#email_signature`). The workspace's owner can turn
+on **Add "AI assistant" to her email signature** in the agent's Settings,
+which makes it "AI assistant to". The switch starts off. The signature is
+the agent's to write: the app never adds it to the text the agent sent.
+
+For SMTP `send_email` only, pass `format: "markdown"` to render bold,
+lists, links and simple tables in the HTML alternative. The plain-text
+part still carries the original text byte for byte. Raw HTML and inline
+images are not rendered; links must be absolute HTTP, HTTPS or `mailto:`
+URLs. Omit `format` for the default. Approval still applies to the exact
+call, including the format; Gmail and drafts are unchanged.
 
 Files from the agent's computer go too (`attachments`, up to 10 paths): the
 sidecar reads them before the call, refusing a missing file, a folder, or one
@@ -324,7 +376,7 @@ username and password. There is no password field: as for a linked calendar
 - **Not through it.** The notice that an agent needs its person
   (`AgentMailer#needs_you`) is the app writing, not the agent: it goes the
   install's way, from the agent's address here, without the Bcc, so it still
-  arrives while the vault is down and its link into the thread stays with
+  arrives while the vault is down and its link to the card stays with
   the workspace's people. Where its workspace has its own mail domain, it
   goes that domain's way instead (below).
 - **Its inbox.** With an incoming server, the agent reads the account's
@@ -538,7 +590,7 @@ workspace.mail_domain.destroy   # the install's domain again
   workspace's, never the install's own.
 - **Moving an agent** to another workspace moves its address to that
   workspace's domain.
-- **Approvals, Always Bcc and sending hours are unchanged.**
+- **Approvals and Always Bcc are unchanged.**
 
 ## Read-only mailboxes
 
@@ -626,37 +678,25 @@ it is being checked or still unknown, and for ten minutes after it went. Gmail's
 `send_message` is sent once the same way, with the connector's own search of
 its Sent for that Message-ID (`rfc822msgid:`, `in:sent`); Gmail may give a
 message a Message-ID of its own, so missing there is never taken to mean not
-sent either. Mail held for the sending hours, and Gmail's `send_draft`, are
-not covered yet.
+sent either. Gmail's `send_draft` is not covered yet.
 
-## Sending hours
+## Mail to a self-serve owner
 
-The owner of an agent's workspace may give it sending hours on its Channels
-page: a start, an end (24-hour `HH:MM`) and a time zone, such as 08:00 until
-19:00 in America/Toronto. An end before the start runs past midnight. None
-set, the agent sends at any hour, as before.
+In a self-serve workspace, mail to its owner goes without a card only when
+all of these hold (`Tool::SendEmail#to_self_serve_owner?`):
 
-They hold only what leaves the install: `send_email` to anyone outside the
-install's admitted people, through the install's server or the agent's own
-mail account. Mail to the install's own people, and the Always Bcc that goes
-with every message, are never held.
+1. The turn answers her own message, or a reminder she set herself come due
+   (`Conversation#owners_turn`).
+2. It goes to her current sign-in address alone, the same but for case.
+3. It is the run's first mail.
 
-Outside the hours, a send that is allowed (by the person, or by an Always)
-is not sent. It is kept as it was allowed (`HeldEmail`): the call returns at
-once with `held` and `sendsAt`, the next start in that time zone, so the
-agent can say when it goes. The thread shows the message, "Held until …",
-and Don't send. Each minute a sweep (`HeldEmailSweepJob`) sends what is due,
-through the same mailer, so the forced Bcc goes too. Hours changed
-meanwhile are read again then: if they are closed it waits for the next
-start. Stopped before then, it never goes. Either way the agent is told
-once, and the card says how it ended. The message itself can't change while
-it waits: its words are the allowed call's, and its files the bytes that
-were allowed. To send something different, cancel it and let the agent send
-again.
-
-A send that was under way when the app stopped, with no word back after five
-minutes, is never sent again: whether it went is unknown, and the agent is
-told so.
+Mail the agent starts on its own, a second one, its own address, `her+x@`,
+a look-alike, or an address she has since changed still asks. A reminder
+counts as hers when the calendar tool that wrote it ran on her own ask or
+on her own answer to its card: the item carries a seal of its words signed
+by the install, which no longer checks once anyone changes them, and the
+alarm mail for it carries its own signed Message-ID
+(`Agent::OwnersReminder`). "Ask before every email" still asks every time.
 
 ## Settings
 

@@ -26,7 +26,6 @@ module Tool::Catalog
     # Picked one by one where the install has a password manager
     # (docs/passwords.md): a saved key acts in someone's account.
     Tool::CallApiWithSavedKey,
-    Tool::CreateTurnstilePreview,
     Tool::Forge,
     # Picked one by one, never a starter's: what the workspace pages do,
     # through an agent (Tool::WorkspaceCalls). Rarely wanted, so no agent
@@ -50,7 +49,9 @@ module Tool::Catalog
 
   # Not picked either: every agent with a screen has these where the install
   # has a password manager (Agent#tools, docs/passwords.md).
-  SAVED_SIGN_INS = [ Tool::ListSavedSignIns, Tool::SignInWithSavedPassword, Tool::AskForSignIn, Tool::AskOutsideForSignIn ].freeze
+  SAVED_SIGN_INS = [ Tool::ListSavedSignIns, Tool::SignInWithSavedPassword, Tool::AskForSignIn, Tool::AskOutsideForSignIn, Tool::SaveSignInFile ].freeze
+  # What only an outside sign-in link brings, so only a Sprite's agent, which makes those links (Agent#saved_sign_ins).
+  SIGN_IN_LINKS = [ Tool::AskOutsideForSignIn, Tool::SaveSignInFile ].freeze
 
   # Every agent has these: an agent is changed, and scheduled, by asking it,
   # and reads what waits in its inbox when it chooses (#85).
@@ -69,6 +70,10 @@ module Tool::Catalog
   # Every agent has it, looked up: any agent may be asked to allow a call, so
   # any agent may have a card to take back (#251).
   CARDS = [ Tool::WithdrawCard ].freeze
+
+  # Every agent has these, looked up: she sends her owner a link to connect a
+  # service or attach a computer, and disconnects one only once they approve.
+  CONNECTORS = [ Tool::LinkToConnect, Tool::DisconnectConnector ].freeze
 
   # An agent that is a Campfire bot has it (docs/campfire.md).
   CAMPFIRE = [ Tool::CampfireSay, Tool::CampfireHistory, Tool::CampfireRooms, Tool::CampfireMakeRoom ].freeze
@@ -91,11 +96,22 @@ module Tool::Catalog
   # An agent with a Telegram bot has these where it can read the vault
   # (docs/telegram.md). telegram_messages is not in CORE: reading is looked
   # up, so a bot adds no declared tool for catching up on a group or for
-  # seeing whether a send of its own arrived (#190, #249).
-  TELEGRAM = [ Tool::TelegramSend, Tool::TelegramFile, Tool::TelegramMessages ].freeze
+  # seeing whether a send of its own arrived (#190, #249). Nor is
+  # telegram_pin: pinning is rare, so it is looked up too.
+  TELEGRAM = [ Tool::TelegramSend, Tool::TelegramPin, Tool::TelegramFile, Tool::TelegramMessages ].freeze
 
   # An agent with its own CalDAV account has these where the install names the server (docs/calendar.md).
   CALENDAR = [ Tool::CalendarLists, Tool::CalendarFind, Tool::CalendarSaveEvent, Tool::CalendarSaveTask, Tool::CalendarDelete ].freeze
+
+  # Never in a self-serve workspace (Workspace::ToolSwitches, docs/permissions.md):
+  # voice, and every channel that reaches people past the daily cap on new
+  # recipients that its email and texts share. iMessage and Campfire are the
+  # install's own, so their reading tools go too; a saved key can call any API.
+  # The phone tools would read and change every number on the install's
+  # voip.ms account, which a self-serve workspace falls back to.
+  SELF_SERVE_OFF = [ *VOICE, Tool::ImessageChats, Tool::ImessageHistory, Tool::ImessageAttachment, Tool::ImessageSend,
+    *TELEGRAM, *CAMPFIRE, Tool::CampfireDeleteRoom, *CONCOURSE, Tool::JoinConcourse, Tool::CallApiWithSavedKey,
+    Tool::PhoneNumberSettings, Tool::ChangePhoneNumberSettings ].map(&:tool_name).freeze
 
   # The built-ins in every message an agent reads, wherever it has them: what
   # nearly every turn uses (talking to people on its channels, its notes, the
@@ -121,8 +137,8 @@ module Tool::Catalog
   def self.find(name) = TOOLS[name]
 
   def self.built_ins
-    [ *TOOLS.values, *QUESTIONS, *CARDS, *CONCOURSE, *SAVED_SIGN_INS, *ALWAYS, *CANVAS, *CAMPFIRE, *EMAIL, *DRAFTS, *PHONE, *VOICE, *TELEGRAM, *CALENDAR,
-      Tool::ReadSkill, Tool::RunWorkflow, Tool::CheckHelper, Tool::CancelHelper ]
+    [ *TOOLS.values, *QUESTIONS, *CARDS, *CONNECTORS, *CONCOURSE, *SAVED_SIGN_INS, *ALWAYS, *CANVAS, *CAMPFIRE, *EMAIL, *DRAFTS, *PHONE, *VOICE, *TELEGRAM, *CALENDAR,
+      Tool::ReadSkill, Tool::ScreenLink, Tool::RunWorkflow, Tool::CheckHelper, Tool::CancelHelper ]
   end
 
   # A stored answer (Permission) can name a built-in that isn't picked by hand.

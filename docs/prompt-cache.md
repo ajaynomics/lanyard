@@ -35,6 +35,11 @@ provider read everything after it again:
   saved note changes them;
 - a summary of earlier messages (`/compact`, or when the context fills).
 
+Opus 5.5 subscription turns send the selected effort in the request's top-level
+field. The subscription endpoint can reject a trailing effort marker instead
+of a final user message. The different encoding can miss the existing cache
+once; it rewrites no stored history. API-key requests and summaries are unchanged.
+
 ## Tool changes keep the cache
 
 A change to the agent's tools need not start the cache over: the sidecar adds
@@ -56,7 +61,7 @@ next two requests read it all again. So:
 
 ## What the thread shows
 
-- **Under a reply that missed:** "Cache missed: 84k tokens read again in full."
+- **In Details, as the last reply's, when it missed:** "Cache missed: 84k tokens read again in full."
   and the likeliest reason: the cache had lapsed (and how long it had been),
   the model changed, or something the agent reads first changed. The count is
   what that reply read in full: its new words and those it wrote to the cache.

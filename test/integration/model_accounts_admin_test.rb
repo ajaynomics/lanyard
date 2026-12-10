@@ -10,11 +10,11 @@ class ModelAccountsAdminTest < ActionDispatch::IntegrationTest
   setup { install_sidecar_settings }
   teardown { remove_sidecar_settings }
 
-  test "an ordinary user can neither see nor change the model accounts" do
+  test "an ordinary user can neither see nor change the model accounts, and is sent to their workspace's own instead" do
     sign_in_via_ajent(subject: "member", email: "member@example.com")
 
     get subscriptions_path
-    assert_response :not_found
+    assert_redirected_to workspace_credentials_path(User.find_by!(oidc_sub: "member").personal_workspace) # tenancy-ok: the person this test signed in
     delete subscription_path("anthropic"), params: { version: 1 }
     assert_response :not_found
     post subscription_login_path("anthropic"), params: { version: 1 }
@@ -40,6 +40,63 @@ class ModelAccountsAdminTest < ActionDispatch::IntegrationTest
       get agent_path(agent)
       assert_select "a[href=?]", subscriptions_path
     end
+  end
+
+  test "an ordinary user can neither lend the install's sign-in nor put a workspace on the gateway's models" do
+    sign_in_via_ajent(subject: "member", email: "member@example.com")
+    agent = User.find_by!(oidc_sub: "member").agents.first # tenancy-ok: the person this test signed in
+
+    post subscriptions_lending_path, params: { lending: { workspace_id: agent.workspace_id } }
+    assert_response :not_found
+    post subscriptions_lending_path, params: { lending: { agent_id: agent.id } }
+    assert_response :not_found
+    post subscriptions_gateway_workspaces_path, params: { workspace_id: agent.workspace_id }
+    assert_response :not_found
+    assert_not agent.reload.install_sign_in?
+    assert_not agent.workspace.reload.install_sign_in?
+    assert_not agent.workspace.gateway_only?
+  end
+
+  test "an admin lends the install's sign-in to a workspace or one agent, and takes it back" do
+    sign_in_via_ajent
+    agent = create_user(name: "Owner").agents.sole
+
+    post subscriptions_lending_path, params: { lending: { workspace_id: agent.workspace_id } }
+    assert_redirected_to subscriptions_path
+    assert agent.workspace.reload.install_sign_in?
+    assert_not agent.reload.install_sign_in?
+    delete subscriptions_lending_path, params: { lending: { workspace_id: agent.workspace_id } }
+    assert_not agent.workspace.reload.install_sign_in?
+
+    post subscriptions_lending_path, params: { lending: { agent_id: agent.id } }
+    assert agent.reload.install_sign_in?
+    assert_not agent.workspace.reload.install_sign_in?
+    delete subscriptions_lending_path, params: { lending: { agent_id: agent.id } }
+    assert_not agent.reload.install_sign_in?
+
+    post subscriptions_lending_path, params: { lending: { agent_id: 0 } }
+    assert_response :not_found
+  end
+
+  test "an admin's console lists what the install's sign-in is lent to, and which workspaces use the gateway's models alone" do
+    sign_in_via_ajent
+    %w[ anthropic openai-codex openai-chatgpt anthropic-api ].each do |provider|
+      stub_request(:get, "#{SIDECAR}/v1/subscriptions/#{provider}")
+        .to_return(body: { connected: false, configured: true, version: 0, hint: nil, pending: nil, fallback: false }.to_json)
+    end
+    agent = create_user(name: "Owner").agents.sole
+    agent.update!(install_sign_in: true)
+    client = Workspace.make(name: "Northwind", owner: agent.user)
+    client.update!(install_sign_in: true, gateway_only: true)
+
+    get subscriptions_path
+    assert_select "#lendings .ui-row", 2
+    assert_select "#lendings", /#{agent.name}/
+    assert_select "#lendings", /Northwind/
+    assert_select "#gateway_workspaces .ui-row", 1
+    assert_select "#gateway_workspaces", /Northwind/
+    assert_select "form[action=?]", subscriptions_lending_path
+    assert_select "form[action=?]", subscriptions_gateway_workspaces_path
   end
 
   test "an admin reaches them" do

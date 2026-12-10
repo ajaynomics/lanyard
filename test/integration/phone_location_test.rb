@@ -6,7 +6,7 @@ class PhoneLocationTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
   VERIFIER = "proof-only-verifier-abcdefghijklmnopqrstuvwxyz".freeze
   PHONE = { "User-Agent" => "NativeSignIn/1; Hotwire Native iOS; bridge-components: [phone-location]" }.freeze
-  PURPOSE = "Ajent uses your location when you ask your agent where you are, or for things nearby.".freeze
+  PURPOSE = "Lanyard uses your location when you ask your agent where you are, or for things nearby.".freeze
 
   setup do
     install_sidecar_settings
@@ -95,15 +95,13 @@ class PhoneLocationTest < ActionDispatch::IntegrationTest
     call = ask_location
     route = location_path(call)
     outsider = User.sign_in!(sub: "other-location-owner", email: "outsider@example.com", name: "Other owner")
-    with_setting(:access, :emails, [ @user.email, outsider.email ]) do
-      phone = sign_in_phone(user: outsider)
-      phone.post route, as: :json
-      phone.assert_response :not_found
-      phone.patch route, params: share, as: :json
-      phone.assert_response :not_found
-      phone.delete route, params: { outcome: "declined" }, as: :json
-      phone.assert_response :not_found
-    end
+    phone = sign_in_phone(user: outsider)
+    phone.post route, as: :json
+    phone.assert_response :not_found
+    phone.patch route, params: share, as: :json
+    phone.assert_response :not_found
+    phone.delete route, params: { outcome: "declined" }, as: :json
+    phone.assert_response :not_found
     assert_predicate call.reload, :awaiting_person?
     assert_nil call.location_session_digest
     assert_nil call.result
@@ -134,7 +132,7 @@ class PhoneLocationTest < ActionDispatch::IntegrationTest
     get conversation_path(@conversation), headers: PHONE
     assert_select 'meta[name="native-phone-session"]', count: 0
     assert_select "button:not([hidden])", text: "Share location once", count: 0
-    assert_select "button", "I don't have an iPhone"
+    assert_select "button", "I don’t have an iPhone"
     post route, headers: PHONE, as: :json
     assert_response :forbidden
     patch route, headers: PHONE, params: share, as: :json

@@ -15,7 +15,7 @@ module Agents
       if @agent.move_to(destination, by: Current.user)
         ahoy.track "Agent moved", agent_id: @agent.id
         enter_workspace destination
-        redirect_to @agent, status: :see_other, notice: "Moved #{@agent} to #{destination}."
+        redirect_to agent_page_path(@agent), status: :see_other, notice: "Moved #{@agent} to #{destination}."
       else
         render :new, status: :unprocessable_entity
       end

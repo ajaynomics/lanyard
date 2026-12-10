@@ -1,7 +1,7 @@
 require "test_helper"
 require_relative "../test_helpers/fake_ajent"
 
-# Sign-in through the real OmniAuth strategy against a fake Ajent: discovery,
+# Sign-in through the real OmniAuth strategy against a fake provider: discovery,
 # PKCE, nonce, the signed ID token and user info all run. Nothing here uses
 # OmniAuth's test mode, so a mistake in the strategy's settings fails here.
 class AjentSignInTest < ActionDispatch::IntegrationTest
@@ -16,14 +16,14 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
 
   test "an admitted person with a verified email signs in and meets the starter agent, keyed by sub" do
     sign_in_through @ajent
-    assert_redirected_to root_path
-    follow_redirect! while response.redirect?
+    assert_redirected_to edit_username_path
+    claim_username
 
-    user = User.find_by!(oidc_sub: "ajent-maya") # tenancy-ok: test reads the person it signed in
+    user = User.find_by!(oidc_sub: "sub-maya") # tenancy-ok: test reads the person it signed in
     assert_equal "operator@example.com", user.email
     assert_equal "Assistant", user.agents.sole.name
-    assert_select "h1", "Agents"
-    assert_select ".conversation-row__name", "Assistant"
+    assert_select "h1", "Your office"
+    assert_select ".home-card h2", "Assistant"
   end
 
   test "the session cookie is httponly, lax, and expires" do
@@ -37,34 +37,90 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     assert_equal Rails.env.production?, Rails.application.config.session_options[:secure]
   end
 
+  test "signing out ends the session here and sends the browser to the provider's end_session_endpoint, to end its session too" do
+    sign_in_through @ajent
+    delete sign_out_path
+
+    assert_response :see_other
+    logout = URI(response.location)
+    assert_equal "https://www.example.com/oauth/logout", "#{logout.scheme}://#{logout.host}#{logout.path}"
+    params = Rack::Utils.parse_query(logout.query)
+    assert_equal root_url, params["post_logout_redirect_uri"]
+    hint = JSON::JWT.decode(params["id_token_hint"], :skip_verification)
+    assert_equal [ Rails.application.config.x.oidc.issuer, Rails.application.config.x.oidc.client_id ], hint.values_at(:iss, :aud)
+
+    get root_path
+    assert_redirected_to sign_in_path
+  end
+
+  test "when the provider cannot be reached at sign-out, only the session here ends" do
+    sign_in_through @ajent
+    stub_request(:get, %r{/\.well-known/openid-configuration\z}).to_timeout
+    delete sign_out_path
+
+    assert_redirected_to sign_in_path
+    get root_path
+    assert_redirected_to sign_in_path
+  end
+
   test "a page asked for while signed out, with its query, is where sign-in comes back to" do
     get connectors_path(gallery: "clio", q: "a b")
     assert_redirected_to sign_in_path
 
     sign_in_through @ajent
+    assert_redirected_to edit_username_path
+    patch username_path, params: { user: { username: "maya" } }
     assert_redirected_to "/connectors?gallery=clio&q=a+b"
   end
 
-  test "an email Ajent has not verified signs nobody in" do
+  test "an email the provider has not verified signs nobody in" do
     sign_in_through FakeAjent.new(email_verified: false)
     assert_redirected_to sign_in_path
     follow_redirect!
-    assert_select ".flash", /not set up/
+    assert_select ".flash", "Confirm your email first. We sent you a link."
+    assert_select "a[href=?]", "#{Rails.application.config.x.oidc.issuer}/users/confirmation/new", text: "Send it again"
 
     assert_equal 0, User.count # tenancy-ok: proving nobody was created
   end
 
-  test "a verified email that is not on the list signs nobody in" do
+  test "a verified stranger signs in when open sign-up is on" do
     sign_in_through FakeAjent.new(email: "stranger@example.com")
-    follow_redirect!
-    assert_select ".flash", /not set up/
+    assert_redirected_to edit_username_path
 
     get root_path
+    assert_response :success
+  end
+
+  test "a stranger open sign-up admits starts in a self-serve workspace of their own, with the starter" do
+    sign_in_through FakeAjent.new(sub: "sub-stranger", email: "stranger@example.com")
+    assert_redirected_to edit_username_path
+
+    stranger = User.find_by!(oidc_sub: "sub-stranger") # tenancy-ok: test reads the person it signed in
+    assert stranger.personal_workspace.self_serve?
+    assert_equal [ stranger.personal_workspace ], stranger.workspaces.to_a
+    assert_equal "Assistant", stranger.agents.sole.name
+  end
+
+  test "every stranger open sign-up admits gets a starter of their own; each listed person starts with their own" do
+    sign_in_through FakeAjent.new(sub: "sub-first", email: "first@example.com")
+    sign_in_through FakeAjent.new(sub: "sub-second", email: "second@example.com")
+    sign_in_through FakeAjent.new(sub: "sub-maya", email: "member@example.com")
+
+    first, second, listed = %w[ sub-first sub-second sub-maya ].map { User.find_by!(oidc_sub: it) } # tenancy-ok: test reads the people it signed in
+    assert_equal "Assistant", first.agents.sole.name
+    assert_equal "Assistant", second.agents.sole.name
+    assert_not_equal first.agents.sole.email_name, second.agents.sole.email_name
+    assert second.agents.sole.workspace.self_serve?
+    assert_equal 1, listed.agents.count, "each person the install lists gets their own starter"
+  end
+
+  test "an unverified stranger cannot sign in even when open sign-up is on" do
+    sign_in_through FakeAjent.new(email: "stranger@example.com", email_verified: false)
     assert_redirected_to sign_in_path
     assert_equal 0, User.count # tenancy-ok: proving nobody was created
   end
 
-  test "a person who says no at Ajent, or a forged state, is told sign-in did not complete" do
+  test "a person who says no at the provider, or a forged state, is told sign-in did not complete" do
     stub_request(:any, FakeAjent::URLS).to_rack(@ajent)
     post ajent_auth_path
     get @ajent.deny(response.location)
@@ -79,7 +135,7 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     assert_equal 0, User.count # tenancy-ok: proving nobody was created
   end
 
-  test "an Ajent that cannot be reached admits nobody, and says so" do
+  test "a provider that cannot be reached admits nobody, and says so" do
     [ :to_timeout, [ :to_return, { status: 503 } ], [ :to_raise, SocketError ] ].each do |outage|
       stub = stub_request(:any, FakeAjent::URLS)
       outage.is_a?(Array) ? stub.public_send(outage.first, outage.last) : stub.public_send(outage)
@@ -87,7 +143,7 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
       post ajent_auth_path
       follow_redirect!
       assert_response :service_unavailable, outage.inspect
-      assert_select "h1", "Ajent isn't reachable"
+      assert_select "h1", "SSO isn’t reachable"
 
       get root_path
       assert_redirected_to sign_in_path
@@ -95,7 +151,7 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     assert_equal 0, User.count # tenancy-ok: proving nobody was created
   end
 
-  test "an Ajent that goes down between the two halves of sign-in admits nobody" do
+  test "a provider that goes down between the two halves of sign-in admits nobody" do
     stub_request(:any, FakeAjent::URLS).to_rack(@ajent)
     post ajent_auth_path
     callback = @ajent.approve(response.location)
@@ -105,12 +161,12 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     follow_redirect!
 
     assert_response :service_unavailable
-    assert_select "h1", "Ajent isn't reachable"
+    assert_select "h1", "SSO isn’t reachable"
     get root_path
     assert_redirected_to sign_in_path
   end
 
-  test "people already signed in keep working while Ajent is down: no call to it per request" do
+  test "people already signed in keep working while the provider is down: no call to it per request" do
     sign_in_through @ajent
     stub_request(:any, FakeAjent::URLS).to_timeout
     WebMock.reset_executed_requests!
@@ -120,20 +176,12 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     assert_not_requested :any, FakeAjent::URLS
   end
 
-  test "taking someone off the list ends their session on the next request" do
-    sign_in_through @ajent
-    follow_redirect! while response.redirect?
-    assert_response :success
+  test "the sign-in button names the install's provider, or SSO where it names none" do
+    get sign_in_path
+    assert_select "button", "Continue with SSO"
 
-    with_setting(:access, :emails, []) do
-      get root_path
-      assert_redirected_to sign_in_path
-      follow_redirect!
-      assert_select ".flash", /not set up/
-    end
-
-    get root_path
-    assert_redirected_to sign_in_path, "the session itself is gone, not only refused while the list was empty"
+    with_setting(:oidc, :name, "Example") { get sign_in_path }
+    assert_select "button", "Continue with Example"
   end
 
   # The sign-in page sends a session onwards to the agents, and the agents
@@ -142,16 +190,17 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
   test "a session whose person is gone is ended, and the sign-in page shows" do
     sign_in_through @ajent
     follow_redirect! while response.redirect?
-    User.find_by!(oidc_sub: "ajent-maya").destroy! # tenancy-ok: the test removes the person it signed in
+    User.find_by!(oidc_sub: "sub-maya").destroy! # tenancy-ok: the test removes the person it signed in
 
     get root_path
     assert_redirected_to sign_in_path
     follow_redirect!
     assert_response :success
-    assert_select "button", "Sign in with Ajent"
+    assert_select "button", "Continue with SSO"
   end
 
-  test "someone Access signed in is claimed by their Ajent sub, and nothing they made is lost" do
+  test "someone Access signed in is claimed by their provider sub, and nothing they made is lost" do
+    User.create!(oidc_sub: "cloudflare-access:operator@example.com", email: "operator@example.com") # an ordinary workspace, as before sign-up was open
     access = User.sign_in!(sub: "cloudflare-access:operator@example.com", email: "operator@example.com", name: nil)
     agent = access.agents.sole
     agent.update!(instructions: "Edited, since")
@@ -163,7 +212,7 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     assert_response :success
 
     assert_equal 1, User.count # tenancy-ok: proving nobody was duplicated
-    claimed = User.find_by!(oidc_sub: "ajent-maya") # tenancy-ok: test reads the person it signed in
+    claimed = User.find_by!(oidc_sub: "sub-maya") # tenancy-ok: test reads the person it signed in
     assert_equal access.id, claimed.id
     assert_equal [ agent.id ], claimed.agents.ids
     assert_equal "Edited, since", claimed.agents.sole.reload.instructions
@@ -175,13 +224,14 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     assert_equal 1, User.count, "signing in again finds the same person by sub" # tenancy-ok: proving nobody was duplicated
   end
 
-  test "an Ajent subject that already has a row wins, and the Access row is left alone" do
+  test "a provider subject that already has a row wins, and the Access row is left alone" do
+    User.create!(oidc_sub: "cloudflare-access:operator@example.com", email: "operator@example.com") # an ordinary workspace, as before sign-up was open
     access = User.sign_in!(sub: "cloudflare-access:operator@example.com", email: "operator@example.com", name: nil)
-    existing = User.sign_in!(sub: "ajent-maya", email: "someone-else@example.com", name: nil)
+    existing = User.sign_in!(sub: "sub-maya", email: "someone-else@example.com", name: nil)
 
     sign_in_through @ajent
 
-    assert_equal "ajent-maya", existing.reload.oidc_sub
+    assert_equal "sub-maya", existing.reload.oidc_sub
     assert_equal "operator@example.com", existing.email
     assert_equal "cloudflare-access:operator@example.com", access.reload.oidc_sub
     assert_equal 2, User.count # tenancy-ok: proving nothing was merged or deleted
@@ -196,13 +246,18 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     assert_equal 2, User.count # tenancy-ok: proving nobody was claimed by email alone
   end
 
+  test "the front door has one bright way in" do
+    get sign_in_path
+    assert_select "section.sign-in--door button.sign-in__door", "Continue with SSO"
+  end
+
   test "the sign-in page names the provider from settings, and offers no way in where none is set up" do
     get sign_in_path
-    assert_select "button", "Sign in with Ajent"
+    assert_select "button", "Continue with SSO"
 
     with_setting(:oidc, :name, "Acme ID") do
       get sign_in_path
-      assert_select "button", "Sign in with Acme ID"
+      assert_select "button", "Continue with Acme ID"
       assert_select "p", /Acme ID account/
     end
 

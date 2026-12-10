@@ -1,4 +1,7 @@
 class ConversationsController < ApplicationController
+  # The home page's ways to see the agents: a card each (Agent::Card), their threads as a list, or as a reporting chart.
+  LENSES = %w[ cards list chart ].freeze
+
   allow_watch_access only: :index
 
   # Every workspace the person is in, each its agents (Workspace::Group). The
@@ -10,6 +13,8 @@ class ConversationsController < ApplicationController
     respond_to do |format|
       format.html do
         @list = list_params
+        # Words or a filter look through threads, so they show as the list.
+        @list[:lens] = "list" if @list[:lens] == "cards" && @list.slice(:q, :agent_id, :filter).any?
         # A live tree reloads just its workspace, with this person's controls.
         only = Current.user.workspaces.find(params[:workspace_id]) if params[:workspace_id]
         # Words with an agent chosen search its messages, a batch at a time; words alone, agents' names.
@@ -31,8 +36,13 @@ class ConversationsController < ApplicationController
     end
   end
 
+  # At its agent's address, /maya/ada, for an agent's thread: an old link, by its id or a username they left, is
+  # sent there for good, with what it asked.
   def show
-    @conversation = find_in_workspace(:conversations, params[:id])
+    @conversation = params[:handle] ? find_agent_by_address.conversation : find_in_workspace(:conversations, params[:id])
+    raise ActiveRecord::RecordNotFound unless @conversation
+    page = conversation_page_path(@conversation)
+    return redirect_to [ page, request.query_string.presence ].compact.join("?"), status: :moved_permanently unless request.path == page
     @agent = @conversation.agent
     # The sidecar is asked once the page listens (WorkspaceStreamsChannel), so nothing it says is missed.
     # Opened, it is read. Turbo fetching it ahead of a click is not opening it,
@@ -57,10 +67,10 @@ class ConversationsController < ApplicationController
       return "list" if hotwire_native_app?
 
       key = "agents_lens_#{Current.user.id}"
-      requested = params[:lens].presence_in(%w[ list chart ])
+      requested = params[:lens].presence_in(LENSES)
       if requested && !turbo_frame_request? && request.headers["X-Sec-Purpose"] != "prefetch" && !params[:workspace_id]
         cookies.permanent[key] = { value: requested, httponly: true, same_site: :lax }
       end
-      requested || cookies[key].presence_in(%w[ list chart ]) || "list"
+      requested || cookies[key].presence_in(LENSES) || "cards"
     end
 end

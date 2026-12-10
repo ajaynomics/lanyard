@@ -15,6 +15,7 @@ class AgentWorkspacesTest < ApplicationSystemTestCase
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/\d+/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
     @alice = create_user(name: "Alice", email: "member@example.com")
     sign_in_via_ajent
+    choose_the_list
     @bob = User.find_by!(oidc_sub: "42") # tenancy-ok: the test reads the person it signed in
     @bob.start_agent("Bob's own") if @bob.agents.none?
     @household = Workspace.create!(name: "Household")
@@ -27,7 +28,7 @@ class AgentWorkspacesTest < ApplicationSystemTestCase
   end
 
   test "New agent makes the agent in the workspace he chooses, from its group or on the form" do
-    visit root_path
+    visit conversations_path
     within("#group_workspace_#{@household.id}") { click_on "Make your first" }
     assert_select "Workspace", selected: "Household"
     fill_in "Name", with: "Pantry"

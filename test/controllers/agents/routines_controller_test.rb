@@ -46,6 +46,14 @@ class Agents::RoutinesControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "the page names the agent's zone in words" do
+    @agent.update!(time_zone: "Eastern Time (US & Canada)")
+    get agent_routines_path(@agent)
+
+    assert_select ".ui-group__help", text: /Times are in .+’s time zone, Eastern time\./
+    assert_select ".ui-group__help", text: /US & Canada/, count: 0
+  end
+
   test "another person's routine is not found" do
     other = create_user(name: "Mallory").agents.sole
     routine = other.routines.create!(schedule: "every day at 8am", prompt: "x")

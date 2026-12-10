@@ -11,8 +11,9 @@ class Invocation::ForgeWrite
   end
 
   def blocked?
-    ledger.where("json_extract(invocations.result, '$.forge_write') = ?", UNRESOLVED.fetch("forge_write"))
-      .find_each.any? { |earlier| earlier.call_arguments.values_at("repo", "branch") == target }
+    ledger.where.not(result: nil).find_each.any? do |earlier|
+      earlier.call_arguments.values_at("repo", "branch") == target && recorded(earlier, "forge_write") == UNRESOLVED.fetch("forge_write")
+    end
   end
 
   def reserve!
@@ -48,11 +49,10 @@ class Invocation::ForgeWrite
     def target = @invocation.call_arguments.values_at("repo", "branch")
 
     def receipt_used?(id)
-      ledger.succeeded.where("json_extract(invocations.result, '$.receipt_id') = ?", id).exists?
+      ledger.succeeded.where.not(result: nil).find_each.any? { recorded(it, "receipt_id") == id }
     end
 
-    def ledger
-      calls = @invocation.workspace.invocations
-      calls.where(tool_name: "forge").or(calls.where(tool_name: "use_tool").where("json_extract(invocations.arguments, '$.name') = ?", "forge"))
-    end
+    def recorded(invocation, key) = invocation.result.then { it[key] if it.is_a?(Hash) }
+
+    def ledger = @invocation.workspace.invocations.with_call_name("forge")
 end

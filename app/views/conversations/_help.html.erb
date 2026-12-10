@@ -16,7 +16,10 @@
     <% end %>
   </dl>
   <p class="muted">
-    Saved prompts and skills belong to <%= agent %>; add them in its <%= link_to "Skills", agent_skills_path(agent) %> and <%= link_to "Commands", agent_prompts_path(agent) %> settings.
+    <%# A self-serve owner has no Skills or Commands settings (SettingsHelper#agent_sections). -%>
+    <% unless agent.workspace.self_serve? %>
+      Saved prompts and skills belong to <%= agent %>; add them in its <%= link_to "Skills", agent_section_path(agent, :skills) %> and <%= link_to "Commands", agent_section_path(agent, :prompts) %> settings.
+    <% end %>
     Anything else starting with <kbd>/</kbd> is sent as a message.
   </p>
   <h2 class="help__title">Keyboard</h2>

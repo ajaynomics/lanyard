@@ -36,7 +36,7 @@ class WorkspaceConnectorsTest < ActionDispatch::IntegrationTest
   test "in the shared workspace Bob manages its connector, made by Alice, and never reaches Alice's personal ones" do
     get workspace_connectors_path(@shared)
     assert_response :success
-    assert_select "h2", text: "Household's connectors"
+    assert_select "h2", text: "Household’s connections"
     assert_select "a[href='#{connector_path(@shared_connector)}']"
     assert_select "a[href='#{connector_path(@bobs_own)}']", count: 0
     get connector_path(@shared_connector)
@@ -68,7 +68,8 @@ class WorkspaceConnectorsTest < ActionDispatch::IntegrationTest
 
   test "his personal workspace's connectors list his own, never the shared one's, nor does a stranger reach his" do
     get workspace_connectors_path(@bob.personal_workspace)
-    assert_select "h2", text: "Your connectors"
+    assert_select "h2", text: "Your connections"
+    assert_select "h2#gallery_title", text: "Add a connection"
     assert_select "a[href='#{connector_path(@bobs_own)}']"
     assert_select "a[href='#{connector_path(@shared_connector)}']", count: 0
 

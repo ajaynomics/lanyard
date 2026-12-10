@@ -1,6 +1,7 @@
-# Who answers an outside contact in a workspace: mail or a text from them to
-# any of its agents reaches this agent alone (ReceivedMail#deliver_to). Only
-# the workspace's owner keeps the list.
+# Who answers an outside contact in a workspace: their forwarded texts, and
+# their mail found in one of its agents' own inboxes, reach this agent alone
+# (ReceivedMail#deliver_to). Mail whose address names an agent goes to that
+# agent. Only the workspace's owner keeps the list.
 class Workspace::ContactRoute < ApplicationRecord
   belongs_to :workspace
   belongs_to :agent

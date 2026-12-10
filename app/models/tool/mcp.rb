@@ -39,8 +39,17 @@ class Tool::Mcp
   # Files on the agent's computer that a call names, which the sidecar reads and
   # hands over first, as for send_email (Tool.reads_files). Only Rails can opt in.
   def files_argument = wiki_upload? ? "attachments" : (listing["reads_files"] if server.own_listing?)
-  def files_limits = (Tool::Attaching.limits if files_argument)
+  def files_limits
+    return unless files_argument
+
+    Tool::Attaching.limits.then do |limits|
+      drive_upload? ? limits.transform_values { [ it, DurableAssistants::Google::Drive::MULTIPART_LIMIT ].min } : limits
+    end
+  end
+
   def files_declaration = files_limits&.then { { argument: files_argument, maxBytes: it[:each], maxTotalBytes: it[:total] } }
+
+  def drive_upload? = server.google == :drive && listing["name"] == "upload_file"
 
   def errors_for(values)
     JSONSchemer.schema(schema, regexp_resolver: "ecma").validate(values).map { it["error"] }
@@ -98,8 +107,11 @@ class Tool::Mcp
   # send_message is the one such send. Its Message-ID when found, nil when not.
   def self.find_dispatched(dispatch)
     tool = dispatch.conversation.tool(dispatch.tool_name)
-    raise Dispatch::LookupFailed, "#{dispatch.tool_name} is no longer connected" unless tool.is_a?(Tool::Mcp) && tool.server.google
-    dispatch.provider_id if McpServer::Google.new(tool.server).sent_id(dispatch.provider_id)
+    unless tool.is_a?(Tool::Mcp) && tool.server.google == :gmail && tool.listing["name"] == "send_message"
+      raise Dispatch::LookupFailed, "#{dispatch.tool_name} is no longer connected"
+    end
+    google = McpServer::Google.new(tool.server, conversation: dispatch.conversation, tool: tool.listing["name"])
+    dispatch.provider_id if google.sent_id(dispatch.provider_id)
   rescue DurableAssistants::Google::Error, McpServer::Unreachable => problem
     raise Dispatch::LookupFailed, problem.message
   end
@@ -122,7 +134,11 @@ class Tool::Mcp
     def previews? = attaching? || (@tool.server.google.present? && @tool.listing["name"] == "send_draft")
 
     def preview
-      return McpServer::Google.new(@tool.server).preview(@tool.listing["name"], arguments) unless @tool.files_argument
+      unless @tool.files_argument
+        name = @tool.listing["name"]
+        return McpServer::Google.new(@tool.server, conversation: conversation, tool: name).preview(name, arguments)
+      end
+
       found = attached_files
       return { "error" => "#{File.basename(missing(found))} didn't arrive from the computer. Ask the agent to send again." } if missing(found)
       files = { "attachments" => attachments_shown(found), "digest" => attachments_digest(found) }
@@ -148,12 +164,18 @@ class Tool::Mcp
     # until it is fetched, so send_draft is not checked here.
     def contacts = @tool.server.google && @tool.listing["name"] == "send_message" ? arguments.values_at("to", "cc", "bcc").flatten.compact : []
 
+    def refusal
+      drive_path_refusal || McpServer::Google.new(@tool.server).archive_refusal(@tool.listing["name"]) || super
+    end
+
     def call(**arguments)
       return upload_to_wiki(arguments) if @tool.wiki_upload?
       arguments = with_files(arguments) if @tool.files_argument
       return send_mail_once(arguments) if McpServer::Google.new(@tool.server).sends_mail?(@tool.listing["name"])
       result = @tool.server.call_tool(@tool.listing["name"], arguments, conversation: conversation)
       raise Refusal, "#{@tool.tool_name} failed: #{text_of(result["content"]).presence || 'no reason given'}".truncate(1_000) if result["isError"]
+      receipt = McpServer::WikiUpdate.receipt(@tool.server, @tool.listing["name"], arguments[:editMode], result)
+      return receipt if receipt
 
       images = []
       remaining = Array(result["content"]).reject do |block|
@@ -220,8 +242,18 @@ class Tool::Mcp
       end
 
       def with_files(arguments)
-        arguments.except(:attachments).merge(files: received_files.map { [ it.name, it.file.download ] })
+        problem = drive_path_refusal
+        raise Refusal, problem if problem
+        arguments.except(:attachments).merge(files: received_files.map { [ attachment_name(it), it.file.download ] })
       end
+
+      def drive_path_refusal
+        if @tool.drive_upload? && !Upload.in_agent_home?(conversation, attached_paths.first.to_s)
+          "Choose one file under the agent's home folder."
+        end
+      end
+
+      def attachment_name(upload) = @tool.drive_upload? ? File.basename(upload.path) : super
 
       # One missing file stops the call, named by its file name alone.
       def received_files

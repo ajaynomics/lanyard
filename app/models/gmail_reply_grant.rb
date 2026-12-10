@@ -94,7 +94,7 @@ class GmailReplyGrant < ApplicationRecord
 
     def one_conversation_grant
       if mcp_server.gmail_reply_grants.where.not(id: id).exists?
-        errors.add(:base, "This conversation's Gmail connector already has a reply grant")
+        errors.add(:base, "This conversation’s Gmail connector already has a reply grant")
       end
     end
 end

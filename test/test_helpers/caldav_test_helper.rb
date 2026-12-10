@@ -15,6 +15,7 @@ module CaldavTestHelper
     @caldav_items = Hash.new { |items, list| items[list] = {} }
     @caldav_account = [ username, password ]
     @caldav_shared = {}
+    @caldav_address_books = []
     stub_request(:any, /\A#{Regexp.escape(URL)}/).to_return { caldav_answer(it) }
     @caldav_items
   end
@@ -25,6 +26,11 @@ module CaldavTestHelper
   def share_caldav_list(name, title: "Robin's tasks", component: "VTODO", owner: "/robin/")
     @caldav_shared[name] = [ title, component, owner ]
   end
+
+  # An address book in the account's home, listed ahead of its lists. Radicale
+  # describes one with every calendar component it would take, as it does a
+  # calendar, and refuses an event or a task put in it with a 400.
+  def add_caldav_address_book(name = "contacts") = @caldav_address_books << name
 
   def remove_caldav = Rails.application.config.x.caldav[:url] = @caldav_previous
 
@@ -55,6 +61,7 @@ module CaldavTestHelper
       stored = @caldav_items[list][id]
       return { status: 412 } if request.headers["If-None-Match"] == "*" && stored
       return { status: 412 } if request.headers["If-Match"] && stored&.first != request.headers["If-Match"]
+      return { status: 400 } if list.in?(@caldav_address_books) # Item type 'VCALENDAR' not supported in 'VADDRESSBOOK' collection
       Icalendar::Calendar.parse(request.body).first or return { status: 400 }
       return { status: 400 } if request.body.match?(/^TRIGGER[^:]*:-?P\r?$/) # Radicale refuses a duration of "P"
       caldav_put(list, id, request.body)
@@ -65,13 +72,14 @@ module CaldavTestHelper
     def home_and_lists(home)
       own = LISTS.map { |name, (title, component)| collection(home + name + "/", title, component, owner: home) }
       shared = @caldav_shared.map { |name, (title, component, owner)| collection(home + name + "/", title, component, owner: owner, shared_from: owner + name + "/") }
-      [ collection(home, "Home", nil, owner: home), *own, *shared ]
+      books = @caldav_address_books.map { address_book(home + it + "/", owner: home) }
+      [ collection(home, "Home", nil, owner: home), *books, *own, *shared ]
     end
 
     def multistatus(responses)
       { status: 207, headers: { "Content-Type" => "application/xml" }, body: <<~XML }
         <?xml version="1.0"?>
-        <multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/">#{responses.join}</multistatus>
+        <multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CR="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/">#{responses.join}</multistatus>
       XML
     end
 
@@ -85,6 +93,15 @@ module CaldavTestHelper
         #{"<C:supported-calendar-component-set><C:comp name=\"#{component}\"/></C:supported-calendar-component-set>" if component}
         #{"<owner><href>#{owner}</href></owner>" if owner}
         #{"<CS:shared-url><href>#{shared_from}</href></CS:shared-url>" if shared_from}
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+      XML
+    end
+
+    def address_book(href, owner:)
+      <<~XML
+        <response><href>#{href}</href><propstat><prop><displayname>Contacts</displayname>
+        <resourcetype><CR:addressbook/><collection/></resourcetype><owner><href>#{owner}</href></owner>
+        <C:supported-calendar-component-set><C:comp name="VTODO"/><C:comp name="VEVENT"/><C:comp name="VJOURNAL"/></C:supported-calendar-component-set>
         </prop><status>HTTP/1.1 200 OK</status></propstat></response>
       XML
     end

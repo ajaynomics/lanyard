@@ -93,10 +93,10 @@ class Conversations::ScreensControllerTest < ActionDispatch::IntegrationTest
   end
 
   # No Access in front: the screen's websocket is held by the session cookie
-  # Ajent signed the person in for, and by the Origin check. A session and the
+  # the provider signed the person in for, and by the Origin check. A session and the
   # site's own Origin reach the relay; the same request with every identity
   # header and no session does not.
-  test "a websocket with an Ajent session and the site's Origin reaches the sidecar; identity headers alone do not" do
+  test "a websocket with a signed-in session and the site's Origin reaches the sidecar; identity headers alone do not" do
     reached = []
     original = Conversation.instance_method(:screen)
     computer = Class.new { def read = nil; def write(*) = nil; def flush = nil }.new

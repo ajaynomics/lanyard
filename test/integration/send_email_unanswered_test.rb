@@ -233,10 +233,10 @@ class SendEmailUnansweredTest < ActiveSupport::TestCase
     end
 
     def run_call(call_id, arguments)
-      with_setting(:access, :emails, [ "alice@example.com" ]) do
-        receive(arguments, call_id: call_id)
-        perform_enqueued_jobs(only: InvocationCallJob)
-        receive(arguments, call_id: call_id)
-      end
+      receive(arguments, call_id: call_id)
+      approve_if_waiting(@conversation, call_id)
+      receive(arguments, call_id: call_id)
+      perform_enqueued_jobs(only: InvocationCallJob)
+      receive(arguments, call_id: call_id)
     end
 end

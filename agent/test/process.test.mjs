@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { once } from 'node:events';
 import { mkdtemp, access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -57,6 +58,66 @@ test('A10 real SIGKILL while a call waits for a person: the wait reattaches and 
   assert.equal('state' in final || 'inspection' in final || 'submission' in final || 'entries' in final, false);
   assert.equal(entries.filter(e => e.role === 'toolResult').length, 1);
   assert.equal(final.pendingInputs.length, 0);
+});
+
+test('Stop recovery after a real crash drains the parked queue once without another user or model input', async t => {
+  const config = await setup();
+  const owner = await launch({ ...config, crashWhenStopSettles: true,
+    responses: [message(call('ask', { question: 'Wait here?' }), { stopReason: 'toolUse' })] }, config.cwd, '-stop');
+  t.after(() => owner.stop());
+  const api = client(owner, config);
+  const { body: { id } } = await api('/v1/conversations', { requestId: 'create' });
+  const path = `/v1/conversations/${id}`;
+  const submit = (requestId, content, options) => api(`${path}/submissions`, { requestId, content, ...options });
+  await submit('first', 'The stopped turn', { definition: definition() });
+  await eventually(async () => (await api(path + query)).body.pendingInputs?.[0]);
+  for (const [requestId, content] of [['old-1', 'First queued'], ['old-2', 'Second queued']]) {
+    const { body } = await submit(requestId, content, { whenBusy: 'followUp', fromPerson: true });
+    assert.equal(body.status, 'queued');
+  }
+  const exit = once(owner.child, 'exit');
+  const stop = api(`${path}/cancellations`, { requestId: 'stop', preserveQueue: true });
+  const [, [, signal]] = await Promise.all([assert.rejects(stop, /fetch failed/), exit]);
+  assert.equal(signal, 'SIGKILL');
+
+  const denied = await launch({ ...config, members: {}, responses: [] }, config.cwd, '-denied-stop');
+  t.after(() => denied.stop());
+  assert.equal(denied.readiness.ready, true);
+  const parked = (await client(denied, config)(path + query)).body;
+  assert.deepEqual(parked.queued.map(item => item.text), ['First queued', 'Second queued']);
+  assert.equal((await denied.stats()).modelCalls, 0);
+  await denied.stop();
+
+  const recordContexts = join(config.cwd, 'recovery-model.jsonl');
+  const recovered = await launch({ ...config, recordContexts, responses: [message('Both queued words handled.')] }, config.cwd, '-recovered-stop');
+  t.after(() => recovered.stop());
+  assert.equal(recovered.readiness.ready, true);
+  const read = client(recovered, config);
+  const snapshot = async () => (await read(path + query)).body;
+  const settled = await eventually(async () => {
+    const state = await snapshot();
+    return state.status === 'done' && state;
+  }).catch(async error => {
+    if (error.message !== 'fixture_deadline') throw error;
+    return snapshot();
+  });
+  assert.deepEqual([settled.status, settled.queued.length, settled.failure], ['done', 0, null]);
+  const expected = ['The stopped turn', 'First queued', 'Second queued'];
+  const { entries } = (await read(`${path}/entries${query}`)).body;
+  assert.deepEqual(entries.filter(entry => entry.role === 'user').map(entry => entry.content), expected);
+  assert.equal(entries.filter(entry => entry.content === 'Both queued words handled.').length, 1);
+  const model = (await readFile(recordContexts, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(model.length, 1);
+  assert.deepEqual(model[0].messages.filter(entry => entry.role === 'user').map(entry => entry.content),
+    [expected[0], `[2 new messages, in order: 2 from the person you work for.]\n\n${expected[1]}`, expected[2]]);
+
+  await recovered.stop();
+  const again = await launch({ ...config, responses: [] }, config.cwd, '-reopened-stop');
+  t.after(() => again.stop());
+  assert.equal(again.readiness.ready, true);
+  const after = (await client(again, config)(path + query)).body;
+  assert.deepEqual([after.status, after.queued], ['done', []]);
+  assert.equal((await again.stats()).modelCalls, 0);
 });
 
 test('A06 unsafe native bash interrupted by SIGKILL is not replayed', async t => {

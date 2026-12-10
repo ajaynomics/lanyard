@@ -1,5 +1,7 @@
-# A person in a workspace. Its one owner invites and removes people;
-# otherwise an owner and a member use the workspace alike.
+# A person in a workspace. Its managers, its one owner and its admins, invite
+# people and remove members; only the owner removes an admin, makes someone an
+# admin or a member, hands the workspace on or deletes it. Otherwise everyone
+# uses the workspace alike.
 #
 # A member may name one of the workspace's agents as their only outbound
 # contact (sole_contact): then no other agent of it sends to their address or
@@ -11,25 +13,34 @@ class Workspace::Membership < ApplicationRecord
   belongs_to :workspace
   belongs_to :user
   belongs_to :sole_contact, class_name: "Agent", optional: true
+  has_many :notification_preferences, class_name: "Agent::NotificationPreference", dependent: :delete_all, inverse_of: :membership
 
-  enum :role, %w[ owner member ].index_by(&:itself)
+  enum :role, %w[ owner admin member ].index_by(&:itself)
 
   normalizes :phone_number, with: -> { Workspace::Contact.normalize(it) || it.strip.presence }
   self.filter_attributes += %i[ phone_number ]
+
+  encrypts_content :phone_number
 
   validates :user, uniqueness: { scope: :workspace }
   validates :role, uniqueness: { scope: :workspace, message: "is taken: a workspace has one owner" }, if: :owner?
   validates :phone_number, format: { with: /\A\d{10}\z/, message: "should be a ten-digit North American number" }, allow_nil: true
   validate :sole_contact_in_workspace
 
-  # The owner removes a member, and a member may leave; nobody removes the owner.
-  def removable_by?(person) = member? && (person == user || person == workspace.owner)
+  def manages? = owner? || admin?
 
-  # Leaving would end their way into the install: not on its list, in no
-  # other shared workspace and invited to none (Admission).
-  def only_way_in?
-    !Admission.listed?(user.email) && !user.workspaces.shared.where.not(id: workspace_id).exists? &&
-      !Workspace::Invitation.approved.exists?(email: user.email.to_s.downcase) # tenancy-ok: whether any workspace still lets this person's email in
+  # Managers remove a member, only the owner an admin, and anyone may leave; nobody removes the owner.
+  def removable_by?(person)
+    !owner? && (person == user || (admin? ? person == workspace.owner : workspace.managed_by?(person)))
+  end
+
+  def set_notification_preference!(agent, enabled)
+    preferences = notification_preferences.where(agent: agent)
+    if enabled.nil?
+      preferences.delete_all
+    else
+      preferences.first_or_initialize.update!(enabled: enabled)
+    end
   end
 
   # The workspace's one owner becomes a member, and this person its owner. One
@@ -44,10 +55,13 @@ class Workspace::Membership < ApplicationRecord
   # An "Always" lets the workspace's agents act unasked on the word of the
   # person who gave it, so it goes with them, in the same transaction (#40, decision 2).
   after_destroy { workspace.permissions.where(granted_by: user).destroy_all }
+  before_update -> { notification_preferences.delete_all }, if: -> { will_save_change_to_workspace_id? || will_save_change_to_user_id? }
 
   after_update :pause_gmail_inboxes, if: -> { saved_change_to_role?(from: "owner") }
   after_update :revoke_conversation_gmail_reply_grants, if: -> { saved_change_to_role?(from: "owner", to: "member") }
+  after_update :revoke_saved_sign_in_grants, if: -> { saved_change_to_role?(from: "owner") }
   after_destroy :pause_gmail_inboxes
+  after_destroy :revoke_saved_sign_in_grants, if: :owner?
 
   # Their address and number, as Workspace::Contact compares them.
   def contacts = Workspace::Contact.all([ user.email, phone_number ])
@@ -69,9 +83,14 @@ class Workspace::Membership < ApplicationRecord
 
     # A conversation reply grant is the departing owner's choice, not the successor's.
     def revoke_conversation_gmail_reply_grants
-      workspace.mcp_servers.where.not(conversation_id: nil).joins(:gmail_reply_grants).distinct.each do |connector|
+      # DISTINCT must not compare the connector's JSON columns; name is needed for its order.
+      workspace.mcp_servers.where.not(conversation_id: nil).joins(:gmail_reply_grants).select(:id, :name).distinct.each do |connector|
         connector.gmail_reply_grants.delete_all
       end
+    end
+
+    def revoke_saved_sign_in_grants
+      workspace.saved_sign_in_grants.where(grantor_id: user_id).delete_all
     end
 
     def sole_contact_in_workspace

@@ -1,78 +1,85 @@
 require "test_helper"
+require "open3"
 require_relative "../test_helpers/agent_test_helper"
-require "async"
 
-# #121: nine routines fired at once, and while their runs streamed a frame
-# waited the primary's whole 5 s for SQLite's one write lock and failed. A
-# frame of a run already going changes nothing stored, so it needs no write
-# lock: here nine stream at once, as Falcon serves them (a fiber each), on
-# the production primary's settings, while another write holds the lock for
-# longer than that wait.
 class FramesUnderLoadTest < ActiveSupport::TestCase
   include AgentTestHelper
 
-  # Fixture transactions would hold the very lock this test is about.
+  # A test's own transaction would be the open one this file looks for.
   self.use_transactional_tests = false
-
-  STREAMS = 9
-  HELD = 6
-
-  setup do
-    @saved = ActiveRecord::Base.connection_db_config
-    @path = Rails.root.join("tmp/frames-under-load-#{Process.pid}.sqlite3").to_s
-    primary = ActiveRecord::Base.configurations.configs_for(env_name: "production", name: "primary")
-    @primary = ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary", primary.configuration_hash.merge(database: @path))
-    ActiveRecord::Migration.suppress_messages do
-      ActiveRecord::Tasks::DatabaseTasks.with_temporary_connection(@primary) { load Rails.root.join("db/schema.rb") }
-    end
-    ActiveRecord::Base.establish_connection(@primary)
-    install_sidecar_settings
-
-    agent = create_user.agents.sole
-    @conversations = STREAMS.times.map { create_conversation(agent, durable_id: (100 + it).to_s, request_id: "r-#{it}") }
-    @conversations.each { it.update!(status: "running", execution_status: "running") }
-  end
+  # How long a thread may take to get somewhere on a busy host; a passing run never waits it out.
+  WAIT = 15
 
   teardown do
+    @user&.destroy!
     remove_sidecar_settings
-    ActiveRecord::Base.establish_connection(@saved)
-    FileUtils.rm_f(Dir["#{@path}*"])
   end
 
-  test "nine runs' frames stream on while another write holds the lock past the primary's wait" do
-    held = Thread::Queue.new
-    holder = Thread.new do
-      SQLite3::Database.new(@path) do |db|
-        db.execute("BEGIN IMMEDIATE")
-        held << true
-        sleep HELD
-        db.execute("COMMIT")
+  test "nine runs stream while a SQLite write holds the lock past the primary's wait" do
+    Dir.mktmpdir("frames-under-load") do |directory|
+      database = File.join(directory, "frames.sqlite3")
+      # A SQLite query cached in this process would be invalid on a PostgreSQL test connection.
+      env = { "DATABASE_URL" => "sqlite3:#{database}", "PRIMARY_DATABASE_URL" => nil, "SCHEMA" => nil }
+      output, status = Open3.capture2e(env, RbConfig.ruby, "bin/rails", "test", "test/support/frames_under_load_check.rb", chdir: Rails.root)
+      assert status.success?, output
+      assert_match(/1 runs, [1-9]\d* assertions, 0 failures, 0 errors, 0 skips/, output)
+    end
+  end
+
+  # A send's acknowledgement settled the thread as working inside its own
+  # write transaction, so SQLite's one write lock was held while the status
+  # rendered and went out, and every frame and write meanwhile waited on it.
+  test "a send's status goes out after its write commits, while other runs stream and another connection writes" do
+    install_sidecar_settings
+    @user = create_user(name: "Frames Load", email: "frames-load@example.com")
+    agent = @user.agents.sole
+    sender = create_conversation(agent, durable_id: "12")
+    streaming = [ 20, 21 ].map { create_conversation(agent, durable_id: it.to_s) }
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 202, body: { id: 61 }.to_json)
+    stub_request(:get, "#{SIDECAR}/v1/conversations/12/entries").with(query: hash_including({}))
+      .to_return(body: { entries: [], cursor: nil }.to_json)
+
+    # Another connection writes while each broadcast goes out.
+    writes, written = Thread::Queue.new, Thread::Queue.new
+    writer = Thread.new do
+      ActiveRecord::Base.connection_pool.with_connection do
+        while writes.pop
+          written << begin
+            User.where(id: @user.id).update_all(updated_at: Time.current)
+            nil
+          rescue ActiveRecord::StatementTimeout => error
+            error
+          end
+        end
       end
     end
-    held.pop
-
-    answers = Sync do |task|
-      @conversations.map { |conversation| task.async { post_frame(conversation) } }.map(&:wait)
+    broadcasts = Thread::Queue.new
+    Turbo::StreamsChannel.define_singleton_method(:broadcast_stream_to) do |*, content:|
+      open = ActiveRecord::Base.connection_pool.with_connection(&:transaction_open?)
+      writes << true
+      broadcasts << { content: content, open: open, written: written.pop(timeout: WAIT) }
     end
 
-    # Answered while the other write still holds the lock: none waited for it.
-    assert holder.alive?, "a frame waited for the write lock"
-    assert_equal [ 204 ] * STREAMS, answers.map(&:first), answers.map(&:last).uniq.join("\n")
-    assert_equal [ "running" ] * STREAMS, @conversations.map { it.reload.status }
+    runs = streaming.map do |conversation|
+      Thread.new do
+        ActiveRecord::Base.connection_pool.with_connection do
+          Conversation.find(conversation.id).receive_frame(seq: 1, busy: true, tail: "Working on it", failure: nil)
+        end
+      end
+    end
+    runs << Thread.new { ActiveRecord::Base.connection_pool.with_connection { Conversation.find(sender.id).submit("Hello", request_id: "load-1") } }
+    runs.each { assert it.join(WAIT), "a frame or the send did not finish" }
+    runs.each(&:value)
+
+    seen = Array.new(broadcasts.size) { broadcasts.pop }
+    assert seen.any? { it[:content].include?(%(target="#{ActionView::RecordIdentifier.dom_id(sender, :status)}")) }, "the send's status never went out"
+    assert seen.any? { it[:content].include?("Working on it") }, "no frame went out"
+    assert_empty seen.select { it[:open] }.map { it[:content].first(120) }, "a broadcast went out inside an open write transaction"
+    assert_equal [ nil ] * seen.size, seen.map { it[:written] }, "another connection's write waited on a broadcast"
+    assert_equal [ "running" ] * 3, [ sender, *streaming ].map { it.reload.status }
   ensure
-    holder&.join
+    Turbo::StreamsChannel.singleton_class.remove_method(:broadcast_stream_to) if Turbo::StreamsChannel.singleton_class.method_defined?(:broadcast_stream_to, false)
+    writes&.<< false
+    writer&.join(WAIT)
   end
-
-  private
-    def post_frame(conversation)
-      body = { actorId: conversation.user_id.to_s, workspaceId: conversation.agent_id.to_s, conversationId: conversation.durable_id,
-               seq: 7, busy: true, tail: "Working on it", thinking: "", failure: nil, tools: [] }.to_json
-      env = Rack::MockRequest.env_for("http://www.example.com/agent/frames", method: "POST", input: body,
-        "CONTENT_TYPE" => "application/json", "HTTP_AUTHORIZATION" => "Bearer #{RAILS_TOKEN}")
-      status, _, response = Rails.application.call(env)
-      text = +""
-      response.each { text << it }
-      response.close if response.respond_to?(:close)
-      [ status, text.first(300) ]
-    end
 end

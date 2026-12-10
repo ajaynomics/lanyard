@@ -39,7 +39,7 @@ class BrandTest < ActiveSupport::TestCase
   test "a link host must be a name this install answers on, so a link never leads somewhere it does not" do
     workspace = Workspace.new(name: "Field", link_host: "office.example.net")
     assert_not workspace.valid?
-    assert_equal [ "Link host must be a name this install answers on: APP__URL's or one of APP__REDIRECTS" ], workspace.errors.full_messages
+    assert_equal [ "Link host must be a name this install answers on: APP__URL’s or one of APP__REDIRECTS" ], workspace.errors.full_messages
 
     workspace.link_host = "https://office.example.net/x"
     assert_not workspace.valid?

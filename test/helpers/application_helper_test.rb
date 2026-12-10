@@ -13,8 +13,11 @@ class ApplicationHelperTest < ActionView::TestCase
   test "a stop reason reads as words, a usage limit as what to do about it" do
     assert_equal "model error", failure_text("model_error")
     assert_match "usage limit is reached", failure_text("rate_limited")
-    assert_match "its sign-in can't be opened. Sign in again on the Subscriptions page", failure_text("credential_missing")
-    assert_equal "too many computers are awake; try again shortly.", failure_text("computers_busy")
+    assert_match "its sign-in can’t be opened. Sign in again on the Subscriptions page", failure_text("credential_missing")
+    with_setting(:app, :name, "Example") do
+      assert_equal "I can’t use my computer right now, and the Example team has been told.", failure_text("computers_busy")
+    end
+    assert_equal "this agent’s computer couldn’t be started. Try again shortly, or turn the computer off in the agent’s settings.", failure_text("computer_unavailable")
     assert_equal "this computer is being rebuilt; try again shortly.", failure_text("computer_held")
     assert_match "hit the safety stop on model requests", failure_text("request_limit")
     assert_match "sent nothing for five minutes", failure_text("request_timeout")
@@ -60,6 +63,14 @@ class ApplicationHelperTest < ActionView::TestCase
     assert_equal "see https://example.com/x, and <b>bold</b> (https://example.com/a_(b)).", Nokogiri::HTML5.fragment(html).text
     assert_equal [ "https://example.com/x", "https://example.com/a_(b)" ], Nokogiri::HTML5.fragment(html).css("a[target=_blank]").map { it["href"] }
     assert_no_match(/<b>/, html)
+  end
+
+  test "a zone reads in the words Settings and the time zone choices use, from a Rails name, a tz name or a zone" do
+    assert_equal "Eastern time", time_zone_in_words("Eastern Time (US & Canada)")
+    assert_equal "Eastern time", time_zone_in_words("America/Toronto")
+    assert_equal "Saskatchewan time", time_zone_in_words("Saskatchewan")
+    assert_equal "Saskatchewan time", time_zone_in_words(ActiveSupport::TimeZone["Saskatchewan"])
+    assert_equal "9:10 PM Saskatchewan time", time_in_zone(Time.utc(2026, 12, 8, 3, 10), "Saskatchewan", "%-l:%M %p")
   end
 
   private

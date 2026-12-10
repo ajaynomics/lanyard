@@ -84,7 +84,7 @@ targets:
     info:
       path: Phone/Info.plist
       properties:
-        CFBundleDisplayName: Ajent
+        CFBundleDisplayName: Lanyard
         LanyardBaseURL: $(LANYARD_BASE_URL)
         NativeSignInScheme: $(NATIVE_SIGN_IN_SCHEME)
         UILaunchScreen: {}
@@ -96,7 +96,9 @@ targets:
         NSCameraUsageDescription: Take a photo or video to send to your agent.
         # A field that takes more than pictures offers video, with sound.
         NSMicrophoneUsageDescription: Record a video with sound to send to your agent.
-        NSLocationWhenInUseUsageDescription: Ajent uses your location when you ask your agent where you are, or for things nearby.
+        # Allow on a card asks for Face ID first (ApprovalComponent, AllowGate).
+        NSFaceIDUsageDescription: Lanyard asks for Face ID before you allow what your agent asked.
+        NSLocationWhenInUseUsageDescription: Lanyard uses your location when you ask your agent where you are, or for things nearby.
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations:
@@ -130,7 +132,7 @@ targets:
     info:
       path: Watch/Info.plist
       properties:
-        CFBundleDisplayName: Ajent
+        CFBundleDisplayName: Lanyard
         WKApplication: true
         WKCompanionAppBundleIdentifier: $(PHONE_BUNDLE_ID)
         WKRunsIndependentlyOfCompanionApp: false
@@ -160,6 +162,10 @@ targets:
       - Phone/SessionGate.swift
       - Phone/FirstVisitWatch.swift
       - Phone/SheetClose.swift
+      # A row's menu as the page sends it, and its sheet (ContextMenuTests).
+      - Phone/ContextMenu.swift
+      # Allow asks for the phone's owner first, with a stand-in authenticator (AllowGateTests).
+      - Phone/AllowGate.swift
       # Its push token's post to Rails, with a stand-in sender (PushRegistrationTests);
       # the UIKit side is PushRegistration+Notices.swift, left out.
       - Phone/PushRegistration.swift

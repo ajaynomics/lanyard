@@ -4,12 +4,14 @@
 # not called on: in a group, only a post that mentions or answers the bot
 # reaches its thread, but every post is kept here.
 class TelegramMessage < ApplicationRecord
+  # Sealed on every write; a row from before reads as plaintext (EncryptsContent).
+  encrypts :sender, :text
+
   belongs_to :telegram_bot
 
   # What telegram_messages searches by.
   scope :newest_first, -> { order(sent_at: :desc, id: :desc) }
   scope :in_chat, ->(chat) { where(chat_id: chat) if chat }
-  scope :saying, ->(words) { where("text LIKE ? ESCAPE '\\'", "%#{sanitize_sql_like(words)}%") if words.present? }
   scope :sent_between, ->(since, before) { where(sent_at: since..before) if since || before }
 
   # Telegram posts an update again until it hears 200, and the job may run again: kept once.

@@ -12,12 +12,20 @@ class CatchAllFetchJob < ApplicationJob
   queue_as :mail
   limits_concurrency key: "email", duration: 15.minutes, on_conflict: :discard
 
+  # The mail server out of reach for a moment: read again the next minute (PollingOutage).
+  OUT_OF_REACH = [ Net::OpenTimeout, Net::ReadTimeout, SocketError, SystemCallError, OpenSSL::SSL::SSLError, IOError ].freeze
+
   def perform
     return unless DurableAssistants::Email.inbox?
-    validity, after = Rails.cache.read("email/last_uid") || [ nil, 0 ]
-    DurableAssistants::Email.fetch(after: after, validity: validity) do |current, uid, raw|
-      ActionMailbox::InboundEmail.create_and_extract_message_id!(raw)
-      Rails.cache.write("email/last_uid", [ current, uid ])
-    end
+    PollingOutage.new("catch_all_fetch").ride_out(OUT_OF_REACH) { read }
   end
+
+  private
+    def read
+      validity, after = Rails.cache.read("email/last_uid") || [ nil, 0 ]
+      DurableAssistants::Email.fetch(after: after, validity: validity) do |current, uid, raw|
+        ActionMailbox::InboundEmail.create_and_extract_message_id!(raw)
+        Rails.cache.write("email/last_uid", [ current, uid ])
+      end
+    end
 end

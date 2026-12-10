@@ -7,13 +7,14 @@ module Agents
   # nothing here takes or shows it.
   class MailAccountsController < ApplicationController
     include AgentSettings
-
+    # Not found for a self-serve owner (SettingsHelper#agent_sections), whatever the action.
+    before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
     before_action { head :not_found unless @agent.owned_by?(Current.user) && DurableAssistants::Passbolt.configured?(@agent) }
 
     def update
       @mail_account = @agent.mail_account || @agent.build_mail_account
       if @mail_account.update(params.expect(mail_account: %i[ address display_name smtp_host smtp_port imap_host imap_port vault_entry forced_bcc primary ]))
-        saved agent_channels_path(@agent)
+        saved agent_section_path(@agent, :channels)
       else
         render "agents/channels/show", status: :unprocessable_entity
       end
@@ -21,7 +22,7 @@ module Agents
 
     def destroy
       @agent.mail_account&.destroy!
-      saved agent_channels_path(@agent)
+      saved agent_section_path(@agent, :channels)
     end
   end
 end

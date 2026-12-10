@@ -10,11 +10,13 @@ class ModelCatalog
   # "Lending a subscription"); an install has it or openai-codex, never both.
   PROVIDERS = { "anthropic" => "Claude subscription", "anthropic-api" => "Anthropic API key",
                 "openai" => "OpenAI API", "openai-codex" => "ChatGPT subscription",
-                "openai-chatgpt" => "ChatGPT subscription" }.freeze
+                "openai-chatgpt" => "ChatGPT subscription",
+                "gateway" => "AI gateway" }.freeze
 
   # Who pays, as a settings row says it under the model's name.
   SOURCES = { "anthropic" => "Subscription", "anthropic-api" => "API key", "openai" => "API key",
-              "openai-codex" => "Subscription", "openai-chatgpt" => "Subscription" }.freeze
+              "openai-codex" => "Subscription", "openai-chatgpt" => "Subscription",
+              "gateway" => "AI gateway" }.freeze
 
   Choice = Data.define(:id, :name, :thinking_levels) do
     def source = SOURCES[id.split("/").first]
@@ -40,8 +42,8 @@ class ModelCatalog
     end
   end
 
-  def self.choices(including: nil) = new.choices(including: including)
-  def self.matching(words) = new.matching(words)
+  def self.choices(including: nil, workspace: nil, agent: nil) = new(workspace, agent).choices(including: including)
+  def self.matching(words, workspace: nil, agent: nil) = new(workspace, agent).matching(words)
   def self.compact_at(id) = new.compact_at(id)
   def self.context_window(id) = new.context_window(id)
 
@@ -54,12 +56,20 @@ class ModelCatalog
   # Allowed models the sidecar can run now, and the agent's current model even
   # when it can't, or is no longer allowed, so its settings still show what it
   # has and saving them never changes it.
+  # The workspace the models are for: its choices are on its side of the AI
+  # gateway's line (AiGateway).
+  # The agent, when there is one, for its own limits (ModelLimits).
+  def initialize(workspace = nil, agent = nil)
+    @workspace, @agent = workspace, agent
+  end
+
   def choices(including: nil)
-    (Agent.models | [ including ].compact_blank).filter_map do |id|
+    limits = ModelLimits.for(@workspace, @agent)
+    (Agent.models_for(@workspace, @agent) | [ including ].compact_blank).filter_map do |id|
       model = catalogue&.dig(id)
       next unless id == including || ((catalogue.nil? || model) && signed_in_for?(id))
-      levels = Array(model&.dig("thinkingLevels")) & Agent::THINKING_LEVELS
-      Choice.new(id: id, name: model&.dig("name").presence || self.class.plain_name(id), thinking_levels: levels.presence || Agent::THINKING_LEVELS)
+      levels = (Array(model&.dig("thinkingLevels")) & Agent::THINKING_LEVELS).presence || Agent::THINKING_LEVELS
+      Choice.new(id: id, name: model&.dig("name").presence || self.class.plain_name(id), thinking_levels: limits.levels(id, levels).presence || levels.first(1))
     end
   end
 
@@ -87,7 +97,7 @@ class ModelCatalog
   # The models an agent's helpers may run on: those its settings offer, each
   # by its route, name and label as they show it, for the sidecar to choose
   # from (agent/subagent.mjs chooseModel).
-  def self.for_helpers = choices.map { { id: it.id, name: it.name, label: it.option_label } }
+  def self.for_helpers(workspace, agent = nil) = choices(workspace: workspace, agent: agent).map { { id: it.id, name: it.name, label: it.option_label } }
 
   # A helper's model and thinking, by the words an agent gave (Tool::RunWorkflow),
   # read as the sidecar reads a `subagent` call's: a model by its label, its
@@ -96,11 +106,18 @@ class ModelCatalog
   # on the agent's own. Anything else raises Unoffered, in words, with the
   # choices; a model is never swapped for another.
   class Unoffered < StandardError; end
-  def self.for_helper(agent, model: nil, thinking: nil) = new.for_helper(agent, model: model, thinking: thinking)
+  def self.for_helper(agent, model: nil, thinking: nil) = new(agent.workspace, agent).for_helper(agent, model: model, thinking: thinking)
 
   def for_helper(agent, model:, thinking:)
     return [ nil, nil ] if model.nil? && thinking.nil?
     choice = model.nil? ? (choices.find { it.id == agent.model } || self.class.choice_for(agent.model)) : offered_named(model)
+    limits = agent.model_limits_in_force
+    if thinking
+      thinking = limits.clamp(choice.id, thinking)
+    elsif (capped = limits.clamp(choice.id, agent.thinking_level)) != agent.thinking_level
+      # The agent's own level, which its helper would run at, is above this model's limit.
+      thinking = capped
+    end
     if thinking && choice.thinking_levels.exclude?(thinking)
       raise Unoffered, "#{choice.option_label} can't think at “#{thinking}”. Its levels: #{choice.thinking_levels.join(", ")}."
     end

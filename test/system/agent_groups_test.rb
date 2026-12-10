@@ -15,6 +15,7 @@ class AgentGroupsTest < ApplicationSystemTestCase
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/\d+/entries}).to_return { { body: { entries: @entries, cursor: @entries.size.nonzero?, more: false }.to_json } }
     @alice = create_user(name: "Alice", email: "member@example.com")
     sign_in_via_ajent
+    choose_the_list
     @bob = User.find_by!(oidc_sub: "42") # tenancy-ok: the test reads the person it signed in
     @bob.start_agent("Bob's own") if @bob.agents.none?
   end
@@ -24,8 +25,8 @@ class AgentGroupsTest < ApplicationSystemTestCase
   end
 
   test "in only his personal workspace Bob sees its group alone, its name a link to its page" do
-    visit root_path
-    assert_selector "h1", text: "Agents"
+    visit conversations_path
+    assert_selector "h1", text: "Your office"
     assert_selector ".agent-group", count: 1
     assert_selector ".agent-group__title a[href='#{workspace_path(@bob.personal_workspace)}']", text: "Yours"
     assert_selector ".conversation-row", text: bobs_agent.name
@@ -34,7 +35,7 @@ class AgentGroupsTest < ApplicationSystemTestCase
 
   test "in two, both groups, his own first, each live on its own workspace with nothing to switch" do
     share_with_bob
-    visit root_path
+    visit conversations_path
     assert_equal [ "Yours", "Household 2 people" ], all(".agent-group__title").map { it.text.squish }
     within("#group_workspace_#{@bob.personal_workspace.id}") { assert_selector ".conversation-row", text: bobs_agent.name }
     within("#group_workspace_#{@shared.id}") { assert_selector ".conversation-row", text: "Shared" }
@@ -72,7 +73,7 @@ class AgentGroupsTest < ApplicationSystemTestCase
   test "two people in one workspace: Alice makes it and invites Bob, Bob writes in its agent's thread, Alice sees it live, removes him, and Bob is back in his own" do
     using_session(:alice) do
       sign_in_via_ajent(subject: "sub-alice", email: "member@example.com", name: "Alice")
-      visit root_path
+      choose_the_list
       assert_selector ".agent-group", count: 1
       visit workspaces_path
       click_on "New workspace"
@@ -90,13 +91,13 @@ class AgentGroupsTest < ApplicationSystemTestCase
     submit = stub_request(:post, "#{SIDECAR}/v1/conversations/31/submissions").to_return(status: 202, body: { id: 1 }.to_json)
 
     using_session(:alice) do
-      visit root_path
+      visit conversations_path
       click_on "Shared"
       assert_selector ".chat-sidebar #group_workspace_#{household.id} [aria-current=page]", text: "Shared"
       wait_for_live_updates
     end
 
-    visit root_path
+    visit conversations_path
     within("#group_workspace_#{household.id}") { click_on "Shared" }
     find("#composer textarea").fill_in(with: "Milk and eggs, please")
     find("#composer textarea").send_keys(:enter)
@@ -118,7 +119,7 @@ class AgentGroupsTest < ApplicationSystemTestCase
     end
 
     assert_not_found conversation_path(thread)
-    visit root_path
+    visit conversations_path
     assert_selector ".conversation-row", text: bobs_agent.name
     assert_no_selector ".conversation-row", text: "Shared"
     assert_selector ".agent-group", count: 1
@@ -164,7 +165,7 @@ class AgentGroupsTest < ApplicationSystemTestCase
       env = Rails.application.env_config
       detailed, env["action_dispatch.show_detailed_exceptions"] = env["action_dispatch.show_detailed_exceptions"], false
       visit path
-      assert_title(/404 Not found/)
+      assert_title(/Not on file/)
     ensure
       env["action_dispatch.show_detailed_exceptions"] = detailed
     end

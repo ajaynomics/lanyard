@@ -1,35 +1,50 @@
-<% content_for :title, @workspace.to_s %>
-<% content_for :back, link_to("Workspaces", workspaces_path, class: "app-header__back", data: { up: true }) %>
-<%# Its rows are Settings' groups, whose styles come only with Settings: reached from the agents list, they must come with it. -%>
-<% content_for :head, stylesheet_link_tag("settings") %>
+<%# A Settings tab (layouts/settings). A self-serve owner's is her account, titled as the other tabs are; she has no
+    Workspaces, so the layout's way up is Settings. -%>
+<% content_for :title, @workspace.self_serve? ? "Your account · Settings" : @workspace.to_s %>
+<% content_for :back, link_to("Workspaces", workspaces_path, class: "app-header__back", data: { up: true }) unless @workspace.self_serve? %>
+<%# A team one's is outside Settings; its rows are Settings' groups, whose styles come only with Settings. -%>
+<% content_for :head, stylesheet_link_tag("settings") unless @workspace.self_serve? %>
 <%# A workspace's page. A shared one's: who is in it and who is invited, then its settings; only its owner invites,
     removes and cancels. A personal one is its person's alone: its name, who pays for it, its office connector keys, and the name and colour it goes by. -%>
 <section class="page">
   <header class="page__header">
     <h1><%= @workspace %></h1>
-    <div class="page__actions">
-      <%= link_to "Rename", edit_workspace_path(@workspace), class: "button", data: { variant: "ghost" } %>
-    </div>
+    <% if @workspace.managed_by?(Current.user) %>
+      <div class="page__actions">
+        <%= link_to @workspace.self_serve? ? "Change name" : "Rename", edit_workspace_path(@workspace), class: "button", data: { variant: "ghost" } %>
+      </div>
+    <% end %>
   </header>
 
   <% if @workspace.personal? %>
-    <p class="field__hint">Your own workspace: its agents, threads and connectors are yours alone.</p>
+    <%# A self-serve owner's page is her account, headed by her business's name alone. -%>
+    <%= tag.p "Your own workspace: its agents, threads and connectors are yours alone.", class: "field__hint" unless @workspace.self_serve? %>
     <% if @workspace.revisions.with_instruction_approval.exists? %>
       <p><%= link_to "Review approved shared instructions", workspace_instruction_revisions_path(@workspace) %></p>
     <% end %>
     <%= render "workspaces/billing", workspace: @workspace %>
     <%= render "workspaces/install_connectors", workspace: @workspace %>
     <%= render "workspaces/approval_policy", workspace: @workspace %>
-    <%= render "workspaces/brand", workspace: @workspace %>
+    <%= render "workspaces/brand", workspace: @workspace unless @workspace.self_serve? %>
   <% else %>
     <%= render "workspaces/shared", workspace: @workspace, proposal: @proposal, invitation: @invitation || Workspace::Invitation.new,
           membership: @membership || @workspace.memberships.find_by!(user: Current.user), contact_route: @contact_route || Workspace::ContactRoute.new %>
   <% end %>
 
-  <%= link_to "Agent setups", workspace_agent_setups_path(@workspace), class: "button", data: { variant: "outline" } %>
+  <%# A self-serve workspace has no agent setups to approve, and no install's setting to inherit from. -%>
+  <% unless @workspace.self_serve? %>
+    <%= link_to "Agent setups", workspace_agent_setups_path(@workspace), class: "button", data: { variant: "outline" } %>
+  <% end %>
 
   <%= render "settings/instruction_approval", scope: :workspace, url: workspace_path(@workspace), choice: @workspace.own_instruction_approval,
-        inherited: "Inherit from install", inherited_approval: DurableAssistants.own_instruction_approval != false, asks: @workspace.asks_own_instruction_change? %>
+        inherited: @workspace.self_serve? ? "Use default" : "Inherit from install",
+        inherited_approval: (DurableAssistants.own_instruction_approval != false unless @workspace.self_serve?),
+        asks: @workspace.asks_own_instruction_change?, self_serve: @workspace.self_serve? %>
 
-  <%= render "workspaces/tool_switches", workspace: @workspace if @workspace.owner == Current.user %>
+  <%= render "workspaces/tool_switches", workspace: @workspace if @workspace.owner == Current.user && !@workspace.self_serve? %>
+  <%= render "workspaces/export", workspace: @workspace if @workspace.owner == Current.user %>
+
+  <% if (confirmation = @workspace.deletion_confirmation(by: Current.user, verified_email: Current.email)) %>
+    <%= render "workspaces/deletion", workspace: @workspace, confirmation: confirmation %>
+  <% end %>
 </section>

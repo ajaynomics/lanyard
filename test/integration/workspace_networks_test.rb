@@ -49,7 +49,7 @@ class WorkspaceNetworksTest < ActionDispatch::IntegrationTest
     assert_redirected_to workspace_path(@workspace)
     assert_equal [ CAMPFIRE, "Pilot Campfire" ], @workspace.reload.values_at(:campfire_url, :campfire_vault_entry)
     follow_redirect!
-    assert_select "#campfire", /Its agents' bots are on #{Regexp.escape(CAMPFIRE)}/
+    assert_select "#campfire", /Its agents’ bots are on #{Regexp.escape(CAMPFIRE)}/
 
     sign_in_via_ajent(subject: "sub-bob", email: "member@example.com", name: "Bob")
     get workspace_path(@workspace)

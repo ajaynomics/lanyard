@@ -14,6 +14,34 @@ class AgentTest < ActiveSupport::TestCase
     assert_not Pathname(agent.workdir).ascend.include?(storage), "test computer files must not use #{storage}"
   end
 
+  # A self-serve person has one assistant and no New agent: the starter's advice to start one (new_agent.md) is
+  # neither given to her agents nor read to one that has it from before.
+  test "an agent outside a self-serve workspace is told of New agent and /new" do
+    agent = create_user.agents.sole
+    assert_includes agent.instructions, "/new"
+    assert_includes agent.definition([])[:instructions], "/new"
+  end
+
+  test "a new self-serve agent's instructions don't have the advice to start a new agent" do
+    user = create_user
+    user.personal_workspace.update!(self_serve: true)
+    assert_no_match(%r{New agent|/new}, user.start_agent("Robin").instructions)
+  end
+
+  test "a self-serve agent that has the advice from before isn't read it" do
+    agent = create_user.agents.sole
+    agent.workspace.update!(self_serve: true)
+    assert_includes agent.reload.instructions, "/new", "its stored words are as they were"
+    assert_no_match(%r{New agent|/new}, agent.definition([])[:instructions])
+  end
+
+  test "a self-serve owner's own words about a new agent are read as she wrote them" do
+    agent = create_user.agents.sole
+    agent.workspace.update!(self_serve: true)
+    agent.update!(instructions: "#{agent.instructions}\n- When I want a fresh start, tell me to type /new.")
+    assert_includes agent.reload.definition([])[:instructions], "- When I want a fresh start, tell me to type /new."
+  end
+
   test "a new agent's model must be allowed, a missing one included; a kept one needn't be" do
     user = create_user
     kept = user.agents.sole
@@ -100,6 +128,18 @@ class AgentTest < ActiveSupport::TestCase
     end
   end
 
+  test "an install may give every new person's starter agent a computer, on, where this environment offers that kind" do
+    with_setting(:app, :starter_computer, "sprites") do
+      assert_equal({ provider: "sprites", state: "on" }, Agent.starter("assistant")[:computer_attributes])
+      agent = create_user(name: "Marco").agents.sole
+      assert agent.computer.on?, "a new person's first agent comes with its computer"
+      assert_predicate agent.computer, :sprites?
+    end
+    with_setting(:app, :starter_computer, "moon") do
+      assert_not Agent.starter("assistant").key?(:computer_attributes), "a kind this environment doesn't offer gives none"
+    end
+  end
+
   # Code mode is how an agent reaches its looked-up tools from one script (docs/connectors.md).
   test "a new agent has code mode where the install offers it, even when its starter leaves it out; an existing agent is not changed" do
     existing = create_user.agents.sole
@@ -154,22 +194,37 @@ class AgentTest < ActiveSupport::TestCase
     end
   end
 
-  test "the starter is made once: a later person whose starter name or address is taken starts with none" do
-    alice = create_user(name: "Alice")
-    assert_equal [ "Assistant" ], alice.agents.pluck(:name)
-    assert_empty User.sign_in!(sub: "sub-robin", email: "robin@example.com", name: "Robin").agents
+  test "an install may open a starter's instructions with its own paragraph, told its name" do
+    with_setting(:app, :starter_intro, "You're {{name}}, the new office assistant. Talk plainly.") do
+      instructions = create_user(name: "Alice").agents.sole.instructions
+      assert_match(/\AYou're Assistant, the new office assistant\. Talk plainly\.\n\n- /, instructions)
+      assert_no_match "a personal assistant", instructions
+    end
+  end
 
-    alice.agents.sole.destroy!
-    assert_equal [ "Assistant" ], User.sign_in!(sub: "sub-sam", email: "sam@example.com", name: "Sam").agents.pluck(:name)
+  test "an install's default model and thinking level win over the starter file's" do
+    settings = YAML.safe_load_file(Rails.root.join("config/agents/assistant/agent.yml"))
+    assert_equal [ "anthropic/claude-haiku-5-5", "max" ], settings.values_at("model", "thinking_level")
 
-    Agent.where(name: "Assistant").update_all(name: "Not the starter")
-    assert Agent.taken?("Assistant"), "its address is still taken"
-    assert_empty User.sign_in!(sub: "sub-maya", email: "maya@example.com", name: "Maya").agents
+    with_setting(:app, :default_model, "anthropic/claude-sonnet-5-5") do
+      with_setting(:app, :default_thinking_level, "high") do
+        assert_equal [ "anthropic/claude-sonnet-5-5", "high" ], create_user(name: "Marco").agents.sole.values_at(:model, :thinking_level)
+      end
+    end
+    assert_equal [ "local/stand-in", "max" ], create_user(name: "Robin").agents.sole.values_at(:model, :thinking_level), "unset, the file's as before"
+  end
+
+  test "an install may name its starter agent, and the starter is told that name" do
+    with_setting(:app, :starter_name, "Jane") do
+      jane = create_user(name: "Alice").agents.sole
+      assert_equal "Jane", jane.name
+      assert_match(/\AYou are Jane, /, jane.instructions)
+    end
   end
 
   test "each agent's address is made from its name and is unique across the install" do
     alice, bob = create_user(name: "Alice"), create_user(name: "Bob")
-    assert_equal [ "assistant", "bob-s-assistant" ], [ alice, bob ].map { it.agents.sole.email_name }
+    assert_equal [ "assistant", "assistant-2" ], [ alice, bob ].map { it.agents.sole.email_name }
     assert_equal "travel-plans-2", [ alice.start_agent("Travel plans"), bob.start_agent("Travel plans") ].last.email_name
     assert_equal "travel-plans-3", alice.start_agent("Travel & plans!").email_name
     assert_equal "agent", alice.start_agent("✈︎").email_name
@@ -190,7 +245,7 @@ class AgentTest < ActiveSupport::TestCase
     travel.update!(email_name: "voyage")
     other = travel.user.start_agent("Other")
     assert_not other.update(email_name: "travel")
-    assert_equal [ "Email address was another agent's" ], other.errors.full_messages
+    assert_equal [ "Email address was another agent’s" ], other.errors.full_messages
     assert_raises(ActiveRecord::RecordInvalid) { travel.user.start_agent("Trips", email_name: "travel") }
     assert_equal "travel-2", Agent.email_name_for("Travel")
 
@@ -242,7 +297,7 @@ class AgentTest < ActiveSupport::TestCase
     assistant, travel = user.agents.sole, user.start_agent("Travel")
 
     assert_not assistant.update(name: "travel")
-    assert_equal [ "is another agent's" ], assistant.errors[:name]
+    assert_equal [ "is another agent’s" ], assistant.errors[:name]
     assert_not assistant.update(name: " ")
     assert_equal [ "Assistant", "Travel" ], [ assistant, travel ].map { it.reload.name }
     assert create_user(name: "Bob").agents.sole.update(name: "Travel"), "another workspace's agent may share it"
@@ -330,7 +385,7 @@ class AgentTest < ActiveSupport::TestCase
     assert_equal Agent::Canonical.digest(definition.except(:digest)), definition[:digest]
     assert_equal %w[ current_time remember_note list_notes forget_note ask_person write_document edit_document read_document ],
       definition[:tools].pluck(:name)
-    assert_equal %w[ change_yourself add_routine list_routines remove_routine waiting_messages list_documents delete_document run_workflow check_helper cancel_helper withdraw_card withdraw_question ],
+    assert_equal %w[ change_yourself list_routines remove_routine waiting_messages list_documents delete_document run_workflow check_helper cancel_helper withdraw_card link_to_connect disconnect_connector withdraw_question ],
       definition[:lookup].pluck(:name)
     assert_equal false, definition[:tools].first[:parameters]["additionalProperties"]
 
@@ -436,7 +491,9 @@ class AgentTest < ActiveSupport::TestCase
     agent.conversations.create!(request_id: "b-2", parent: thread, root: thread)
     create_mcp_server(agent, name: "notes", conversation: thread)
 
-    assert_enqueued_with(job: ComputerRemovalJob, args: [ agent.user, agent.id, agent.computer.name, %w[ 12 13 ] ]) do
+    destination = [ agent.user, agent.id, agent.computer.name ]
+    removes_both = ->(args) { args[0...-1] == destination && args.last.sort == %w[ 12 13 ] }
+    assert_enqueued_with(job: ComputerRemovalJob, args: removes_both) do
       agent.destroy!
     end
     assert_not McpServer.exists?(conversation_id: thread.id) # tenancy-ok: proving nothing of the agent is left
@@ -532,7 +589,7 @@ class AgentTest < ActiveSupport::TestCase
     other = create_user(name: "Ada").agents.first
 
     assert old.update(mail_to_agent: new)
-    chain = "can't be part of a chain: mail goes one step, to an agent that keeps it"
+    chain = "can’t be part of a chain: mail goes one step, to an agent that keeps it"
     { [ old, old ] => "must be another agent of the same workspace", [ old, other ] => "must be another agent of the same workspace",
       [ new, newer ] => chain, [ newer, old ] => chain }.each do |(agent, target), message|
       [ old, new, newer ].each(&:reload)
@@ -543,5 +600,40 @@ class AgentTest < ActiveSupport::TestCase
     assert old.reload.update(mail_to_agent: nil)
     newer.reload
     assert new.reload.update(mail_to_agent: newer), "once cleared, either may forward again"
+  end
+
+  # It signs its mail as who it works for, and says it is an AI only where
+  # the owner of its workspace switched that on. A workspace has no business
+  # name of its own, so its name stands in; a personal one has none.
+  test "its email signature names who it works for, and says AI assistant only when switched on" do
+    with_setting(:mail, :domain, "agents.example") do
+      with_setting(:mail, :smtp_address, "smtp.agents.example") do
+        agent = create_user(name: "Marco Example").agents.sole
+        agent.update!(name: "Robin")
+        assert_not agent.ai_assistant_signature?
+        assert_equal "Robin, assistant to Marco", agent.email_signature
+
+        agent.workspace.update!(name: "Example Bakery")
+        assert_equal "Robin, assistant to Marco, Example Bakery", agent.email_signature
+        assert_includes agent.definition([])[:instructions], "Sign the email you send: Robin, assistant to Marco, Example Bakery"
+
+        agent.update!(ai_assistant_signature: true)
+        assert_equal "Robin, AI assistant to Marco, Example Bakery", agent.email_signature
+        assert_includes agent.definition([])[:instructions], "Sign the email you send: Robin, AI assistant to Marco, Example Bakery"
+      end
+    end
+  end
+
+  test "an agent's handle is its name in an address, unique among the agents its person made, and kept through a rename" do
+    user = create_user
+    shared = Workspace.create!(name: "Shop").tap { it.memberships.create!(user: user, role: "owner") }
+    ada = user.start_agent("Ada Lovelace")
+    again = user.start_agent("Ada Lovelace", workspace: shared)
+    others = create_user(name: "Bob").start_agent("Ada Lovelace")
+
+    assert_equal [ "ada-lovelace", "ada-lovelace-2", "ada-lovelace" ], [ ada, again, others ].map(&:handle)
+    assert_match(/\Aassistant(-\d+)?\z/, user.start_agent("✨").handle, "a name with nothing an address allows")
+    ada.update!(name: "Grace")
+    assert_equal "ada-lovelace", ada.reload.handle, "a link to her keeps working"
   end
 end

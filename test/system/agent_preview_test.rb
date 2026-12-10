@@ -7,6 +7,7 @@ class AgentPreviewTest < ApplicationSystemTestCase
   setup do
     install_sidecar_settings
     sign_in_via_ajent
+    choose_the_list
     @user = User.find_by!(oidc_sub: "42") # tenancy-ok: the test reads the person it signed in
   end
   teardown { remove_sidecar_settings }

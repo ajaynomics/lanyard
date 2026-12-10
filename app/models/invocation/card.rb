@@ -28,15 +28,21 @@ class Invocation::Card
   end
 
   def small?
+    return false if invocation.tool_enable?
+
     invocation.answerable? && invocation.asks == :approval && invocation.approvable? && !invocation.details.key?("attachments") &&
       fields.all? { it[:text] } && fields.to_json.bytesize <= SMALL
   end
 
   def title = invocation.approval_title || invocation.card_title
 
+  # A raw machine time ("2026-12-06T09:00") tells a person nothing the title
+  # doesn't already say in words.
+  MACHINE_TIME = /\A\d{4}-\d\d-\d\dT\d\d:\d\d/
+
   # Which call this is, where two cards share a title (one agent forgetting two
   # notes): its first detail that the title doesn't already say.
-  def gist = fields.pluck(:text).find { it.present? && it != title }
+  def gist = fields.pluck(:text).find { it.present? && it != title && !MACHINE_TIME.match?(it) }
 
   def as_json(*)
     { id: id, conversation_id: conversation_id, agent: invocation.agent.to_s, title: title, recipients: recipients,

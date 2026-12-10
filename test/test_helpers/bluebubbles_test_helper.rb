@@ -4,7 +4,7 @@ module BluebubblesTestHelper
   BLUEBUBBLES = "http://mac.example.com:1234"
   MAYA = "iMessage;-;+14165550199"
   FAMILY = "iMessage;+;chat123456"
-  PHOTO = "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D"
+  PHOTO = "00000000-0000-4000-8000-0000000000A1"
 
   def install_bluebubbles_settings
     settings = Rails.application.config.x.bluebubbles
@@ -28,13 +28,13 @@ module BluebubblesTestHelper
       error: { type: "iMessage Error", message: "Command failed: osascript -e \"tell application \\\"Messages\\\"\"\n#{stderr}\n" } }.to_json }
   end
 
-  def stub_bluebubbles(messages: [], send: nil)
+  def stub_bluebubbles(messages: [], send: nil, chats: nil)
     sends = []
     stub_request(:get, "#{BLUEBUBBLES}/api/v1/contact").with(query: { password: "synthetic-mac-password" })
       .to_return(json(data: [ { displayName: "Maya Patel", phoneNumbers: [ { address: "+1 (416) 555-0199" } ], emails: [] },
                               { firstName: "Robin", lastName: "Lee", phoneNumbers: [], emails: [ { address: "robin@example.com" } ] } ]))
     stub_request(:post, "#{BLUEBUBBLES}/api/v1/chat/query").with(query: { password: "synthetic-mac-password" })
-      .to_return(json(data: [
+      .to_return(json(data: chats || [
         { guid: MAYA, chatIdentifier: "+14165550199", displayName: "", participants: [ { address: "+14165550199" } ],
           lastMessage: { dateCreated: 1_762_700_000_000 } },
         { guid: FAMILY, chatIdentifier: "chat123456", displayName: "Family", participants: [ { address: "+14165550199" }, { address: "robin@example.com" } ],

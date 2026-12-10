@@ -8,7 +8,9 @@
 // refuses the connection, it is asked again on each
 // next route in turn, each at most once, and calls stay on the one that answers until the first route's reset time (the
 // 429's anthropic-ratelimit-unified-* headers, resetOf) or, with none given, until a later call tried on it
-// every PROBE_MS succeeds. The same signals a person switching accounts by
+// every PROBE_MS succeeds (a lender's 503 or missing socket, every
+// LENDER_RETRY_MS). With every route held, a call goes to the one that may
+// answer soonest (`soonest`), never to the first by order alone. The same signals a person switching accounts by
 // hand goes by; no usage endpoint is read, since the sockets lend no such
 // thing.
 //
@@ -21,7 +23,11 @@ import { AssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { isAbsolute, resolve } from 'node:path';
 import { borrowedCustody } from './subscription-lending.mjs';
 
+// How long a refused route is held before a call tries it again, with no
+// reset time given: an account at its usage limit for a while, and a lender
+// that is signed out, down or not listening only until it is back.
 export const PROBE_MS = 15 * 60 * 1000;
+export const LENDER_RETRY_MS = 30 * 1000;
 const NAME = /^[a-z][a-z0-9@.-]{0,31}$/;
 const EMPTY_USAGE = Object.freeze({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
@@ -86,43 +92,61 @@ export function claudeRouter(list, { secret, own, now = Date.now, probeMs = PROB
   };
   const usable = route => !limited.has(route.name) || now() >= limited.get(route.name).probeAt;
   const chain = preferred => [...routes].sort((a, b) => (b.name === preferred) - (a.name === preferred));
+  // With every route held, the one that may answer soonest: one with no known
+  // reset before one waiting on its reset, then the one whose probe is due
+  // first, the chain's order between equals.
+  const soonest = all => [...all].sort((a, b) => {
+    const [x, y] = [limited.get(a.name), limited.get(b.name)];
+    return (x.until !== null) - (y.until !== null) || x.probeAt - y.probeAt;
+  })[0];
   // Where a call goes, and where it goes next each time it is refused.
   const order = preferred => {
     settle();
     const all = chain(preferred), ready = all.filter(usable);
-    return ready.length ? ready : all.slice(0, 1);
+    return ready.length ? ready : [soonest(all)];
   };
-  const limit = (route, until, reason) => {
-    limited.set(route.name, { until, probeAt: now() + probeMs, reason });
+  const limit = (route, until, reason, holdMs = probeMs) => {
+    limited.set(route.name, { until, probeAt: now() + holdMs, reason });
     log(`sidecar: Claude route ${route.name} refused (${reason})${until ? `, resets ${time(until)}` : ''}; calls go to the next route`);
   };
   const answered = route => {
     if (limited.delete(route.name)) log(`sidecar: Claude route ${route.name} answers again; calls go to it again`);
   };
 
+  // A route's token, as every call on it takes it: null when its lender is
+  // unreachable or refuses to lend (the route is held LENDER_RETRY_MS, so calls
+  // go to the next); '' when there is none, which fails as a missing
+  // credential does (credential_missing), never on another route's.
+  const tokenOf = route => route.custody.accessToken().catch(error => {
+    if (error?.refusal !== 'subscription_unavailable') return '';
+    limit(route, null, error.code ? `lender socket ${error.code}` : 'lender 503 subscription_unavailable', LENDER_RETRY_MS);
+    return null;
+  });
+
+  // A call's fetch, noting a 429 it saw and when the account's limit resets:
+  // only a 429 a call's own fetch saw marks a route, never "429" in an error's words.
+  const watched = send => {
+    const seen = { refused: false, until: null };
+    seen.fetch = async (input, init) => {
+      const response = await send(input, init);
+      if (response.status === 429) Object.assign(seen, { refused: true, until: resetOf(response.headers, now) });
+      return response;
+    };
+    return seen;
+  };
+
   // One try on one route. False when refused for its limit and another route
   // may take the call; otherwise the call's events, as they come.
   async function attempt(route, models, method, model, context, opts, out, last) {
-    // An empty key fails as a missing credential does (credential_missing),
-    // never on another route's.
-    const token = await route.custody.accessToken().catch(error => {
-      if (error?.refusal === 'subscription_unavailable') limit(route, null, error.code ? `lender socket ${error.code}` : 'lender 503 subscription_unavailable');
-      return error?.refusal === 'subscription_unavailable' && !last ? false : '';
-    });
-    if (token === false) return false;
-    // Limited only on a 429 this call's own fetch saw, never on "429" in an
-    // error's words: a 400 or 500 that mentions it is the route's own failure.
-    let refused = false, until = null;
-    const fetch = async (input, init) => {
-      const response = await (opts.fetch ?? globalThis.fetch)(input, init);
-      if (response.status === 429) { refused = true; until = resetOf(response.headers, now); }
-      return response;
-    };
-    const source = models[method](model, context, { ...opts, apiKey: token, fetch });
+    const token = await tokenOf(route);
+    if (token === null && !last) return false;
+    // A 400 or 500 that mentions 429 is the route's own failure.
+    const seen = watched(opts.fetch ?? globalThis.fetch);
+    const source = models[method](model, context, { ...opts, apiKey: token ?? '', fetch: seen.fetch });
     let first = true;
     for await (const event of source) {
-      if (first && event.type === 'error' && refused) {
-        limit(route, until, 'HTTP 429');
+      if (first && event.type === 'error' && seen.refused) {
+        limit(route, seen.until, 'HTTP 429');
         if (!last) return false;
       }
       first = false;
@@ -148,12 +172,40 @@ export function claudeRouter(list, { secret, own, now = Date.now, probeMs = PROB
 
   return {
     names: routes.map(route => route.name),
+    // A protected summary must never cross to another account if this one is unavailable.
+    oneRouteToken: preferred => (preferred === undefined ? routes[0] : routes.find(route => route.name === preferred))?.custody.accessToken(),
     // As one borrowed custody: the default chain's token, for what asks for
     // the provider's credential without a conversation (web search), and the
     // status the owner console shows, with each route's.
     custody: { ...lead,
       accessToken: () => order()[0].custody.accessToken(),
       status: async () => ({ ...(await order()[0].custody.status()), routes: view() }) },
+    // A call that is not a model's (web search) on the routes, as a model call
+    // goes: the conversation's own route first, then each next one when its
+    // lender is unreachable or its account answers 429. `run(token, fetch)`
+    // makes the call on a route's token ('' when it has none) and fetch.
+    // With no route's lender able to lend, it fails as lender_unreachable.
+    async call(preferred, run, { fetch: send = globalThis.fetch } = {}) {
+      const chosen = order(preferred);
+      for (const [index, route] of chosen.entries()) {
+        const last = index === chosen.length - 1;
+        const token = await tokenOf(route);
+        if (token === null) {
+          if (last) throw Object.assign(new Error('credential lender unreachable'), { code: 'lender_unreachable' });
+          continue;
+        }
+        const seen = watched(send);
+        try {
+          const result = await run(token, seen.fetch);
+          answered(route);
+          return result;
+        } catch (error) {
+          if (!seen.refused) throw error;
+          limit(route, seen.until, 'HTTP 429');
+          if (last) throw error;
+        }
+      }
+    },
     // Models whose Claude calls go by route. `routeOf` names a call's
     // conversation's own route (its agent's), if any.
     wrap(models, routeOf) {

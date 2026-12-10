@@ -226,15 +226,6 @@ class WatchCompanionTest < ActionDispatch::IntegrationTest
     assert_response :ok
   end
 
-  test "an admitted person taken off the list is refused at once, token and all" do
-    with_setting(:access, :emails, [ "member@example.com" ]) do
-      on_watch :get, conversations_path
-      assert_response :unauthorized
-    end
-    on_watch :get, conversations_path
-    assert_response :ok
-  end
-
   test "without a session or a token, data is refused, not a page to sign in on" do
     get conversations_path, headers: JSON_HEADERS
     assert_response :unauthorized

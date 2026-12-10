@@ -20,6 +20,8 @@ class Push::Device < ApplicationRecord
 
   normalizes :token, with: -> { it.to_s.strip.downcase }
 
+  encrypts_content :token, deterministic: true
+
   # The device whose token this signed-in session posted, from Turn on on its
   # page or from the app itself, which sends the web view's cookies: this
   # iPhone, not another of the person's. Kept as the session id's private

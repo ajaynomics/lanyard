@@ -1,0 +1,53 @@
+<%# Approvals by text (ApprovalPhone): where one of the person's agents texts from its own number. A self-serve owner sees
+    it in the sign-up card's words, as her cell; Lanyard keeps approvals by text. -%>
+<%# locals: (user:, agent:) -%>
+<% phone = user.approval_phone %>
+<% self_serve = agent.workspace.self_serve? %>
+<%# Her section's only Your cell is its row's label: no heading, so it is named for a screen reader alone. -%>
+<%= tag.section class: "ui-group", id: "approval_phone", aria: self_serve ? { label: "Your cell" } : { labelledby: "approval_phone_title" } do %>
+  <% unless self_serve %>
+    <h2 class="ui-group__title" id="approval_phone_title">Approvals by text</h2>
+  <% end %>
+  <% if phone&.confirmed? %>
+    <ul class="ui-group__rows">
+      <li class="ui-row">
+        <span class="ui-row__label"><%= self_serve ? "Your cell" : "Your mobile number" %></span>
+        <span class="ui-row__value"><%= phone.label %></span>
+      </li>
+      <li class="ui-row">
+        <%= button_to "Stop texting me", settings_approval_phone_path, method: :delete, class: "button", data: { variant: "ghost" }, form_class: "inline" %>
+      </li>
+    </ul>
+  <% elsif self_serve %>
+    <%= render "settings/accounts/cell", phone: phone, agent: agent %>
+  <% else %>
+    <% if phone %>
+      <%= form_with model: phone, url: settings_approval_phone_path, method: :patch do |form| %>
+        <ul class="ui-group__rows">
+          <li class="ui-row">
+            <%= form.label :code, "Code", class: "ui-row__label" %>
+            <span class="ui-row__value"><%= form.text_field :code, value: nil, class: "ui-row__input", inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6 %></span>
+          </li>
+          <li class="ui-row"><%= form.submit "Confirm", class: "button" %></li>
+        </ul>
+      <% end %>
+      <p class="ui-group__help">We texted a code to <%= phone.label %>.</p>
+      <%= button_to "Didn’t get it? Text me a new code", settings_approval_phone_path, method: :post,
+            params: { approval_phone: { number: phone.number } }, class: "button", data: { variant: "link" }, form_class: "inline" %>
+    <% end %>
+    <%= form_with model: ApprovalPhone.new, url: settings_approval_phone_path, method: :post do |form| %>
+      <ul class="ui-group__rows">
+        <li class="ui-row">
+          <%= form.label :number, "Your mobile number", class: "ui-row__label" %>
+          <span class="ui-row__value"><%= form.telephone_field :number, value: nil, class: "ui-row__input", autocomplete: "tel", inputmode: "tel" %></span>
+        </li>
+        <li class="ui-row"><%= form.submit "Text me a code", class: "button" %></li>
+      </ul>
+    <% end %>
+  <% end %>
+  <% if self_serve %>
+    <p class="ui-group__help">This is where <%= agent.name %> texts you. Text her back any time. Before she sends or shares anything for you, she asks first, unless you’ve told her to always go ahead.</p>
+  <% else %>
+    <p class="ui-group__help">Where should I text you for approvals? <%= agent.name %> will only text when something needs your yes.</p>
+  <% end %>
+<% end %>

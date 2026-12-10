@@ -3,7 +3,7 @@ module Agents
     include AgentSettings
 
     before_action do
-      head :not_found unless Agent::GmailInbox.owner_at_sign_in?(@agent, Current.user, session[:email])
+      head :not_found unless Agent::GmailInbox.owner_at_sign_in?(@agent, Current.user, Current.session&.email)
     end
 
     def update
@@ -11,7 +11,7 @@ module Agents
       @gmail_inbox = @agent.gmail_inbox || @agent.build_gmail_inbox
       if fields[:enabled] != "1"
         @gmail_inbox.with_lock { @gmail_inbox.pause! } if @gmail_inbox.persisted?
-        return saved agent_channels_path(@agent)
+        return saved agent_section_path(@agent, :channels)
       end
 
       if fields[:mcp_server_id].blank?
@@ -23,8 +23,8 @@ module Agents
       raise ActiveRecord::RecordNotFound unless Agent::GmailInbox.supports?(connector)
       @gmail_inbox.mcp_server = connector unless @gmail_inbox.persisted?
       @requested_mailbox = fields[:mailbox]
-      if @gmail_inbox.activate(connector: connector, by: Current.user, verified_email: session[:email], mailbox: @requested_mailbox)
-        saved agent_channels_path(@agent)
+      if @gmail_inbox.activate(connector: connector, by: Current.user, verified_email: Current.session&.email, mailbox: @requested_mailbox)
+        saved agent_section_path(@agent, :channels)
       else
         render_inbox_error
       end

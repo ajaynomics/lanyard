@@ -4,7 +4,7 @@
 <section class="mcp-servers" id="connectors">
   <header class="settings__header"><h1>Connectors for <%= @conversation %></h1></header>
   <p class="muted">This agent uses all of your <%= link_to "connectors", workspace_connectors_path(Current.workspace) %>, plus its own. Its own replaces one of yours with the same name.
-    To turn single tools off, use its <%= link_to "Tools", agent_tools_path(@agent) %>.</p>
+    <% unless @agent.workspace.self_serve? %>To turn single tools off, use its <%= link_to "Tools", agent_section_path(@agent, :tools) %>.<% end %></p>
 
   <h2 class="ui-group__title">Only this agent</h2>
   <% own = @conversation.mcp_servers.reject(&:switch_off?) %>

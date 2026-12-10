@@ -13,7 +13,7 @@ class Connectors::CallbacksController < ApplicationController
   # even if the browser is still signed in when its visit cookie expires.
   skip_before_action :track_ahoy_visit, only: :show
   # A browser with a session is checked as on every other page.
-  before_action :require_sign_in, if: -> { session[:user_id] }
+  before_action :require_sign_in, if: -> { Session.from(request) }
   # Counted before the state is looked up, so unknown states count too.
   rate_limit to: 30, within: 1.minute, unless: :signed_in?, name: "connector_callbacks"
 
@@ -25,15 +25,32 @@ class Connectors::CallbacksController < ApplicationController
     def finish_for_person
       connector = Current.user.connectors.find_by(oauth_state: params[:state]) if params[:state].is_a?(String)
       unless connector
-        return redirect_to connectors_path, alert: "That sign-in doesn't match one you started, or it was already used. Start again."
+        return redirect_to connectors_path, alert: "That sign-in doesn’t match one you started, or it was already used. Start again."
       end
 
       work_in connector.workspace
       connector.finish_sign_in(request.query_parameters)
       McpServerRefreshJob.perform_later(connector)
-      redirect_to connector_page(connector), notice: "Signed in to #{connector}. Listing its tools…"
+      if (conversation = thread_that_started(connector))
+        redirect_to conversation_page_path(conversation), notice: signed_in_from_thread(connector)
+      else
+        redirect_to connector_page(connector), notice: "Signed in to #{connector}. Listing its tools…"
+      end
     rescue McpServer::Unreachable => problem
+      session.delete(:connect_return)
       redirect_to connector_page(connector), alert: problem.message
+    end
+
+    # The thread whose Connect started this sign-in (ConnectorsController#sign_in_to), if it is still there.
+    def thread_that_started(connector)
+      id, conversation_id = session.delete(:connect_return)
+      connector.workspace.conversations.find_by(id: conversation_id) if id == connector.id
+    end
+
+    # In the thread, named as the Connect button named it ("Connect Gmail"), or not at all.
+    def signed_in_from_thread(connector)
+      label = Conversation::Opening::CONNECT.transform_keys(&:to_s)[connector.name]&.delete_prefix("Connect ")
+      label ? "Signed in to #{label}. Getting it ready…" : "Signed in. Getting it ready…"
     end
 
     def finish_without_session

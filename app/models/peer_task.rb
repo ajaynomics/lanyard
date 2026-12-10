@@ -31,6 +31,13 @@ class PeerTask < ApplicationRecord
       artifacts: Array(task["artifacts"]).map { text_of(it) }.compact_blank.presence }.compact
   end
 
+  # The peer's messages on a task, oldest first, each with an id and words.
+  # Concourse's history holds them all; status.message repeats the newest.
+  def self.replies_of(task)
+    messages = Array(task["history"]) + [ task.dig("status", "message") ].compact
+    messages.select { it["role"] == "ROLE_AGENT" && it["messageId"].present? && text_of(it).present? }.uniq { it["messageId"] }
+  end
+
   # Text parts as text; structured data as JSON; anything else is named.
   def self.text_of(message)
     Array(message&.dig("parts")).map do |part|

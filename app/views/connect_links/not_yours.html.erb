@@ -1,0 +1,8 @@
+<% content_for :title, "Owner only" %>
+<%# A live link from an assistant, opened by someone signed in who isn't her owner: a connect link or a screen link. The approved words, naming neither. -%>
+<div class="page">
+  <section>
+    <h1>This link is for the assistant’s owner</h1>
+    <div role="status">You’re signed in as <%= Current.email %>. To use it, <%= button_to "sign out", sign_out_path, method: :delete, class: "button", data: { turbo: false, variant: "link" }, form_class: "inline" %> and sign in as the owner, or ask the owner to open it.</div>
+  </section>
+</div>

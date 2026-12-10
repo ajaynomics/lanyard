@@ -6,14 +6,16 @@
 class ConcourseListenJob < ApplicationJob
   RECONNECT = 5.seconds # after the semaphore is released, so the next is not discarded
   AFTER_FAILURE = 30.seconds # as the Pi connector waits
+  # Its agent not answering, as while a deploy restarts it (PollingOutage).
+  AGENT_AWAY = [ ->(problem) { problem.is_a?(DurableAssistants::PiDurable::Client::Error) && problem.status == 503 } ].freeze
 
   limits_concurrency key: ->(concourse_agent) { concourse_agent }, duration: 20.minutes, on_conflict: :discard
   discard_on ActiveJob::DeserializationError # taken off Concourse meanwhile
 
   def perform(concourse_agent)
     wait = AFTER_FAILURE
-    concourse_agent.listen
-    wait = RECONNECT
+    listened = PollingOutage.new("concourse_listen/#{concourse_agent.id}").ride_out(AGENT_AWAY) { concourse_agent.listen }
+    wait = RECONNECT if listened
   rescue DurableAssistants::Concourse::Client::Error => problem
     Rails.logger.warn("Concourse events for #{concourse_agent}: #{problem.message}")
   ensure

@@ -30,6 +30,10 @@ module DurableAssistants
 
     def self.setting(key) = DurableAssistants.config(:campfire, key).presence
 
+    # Campfire is off unless the install switches it on (APP__CAMPFIRE): off,
+    # no Campfire is configured, the install's or a workspace's own.
+    def self.on? = DurableAssistants.config(:app, :campfire) == true
+
     # The office's Campfire, inside the host, unless the install names another.
     def self.url = setting(:url) || DurableAssistants.kamal_url("campfire")
 
@@ -52,7 +56,7 @@ module DurableAssistants
         @url, @sign_in = url, sign_in
       end
 
-      def configured? = url.present?
+      def configured? = Campfire.on? && url.present?
 
       def admin? = configured? && @sign_in.present?
 

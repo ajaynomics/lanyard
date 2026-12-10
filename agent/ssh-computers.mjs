@@ -32,10 +32,21 @@ export const validFolder = folder => typeof folder === 'string' && folder.length
 export const KEYRING = /^(?:shared|(?:agent|person)-[1-9][0-9]{0,17})$/;
 const CONFIGURED_RING = /^configured-[a-z0-9][a-z0-9-]{0,47}$/;
 const CONFIGURED_FOLDER = /^(?:\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*)+$/;
-export const validSsh = ({ host, user, folder, keyring }) =>
+export const validPort = port => Number.isInteger(port) && port >= 1 && port <= 65535;
+const portSuffix = port => port === undefined || port === 22 ? '' : `:${port}`;
+// What a host's key is trusted under in a keyring's known_hosts: its name, and its port unless 22.
+export const hostKeyAlias = (host, port) => `pi-env-${host}${portSuffix(port)}`;
+export const validSsh = ({ host, user, folder, keyring, port }) =>
   typeof host === 'string' && SSH_HOST.test(host) && typeof user === 'string' && SSH_USER.test(user) && validFolder(folder) &&
-  typeof keyring === 'string' && (KEYRING.test(keyring) || CONFIGURED_RING.test(keyring) && CONFIGURED_FOLDER.test(folder));
+  typeof keyring === 'string' && (KEYRING.test(keyring) && (port === undefined || validPort(port)) ||
+    CONFIGURED_RING.test(keyring) && port === undefined && CONFIGURED_FOLDER.test(folder));
 export const isConfiguredSsh = computer => computer?.provider === 'ssh' && CONFIGURED_RING.test(computer.keyring ?? '');
+
+export const AGENT_RING = /^agent-[1-9][0-9]{0,17}$/;
+export const validAgentSsh = where => !!where && validSsh(where) && AGENT_RING.test(where.keyring);
+export const validSshScreen = value => !!value && typeof value === 'object' && Object.keys(value).sort().join(',') === 'display,port' &&
+  typeof value.display === 'string' && /^:[0-9]{1,3}$/.test(value.display) && validPort(value.port);
+export const SSH_BROWSER_UNAVAILABLE = "This machine's browser-user launcher isn't set up.";
 
 const run = (program, args) => new Promise((resolve, reject) => {
   const child = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -65,17 +76,22 @@ export async function sshCommand(env, spec) {
   return { stdin, stdout, kill: () => child.close() };
 }
 
+// A keyring's folder, its key and its trusted hosts, under the sidecar's SSH folder.
+export function keyringFiles(dir, keyring) {
+  if (typeof keyring !== 'string' || !KEYRING.test(keyring)) throw new Error('invalid_computer');
+  const folder = keyring === 'shared' ? dir : join(dir, keyring.startsWith('agent-') ? 'agents' : 'people', keyring);
+  return { folder, identityFile: join(folder, 'id_ed25519'), knownHostsFile: join(folder, 'known_hosts') };
+}
+
 // `ssh`, for tests, is the program pi-env runs in its place.
 export function sshComputers({ dir, ssh, onLog } = {}) {
   if (!dir) throw new Error('ssh_dir_required');
-  const ring = keyring => {
-    if (typeof keyring !== 'string' || !KEYRING.test(keyring)) throw new Error('invalid_computer');
-    const folder = keyring === 'shared' ? dir : join(dir, keyring.startsWith('agent-') ? 'agents' : 'people', keyring);
-    return { folder, identityFile: join(folder, 'id_ed25519'), knownHostsFile: join(folder, 'known_hosts') };
-  };
-  const target = ({ host, user, keyring }, { identityFile, knownHostsFile } = ring(keyring)) => {
-    if (!SSH_HOST.test(host ?? '') || !SSH_USER.test(user ?? '')) throw new Error('invalid_computer');
-    return { host, user, identityFile, knownHostsFile, hostKeyAlias: `pi-env-${host}`, ...(ssh ? { ssh } : {}) };
+  const ring = keyring => keyringFiles(dir, keyring);
+  const target = ({ host, user, keyring, port }, { identityFile, knownHostsFile } = ring(keyring)) => {
+    if (typeof host !== 'string' || !SSH_HOST.test(host) || typeof user !== 'string' || !SSH_USER.test(user) ||
+        port !== undefined && !validPort(port)) throw new Error('invalid_computer');
+    return { host, user, identityFile, knownHostsFile, hostKeyAlias: hostKeyAlias(host, port),
+      ...(KEYRING.test(keyring) ? { port: port ?? 22 } : {}), ...(ssh ? { ssh } : {}) };
   };
   const made = new Map();
   const ensureKey = keyring => {
@@ -121,8 +137,23 @@ export function sshComputers({ dir, ssh, onLog } = {}) {
       }
       return { trusted: true, fingerprints: now };
     },
+    // Not the shell connection. No command, listener, or destination supplied by the client.
+    async screen(where, screenPort) {
+      if (!validAgentSsh(where) || !validPort(screenPort)) throw new Error('invalid_computer');
+      const at = target(where);
+      await Promise.all([access(at.identityFile, constants.R_OK), access(at.knownHostsFile, constants.R_OK)]);
+      const path = file => `"${file.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+      const pipe = spawn(at.ssh ?? 'ssh', ['-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+        '-o', 'IdentityAgent=none', '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no',
+        '-o', 'GlobalKnownHostsFile=/dev/null', '-o', `UserKnownHostsFile=${path(at.knownHostsFile)}`,
+        '-o', `HostKeyAlias=${at.hostKeyAlias}`, '-o', `IdentityFile=${path(at.identityFile)}`,
+        '-o', 'ConnectTimeout=10', '-l', at.user, '-p', String(at.port), '-W', `127.0.0.1:${screenPort}`, '--', at.host],
+        { stdio: ['pipe', 'pipe', 'ignore'] });
+      await new Promise((resolve, reject) => { pipe.once('spawn', resolve); pipe.on('error', reject); });
+      return pipe;
+    },
     // The agent works in its folder. One connection per keyring, user and
-    // host. A configured keyring belongs to the install, so it never goes
+    // endpoint. A configured keyring belongs to the install, so it never goes
     // through publicKey, hostKey or trust, and missing files are not made.
     async env(where) {
       if (!validSsh(where)) throw new Error('invalid_computer');
@@ -137,7 +168,7 @@ export function sshComputers({ dir, ssh, onLog } = {}) {
         at = target(where);
         await ensureKey(keyring);
       }
-      const id = `${keyring}:${user}@${host}`;
+      const id = `${keyring}:${user}@${host}${portSuffix(at.port)}`;
       if (!connections.has(id)) connections.set(id, sshConnection({ ...at, onLog }).connection);
       return new RemoteExecutionEnv({ connection: connections.get(id), id: `ssh:${id}`, cwd: folder });
     },

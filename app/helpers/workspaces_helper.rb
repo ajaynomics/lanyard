@@ -16,7 +16,7 @@ module WorkspacesHelper
   # First what a blank leaves it to, the install's, then each named hue, with
   # whatever hue is saved even if it has no name (an operator's, say).
   def accent_hue_options(saved)
-    [ [ "The install's (#{accent_hue_name(DurableAssistants.accent_hue)})", "" ] ] +
+    [ [ "The install’s (#{accent_hue_name(DurableAssistants.accent_hue)})", "" ] ] +
       (ACCENT_HUES.keys | [ saved ].compact).sort.map { [ accent_hue_name(it), it ] }
   end
 

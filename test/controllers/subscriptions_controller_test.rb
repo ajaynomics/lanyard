@@ -42,7 +42,7 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     stub_status("anthropic")
     stub_request(:get, "#{SIDECAR}/v1/subscriptions/openai-codex").to_return(status: 404, body: { error: "subscription_not_configured" }.to_json)
     get subscriptions_path
-    assert_select "#subscription_openai_codex", /isn't set up for a ChatGPT subscription/
+    assert_select "#subscription_openai_codex", /isn’t set up for a ChatGPT subscription/
     assert_select "form[action=?]", subscription_login_path("openai-codex"), count: 0
     assert_select "form[action=?]", subscription_login_path("anthropic")
   end
@@ -52,7 +52,7 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     stub_status("openai-codex")
     get subscriptions_path
     assert_select "#subscription_anthropic .ui-status[data-kind=attention]", "Needs sign-in"
-    assert_select "#subscription_anthropic", /The saved sign-in can't be opened.*Sign in again/m
+    assert_select "#subscription_anthropic", /The saved sign-in can’t be opened.*Sign in again/m
     assert_select "#subscription_openai_codex .ui-status[data-kind=off]", "Off"
   end
 
@@ -74,7 +74,7 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     stub_request(:get, "#{SIDECAR}/v1/subscriptions/openai-chatgpt").to_return(status: 404, body: { error: "subscription_not_configured" }.to_json)
     get subscriptions_path
     assert_select "h2", text: "ChatGPT subscription", count: 1
-    assert_select "#subscription_openai_codex", /isn't set up for a ChatGPT subscription/
+    assert_select "#subscription_openai_codex", /isn’t set up for a ChatGPT subscription/
   end
 
   test "a borrowed sign-in says whose it is, and offers no sign-in or sign-out of its own" do
@@ -88,7 +88,7 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     stub_status("anthropic", version: 0, connected: false, borrowed: true, lender: "acme")
     get subscriptions_path
     assert_select "#subscription_anthropic .ui-status[data-kind=attention]", "Unavailable"
-    assert_select "#subscription_anthropic", /can't be reached or is signed out/
+    assert_select "#subscription_anthropic", /can’t be reached or is signed out/
     assert_select "#subscription_anthropic form", count: 0
   end
 
@@ -178,10 +178,29 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     assert_match "ChatGPT subscription", flash[:notice]
   end
 
+  # Antigravity comes only through Google's own agy CLI, run as a tool:
+  # no row, no sign-in and no disconnect here, and the sidecar is never asked.
+  test "there is no Google Antigravity subscription: no row, and its sign-in and disconnect are not found" do
+    stub_status("anthropic")
+    stub_status("openai-codex")
+    get subscriptions_path
+    assert_response :success
+    assert_select "#subscription_antigravity", count: 0
+    assert_no_match(/antigravity/i, response.body)
+
+    post subscription_login_path("antigravity"), params: { version: 0 }
+    assert_response :not_found
+    patch subscription_login_path("antigravity"), params: { login: { version: 0, id: "p", code: "c" } }
+    assert_response :not_found
+    delete subscription_path("antigravity"), params: { version: 0 }
+    assert_response :not_found
+    assert_not_requested :any, %r{/v1/subscriptions/antigravity}
+  end
+
   test "a wrong or expired paste, a change in another tab, or an unconfirmed exchange says so and starts over" do
     stub_status("openai-codex")
-    { "invalid_or_expired_oauth_completion" => [ 400, /doesn't match/ ], "subscription_changed" => [ 412, /another tab/ ],
-      "oauth_outcome_unconfirmed" => [ 503, /wasn't confirmed/ ] }.each do |category, (code, message)|
+    { "invalid_or_expired_oauth_completion" => [ 400, /doesn’t match/ ], "subscription_changed" => [ 412, /another tab/ ],
+      "oauth_outcome_unconfirmed" => [ 503, /wasn’t confirmed/ ] }.each do |category, (code, message)|
       stub_request(:post, "#{SIDECAR}/v1/subscriptions/openai-codex/finish").to_return(status: code, body: { error: category }.to_json)
       patch subscription_login_path("openai-codex"), params: { login: { version: 4, id: "pending-1", code: "abc#s" } }
       assert_redirected_to subscriptions_path
@@ -195,7 +214,7 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     delete subscription_path("openai-codex"), params: { version: 5 }
     assert_requested gone
     assert_redirected_to subscriptions_path
-    assert_match "can't reach ChatGPT", flash[:notice]
+    assert_match "can’t reach ChatGPT", flash[:notice]
   end
 
   test "only the two known subscriptions exist" do

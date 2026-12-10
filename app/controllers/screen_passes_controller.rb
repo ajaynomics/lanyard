@@ -2,7 +2,9 @@
 # here (ScreenPass): the page, the websocket it opens at the same address, and
 # the visitor's Done. Open to the internet, so rate limited
 # (docs/open-routes.md); the link's token is the whole claim, and the first
-# device to open it keeps it, by a key in an encrypted cookie.
+# device to press its button keeps it, by a key in an encrypted cookie.
+# Opening the link claims nothing: a link in a text is fetched by link
+# previews before the person taps it, and the first to claim it would keep it.
 class ScreenPassesController < ApplicationController
   include ScreenRelay
 
@@ -23,11 +25,22 @@ class ScreenPassesController < ApplicationController
 
     return over(@pass.why_over) unless @pass.live?
     unless @pass.viewer?(viewer_key)
-      key = @pass.open! or return over(:elsewhere)
-      cookies.encrypted[cookie_name] = { value: key, expires: @pass.expires_at, httponly: true, same_site: :strict, secure: request.ssl? }
+      return over(:elsewhere) if @pass.opened_at
+      return render :claim
     end
     @held = held?
     @waking_from_cold = @conversation.waking_from_cold? unless @held
+  end
+
+  # The button: the first device to press it keeps the link. The device
+  # that holds it already is the same device.
+  def claim
+    return over(@pass.why_over) unless @pass.live?
+    unless @pass.viewer?(viewer_key)
+      key = @pass.open! or return over(:elsewhere)
+      cookies.encrypted[cookie_name] = { value: key, expires: @pass.expires_at, httponly: true, same_site: :strict, secure: request.ssl? }
+    end
+    redirect_to screen_pass_path(params[:token]), status: :see_other
   end
 
   def destroy

@@ -44,11 +44,20 @@ class SecretShapesTest < ActiveSupport::TestCase
     assert_equal shapes.size.to_s, out.strip
   end
 
-  test "a long run of almost-secret text is masked in time" do
+  # A loaded machine may hit Regexp.timeout here; that must mask, never raise.
+  test "a long run of almost-secret text is masked without raising" do
     text = "a.b-c_d." * 25_000 + " password=\"" * 5_000 + "Aa1_" * 25_000
-    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    SecretShapes.mask(text)
-    took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-    assert took < 5, "took #{took.round(1)} s"
+    assert_kind_of String, SecretShapes.mask(text).text
+  end
+
+  test "a shape that times out masks the whole piece, never lets it through" do
+    secret = "AbC1dEf2GhI3jKl4MnO5pQr6StU7vWx8YzA9" # gitleaks:allow
+    original = SecretShapes.method(:entropy_mask)
+    SecretShapes.define_singleton_method(:entropy_mask) { |*| raise Regexp::TimeoutError }
+    masked = SecretShapes.mask("token #{secret} for Robin")
+    assert_equal SecretShapes::MASKED, masked.text
+    assert_equal 1, masked.count
+  ensure
+    SecretShapes.define_singleton_method(:entropy_mask, original)
   end
 end

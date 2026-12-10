@@ -3,9 +3,12 @@
 <plist version="1.0">
 <!-- Push notifications (APNs), named by PHONE_ENTITLEMENTS in TestFlight.xcconfig
      (TESTFLIGHT.md, "Notifications"); distribution signing rewrites development
-     to production. -->
+     to production. Time-sensitive lets a priority notice, a card waiting on the
+     person, through a Focus (docs/design.md, "Two levels"). -->
 <dict>
 	<key>aps-environment</key>
 	<string>development</string>
+	<key>com.apple.developer.usernotifications.time-sensitive</key>
+	<true/>
 </dict>
 </plist>

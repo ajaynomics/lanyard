@@ -25,8 +25,8 @@ class EnvExampleTest < ActiveSupport::TestCase
     assert_empty stale, "listed in .env.example but read nowhere: #{stale.to_a.sort.join(', ')}"
   end
 
-  # A plain ENV read is a process knob rather than a setting (S3 governs
-  # settings), but it is still something an operator can turn, so it is
+  # A plain ENV read is a process knob rather than a setting (settings go
+  # through creds), but it is still something an operator can turn, so it is
   # documented, commented out, beside the settings.
   test ".env.example documents every knob read straight from ENV" do
     undocumented = plain_reads - PROVIDED - settings_read - documented

@@ -9,7 +9,7 @@ module InvocationScoped
       if request.format.json?
         render json: Invocation::Card.new(@invocation.reload).as_json.merge(error: "answered_or_expired"), status: :conflict
       else
-        redirect_to @conversation, alert: "That request has already been answered or has expired.", status: :see_other
+        redirect_to conversation_page_path(@conversation), alert: "That request has already been answered or has expired.", status: :see_other
       end
     end
   end

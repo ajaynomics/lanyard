@@ -1,8 +1,16 @@
 <% content_for :title, "Notifications · Settings" %>
 <header class="settings__header"><h1>Notifications</h1></header>
 
-<% if hotwire_native_app? %>
-  <%= render "settings/notifications/native_notifications", on: @this_iphone.present? && !@this_iphone.refused? %>
+<%# A self-serve owner has no notifications on a device until push works for her (Push::SubscriptionsController):
+    her assistant's row alone, in the approved words. -%>
+<% if Current.workspace.self_serve? %>
+  <%= render "settings/notifications/agent_preferences", memberships: @notification_memberships.to_a, self_serve: true %>
 <% else %>
-  <%= render "settings/notifications/notifications", subscriptions: Push.configured? ? Current.user.push_subscriptions.order(:created_at) : [] %>
+  <% if hotwire_native_app? %>
+    <%= render "settings/notifications/native_notifications", on: @this_iphone.present? && !@this_iphone.refused? %>
+  <% else %>
+    <%= render "settings/notifications/notifications", subscriptions: Push.configured? ? Current.user.push_subscriptions.order(:created_at) : [] %>
+  <% end %>
+
+  <%= render "settings/notifications/agent_preferences", memberships: @notification_memberships if @notification_memberships.present? %>
 <% end %>

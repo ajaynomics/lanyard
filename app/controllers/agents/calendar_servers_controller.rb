@@ -12,7 +12,7 @@ module Agents
     def update
       @calendar_server = @agent.calendar_server || @agent.build_calendar_server
       if @calendar_server.update(params.expect(calendar_server: %i[ url vault_entry collection_urls ]))
-        saved agent_channels_path(@agent)
+        saved agent_section_path(@agent, :channels)
       else
         render "agents/channels/show", status: :unprocessable_entity
       end
@@ -20,7 +20,7 @@ module Agents
 
     def destroy
       @agent.calendar_server&.destroy!
-      saved agent_channels_path(@agent)
+      saved agent_section_path(@agent, :channels)
     end
   end
 end

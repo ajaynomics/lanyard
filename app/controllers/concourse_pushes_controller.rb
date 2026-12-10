@@ -5,6 +5,9 @@
 # record: a repeat, or one out of order, finds nothing new there, and a lost
 # one loses nothing. Answers at once, before the read.
 class ConcoursePushesController < ActionController::API
+  # Not found on an install without Concourse (APP__CONCOURSE).
+  before_action { raise ActiveRecord::RecordNotFound unless DurableAssistants::Concourse.on? }
+
   # Concourse retries a 429 later; a wrong token is final. It posts from one
   # address for every agent, so the address gets more room than an agent.
   rate_limit to: 600, within: 1.minute, name: "address"

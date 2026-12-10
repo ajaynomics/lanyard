@@ -2,5 +2,5 @@
 
 <section class="page approval-sheet">
   <%= render "invocations/invocation", invocation: @invocation, sheet: true %>
-  <p><%= link_to "Open #{@invocation.agent}'s thread", conversation_path(@invocation.conversation) %></p>
+  <p><%= link_to @invocation.workspace.self_serve? ? "Open #{@invocation.agent.name}’s conversation" : "Open #{@invocation.agent}'s thread", conversation_page_path(@invocation.conversation) %></p>
 </section>

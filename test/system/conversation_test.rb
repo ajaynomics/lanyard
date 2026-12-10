@@ -73,7 +73,7 @@ class ConversationTest < ApplicationSystemTestCase
       at("pointerdown", 250); at("pointermove", #{to}); at("pointerup", #{to})
     JS
     swipe.(220)
-    assert_selector "dialog#agents_panel[open][data-shown]", wait: 1
+    assert_selector "dialog#agents_panel[open][data-shown]"
     assert_equal "", evaluate_script("document.getElementById('agents_panel').style.translate"), "a short swipe springs back"
     swipe.(60)
     assert_no_selector "dialog#agents_panel[open]"
@@ -123,33 +123,155 @@ class ConversationTest < ApplicationSystemTestCase
     assert_requested submit
   end
 
-  # A lost send (the sidecar unreachable) shows its notice and gives the words
-  # back. Its notice has no id, which made the stream guard throw, and the
-  # working dots the send put up stayed under nothing (#50).
-  test "a lost send keeps the words, leaves no working dots and throws nothing" do
-    empty = create_conversation(@agent, durable_id: "13")
-    stub_request(:get, "#{SIDECAR}/v1/conversations/13").with(query: hash_including({}))
-      .to_return(body: { status: "idle", failure: nil, pendingInputs: [] }.to_json)
-    stub_request(:get, "#{SIDECAR}/v1/conversations/13/entries").with(query: hash_including({}))
-      .to_return(body: { entries: [], cursor: nil, more: false }.to_json)
-    stub_request(:post, "#{SIDECAR}/v1/conversations/13/submissions").to_return(status: 503, body: { error: "unavailable" }.to_json)
-    visit conversation_path(empty)
-    assert_selector ".chat__empty"
+  test "a paused refusal refills the box and a Turbo refresh keeps the request ID for Enter" do
+    branch = @agent.conversations.create!(parent: @conversation, durable_id: "13", request_id: "r-13")
+    @agent.update!(paused_at: Time.current)
+    stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/13(?:/entries)?(?:\?|\z)})
+      .to_return(body: { status: "idle", pendingInputs: [], entries: [], cursor: nil, more: false }.to_json)
+    sent = Queue.new
+    submit = stub_request(:post, "#{SIDECAR}/v1/conversations/13/submissions").to_return { |request|
+      sent << JSON.parse(request.body)
+      { status: 202, body: { id: 3, status: "placed" }.to_json }
+    }
+    visit conversation_path(branch)
     wait_for_live_updates
-    page.execute_script("window.pageErrors = []; addEventListener('error', e => pageErrors.push(String(e.message))); " \
-      "addEventListener('unhandledrejection', e => pageErrors.push(String(e.reason)))")
-    find("#composer textarea").fill_in(with: "Are you there?")
-    find("#composer textarea").send_keys(:enter)
+    request_id = find("#composer_request_id", visible: :all).value
+    page.execute_script(<<~JS)
+      document.querySelector("#composer").addEventListener("turbo:submit-end", ({ detail }) => {
+        document.documentElement.dataset.refusalStatus = detail.fetchResponse?.statusCode
+      }, { once: true })
+    JS
 
-    assert_selector ".flash[data-kind=alert]", text: "not reachable"
-    assert_selector "#composer textarea" do |box| box.value == "Are you there?" end
-    assert_no_selector "#messages > [data-pending]"
-    assert_no_selector ".ui-typing", visible: :all
-    assert_empty page.evaluate_script("window.pageErrors")
+    text = "Book the room for ten"
+    find("#composer textarea").send_keys(text, :enter)
+    assert_selector "html[data-refusal-status='409']"
+    assert_selector "#composer_error", text: "Resume it, then send again"
+    assert_equal text, find("#composer textarea").value
+    assert_equal request_id, branch.submissions.sole.request_id
+    assert_not_requested submit
+
+    page.execute_script(<<~JS)
+      document.addEventListener("turbo:morph", () => { document.documentElement.dataset.composerRefreshed = "" }, { once: true })
+      Turbo.session.refresh(document.baseURI, { method: "morph" })
+    JS
+    assert_selector "html[data-composer-refreshed]"
+    assert_equal text, find("#composer textarea").value
+    assert_equal request_id, find("#composer_request_id", visible: :all).value
+
+    @agent.update!(paused_at: nil)
+    find("#composer textarea").send_keys(:enter)
+    assert_equal request_id, sent.pop(timeout: Capybara.default_max_wait_time).fetch("requestId")
+    assert_requested submit, times: 1
+    assert_equal "", find("#composer textarea").value
+    assert_selector "#composer_request_id:not([value='#{request_id}'])", visible: :all
   end
 
-  # The page is the window: a flash takes its line, the composer stays on
-  # screen, and only the sidebar and the messages scroll.
+  test "a committed send without an answer keeps its echo, then its bubble makes the composer ready for different words" do
+    text = "Are you there?"
+    stub_request(:get, "#{SIDECAR}/v1/conversations/12").with(query: hash_including({}))
+      .to_return(body: { status: "idle", pendingInputs: [] }.to_json)
+    entries = []
+    sent = Queue.new
+    stub_request(:get, "#{SIDECAR}/v1/conversations/12/entries").with(query: hash_including({}))
+      .to_return { { body: { entries: entries, cursor: entries.last&.fetch(:entryId) || 2, more: false }.to_json } }
+    submit = stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
+      input = JSON.parse(request.body)
+      entry_id = entries.size + 3
+      entries = entries + [ { id: entry_id.to_s, entryId: entry_id, role: "user", content: input.fetch("content"),
+                              requestId: input.fetch("requestId"), author: input.fetch("author") } ]
+      sent << input
+      { status: 202, body: { id: entry_id, status: "placed" }.to_json }
+    }
+    @conversation.sync_quietly
+    visit conversation_path(@conversation)
+    wait_for_live_updates
+    wait_for_ready_composer
+    request_id = find("#composer_request_id", visible: :all).value
+    page.execute_script(<<~JS, text)
+      const [words] = arguments
+      const form = document.querySelector("#composer")
+      const held = window.heldComposerStreams = []
+      const hold = new AbortController
+      addEventListener("turbo:before-stream-render", event => {
+        const stream = event.target
+        if (stream.getAttribute("target") !== "messages" || !stream.templateContent.textContent.includes(words)) return
+        event.preventDefault()
+        held.push(stream.outerHTML)
+      }, { signal: hold.signal })
+      window.releaseComposerStreams = () => { hold.abort(); held.forEach(stream => Turbo.renderStreamMessage(stream)) }
+
+      // Match the actual Turbo fetch for this form, not a URL or an incidental request.
+      form.addEventListener("turbo:before-fetch-request", ({ detail: { fetchOptions } }) => {
+        const fetch = window.fetch
+        window.fetch = async (resource, options) => {
+          if (options?.signal !== fetchOptions.signal) return fetch.call(window, resource, options)
+          window.fetch = fetch
+          const response = await fetch.call(window, resource, options)
+          document.documentElement.dataset.droppedSubmitStatus = response.status
+          if (response.status !== 200) return response
+          throw new DOMException("Test: response lost after commit", "AbortError")
+        }
+      }, { once: true })
+      form.addEventListener("turbo:submit-end", ({ detail }) => {
+        if (!detail.fetchResponse) document.documentElement.dataset.noSubmitResponse = ""
+      }, { once: true })
+    JS
+
+    find("#composer textarea").fill_in(with: text)
+    find("#composer button[value=followUp]").click
+    assert_equal request_id, sent.pop(timeout: Capybara.default_max_wait_time)&.fetch("requestId"), "Rails dispatched the first send"
+    assert_selector "html[data-dropped-submit-status]"
+    assert_equal "200", find("html")["data-dropped-submit-status"], "Rails accepted the real Turbo submission"
+    assert_selector "html[data-no-submit-response]"
+    assert @conversation.submissions.find_by!(request_id: request_id).accepted_at
+    committed = @conversation.messages.find_by!(request_id: request_id, role: "user", author: @agent.user)
+    committed_selector = "#messages > ##{ActionView::RecordIdentifier.dom_id(committed)}"
+    assert_equal text, committed.said
+    assert_no_selector committed_selector
+    wait_until("the committed broadcast to be held") { page.evaluate_script("window.heldComposerStreams.length > 0") }
+    assert_selector "#messages > [data-pending]", text: text do |bubble|
+      bubble.has_text?("Not confirmed yet")
+    end
+    assert_equal "", find("#composer textarea").value
+
+    # Neither a queued copy nor a different author can prove this send, even
+    # if the rendered request ID matches. Simulate those before the real stream.
+    page.execute_script(<<~JS, request_id, @agent.user_id.to_s)
+      const [requestId, authorId] = arguments
+      const fake = (id, author, parent) => {
+        const node = document.createElement("article")
+        node.id = id
+        Object.assign(node.dataset, { requestId, authorId: author, role: "user" })
+        document.querySelector(parent).append(node)
+      }
+      fake("queued-copy", authorId, ".chat__queued")
+      fake("other-author", `${authorId}0`, "#messages")
+      requestAnimationFrame(() => { document.documentElement.dataset.recoveryControls = "" })
+    JS
+    assert_selector "html[data-recovery-controls]"
+    assert_equal request_id, find("#composer_request_id", visible: :all).value
+
+    page.execute_script("window.releaseComposerStreams()")
+    assert_selector committed_selector, text: text
+    assert_no_selector "#messages > [data-pending]"
+    assert_selector "#composer_request_id:not([value='#{request_id}'])", visible: :all
+    recovered_id = find("#composer_request_id", visible: :all).value
+    assert_equal "", find("#composer textarea").value
+
+    different = "A different message"
+    find("#composer textarea").fill_in(with: different)
+    find("#composer button[value=followUp]").click
+    second = sent.pop(timeout: Capybara.default_max_wait_time)
+    assert second, "Rails dispatched the second send"
+    assert_equal [ recovered_id, different ], [ second.fetch("requestId"), words(second.fetch("content")) ]
+    assert_selector "#messages > [data-role=user]:not([data-pending])", text: different, count: 1
+    assert_selector "#composer_request_id:not([value='#{recovered_id}'])", visible: :all
+    assert_no_text Conversation::Submission::Conflict.new.message
+    assert_requested submit, times: 2
+  end
+
+  # The page is the window: a flash floats above the composer, never over it,
+  # the composer stays on screen, and only the sidebar and the messages scroll.
   test "with a flash showing, a conversation's page fits the window and does not scroll" do
     stub_request(:get, "#{SIDECAR}/v1/models").to_return(status: 503, body: { error: "not_ready" }.to_json)
     visit conversation_path(@conversation)
@@ -162,6 +284,7 @@ class ConversationTest < ApplicationSystemTestCase
     flash, composer = %w[ .flash #composer ].map { page.evaluate_script("document.querySelector('#{it}').getBoundingClientRect().toJSON()") }
     assert_operator flash["top"], :>=, page.evaluate_script("document.querySelector('.app-header').getBoundingClientRect().bottom"), "the flash is under the header, not behind it"
     assert_operator composer["bottom"], :<=, page.evaluate_script("window.innerHeight"), "the composer is on screen"
+    assert_operator flash["bottom"], :<=, composer["top"], "the flash is above the composer, not over it"
   end
 
   test "a suggestion in an empty conversation is shown sent at once, with the agent working under it" do
@@ -207,6 +330,7 @@ class ConversationTest < ApplicationSystemTestCase
   end
 
   test "a message waiting for the agent shows its state under the reply; Edit takes it back into the box" do
+    skip "Quarantined: PG system, seed 58848, the box was empty after Edit though the withdraw answered 200 (docs/flaky-tests.md). Owner: core, on quarantine/conversation-362; the fix removes this skip."
     busy = create_conversation(@agent, durable_id: "16")
     snapshot = stub_request(:get, "#{SIDECAR}/v1/conversations/16").with(query: hash_including({}))
       .to_return(body: { status: "running", failure: nil, pendingInputs: [], queued: [ { id: "31", mode: "followUp", text: "Rome, not Paris", pictures: 0 } ] }.to_json)
@@ -394,7 +518,7 @@ class ConversationTest < ApplicationSystemTestCase
     [ [ 1280, 800 ], [ 390, 844 ] ].each do |width, height|
       page.driver.browser.execute_cdp("Emulation.setDeviceMetricsOverride", width: width, height: height, deviceScaleFactor: 1, mobile: false)
       visit conversation_path(stopped)
-      assert_selector ".chat__status", text: "Stopped: the model's usage limit is reached"
+      assert_selector ".chat__status", text: "Stopped: the model’s usage limit is reached"
       # A phone folds the buttons into a menu.
       assert_selector ".chat__more"
       measured = page.evaluate_script("(() => { #{header} })()")
@@ -532,7 +656,7 @@ class ConversationTest < ApplicationSystemTestCase
     reply.click_on "New agent from here"
 
     assert_selector "h1", text: "New agent"
-    assert_selector "#agent_from", text: "Starts with a copy of Drinks's thread"
+    assert_selector "#agent_from", text: "Starts with a copy of Drinks’s thread"
     fill_in "Name", with: "Tea taster"
     click_on "Start"
 

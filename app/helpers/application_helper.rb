@@ -6,6 +6,30 @@ module ApplicationHelper
   # The deployment's name (APP__NAME), or its workspace's own, for its screens.
   def app_name = brand.name
 
+  # The deployment's one line (APP__DESCRIPTION) and the image a shared link shows (APP__SHARE_IMAGE).
+  def app_description = DurableAssistants.config(:app, :description)
+  def share_image = DurableAssistants.config(:app, :share_image)
+  def share_image_alt = DurableAssistants.config(:app, :share_image_alt)
+  def share_title = DurableAssistants.config(:app, :share_title, default: app_name)
+
+  # A zone in words as PhoneNumberOrder::Place.zone_words says it ("Eastern time"), never an abbreviation such as EST
+  # or a Rails name, on every page and in the time zone choices (TimeZonesHelper). The zone is a Rails name
+  # ("Eastern Time (US & Canada)"), a tz one or an ActiveSupport::TimeZone.
+  def time_zone_in_words(zone) = PhoneNumberOrder::Place.zone_words(Time.find_zone!(zone).tzinfo.name)
+
+  # A time in a zone, the zone said in words ("9:10 PM Eastern time").
+  def time_in_zone(time, zone, format) = "#{time.in_time_zone(zone).strftime(format)} #{time_zone_in_words(zone)}"
+
+  # A page's address at the install's own URL (APP__URL), as a shared link names it, whatever host the request came by.
+  def install_url(path) = URI.join(DurableAssistants.config(:app, :url).presence || root_url, path).to_s
+
+  # The office's paperwork look and words, where the install opts in (APP__PAPERWORK_LOOK).
+  def paperwork_look? = DurableAssistants.config(:app, :paperwork_look)
+
+  # The assistant as Settings say her: "her" and "she" with the paperwork look, "its" and "it" without.
+  def her = paperwork_look? ? "her" : "its"
+  def she = paperwork_look? ? "she" : "it"
+
   # The header's icon, in the workspace's own colour where it has one.
   def brand_icon_path = brand.accent_hue == Brand.install.accent_hue ? "/icons/favicon.svg" : "/icons/favicon.svg?hue=#{brand.accent_hue}"
 
@@ -70,7 +94,7 @@ module ApplicationHelper
   end
 
   # Why a run stopped, in words a person can act on (Conversation::Failure).
-  def failure_text(reason) = Conversation::Failure.text(reason)
+  def failure_text(reason, conversation = nil) = Conversation::Failure.text(reason, conversation)
 
   # A tool's name as the person reads it: "Ran remember note", "Running code…".
   # "code" for a code mode script, "helper" for a sub-agent; an MCP tool reads as its own name with its

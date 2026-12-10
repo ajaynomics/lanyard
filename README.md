@@ -1,8 +1,6 @@
-# Ajent
+# Lanyard
 
-[![CI](https://github.com/ajaynomics/lanyard/actions/workflows/ci.yml/badge.svg)](https://github.com/ajaynomics/lanyard/actions/workflows/ci.yml)
-
-Self-hosted AI agents for a household or a small team. Ajent gives each agent
+Self-hosted AI agents for a household or a small team. Lanyard gives each agent
 what a new hire gets on day one: a name that stays, an email address, its own
 thread, instructions, model and notes, and, if you want, its own computer: a
 small virtual machine whose screen you can watch. Agents use your connectors
@@ -32,39 +30,13 @@ The code calls itself durable-assistants (`DurableAssistants`). It is one Rails
 app with SQLite and a small Node sidecar that runs the agents on
 [Pi Durable](https://github.com/earendil-works/pi).
 
-**Status: before 1.0.** Ajent tracks Rails main (8.2.0.alpha, pinned to one
+**Status: before 1.0.** Lanyard tracks Rails main (8.2.0.alpha, pinned to one
 commit) and Pi Durable, which is marked experimental, so expect changes,
 settings included, between releases. Each release says what changed.
 
-## What you need
+## Quick start
 
-- **A server you run.** There is no hosted service: you deploy it, with
-  Docker and Kamal, and your data stays there.
-- **One set of model accounts for the install.** An admin signs in once to a
-  Claude or ChatGPT subscription, or pastes an Anthropic API key, and every
-  agent runs on those.
-- **An OpenID Connect provider** for sign-in. The app stores no passwords.
-- **Optional:** computers for agents (a [Sprites](https://sprites.dev) account,
-  or a machine over SSH); without one, agents work without files or a screen.
-  Email, calendars, texts, iMessage, Concourse and the office services are
-  optional too, each a setting.
-
-One install serves one group of people. It ships as two published images: an
-install is configuration, never a copy of this code.
-
-| Term | Meaning |
-|---|---|
-| Install | One deployment: the published images, its settings and its people (`docs/deployments.md`). |
-| Agent | One thread with its own name, address, instructions, model, computer, notes, connectors and routines. Screens say "agent"; the code calls its thread a Conversation. A person's first sign-in gives them the install's starter agent, once per install; "New agent" makes more. |
-| Connector | Another service's tools that an agent can use, for all of a person's agents or one. |
-| Computer | Where an agent's files, shell and browser run: a Sprite (a small virtual machine on a Sprites platform), a machine of yours over SSH, or a folder on this machine in development. |
-
-`CONTEXT.md` is the domain and `AGENTS.md` the rules for changing the code. The
-plan of record is [docs/design/PLAN.md](docs/design/PLAN.md).
-
-## Run it locally
-
-You need Ruby 4.0.9 (`.ruby-version`), SQLite 3, OpenSSL and Node 22.19 or
+You need Ruby 4.0.10 (`.ruby-version`), SQLite 3, OpenSSL and Node 22.19 or
 newer for the agent sidecar. The browser tests also need Chromium and
 chromedriver at `/usr/bin` (or `CHROME_BIN` and `CHROMEDRIVER_PATH`).
 
@@ -94,6 +66,32 @@ a credential of the same name. Rails reads `.env` itself, for these settings
 only, so a plain variable such as `PORT` must be exported in the shell. Tests
 never see `.env`.
 
+## What you need
+
+- **A server you run.** This repository is the self-hosted Lanyard: you deploy
+  it, with Docker and Kamal, and your data stays there.
+- **One set of model accounts for the install.** An admin signs in once to a
+  Claude or ChatGPT subscription, or pastes an Anthropic API key, and every
+  agent runs on those.
+- **An OpenID Connect provider** for sign-in. The app stores no passwords.
+- **Optional:** computers for agents (a [Sprites](https://sprites.dev) account,
+  or a machine over SSH); without one, agents work without files or a screen.
+  Email, calendars, texts, iMessage, Concourse and the office services are
+  optional too, each a setting.
+
+One install serves one group of people. It ships as two published images: an
+install is configuration, never a copy of this code.
+
+| Term | Meaning |
+|---|---|
+| Install | One deployment: the published images, its settings and its people (`docs/deployments.md`). |
+| Agent | One thread with its own name, address, instructions, model, computer, notes, connectors and routines. Screens say "agent"; the code calls its thread a Conversation. A person's first sign-in gives them the install's starter agent, once per install; "New agent" makes more. |
+| Connector | Another service's tools that an agent can use, for all of a person's agents or one. |
+| Computer | Where an agent's files, shell and browser run: a Sprite (a small virtual machine on a Sprites platform), a machine of yours over SSH, or a folder on this machine in development. |
+
+`CONTEXT.md` is the domain and `AGENTS.md` the rules for changing the code. The
+plan of record is [docs/design/PLAN.md](docs/design/PLAN.md).
+
 ## Configuring an install
 
 Everything that differs between installs is a setting. `.env.example` lists and
@@ -103,9 +101,9 @@ explains every one.
 |---|---|
 | Name and address | `APP__NAME` and `APP__URL`. |
 | Sign-in | Any OpenID Connect provider: `OIDC__ISSUER`, `OIDC__CLIENT_ID`, `OIDC__CLIENT_SECRET`. See Signing in below. |
-| People | `ACCESS__EMAILS`: the verified emails let in. `ACCESS__ADMINS`: those who may manage the model accounts and approve invitations to a workspace. Nobody by default. `ACCESS__OWNER_EMAIL`, optional: the one person the install serves, whom everyone admitted signs in as, to the same agents. |
+| People | Anyone with a verified email signs in, each into a self-serve workspace (docs/permissions.md). `ACCESS__ADMINS`: those who may manage the model accounts and approve invitations to a workspace. Nobody by default. `ACCESS__OWNER_EMAIL`, optional: the one person the install serves, the only one let in. |
 | Model accounts | An admin signs in to a Claude or ChatGPT subscription, or pastes an Anthropic API key, at `/subscriptions`. `config/pi_durable.yml` lists the models agents may choose. See `docs/agent.md`. Each workspace's usage, and whose account it is billed to: `docs/billing.md`. |
-| Computers | `PI_DURABLE__COMPUTERS` names the kinds an agent may use: `sprites`, and `local` for development. Sprites also need `SPRITES_TOKEN` and `SPRITES_IMAGE`. |
+| Computers | `PI_DURABLE__COMPUTERS` names the kinds an agent may use: `sprites`, and `local` for development. Sprites also need `SPRITES_TOKEN` and `SPRITES_IMAGE`. `ALERTS__EMAILS`, optional: who is emailed, at most hourly, when every computer allowed is awake; empty emails nobody. |
 | The first agent | `APP__STARTER_AGENT` picks `config/agents/<name>` (default `assistant`). An install may ship its own. |
 | Email | Optional. `MAIL__DOMAIN` and `MAIL__SMTP_*` give each agent an address and `send_email`; `MAIL__IMAP_*`, the domain's catch-all mailbox, brings mail in. See `docs/email.md`. |
 | Calendar | Optional. `CALDAV__URL`, a CalDAV server, lets an agent with its own account there (its Channels) read and change calendars and task lists. See `docs/calendar.md`. |
@@ -120,9 +118,8 @@ explains every one.
 ## Signing in
 
 One OpenID Connect provider is the only way in; the app stores no passwords.
-It keys people by the provider's `sub`, never their email. Only the verified
-emails in `ACCESS__EMAILS` are admitted, and the list is checked on every
-request, so removing someone ends their session at their next click. Sessions
+It keys people by the provider's `sub`, never their email. Anyone whose email
+the provider verified is admitted. Sessions
 last 30 days from the last visit. If the provider can't be reached, nobody new
 signs in, and people already signed in keep working.
 
@@ -153,17 +150,25 @@ a build SDK requirement, not a change to the minimum supported OS versions.
 bin/ci
 ```
 
-This is the whole contract, and the only thing CI runs: RuboCop, bundler-audit,
-the importmap audit, Brakeman, the Rails and browser tests, a seeds replant and
-a production boot. Tests cannot reach the network. One file:
+This runs the SQLite checklist: RuboCop, bundler-audit, the importmap audit,
+Brakeman, the Rails and browser tests, a seeds replant and a production boot.
+Tests cannot reach external services. One file:
 `bin/rails test test/models/agent_test.rb`.
+
+`bin/ci postgresql` runs the suite on PostgreSQL. It needs `DATABASE_URL`
+pointing at a disposable test database and
+`SCHEMA=db/postgresql_ci_schema.rb`; it migrates that database, then runs the
+full `bin/rails test` suite. On GitHub, CI runs the Rails tests and the
+browser tests on every pull request.
 
 ## Installs and images
 
-This repository deploys nothing. A release is two public images, tagged
-with its commit: `ghcr.io/ajaynomics/lanyard`, the app, and
-`ghcr.io/ajaynomics/lanyard-agent`, an agent's computer. An install
-builds `FROM` the first, pins the second in `SPRITES_IMAGE`, keeps its own
+This repository deploys nothing. An install runs two images built from one
+commit: the app and an agent's computer. Build your own with `bin/build`
+(set `CORE_IMAGE` to your registry and repository); it builds, checks and
+pushes `<CORE_IMAGE>:<sha>` and `<CORE_IMAGE>-agent:<sha>`. Published images
+(`ghcr.io/ajaynomics/lanyard` and `-agent`) exist for v0.3.0 and earlier
+only. An install builds `FROM` the first, pins the second in `SPRITES_IMAGE`, keeps its own
 settings, credentials and Kamal destinations, and deploys with
 `bin/kamal deploy -d <destination>`. Updating means changing the commit.
 [docs/deployments.md](docs/deployments.md) is the full guide, and

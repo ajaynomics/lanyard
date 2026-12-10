@@ -11,6 +11,7 @@ import { ApiError } from './state.mjs';
 import { parseSize } from './computers.mjs';
 import { HeldPosts } from './held-posts.mjs';
 import { forgeFileCallbacks } from './forge-files.mjs';
+import { PHONE_REPORT_BODY_BYTES, PHONE_SUMMARY_BODY_BYTES } from './phone-reports.mjs';
 
 function bearer(actual, token) {
   if (!token || typeof actual !== 'string') return false;
@@ -92,12 +93,15 @@ export function railsCallbacks(config, fetchTransport = fetch) {
       async return() { clearTimeout(timer); await chunks.return?.().catch(() => {}); return { done: true, value: undefined }; } };
     return { size: length === null ? undefined : Number(length), body };
   }
-  return { authorize: scope => call('/agent/accesses', scope), invoke: (invocation, signal) => call('/agent/invocations', invocation, signal),
+  return { authorize: (scope, signal) => call('/agent/accesses', scope, signal),
+    invoke: (invocation, signal) => call('/agent/invocations', invocation, signal,
+      invocation.screenSignIn === true ? config.signInWaitMs ?? SIGN_IN_WAIT_MS : undefined),
     frame: data => call('/agent/frames', data), sync: data => call('/agent/syncs', data),
     signIn: (data, signal) => call('/agent/sign_ins', data, signal, config.signInWaitMs ?? SIGN_IN_WAIT_MS), fetchFile,
     card: (data, signal) => call('/agent/cards', data, signal, config.signInWaitMs ?? SIGN_IN_WAIT_MS),
     helper: data => call('/agent/helpers', data),
     heldPost: (data, signal) => call('/agent/held_posts', data, signal),
+    spriteImage: data => call('/agent/sprite_images', data),
     forgeFiles: forgeFileCallbacks(base, config.railsToken, fetchTransport, fetchFile),
     // A file for a call, up to the tool's limit in base64: given a minute.
     uploadFile: (data, signal) => call('/agent/uploads', data, signal, 60000) };
@@ -141,13 +145,25 @@ export async function createServer(config, dependencies = {}) {
       if (!bearer(request.headers.authorization, config.sidecarToken)) throw new ApiError(401, 'unauthorized');
       if (!runtime || !readiness.ready) throw new ApiError(503, 'not_ready');
       if (request.method === 'POST' && url.pathname === '/v1/conversations') return send(response, 201, await runtime.create(await body(request)));
-      if (request.method === 'GET' && url.pathname === '/v1/models') return send(response, 200, { ...runtime.catalogue(), signedIn: await signedIn(runtime.subscriptions) });
+      if (request.method === 'GET' && url.pathname === '/v1/models') {
+        const connected = await signedIn(runtime.subscriptions);
+        return send(response, 200, { ...runtime.catalogue(), signedIn: connected });
+      }
       if (request.method === 'GET' && url.pathname === '/v1/computers/ssh/key') return send(response, 200, await runtime.sshKey(url.searchParams.get('keyring')));
-      if (url.pathname === '/v1/computers/ssh/host') {
-        if (request.method === 'GET') return send(response, 200,
-          await runtime.sshHost({ host: url.searchParams.get('host'), user: url.searchParams.get('user'), keyring: url.searchParams.get('keyring') }));
-        if (request.method === 'POST') { const { host, user, keyring, fingerprints } = await body(request);
-          return send(response, 200, await runtime.trustSshHost({ host, user, keyring }, fingerprints)); }
+      const sshEndpoint = url.pathname === '/v1/computers/ssh/endpoint';
+      if (sshEndpoint || url.pathname === '/v1/computers/ssh/host') {
+        if (request.method === 'GET') {
+          const ports = url.searchParams.getAll('port');
+          if (sshEndpoint ? ports.length !== 1 || !/^[0-9]{1,5}$/.test(ports[0]) : ports.length !== 0)
+            throw new ApiError(422, 'invalid_computer');
+          return send(response, 200, await runtime.sshHost({ host: url.searchParams.get('host'), user: url.searchParams.get('user'),
+            keyring: url.searchParams.get('keyring'), port: sshEndpoint ? Number(ports[0]) : undefined }));
+        }
+        if (request.method === 'POST') {
+          const { host, user, keyring, port, fingerprints } = await body(request);
+          if (sshEndpoint ? port === undefined : port !== undefined) throw new ApiError(422, 'invalid_computer');
+          return send(response, 200, await runtime.trustSshHost({ host, user, keyring, port }, fingerprints));
+        }
       }
       // The owner console's calls (Rails decides who is the owner), one grant
       // per provider. Each change names the version it saw, so two tabs cannot
@@ -178,6 +194,13 @@ export async function createServer(config, dependencies = {}) {
         const answer = request.method === 'PUT' ? await custody.save(input.key, input.version) : await custody.remove(input.version);
         return send(response, answer.status, answer.data);
       }
+      const phoneReport = url.pathname.match(/^\/v1\/conversations\/(\d+)\/(phone-summaries|phone-reports)$/);
+      if (phoneReport && request.method === 'POST') {
+        const [, id, action] = phoneReport;
+        return send(response, 200, action === 'phone-summaries'
+          ? await runtime.phoneSummary(id, await body(request, PHONE_SUMMARY_BODY_BYTES))
+          : await runtime.phoneReport(id, await body(request, PHONE_REPORT_BODY_BYTES)));
+      }
       // One JSON-RPC message to a command connector on the conversation's computer.
       const connector = url.pathname.match(/^\/v1\/conversations\/(\d+)\/connectors\/([a-z][a-z0-9_]{0,19})\/rpc$/);
       if (connector && request.method === 'POST') return send(response, 200, await runtime.connector(connector[1], connector[2], await body(request)));
@@ -192,7 +215,7 @@ export async function createServer(config, dependencies = {}) {
       const phoneReply = url.pathname.match(/^\/v1\/conversations\/(\d+)\/phone-submissions\/(\d+)$/);
       if (phoneReply && request.method === 'GET') return send(response, 200, await runtime.phoneReply(phoneReply[1], {
         actorId: url.searchParams.get('actorId'), workspaceId: url.searchParams.get('workspaceId') }, phoneReply[2]));
-      const match = url.pathname.match(/^\/v1\/conversations\/(\d+)(?:\/(submissions|phone-submissions|wakes|entries|cancellations|helper_cancellations|helper_messages|helpers|forks|compactions|export|computer|files))?$/);
+      const match = url.pathname.match(/^\/v1\/conversations\/(\d+)(?:\/(submissions|phone-chat-submissions|wakes|continuations|entries|cancellations|helper_cancellations|helper_messages|helpers|forks|compactions|export|computer|files))?$/);
       if (!match) throw new ApiError(404, 'not_found');
       const [, id, action] = match;
       const scope = { actorId: url.searchParams.get('actorId'), workspaceId: url.searchParams.get('workspaceId') };
@@ -203,11 +226,12 @@ export async function createServer(config, dependencies = {}) {
         }
         return send(response, 200, await runtime.snapshot(id, scope));
       }
-      if (request.method === 'POST' && ['submissions', 'phone-submissions'].includes(action))
-        return send(response, 202, await runtime.submit(id, await body(request, SUBMISSION_BODY_LIMIT), action === 'phone-submissions'));
+      if (request.method === 'POST' && ['submissions', 'phone-chat-submissions'].includes(action))
+        return send(response, 202, await runtime.submit(id, await body(request, SUBMISSION_BODY_LIMIT), action === 'phone-chat-submissions'));
       if (request.method === 'POST' && action === 'forks') return send(response, 201, await runtime.fork(id, await body(request)));
       if (request.method === 'POST' && action === 'files') return send(response, 200, await runtime.saveFiles(id, await body(request)));
       if (request.method === 'POST' && action === 'compactions') return send(response, 202, await runtime.compact(id, await body(request)));
+      if (request.method === 'POST' && action === 'continuations') return send(response, 200, await runtime.continueAfterComputer(id, await body(request)));
       if (request.method === 'POST' && action === 'wakes') return send(response, 200, await runtime.wake(id, await body(request)));
       if (request.method === 'GET' && action === 'computer') return send(response, 200, await runtime.computer(id, scope, url.searchParams.get('computer')));
       if (request.method === 'DELETE' && action === 'computer') return send(response, 200, await runtime.removeComputer(id, scope, url.searchParams.get('computer')));
@@ -236,7 +260,11 @@ export async function createServer(config, dependencies = {}) {
     }
   });
   // The conversation's screen (GET /v1/conversations/:id/screen, a websocket
-  // upgrade): Rails' bearer, the scope, the computer prefix and its size in the query.
+  // upgrade): Rails' bearer, the scope, the computer prefix, its size and
+  // `keepImage=true` for a computer marked to keep its image, and
+  // `idleStop=true` for a self-serve one that sleeps when idle, in the query.
+  // A retained screen (no prefix) says `keepImage` either way, since unsaid
+  // there leaves its Sprite's guest files as they are (computers.mjs, wakeKept).
   // The request goes on to the screen's websockify as `GET /websockify`,
   // without the bearer, and then bytes are piped both ways; the sidecar never
   // reads the websocket's frames.
@@ -251,14 +279,26 @@ export async function createServer(config, dependencies = {}) {
       const match = url.pathname.match(/^\/v1\/conversations\/(\d+)\/screen$/);
       if (request.method !== 'GET' || !match) return refuse(404, 'not_found');
       const scope = { actorId: url.searchParams.get('actorId'), workspaceId: url.searchParams.get('workspaceId') };
-      // The agent's size, when not the install's default: opening the screen first makes the Sprite.
+      const prefix = url.searchParams.get('computer');
+      const sshScreen = url.searchParams.get('sshScreen');
+      const binding = url.searchParams.get('screenBinding');
       const size = url.searchParams.has('size') ? parseSize(url.searchParams.get('size')) : null;
-      if (size === undefined) return refuse(422, 'invalid_computer');
-      const pipe = await runtime.screen(match[1], scope, url.searchParams.get('computer'), size ?? undefined);
+      const keepImage = url.searchParams.get('keepImage');
+      const keepImages = prefix !== null ? [null, 'true'] : sshScreen === null ? [null, 'true', 'false'] : [null];
+      const idleStop = url.searchParams.get('idleStop');
+      if (size === undefined || !keepImages.includes(keepImage) || !(prefix !== null ? [null, 'true'] : [null]).includes(idleStop) || (sshScreen === null ? binding !== null :
+          sshScreen !== 'true' || prefix !== null || size !== null || !/^[a-f0-9]{64}$/.test(binding ?? '')))
+        return refuse(422, 'invalid_computer');
+      const pipe = await runtime.screen(match[1], scope, prefix, size ?? undefined, sshScreen === 'true' ? { binding } : undefined,
+        keepImage === null ? undefined : keepImage === 'true', idleStop === 'true');
       if (socket.destroyed) return void pipe.kill();
       const headers = [];
       for (let i = 0; i < request.rawHeaders.length; i += 2) {
-        if (!['authorization', 'host'].includes(request.rawHeaders[i].toLowerCase())) headers.push(`${request.rawHeaders[i]}: ${request.rawHeaders[i + 1]}`);
+        const name = request.rawHeaders[i].toLowerCase();
+        const allowed = sshScreen === 'true'
+          ? /^(connection|upgrade|sec-websocket-(key|version|protocol|extensions))$/.test(name)
+          : !['authorization', 'host'].includes(name);
+        if (allowed) headers.push(`${request.rawHeaders[i]}: ${request.rawHeaders[i + 1]}`);
       }
       pipe.stdin.write(`GET /websockify HTTP/1.1\r\nHost: 127.0.0.1:6080\r\n${headers.join('\r\n')}\r\n\r\n`);
       if (head.length) pipe.stdin.write(head);
@@ -309,6 +349,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (process.env.AGENT_CONFIG) file = JSON.parse(await readFile(process.env.AGENT_CONFIG, 'utf8'));
   const app = await createServer({ ...file, storePath: process.env.AGENT_STORE ?? file.storePath,
     openaiApiKey: process.env.OPENAI_API_KEY, anthropicApiKey: process.env.ANTHROPIC_API_KEY,
+    // The AI gateway (ai-gateway.mjs): both or neither, and the key's header.
+    gatewayUrl: process.env.GATEWAY_URL, gatewayKey: process.env.GATEWAY_KEY, gatewayHeader: process.env.GATEWAY_HEADER,
     // Claude through a Claude subscription, signed in from Rails' owner console.
     claudeSubscription: process.env.CLAUDE_SUBSCRIPTION_FILE ? { file: process.env.CLAUDE_SUBSCRIPTION_FILE,
       vaultKey: process.env.SUBSCRIPTION_VAULT_KEY, environment: vaultScope,

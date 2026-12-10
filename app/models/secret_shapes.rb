@@ -60,6 +60,9 @@ module SecretShapes
       end
     end
     Masked.new(text, count)
+  rescue Regexp::TimeoutError
+    # Fail closed: a piece the shapes could not finish reading is all masked.
+    Masked.new(MASKED, 1)
   end
 
   def entropy_mask(run, before, threshold)

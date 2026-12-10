@@ -128,7 +128,7 @@ class AskEveryWriteTest < ActionDispatch::IntegrationTest
     @chat.update!(asks_every_write: true)
     get agent_permissions_path(@agent)
     assert_select "#permissions li", /Every time · added .* · not used: chat asks before every write/
-    assert_select ".ui-group__help", /To .*post message \(chat\).*delete message \(chat\).* it asks every time; these are never "Always"/
+    assert_select ".ui-group__help", /To .*post message \(chat\).*delete message \(chat\).* it asks every time; these are never “Always”/
     with_setting(:app, :approve_everything, true) { get agent_permissions_path(@agent) }
     assert_select ".ui-group__help", /To .*post message \(chat\).*delete message \(chat\).* it still asks every time\./
     assert_select ".ui-group__help", { text: /read channel/, count: 0 }

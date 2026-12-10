@@ -1,0 +1,41 @@
+<% content_for :title, "Check your phone and your email." %>
+<% content_for :head, stylesheet_link_tag("list") %>
+<%# After signing up: the first agent's card, then where its hello went (Agent::Welcome), whose email links Gmail's sign-in. -%>
+<div class="page">
+  <ul class="agent-directory__cards">
+    <%= render "conversations/card", card: @card, open: root_path(anchor: dom_id(@agent, :home)) %>
+  </ul>
+
+  <section>
+    <h1>Check your phone and your email.</h1>
+    <p><%= @agent.name %> just sent you a text and an email. Reply to both so we know you’re set up.</p>
+    <%# Her first two texts, as they look on the phone (Agent::Welcome). -%>
+    <% if Current.user.approval_phone&.confirmed? %>
+      <div class="setup__texts">
+        <% Agent::Welcome.new(Current.user, @agent).texts.each do |text| %>
+          <p class="setup__bubble"><%= text %></p>
+        <% end %>
+      </div>
+    <% end %>
+    <p>Nothing yet? Check your spam folder.</p>
+    <p>Still nothing? Write to <%= mail_to DurableAssistants.config(:app, :support_address) %>.</p>
+    <%# A cell outside +1 is kept nowhere (SignUp): no mobile here means none to text. -%>
+    <% unless Current.user.approval_phone %>
+      <p>She can only text numbers that start with +1. Anywhere else, she works with you by email.</p>
+    <% end %>
+    <%# Only once it has both a number and an address: the line names both. -%>
+    <% if @agent.phone_label && @agent.email_address %>
+      <p>To reach <%= @agent.name %>, text <%= @agent.phone_label %> from your cell or email <%= @agent.email_address %> from <%= Current.user.email %>.</p>
+    <% end %>
+  </section>
+
+  <%# What her welcome email asks first, with its very link (Agent::GmailConnect), so the page and the email match. -%>
+  <% if (connect = Agent::GmailConnect.link(@agent)) %>
+    <section>
+      <h2>Connect</h2>
+      <p>Optional: connect your Gmail so <%= @agent.name %> can work your inbox.</p>
+      <p><%= link_to "Connect Gmail", connect, class: "button" %></p>
+      <%= render "connectors/google_unverified" %>
+    </section>
+  <% end %>
+</div>

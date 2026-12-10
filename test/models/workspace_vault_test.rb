@@ -137,7 +137,7 @@ class WorkspaceVaultTest < ActiveSupport::TestCase
         assert_equal "Acorn's own password manager was not called: vault.example.test is on this server or its private network.", error.message
       end
       assert_not @acorn.update(passbolt_url: "https://other-vault.example.test"), inside
-      assert_equal [ "Server can't be used: other-vault.example.test is on this server or its private network" ],
+      assert_equal [ "Server can’t be used: other-vault.example.test is on this server or its private network" ],
         @acorn.errors.full_messages_for(:passbolt_url)
       @acorn.restore_attributes
     end

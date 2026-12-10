@@ -1,8 +1,9 @@
 <%# The Helpers panel (HelpersController, Agents::HelpersController): the helpers working, newest first, then those
     that ended lately; then the workflows' runs the same way, each a section of its own. A workflow's steps are
-    helpers too, listed within their run rather than among the agent's own. The page morphs as they report
-    (ListedInHelpersPanel), the whole panel at once. Broadcasts can arrive out of order, so each drawing is stamped
-    with when it began, before it reads anything, and stream-guard drops one older than the panel shown. -%>
+    helpers too, listed within their run rather than among the agent's own. As they report the page fetches it afresh
+    (ListedInHelpersPanel) and morphs the whole panel at once. A drawing can still arrive after a newer one (a page
+    loaded meanwhile), so each is stamped with when it began, before it reads anything, and stream-guard drops one
+    older than the panel shown. -%>
 <%# locals: (helpers:, runs:, agent: nil) -%>
 <% drawn = (Time.current.to_r * 1_000_000).to_i %>
 <% sections = {

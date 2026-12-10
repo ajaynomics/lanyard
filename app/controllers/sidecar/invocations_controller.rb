@@ -9,9 +9,13 @@ module Sidecar
 
     def create
       data = request.request_parameters
+      # A sidecar from before voice used ordinary chat cannot replay a phone invocation here.
+      raise Invocation::Conflict if data.key?("phone")
+
+      screen_sign_in = data.slice("screenCheck", "screenProof", "screenTarget") if data["screenSignIn"] == true
+      response.set_header("Cache-Control", "no-store") if screen_sign_in
       render json: Invocation.receive(conversation, task_id: data["taskId"], call_id: data["callId"],
-        tool: data["tool"], arguments: data["arguments"], digest: data["digest"], hand_back: data["handBack"] == true,
-        phone: data["phone"] == true)
+        tool: data["tool"], arguments: data["arguments"], digest: data["digest"], hand_back: data["handBack"] == true, screen_sign_in:)
     end
   end
 end

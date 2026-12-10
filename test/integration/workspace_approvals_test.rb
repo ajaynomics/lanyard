@@ -2,6 +2,7 @@ require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/voipms_test_helper"
 require_relative "../test_helpers/passbolt_test_helper"
+require_relative "../test_helpers/caldav_test_helper"
 
 # Each workspace's own approval policy (#226), set by its owner on its page;
 # the install's (APP__APPROVE_EVERYTHING, APP__APPROVALS) is only the default
@@ -13,6 +14,7 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
   include VoipmsTestHelper
   include PassboltTestHelper
+  include CaldavTestHelper
   include ActiveJob::TestHelper
 
   TEXT = { "to" => "4165550199", "body" => "Your parcel is here." }.freeze
@@ -35,12 +37,13 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
     install_sidecar_settings
     install_voipms_settings
     stub_voipms
+    @items = install_caldav
     sign_in_via_ajent(name: "Owner")
     @owner = User.find_by!(oidc_sub: "42") # tenancy-ok: test reads the person it signed in
     @member = create_user(name: "Bob", email: "member@example.com")
     # A: the owner's own workspace, on the install's default.
     @a_agent = @owner.personal_workspace.agents.create!(user: @owner, name: "Ada", instructions: "Help.", model: Agent.models.first,
-      phone_number: "6475550123", own_instruction_approval: false, tool_names: %w[ forget_note ])
+      phone_number: "6475550123", own_instruction_approval: false, tool_names: %w[ forget_note ], caldav_username: "agent-1", caldav_password: "app-password")
     # B: a household the owner shares, on the normal policy.
     @b = Workspace.make(name: "Household", owner: @owner)
     @b.memberships.create!(user: @member, role: "member")
@@ -52,6 +55,7 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
   end
 
   teardown do
+    remove_caldav
     remove_voipms_settings
     remove_fake_passbolt
     remove_sidecar_settings
@@ -82,7 +86,7 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
     with_setting(:app, :approve_everything, true) do
       assert receive(@a, "add_routine", { "schedule" => "every day at 8am", "prompt" => "Brief me." }, "a-add").awaiting_person?
     end
-    assert_empty @a_agent.routines
+    assert_empty @items["calendar"]
   end
 
   test "in a workspace the install names, wake timers are added and removed without a card; elsewhere they still ask" do
@@ -91,7 +95,9 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
       assert_not receive(@a, "add_routine", { "schedule" => "every day at 8am", "prompt" => "Brief me." }, "a-add").awaiting_person?
       assert_not receive(@b_conversation, "remove_routine", { "id" => routine.id }, "b-remove").awaiting_person?
     end
-    assert_equal [ "every day at 8am" ], @a_agent.routines.map(&:schedule)
+    receive(@a, "add_routine", { "schedule" => "every day at 8am", "prompt" => "Brief me." }, "a-add")
+    perform_enqueued_jobs(only: InvocationCallJob)
+    assert_equal [ "Brief me." ], @items["calendar"].keys.map { caldav_item("calendar", it).events.sole.description.to_s }
     assert_not @b_agent.routines.exists?(routine.id)
     with_setting(:app, :routines_unasked_workspaces, [ @b.id.to_s ]) do
       assert receive(@a, "add_routine", { "schedule" => "every day at 7am", "prompt" => "Brief me." }, "a-add-2").awaiting_person?
@@ -225,6 +231,25 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
     patch workspace_approval_policy_path(@b), params: { workspace: { approval_policy: "ask" } }
     assert_response :unprocessable_entity
     assert_equal "others", @b.reload.approval_policy
+  end
+
+  test "a self-serve workspace's owner may not approve everything; one chosen before counts as the install's default" do
+    personal = @owner.personal_workspace
+    personal.update!(self_serve: true)
+
+    get workspace_path(personal)
+    assert_equal [ "", "others" ], css_select("#approval_policy select option").map { it["value"] }
+    patch workspace_approval_policy_path(personal), params: { workspace: { approval_policy: "everything" } }
+    assert_response :unprocessable_entity
+    assert_nil personal.reload.approval_policy
+    patch workspace_approval_policy_path(personal), params: { workspace: { approval_policy: "others" } }
+    assert_redirected_to workspace_path(personal)
+    assert_equal "others", personal.reload.approval_policy
+
+    personal.update_column(:approval_policy, "everything")
+    assert_equal Workspace::ApprovalPolicy.install_default, personal.reload.approvals.name
+    assert personal.update(name: "Mine"), "an old choice does not stop other changes"
+    assert_not @a_agent.reload.allows?(Tool::ImessageSend.new(@a.invocations.new(tool_name: "imessage_send"))), "nor runs what reaches others unasked"
   end
 
   test "its owner chooses the policy on the workspace's page; a member sees it and cannot change it" do

@@ -17,18 +17,28 @@ passphrase from one of them, it has no saved-sign-in tools at all.
 
 ## What the agents can do
 
-Four tools, given to every agent whose computer is a Sprite (it needs the screen's
-browser) while the install has a password manager:
+These tools use the install's password manager. Filling a saved password
+requires a Sprite screen, including a screen retained beside an SSH computer.
 
 | Tool | What it does |
 |---|---|
 | `list_saved_sign_ins` | Names and sites of what is shared with the agents. Never a password. |
-| `sign_in_with_saved_password` | Fills one sign-in into the page the agent last opened with `visit_website`, its tab in front of the screen's browser. The person approves each use. The agent then presses the page's own button. Its `security_question` step answers the question that page asks from the answers saved with the sign-in, and sends it. |
+| `sign_in_with_saved_password` | Fills one sign-in in the tab `visit_website` last opened, on the saved HTTPS origin only. It asks first unless the workspace owner allowed that exact sign-in for that agent and origin. The agent then presses the page's own button. The separate `security_question` step still matches the question to a saved answer and sends it. |
 | `ask_for_sign_in` | Asks the person for a sign-in the agents lack. A form on the person's own page of the thread takes the username and password and saves them to the vault; the agent learns only that it was saved. |
 | `ask_outside_for_sign_in` | Gets a one-time link for someone outside the install to type a sign-in straight into one empty entry (below, "From someone outside"). The person approves every one; the agent sends it on and learns only whether it was filled. |
 
-The three sign-in tools that ask the person still show their cards under
-**Approve everything** and **Allow everything**. They never offer **Always**.
+Install approval policies never skip these cards. On an ordinary saved-password card, the
+current workspace owner, signed in with their own email the provider verified, can choose
+**Always allow [agent] to fill [saved sign-in] on [HTTPS origin]**.
+It covers one agent, one authenticated Passbolt account, one existing vault item
+and one exact origin, including its port. It does not share the item or grant
+new vault access. If the vault account cannot be confirmed, Always is not
+offered. A member, a shared sign-in alias or a Watch cannot make or revoke a
+grant. Revoke it on the agent's **Permissions** page. The app checks for
+revocation before delivery, including on the first fill. Ownership changes
+and agent moves remove the grant. Security questions, named password boxes and
+requests to save a sign-in still ask every time. Older sidecars still ask once;
+older screen images cannot fill.
 
 **Security questions.** Save each one on the sign-in as a Passbolt custom
 field: the question as the field's name, exactly as the site words it, and
@@ -54,30 +64,50 @@ arguments, which every account on the host can read (below).
 
 How a sign-in reaches the page:
 
-1. The model asks for a sign-in by name. The person approves or denies the
-   exact call, as for any sensitive tool.
-2. Rails looks the name up in Passbolt and records only the name and site
-   (`Tool::SignInWithSavedPassword`).
-3. The sidecar, seeing that the call fills the browser, asks Rails for the
-   password once (`POST /agent/sign_ins`, within five minutes of the approval)
-   and passes it to `agent/guest/fill.mjs` on the Sprite in that command's
-   environment. It runs as the browser's own user, through the relay, never
-   through a process of the agent's (`docs/agent.md`, #60). Passbolt can take
-   15 to 25 seconds to answer, so the sidecar waits a minute for this one
-   callback. Rails fetches the password before it spends the approval: a
-   Passbolt error, or an answer after 45 seconds that the sidecar may have
-   stopped waiting for, leaves the approval to collect again.
-4. `fill.mjs` fills the tab `visit_website` last opened (`~/.visit-tab`),
-   which it brought to the front of the screen's window, as `answer.mjs` and
-   `pay.mjs` do; never a tab of the person's, even one in front. A sign-in a link opened in a new tab is
-   filled once the agent opens that page with `visit_website`.
-   It fills the page, or a frame in it, whose own address is on the
-   sign-in's site (or a name under it) over https: Apple's sign-in, a frame
-   from `idmsa.apple.com` inside `www.icloud.com`, fills from an entry for
-   `https://idmsa.apple.com`; a page on the site never fills another site's
-   frame. A frame with a password field comes first, the page before its
-   frames. When nothing on the site is there, it fills nothing and says which
-   tab (its title) and site it saw. It never submits.
+1. The model asks for a sign-in by name, which only locates a candidate.
+2. Rails lists shared items without reading any password. It selects one
+   unique name and gives the trusted sidecar the saved addresses, never the item ID.
+   Rails keeps a private binding to the vault route, authenticated account,
+   item ID, name and addresses.
+   On an older sidecar, or with named password boxes, the person first
+   approves or denies the call as before.
+3. The sidecar checks the live tab that `visit_website` last opened
+   successfully on the screen. The page or a frame in it must have the exact
+   HTTPS origin of one of the saved addresses: scheme, host and port must
+   match. A bare domain means HTTPS on the default port when no port is
+   given. A subdomain or different port does not match by default. For
+   example, an `https://idmsa.apple.com` frame inside
+   `www.icloud.com` can use an entry for `https://idmsa.apple.com`. A missing,
+   stale, unauthorized or wrong-origin tab reads no password. There is no
+   fallback to the shell, a headless browser or another tab.
+   If the installed fill helper answers with its old protocol, the call says
+   “This computer's screen helpers are older than this app: have them updated.”
+   A missing tab record alone does not mean the helper is old. If a screen
+   visit fails as though no browser were running, the sidecar checks for that
+   same old protocol before trying a headless read. A recognized old helper
+   needs an update, not a visit in a different browser.
+4. On a current sidecar, Rails receives a short-lived check for that call and
+   verifies fresh metadata for the bound item. Only then does Rails check for
+   an exact grant or ask the person. Whether granted or approved once, the
+   sidecar checks the same tab, document and frames again before redemption.
+   It calls `POST /agent/sign_ins` within five minutes of clearance. Rails
+   fetches fresh non-secret metadata by the bound item ID. Only if it still
+   matches does Rails read the password by that same ID. The secret read
+   checks the authenticated account before asking for the password, then
+   checks the item ID and metadata again. Before handing back the password
+   once, Rails rechecks the vault route and, for a grant-backed fill, the grant
+   and its owner's current access. A switch to a fallback is refused even if
+   its settings are identical.
+   These are separate reads, not an atomic operation: a concurrent change
+   can cause a secret to be read and then withheld. A vault error or a fetch
+   past the 45-second limit leaves the approval unspent.
+5. The sidecar passes the password to `agent/guest/fill.mjs` in the command's
+   environment, through the screen relay as the browser's own user (#60).
+   The script checks the same tab, document and origin again before typing.
+   It brings that tab to the front and never submits. A sign-in a link
+   opened in a new tab needs a fresh `visit_website` and approval. If the
+   computer image cannot verify the tab, update it before using saved
+   passwords; an older image does not receive them.
 
    It fills only fields a person can see and reach: not hidden, under
    `aria-hidden`, smaller than 2 pixels, clipped away or off the page. The
@@ -86,6 +116,15 @@ How a sign-in reaches the page:
    it fills only a field marked for the username (`autocomplete` username or
    email, `type=email`, or a name, id or label saying user, login or email),
    and otherwise refuses, saying there is no password field.
+
+   Each value is typed through the browser's own input (DevTools'
+   `Input.insertText`), into a box the script has just focused and whose
+   old text it selected, so the value replaces it. The page gets the
+   browser's trusted input events, as from a person; some pages enable their
+   button only on those. A box is typed into only while it has the focus,
+   and the focus is checked again after: a page that moves it stops the
+   fill, which may then have filled some boxes, and the agent is told to
+   look before sending. The focus stays on the password box.
 
    **An account box.** Some sites ask for an account number besides the
    username, as a bank's Account Number, User ID and Password. Save it in the
@@ -102,9 +141,6 @@ How a sign-in reaches the page:
    as before, and the agent is told the account was not needed. A field
    saying account is still the username when it is the only text box before
    the password.
-   `fill.mjs` runs from the computer's image, so a computer made before
-   this fills only the username and password; the agent is told the account
-   box may still be empty, and to type it or have the computer made again.
 
    **Named password boxes.** A page that sets a password asks for it twice,
    a new password and a box to confirm it, and saves nothing until both
@@ -112,51 +148,20 @@ How a sign-in reaches the page:
    each box by CSS selector in `password_fields` (up to four, `sign_in` step
    only). Then the password goes into those boxes alone: no username, no
    account. Each must be a password box a person can see and reach, in the
-   page or a frame on the sign-in's site; one that is a text box, hidden or
-   missing fills none of them, since a text box would show the password on
-   the screen the model sees. The selectors are kept with the call, the
-   password is not. The approval is the same as any other fill. The password
-   goes to `fill.mjs` under its own key, so a computer made before this finds
-   none, fills nothing, and the agent is told to have the computer made again.
-5. The model reads which fields were filled on which page.
+   checked page or frame on the exact saved origin. If any selector points
+   to a text box, a hidden box or nothing, none is filled. The selectors
+   stay with the call; the password does not. The same approval and
+   preflight checks apply.
+6. The model reads which fields were filled on which page.
 
-**A sandboxed agent's own browser.** The install maps a Rails agent ID to
-one exact host browser with `pi_durable.sandbox_browsers` (for example,
-`"17=avery"`): a headless Chromium the host runs as the agent's sandbox
-user. Neither an SSH setting nor a tool argument can supply the browser name.
-This is the fallback for an agent with no desktop. An agent with a desktop
-(its Sprite's screen, or the one an SSH computer keeps) is filled
-there, in the tab `visit_website` opened, even when it is mapped here too:
-one browser per agent, the one the person and the agent are looking at
-(`Agent#browser_without_desktop`, `Agent#sandbox_drive_browser`,
-`agent/sign-in.mjs`).
-
-1. `visit_website` opens an HTTPS page through the host's act helper,
-   `/run/agent-browser/<name>/act.sock`, from the agent's SSH computer
-   (`agent/sandbox-browser.mjs`). The helper offers a fixed set of actions,
-   never a DevTools call or a script. The model reads the page's address,
-   without its query or fragment, and its title.
-2. `sign_in_with_saved_password` still needs the usual approval. The sidecar
-   fills the tab the helper uses through `/run/agent-browser/<name>/fill.sock`,
-   a fill-only adapter (`agent/fill-socket.mjs`) that refuses any call a fill
-   does not make. The focus stays on the password box. No security questions
-   yet. The host holds an agent's fills by making `fill.sock` unreadable to
-   the sidecar. A refused socket tells the agent that sign-ins are paused for
-   this browser and not to try again, rather than that its browser is down.
-3. `visit_website` with `action: "submit"` and no `url` sends the form that
-   has the focus.
-
-The helper reads no form value back, and refuses to read the page or type
-while a password box has the focus. The helper lives on the install's host,
-not in this repository, and so does the test that proves both: the host's
-`act-page-text-test.sh`, beside the helper, runs the real helper against a
-real Chromium with a filled box and a made-up password, and fails if the page
-text holds the value or a read is allowed while the box has the focus. It is
-one of the host's checks after a deploy. `agent/test/sandbox-browser.test.mjs`
-covers only this repository's side, the `visit_website` tool, against a fake
-helper.
-The browser's raw DevTools socket gives a filled box back to anyone who can
-open it, so the agent's account must not reach it.
+**A sandboxed agent's own browser.** An install may map an agent to a
+headless browser with `pi_durable.sandbox_browsers`. It can still browse
+through the host's act helper, but it cannot receive a saved password or a
+security answer. The agent must use the screen's `visit_website` tab for a
+saved password.
+The helper still supports opening pages and submitting forms with focus
+(`visit_website`, `action: "submit"`). Its action surface reads no form
+value back and refuses to read or type while a password box has focus.
 
 The password, and the account, are never in the model's input, the tool's
 result, the conversation, Rails' database or a log line (`test/integration/saved_sign_ins_test.rb`,
@@ -164,10 +169,10 @@ result, the conversation, Rails' database or a log line (`test/integration/saved
 
 **The limit.** The password is typed into a browser on the agent's own
 computer, where the agent also has a shell. An agent set on it, by its own
-mistake or a page's instructions, could read a filled field back. The approval
-for each use is what stands between that and a password: share with the agents
-only sign-ins it is acceptable for them to hold, and approve a use only when
-the agent is on the page you expect.
+mistake or a page's instructions, could read a filled field back. Share only
+sign-ins it is acceptable for the agent to hold. Allow once only on the
+page you expect; choose Always only if that agent may fill the exact saved
+sign-in on that HTTPS origin without a new human check.
 
 ## From someone outside
 
@@ -179,7 +184,10 @@ agent, an email or a chat (`SignInLink`, `Tool::AskOutsideForSignIn`).
 1. Someone makes the entry in Passbolt first, with its name and site and no
    password, and shares it with the agents' user. A link fills only an entry
    that is empty: it never overwrites a saved password. To change one, empty
-   it in Passbolt first, then ask again.
+   it in Passbolt first, then ask again. Or the agent gives the sign-in's
+   `site` with a name nothing has yet, and the link makes the entry, as
+   `ask_for_sign_in` does. This is how the owner sets up a connector's
+   sign-in from a text or an email (the secure form).
 2. The agent names the entry. The person approves the exact call **every
    time**, never "Always", even where the install approves everything
    (`APP__APPROVE_EVERYTHING`): the link lets a stranger write into the vault.
@@ -188,8 +196,9 @@ agent, an email or a chat (`SignInLink`, `Tool::AskOutsideForSignIn`).
    agent sends it on. The link is in the call's result, as any result is,
    so the agent can send it; the link's own table keeps only its token's
    digest.
-4. The page shows a plain form: username, password and an optional account
-   number. Opening it uses nothing up, since mail scanners fetch links before
+4. The page shows a plain form: username, password, an optional account
+   number, up to three security questions with their answers, and up to five
+   files (10 MB in all). Opening it uses nothing up, since mail scanners fetch links before
    people do. The page has no script, keeps no copy (`no-store`) and sends no
    referrer.
 5. The first submit uses the link up, then writes, inside that request:
@@ -200,9 +209,16 @@ agent, an email or a chat (`SignInLink`, `Tool::AskOutsideForSignIn`).
    with. A second submit, from any browser, is refused, as is a used,
    expired or revoked link, each with a plain page. A write that fails says
    so; that link is used up, and the person sends a new one.
+   Security answers go with it, as the entry's custom fields (the question
+   in its metadata, the answer in its secret), which the security_question
+   step reads; only a Passbolt v5 entry can hold them. Attached files go
+   nowhere near the vault: they are sealed in the link's row (`files`,
+   Active Record encryption) once the sign-in is saved, and never shown on
+   any page.
 6. The agent hears, in its thread, one of: filled, not filled (the write
-   failed, or the person revoked it), or expired unused. Never what was
-   typed.
+   failed, or the person revoked it), or expired unused, with the names of
+   any files. Never what was typed. `save_sign_in_file` puts one file on its
+   computer, in `~/files`, as `telegram_file` does.
 
 The link lasts 30 minutes and fills exactly one entry. Its card in the thread
 says where it stands, and Revoke ends it while it is open. What the visitor
@@ -261,39 +277,6 @@ linked calendar) is the app's to use for the agent, never the agent's own:
 the sidecar's collection of the password does for a fill approved before.
 Filled into the same host's webmail, a mailbox's password would send mail
 around the forced Bcc and every approval.
-
-## Creating a Turnstile preview widget
-
-Use **Create Turnstile preview**, not the raw saved-key tool. It is off by
-default, available only to a selected agent in the configured workspace,
-and always asks its designated owner for the exact account, project,
-preview environment and hostname.
-
-The install needs a dedicated, approved release vault principal and trust
-anchor, not its ordinary Passbolt user. Configure two existing read-only
-`password-and-description` records addressed to `https://api.cloudflare.com`:
-a user API token for **Turnstile Sites Write**, and a separate **Pages Write**
-token, both scoped to the preview account. Cloudflare does not list Turnstile
-as compatible with account-owned tokens. Never use a Global API Key.
-Place the release vault key and passphrase in encrypted Rails credentials
-under `turnstile_preview`, never in environment variables. The pinned
-in-process vault library checks the authenticated user and reads only the
-configured records. Nothing is written back to Passbolt.
-
-The tool checks the project identity and refuses an existing preview binding.
-It creates one managed widget and sends its secret to the encrypted
-`deployment_configs.preview.env_vars.TURNSTILE_SECRET` Pages binding.
-Only the Pages Function should read it for server-side Siteverify. The public
-site key can appear in static files; the secret cannot. A preview binding
-applies to the project's preview environment, not a single preview branch.
-Use a dedicated preview project. No file upload, deployment, production
-binding, domain change or mail Worker update is part of this tool.
-
-Success shows only the public site key and status. A confirmed bind refusal
-attempts one deletion of the just-created widget. An uncertain outcome leaves
-the widget alone because the binding might have succeeded. Check Pages and
-Turnstile before allowing any new attempt. Do not run concurrent writers on
-the same preview configuration: the preflight does not lock Pages settings.
 
 ## Adding it to an install
 
@@ -411,16 +394,17 @@ The web and job processes read a configured HTTPS Passbolt directly. The
 Ruby client uses the same in-process Go/OpenPGP library as the release vault,
 with a separate read entry point for saved sign-ins. It checks the server's
 certificate and never follows redirects or falls back to a command. A list
-or name lookup returns only names, addresses and IDs; only an individual read
-retrieves and decrypts its secret. No key, passphrase or decrypted vault
-response goes through a child process for those HTTPS reads.
+or name lookup returns only names, addresses and IDs. Saved password fills
+also use a metadata-only exact-item read; that path cannot request the
+secret. No key, passphrase or decrypted vault response goes through a
+child process for these HTTPS reads.
 
-The existing internal HTTP accessory still uses `go-passbolt-cli` for reads.
-Do not expose that HTTP route outside the install's private network. These
-commands run in the web and job containers using the selected Passbolt user,
-with the key and passphrase in the command's environment. They ask for
-`--json` only on `list` and `get`, where the flag is supported
-(`test/lib/passbolt_test.rb`).
+The internal HTTP accessory still uses `go-passbolt-cli` for listing and
+other existing vault operations, including the separate security question
+step. It cannot verify an exact item's metadata independently of its
+secret, so ordinary password fills refuse this connection. Use an HTTPS
+Passbolt connection for ordinary fills. Do not expose the HTTP route
+outside the install's private network (`test/lib/passbolt_test.rb`).
 
 The vault's client, key and address never go onto an agent's computer.
 Only the sign-in it needs does, to fill the browser on the saved site

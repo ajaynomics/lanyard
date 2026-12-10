@@ -1,0 +1,32 @@
+<%# Her calendar on home's card (Agent::Agenda): her next events, then her open reminders, each saying when it has none, or that it didn't load. -%>
+<%= turbo_frame_tag dom_id(@agent, :calendar) do %>
+  <% if @failed %>
+    <p class="home-calendar__none">Her calendar didn’t load. Refresh to try again.</p>
+    <h4>Her reminders</h4>
+    <p class="home-calendar__none">Her reminders didn’t load. Refresh to try again.</p>
+  <% elsif @agenda.nil? %>
+    <p class="home-calendar__none">Her calendar isn’t set up yet.</p>
+    <h4>Her reminders</h4>
+    <p class="home-calendar__none">No open reminders.</p>
+  <% else %>
+    <% if @agenda.events.any? %>
+      <ul class="home-calendar__events">
+        <% @agenda.events.each do |event| %>
+          <li><strong><%= event.title %></strong> <span><%= event.when %></span></li>
+        <% end %>
+      </ul>
+    <% else %>
+      <p class="home-calendar__none">No events coming up.</p>
+    <% end %>
+    <h4>Her reminders</h4>
+    <% if @agenda.reminders.any? %>
+      <ul class="home-calendar__reminders">
+        <% @agenda.reminders.each do |reminder| %>
+          <li><strong><%= reminder.title %></strong><% if reminder.when %> <span><%= reminder.when %></span><% end %></li>
+        <% end %>
+      </ul>
+    <% else %>
+      <p class="home-calendar__none">No open reminders.</p>
+    <% end %>
+  <% end %>
+<% end %>

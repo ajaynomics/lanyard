@@ -13,7 +13,7 @@ class Workspaces::VaultUsersController < ApplicationController
     @workspace.assign_attributes(passbolt_url: vault_user_params[:url], passbolt_private_key: vault_user_params[:private_key],
       passbolt_passphrase: vault_user_params[:passphrase])
     if @workspace.save(context: :vault_user)
-      redirect_to @workspace, status: :see_other, notice: "#{@workspace}'s agents now use its own vault user."
+      redirect_to @workspace, status: :see_other, notice: "#{@workspace}’s agents now use its own vault user."
     else
       render :edit, status: :unprocessable_entity
     end
@@ -21,7 +21,7 @@ class Workspaces::VaultUsersController < ApplicationController
 
   def destroy
     @workspace.forget_vault_user
-    redirect_to @workspace, status: :see_other, notice: "#{@workspace}'s agents use the install's vault user again."
+    redirect_to @workspace, status: :see_other, notice: "#{@workspace}’s agents use the install’s vault user again."
   end
 
   private

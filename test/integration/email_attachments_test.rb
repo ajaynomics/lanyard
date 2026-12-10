@@ -35,24 +35,23 @@ class EmailAttachmentsTest < ActionDispatch::IntegrationTest
     assert_nil @conversation.definition[:tools].find { it[:name] == "remember_note" }[:files], "only a tool that reads files says so"
   end
 
-  test "to the install's own people the files go at once, in the order named, and are cleared once sent" do
-    with_setting(:access, :emails, [ "alice@example.com" ]) do
-      upload "/home/agent/plan.pdf", PDF
-      upload "/home/agent/notes.txt", "Bring passports."
-      done = run_call(mail_to("alice@example.com", attachments: [ "/home/agent/plan.pdf", "/home/agent/notes.txt" ]))
+  test "allowed, the files go in the order named, and are cleared once sent" do
+    upload "/home/agent/plan.pdf", PDF
+    upload "/home/agent/notes.txt", "Bring passports."
+    done = run_call(mail_to("alice@example.com", attachments: [ "/home/agent/plan.pdf", "/home/agent/notes.txt" ]))
 
-      assert_equal [ "plan.pdf", "notes.txt" ], done.dig("result", "attached")
-      mail = ActionMailer::Base.deliveries.sole
-      assert_equal [ [ "notes.txt", "Bring passports." ], [ "plan.pdf", PDF ] ], mail.attachments.map { [ it.filename, it.decoded.b ] }.sort
-      assert_equal "Two nights.", mail.text_part.body.to_s
-      assert_empty @conversation.uploads
-      assert_not_includes @conversation.invocations.sole.attributes.to_json, Base64.strict_encode64(PDF)
-    end
+    assert_equal [ "plan.pdf", "notes.txt" ], done.dig("result", "attached")
+    mail = ActionMailer::Base.deliveries.sole
+    assert_equal [ [ "notes.txt", "Bring passports." ], [ "plan.pdf", PDF ] ], mail.attachments.map { [ it.filename, it.decoded.b ] }.sort
+    assert_equal "Two nights.", mail.text_part.body.to_s
+    assert_empty @conversation.uploads
+    assert_not_includes @conversation.invocations.sole.attributes.to_json, Base64.strict_encode64(PDF)
   end
 
-  test "to anyone else the card names each file and its size; the person allows those bytes, and those go" do
+  test "the card names the files and format; the person allows those bytes, and those go" do
     upload "/home/agent/plan.pdf", PDF
-    arguments = mail_to("hotel@example.net", attachments: [ "/home/agent/plan.pdf" ])
+    arguments = mail_to("hotel@example.net", attachments: [ "/home/agent/plan.pdf" ]).merge(
+      "format" => "markdown", "body" => "**Two nights.**")
     assert_equal "waiting", invoke(arguments)["status"]
     perform_enqueued_jobs(only: InvocationPreviewJob)
     call = @conversation.invocations.sole.reload
@@ -60,12 +59,16 @@ class EmailAttachmentsTest < ActionDispatch::IntegrationTest
     assert call.approvable?
     html = ApplicationController.render(partial: "invocations/invocation", locals: { invocation: call })
     assert_includes html, "plan.pdf (#{PDF.bytesize} Bytes)"
+    assert_match %r{<dt>Format</dt>\s*<dd>\s*<span[^>]*>markdown</span>}, html
     assert_includes html, "Always with hotel@example.net"
     assert_includes html, "hotel@example.net"
 
     call.approve!(by: @alice)
     run_call(arguments)
-    assert_equal [ PDF ], ActionMailer::Base.deliveries.sole.attachments.map { it.decoded.b }
+    mail = Mail.read_from_string(ActionMailer::Base.deliveries.sole.encoded)
+    assert_equal [ PDF ], mail.attachments.map { it.decoded.b }
+    assert_equal "**Two nights.**", mail.text_part.decoded
+    assert_includes mail.html_part.decoded, "<strong>Two nights.</strong>"
   end
 
   # The agent's computer is the agent's: after the person allowed a file, a
@@ -91,31 +94,29 @@ class EmailAttachmentsTest < ActionDispatch::IntegrationTest
   test "ask before every email binds admitted-recipient approval to the file bytes, even approving everything" do
     @agent.update!(asks_every_email: true)
     @agent.permissions.create!(tool_name: "send_email", granted_by: @alice)
-    with_setting(:access, :emails, [ "alice@example.com" ]) do
-      with_setting(:app, :approve_everything, true) do
-        upload "/home/agent/plan.pdf", PDF
-        arguments = mail_to("alice@example.com", attachments: [ "/home/agent/plan.pdf" ])
-        invoke(arguments)
-        perform_enqueued_jobs(only: InvocationPreviewJob)
-        call = @conversation.invocations.sole.reload
-        assert call.awaiting_person?
-        assert_empty call.always_choices
-        html = ApplicationController.render(partial: "invocations/invocation", locals: { invocation: call })
-        assert_includes html, "plan.pdf (#{PDF.bytesize} Bytes)"
-        assert_includes html, "alice@example.com"
-        assert_not_includes html, "Always"
-        call.approve!(by: @alice)
+    with_setting(:app, :approve_everything, true) do
+      upload "/home/agent/plan.pdf", PDF
+      arguments = mail_to("alice@example.com", attachments: [ "/home/agent/plan.pdf" ])
+      invoke(arguments)
+      perform_enqueued_jobs(only: InvocationPreviewJob)
+      call = @conversation.invocations.sole.reload
+      assert call.awaiting_person?
+      assert_empty call.always_choices
+      html = ApplicationController.render(partial: "invocations/invocation", locals: { invocation: call })
+      assert_includes html, "plan.pdf (#{PDF.bytesize} Bytes)"
+      assert_includes html, "alice@example.com"
+      assert_not_includes html, "Always"
+      call.approve!(by: @alice)
 
-        upload "/home/agent/plan.pdf", "Changed after approval."
-        run_call(arguments)
-        assert call.reload.awaiting_person?
-        assert call.preview["changed"]
-        assert_empty ActionMailer::Base.deliveries
-        call.approve!(by: @alice)
-        run_call(arguments)
-        run_call(arguments)
-        assert_equal [ "Changed after approval." ], ActionMailer::Base.deliveries.sole.attachments.map { it.decoded.b }
-      end
+      upload "/home/agent/plan.pdf", "Changed after approval."
+      run_call(arguments)
+      assert call.reload.awaiting_person?
+      assert call.preview["changed"]
+      assert_empty ActionMailer::Base.deliveries
+      call.approve!(by: @alice)
+      run_call(arguments)
+      run_call(arguments)
+      assert_equal [ "Changed after approval." ], ActionMailer::Base.deliveries.sole.attachments.map { it.decoded.b }
     end
   end
 
@@ -131,11 +132,6 @@ class EmailAttachmentsTest < ActionDispatch::IntegrationTest
     assert_empty call.always_choices, "no Always while there is nothing to allow"
     assert_raises(ArgumentError) { call.approve!(by: @alice, always: "agent") }
     assert call.reload.awaiting_person?
-
-    with_setting(:access, :emails, [ "alice@example.com" ]) do
-      done = run_call(mail_to("alice@example.com", attachments: [ "/home/agent/gone.pdf" ]), call_id: "toolu_2")
-      assert_match(%r{/home/agent/gone.pdf didn't arrive from your computer, so nothing was sent}, done.dig("result", "error"))
-    end
     assert_empty ActionMailer::Base.deliveries
   end
 
@@ -176,15 +172,15 @@ class EmailAttachmentsTest < ActionDispatch::IntegrationTest
   end
 
   test "once a call has gone ahead, its files are what they were" do
-    with_setting(:access, :emails, [ "alice@example.com" ]) do
-      upload "/home/agent/plan.pdf", PDF
-      arguments = mail_to("alice@example.com", attachments: [ "/home/agent/plan.pdf" ])
-      invoke(arguments)
-      upload "/home/agent/plan.pdf", "Something else."
-      assert_response :no_content
-      perform_enqueued_jobs(only: InvocationCallJob)
-      assert_equal [ PDF ], ActionMailer::Base.deliveries.sole.attachments.map { it.decoded.b }
-    end
+    upload "/home/agent/plan.pdf", PDF
+    arguments = mail_to("alice@example.com", attachments: [ "/home/agent/plan.pdf" ])
+    invoke(arguments)
+    approve_if_waiting(@conversation, "toolu_1")
+    invoke(arguments)
+    upload "/home/agent/plan.pdf", "Something else."
+    assert_response :no_content
+    perform_enqueued_jobs(only: InvocationCallJob)
+    assert_equal [ PDF ], ActionMailer::Base.deliveries.sole.attachments.map { it.decoded.b }
   end
 
   test "the sweep clears files no call used once no call could still wait for them" do
@@ -216,6 +212,8 @@ class EmailAttachmentsTest < ActionDispatch::IntegrationTest
     end
 
     def run_call(arguments, call_id: "toolu_1")
+      invoke(arguments, call_id: call_id)
+      approve_if_waiting(@conversation, call_id)
       invoke(arguments, call_id: call_id)
       perform_enqueued_jobs(only: InvocationCallJob)
       invoke(arguments, call_id: call_id)

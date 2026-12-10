@@ -1,0 +1,8 @@
+<%= turbo_frame_tag dom_id(invocation, :saved_sign_in_choice) do %>
+  <% if invocation.saved_sign_in.offer? && personal_sign_in? && invocation.agent.owned_by?(Current.user) %>
+    <%= button_to "Always allow #{invocation.agent} to fill #{invocation.saved_sign_in.item_name} on #{invocation.saved_sign_in.origin}",
+          conversation_invocation_approval_path(invocation.conversation, invocation),
+          params: { decision: "approve", always: Invocation::SavedSignIn::CHOICE, **from.to_h },
+          class: "button", form_class: "inline", data: { variant: "outline" }, form: { data: { turbo_frame: "_top" } } %>
+  <% end %>
+<% end %>

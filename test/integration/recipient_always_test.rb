@@ -56,7 +56,6 @@ class RecipientAlwaysTest < ActionDispatch::IntegrationTest
 
   test "Ask before every email with no Always asks every time" do
     2.times { assert_asks receive_send("send_email", EMAIL) }
-    with_setting(:access, :emails, [ ROBIN ]) { assert_asks receive_send("send_email", EMAIL) }
   end
 
   test "the granted Telegram chat runs, and another chat asks" do
@@ -150,8 +149,8 @@ class RecipientAlwaysTest < ActionDispatch::IntegrationTest
     assert_select "#permission_#{email.id}", text: /not used: .*ask before every email/
     assert_select "#permission_#{chat.id}", text: /With Telegram chat #{GROUP} · added/
     assert_select "#permission_#{chat.id}", text: /not used/, count: 0
-    assert_select "#permission_#{forged.id}", text: /not used: it is only ever "Always" for a recipient/
-    assert_select "#permissions .ui-group__help", /only an "Always" for every recipient of it, or for its chat, lets it go without asking/
+    assert_select "#permission_#{forged.id}", text: /not used: it is only ever “Always” for a recipient/
+    assert_select "#permissions .ui-group__help", /only an “Always” for every recipient of it, or for its chat, lets it go without asking/
   end
 
   private

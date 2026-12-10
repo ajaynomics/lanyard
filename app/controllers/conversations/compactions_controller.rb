@@ -9,6 +9,6 @@ class Conversations::CompactionsController < ApplicationController
       instructions.to_s.length <= Conversation::COMPACTION_INSTRUCTIONS
 
     conversation.compact(request_id: params[:request_id], instructions: instructions)
-    redirect_to conversation, status: :see_other
+    redirect_to conversation_page_path(conversation), status: :see_other
   end
 end

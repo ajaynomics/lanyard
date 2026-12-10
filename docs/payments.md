@@ -58,26 +58,23 @@ unit ($500.00), so a larger amount is refused before Link is asked.
    request's key is the call's, so a retry is the same request.
 3. The job asks Link every few seconds. Approved, the call runs and tells the
    model the amount, payee, site and the card's brand and last four digits.
-   Declined, the call is declined. Not approved in 30 minutes, it is closed
-   at Link and the call says nothing was paid.
-4. The sidecar, seeing that the call pays (`pay: true`), asks Rails for the
-   card once (`POST /agent/cards`, within five minutes of the call). Rails asks
-   Link for it then; it is never stored. Rails spends the approval only once
-   the card is in hand, and only if Link answered within 45 seconds, since the
-   sidecar waits a minute for it: a Link error or a late answer leaves the card
-   to collect again. The sidecar passes it to `agent/guest/pay.mjs` on the
-   Sprite in that one command's environment. It runs as the browser's own
-   user, through the relay, never through a process of the agent's
-   (`docs/agent.md`, #60).
-5. `pay.mjs` fills the page the agent last opened with `visit_website`, and
-   its frames, a payment provider's card frame included, only if the tab is
-   on the checkout's own site (or a name under it) over https. Each frame
-   checks again as it fills: itself over https, and every page it sits in on
-   the checkout's site. Card fields are found as a browser's autofill finds
-   them, and masked once filled, so a screenshot shows dots. Once the number
-   is in, the name on the card and the billing postal code are filled
-   wherever the page marks them so (`cc-name`, `billing postal-code`) and they
-   are empty. It never submits.
+   Declined in Link, the call says it was declined. If the person cancels
+   while the call is waiting, it says they cancelled it instead. Not approved
+   in 30 minutes, it is closed at Link and the call says nothing was paid.
+4. Before asking Rails for the card, the sidecar checks that the browser and
+   document `visit_website` showed are still in front on the checkout's exact
+   HTTPS origin, including the port. A hidden tab, different page, headless
+   browser or older Sprite without the check cannot fetch the card. Open the
+   intended checkout with `visit_website` and keep it in front.
+5. Rails asks Link for the card (`POST /agent/cards`, within five minutes of
+   the call). The sidecar waits a minute; Rails spends the approval once it has
+   the card and only if Link answered within 45 seconds. The card is never stored.
+   The sidecar checks the same foreground document again before passing the
+   card to the browser user's script on that Sprite. The script checks it again
+   before typing and never brings a background tab forward. It fills only HTTPS
+   frames under the exact checkout origin, including the provider's card frame.
+   Card fields are masked; the name and billing postal code are filled only where
+   marked and empty. The script never submits or retries a fill.
 6. The model reads which fields were filled on which page, checks the total
    and presses the page's pay button with the desktop tool.
 7. The job watches the approved card: charged, it is Paid; refused, it is

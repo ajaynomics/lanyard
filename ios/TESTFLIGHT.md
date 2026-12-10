@@ -176,9 +176,10 @@ from its signature with `codesign`, prints each one's entitlements for the
 receipt, and stops unless each has `get-task-allow` false, the phone app has
 `aps-environment` production, and any other target with push has production
 too. `bin/check-usage-strings` then reads the signed phone app's Info.plist in
-the same `.ipa` and stops unless `NSCameraUsageDescription` and
-`NSMicrophoneUsageDescription` are there and not empty: a file field's Take
-Photo or Video runs in the app, and iOS kills an app without them. Since Xcode 26 `altool`
+the same `.ipa` and stops unless `NSCameraUsageDescription`,
+`NSMicrophoneUsageDescription` and `NSFaceIDUsageDescription` are there and
+not empty: a file field's Take Photo or Video runs in the app, Allow on a card
+asks for Face ID, and iOS kills an app without them. Since Xcode 26 `altool`
 can report a failed upload with exit status 0, so read its output for
 `UPLOAD SUCCEEDED` or an error, as well as its status. If the export fails, report the last 40 lines and the `.xcdistributionlogs` folder it
 names (`IDEDistributionProvisioning.log` shows signing failures). Do not
@@ -200,7 +201,7 @@ add the testers, who must be users of this App Store Connect team. A group
 with automatic distribution gets each new build; otherwise add the build to
 the group. Testers install it from Apple's TestFlight app on the iPhone.
 The Watch app comes with it. If it does not appear on a paired Watch, open
-the Watch app on the iPhone and install Ajent under Available Apps. Not
+the Watch app on the iPhone and install Lanyard under Available Apps. Not
 yet checked on a device.
 
 The same through the App Store Connect API, as a sketch. `ASC_JWT` is a
@@ -229,12 +230,12 @@ to: in a browser sheet, Safari's own browser, opened by the app
 (`ASWebAuthenticationSession`).
 
 1. The web's sign-in page knows the app (its user agent says
-   `NativeSignIn/1`) and shows **Sign in with Ajent** as a link to
+   `NativeSignIn/1`) and shows **Sign in with Lanyard** as a link to
    `/native_sign_in/new`. The app catches that link and opens the sheet
    instead, at `/native_sign_in/new?code_challenge=…&code_challenge_method=S256`.
    The challenge is the SHA-256 of a random secret, the verifier, that only
    the app holds (PKCE).
-2. iOS asks "Ajent Wants to Use … to Sign In"; the person taps Continue.
+2. iOS asks "Lanyard Wants to Use … to Sign In"; the person taps Continue.
    In the sheet, Rails keeps the challenge in that browser's session and goes
    straight on to the provider, as the button does. The person signs in
    there, with Google, a passkey or a password, whatever the provider offers.
@@ -277,11 +278,13 @@ The app gets notifications by Apple's push service (`docs/native-app.md`,
 "Notifications"). It needs both halves:
 
 1. **The App ID.** In Apple Developer, Identifiers, the phone app's App ID:
-   turn on Push Notifications. `TestFlight.xcconfig` names
-   `Phone/Push.entitlements`, so the build carries `aps-environment`, and
-   automatic signing refuses it for an App ID without the capability. To build
-   for one, set `PHONE_ENTITLEMENTS =` (empty) in `Local.xcconfig`; the build
-   then has no push.
+   turn on Push Notifications and Time Sensitive Notifications.
+   `TestFlight.xcconfig` names `Phone/Push.entitlements`, so the build carries
+   `aps-environment` and `com.apple.developer.usernotifications.time-sensitive`,
+   and automatic signing refuses it for an App ID without the capabilities. To
+   build for one, set `PHONE_ENTITLEMENTS =` (empty) in `Local.xcconfig`; the
+   build then has no push. Time-sensitive lets a priority notice (a card
+   waiting on the person) through a Focus (`docs/design.md`, "Two levels").
 2. **The key.** In Apple Developer, Keys: make a key with Apple Push
    Notifications service (APNs) and download its `.p8`, which Apple offers only
    once. The install sets `APNS__KEY_ID`, `APNS__TEAM_ID`, `APNS__PRIVATE_KEY`
@@ -292,8 +295,11 @@ The app gets notifications by Apple's push service (`docs/native-app.md`,
 file that is uploaded, and the phone app's **signed** entitlements in it with
 `codesign`. It passes only on `aps-environment` production and
 `get-task-allow` false; anything else, or anything it cannot read, stops the
-upload block. The archive's own signing is not checked: only the export is
-what a phone installs.
+upload block. It reports Time Sensitive as enabled for the phone app only
+when the entitlement is a Boolean `true`. Otherwise it warns without
+stopping: priority notices then arrive as active and don't come through a
+Focus. The archive's own signing is not checked: only the export is what a
+phone installs.
 
 A TestFlight build's tokens are for Apple's production service; a Debug
 build's are for its sandbox. The app tells Rails which (`APNs/…` in its user

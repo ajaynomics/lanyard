@@ -15,7 +15,7 @@ class Conversation::NotifiableTest < ActiveSupport::TestCase
   setup do
     install_email_settings
     install_push_settings
-    @robin = create_user(name: "Robin")
+    @robin = create_user(name: "Robin", email: "member@example.com")
     @agent = @robin.agents.sole
     name_agent(@agent, "Iris")
     @conversation = create_conversation(@agent)
@@ -86,15 +86,44 @@ class Conversation::NotifiableTest < ActiveSupport::TestCase
 
     assert_no_enqueued_jobs only: Push::DeliveryJob
     mail = ActionMailer::Base.deliveries.sole
-    assert_equal [ "robin@example.com" ], mail.to
+    assert_equal [ @robin.email ], mail.to
     assert_equal "Iris <#{@agent.email_address}>", mail[:from].to_s
-    assert_equal "Iris needs you", mail.subject
+    assert_equal "Iris: Which hotel, the Larch or the Linden?", mail.subject
     assert_match "Which hotel, the Larch or the Linden?", mail.body.to_s
-    assert_match %r{Answer it here: http://\S+/conversations/#{@conversation.id}}, mail.body.to_s
 
     ActionMailer::Base.deliveries.clear
     perform_enqueued_jobs(only: MailDeliveryJob) { send_email("c2") }
     assert_no_match(/hotel@acme|Two nights/, ActionMailer::Base.deliveries.sole.body.to_s)
+  end
+
+  test "a person with no device is mailed the card itself: what it asks, that it waits, and the way to it" do
+    @robin.push_subscriptions.delete_all
+    ActionMailer::Base.deliveries.clear
+    perform_enqueued_jobs(only: MailDeliveryJob) do
+      receive("ask_person", { "question" => "Which hotel, the Larch or the Linden?" }, call_id: "c1")
+      send_email("c2")
+      receive("ask_person", { "question" => "Tea or coffee?", "wait" => false }, call_id: "c3")
+      @conversation.invocations.create!(task_id: "7", call_id: "c4", tool_name: "ask_person", arguments: { "question" => "" },
+        digest: "d", state: "awaiting_person", expires_at: 1.day.from_now)
+    end
+
+    question, sending, later, untitled = @conversation.invocations.order(:call_id)
+    mails = ActionMailer::Base.deliveries.index_by { it.body.decoded[%r{/approvals/(\d+)}, 1].to_i }
+    assert_equal [ question, sending, later, untitled ].map(&:id).sort, mails.keys.sort
+
+    assert_equal "Iris: Which hotel, the Larch or the Linden?", mails[question.id].subject
+    assert_equal "Which hotel, the Larch or the Linden?\nI’ll hold this until you answer.\nAnswer here: #{approval_link(question)}\nIris\n",
+      mails[question.id].body.decoded.force_encoding("UTF-8")
+
+    assert_equal "Iris: #{sending.card_title}", mails[sending.id].subject
+    assert_equal "#{sending.card_title}\nI’ll hold this until you answer.\nAnswer here: #{approval_link(sending)}\nIris\n",
+      mails[sending.id].body.decoded.force_encoding("UTF-8")
+
+    assert_equal "Iris: Tea or coffee?", mails[later.id].subject
+    assert_equal "Tea or coffee?\nAnswer when you can.\nAnswer here: #{approval_link(later)}\nIris\n",
+      mails[later.id].body.decoded.force_encoding("UTF-8")
+
+    assert_equal "Iris: one thing needs your answer", mails[untitled.id].subject
   end
 
   test "a finished reply says its opening words as plain text, under the agent's name" do
@@ -159,7 +188,7 @@ class Conversation::NotifiableTest < ActiveSupport::TestCase
     @conversation.settle(execution: "error")
     @conversation.settle(execution: "idle")
 
-    assert_equal({ kind: "error", level: "regular", title: "Iris", body: "Stopped: the model's usage limit is reached. Try again later, or switch subscription in settings.",
+    assert_equal({ kind: "error", level: "regular", title: "Iris", body: "Stopped: the model’s usage limit is reached. Try again later, or switch subscription in settings.",
                    url: "/conversations/#{@conversation.id}", tag: "conversation-#{@conversation.id}", conversation_id: @conversation.id, badge: 0 }, sole_notice)
   end
 
@@ -199,7 +228,9 @@ class Conversation::NotifiableTest < ActiveSupport::TestCase
 
     notice = sole_notice
     assert_equal "Stopped before finishing. Open the conversation to see why.", notice[:body]
-    assert_no_match(/401|sk-ant|secret|notes|provider/, notice.to_json)
+    # The link and tag name the conversation by its id, which may itself be 401.
+    assert_equal "/conversations/#{@conversation.id}", notice[:url]
+    assert_no_match(/401|sk-ant|secret|notes|provider/, notice.except(:url, :tag, :conversation_id).to_json)
   end
 
   test "nothing is queued without the install's keys, or without a device" do
@@ -270,6 +301,8 @@ class Conversation::NotifiableTest < ActiveSupport::TestCase
       payload = invocation_payload(@conversation, tool: tool, arguments: arguments, call_id: call_id)
       Invocation.receive(@conversation, task_id: payload[:taskId], call_id: call_id, tool: tool, arguments: arguments, digest: payload[:digest])
     end
+
+    def approval_link(card) = "http://example.com/approvals/#{card.id}"
 
     def send_email(call_id) = receive("send_email", { "to" => [ "hotel@acme.example" ], "subject" => "Friday", "body" => "Two nights." }, call_id: call_id)
 end

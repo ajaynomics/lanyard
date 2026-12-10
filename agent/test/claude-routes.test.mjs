@@ -11,7 +11,7 @@ import { subscriptionCustody } from '../claude-subscription.mjs';
 import { lendingServer, borrowedCustody, lendPath } from '../subscription-lending.mjs';
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
-import { claudeRouteList, resetOf, PROBE_MS } from '../claude-routes.mjs';
+import { claudeRouteList, resetOf, PROBE_MS, LENDER_RETRY_MS } from '../claude-routes.mjs';
 import { digest } from '../state.mjs';
 import { privateDir } from './processes.mjs';
 
@@ -30,13 +30,13 @@ const accountOf = bearer => /sk-ant-oat01-([a-z0-9@.-]+)-padding/.exec(bearer ??
 // there, the lender answers 503 subscription_unavailable.
 async function lenders(t, names, clock, gone = []) {
   const dir = await privateDir('claude-routes-');
-  const state = { signedOut: new Set(), asked: [] };
+  const state = { signedOut: new Set(), empty: new Set(), asked: [] };
   const paths = {};
   for (const name of names) {
     paths[name] = join(dir, `${name}.sock`);
     if (gone.includes(name)) continue;
     const custody = {
-      async accessToken() { state.asked.push(name); if (state.signedOut.has(name)) throw Error('signed out'); return token(name); },
+      async accessToken() { state.asked.push(name); if (state.signedOut.has(name)) throw Error('signed out'); return state.empty.has(name) ? '' : token(name); },
       async status() { return { expiresAt: new Date(clock.now + 10 * HOUR).toISOString() }; },
       async start() { throw Error('a borrower never asks a lender to sign in'); }
     };
@@ -50,7 +50,8 @@ async function lenders(t, names, clock, gone = []) {
 const sse = events => events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join('');
 const usage = { input_tokens: 3, output_tokens: 1 };
 const reply = (model, blocks, stop) => new Response(sse([
-  ['message_start', { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage } }],
+  ['message_start', { type: 'message_start', message: { id: stop === 'tool_use' ? 'msg_tool' : 'msg_1', type: 'message', role: 'assistant',
+    model, content: [], stop_reason: null, usage } }],
   ...blocks.flatMap((block, index) => [
     ['content_block_start', { type: 'content_block_start', index, content_block: block.type === 'text' ? { type: 'text', text: '' } : { ...block, input: {} } }],
     ['content_block_delta', { type: 'content_block_delta', index, delta: block.type === 'text' ? { type: 'text_delta', text: block.text }
@@ -74,6 +75,8 @@ function anthropic(t) {
     const body = JSON.parse(init.body);
     const account = accountOf(new Headers(init.headers ?? input.headers).get('authorization'));
     seen.calls.push(account);
+    const intercepted = seen.inspect?.(body);
+    if (intercepted) return intercepted;
     if (seen.limited.has(account)) {
       const reset = seen.limited.get(account);
       return new Response(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'usage limit reached' } }),
@@ -90,14 +93,15 @@ function anthropic(t) {
   return seen;
 }
 
-function definition(claudeRoute) {
-  const body = { instructions: 'You are a fixture agent.', model: 'anthropic/claude-sonnet-5-5', thinkingLevel: 'off', capabilities: [],
+function definition(claudeRoute, { model = 'anthropic/claude-sonnet-5-5', thinkingLevel = 'off', capabilities = [] } = {}) {
+  const body = { instructions: 'You are a fixture agent.', model, thinkingLevel, capabilities,
     tools: [{ name: 'note', description: 'Save a note', parameters: { type: 'object', properties: { key: { type: 'string' } } } }],
     ...(claudeRoute ? { claudeRoute } : {}) };
   return { ...body, digest: digest(body) };
 }
 
-async function setup(t, names = ['main', 'spare'], { gone } = {}) {
+// own: the agent's own Claude sign-in, which Rails hands with each model request and search (modelCredential).
+async function setup(t, names = ['main', 'spare'], { gone, anthropicApiKey, own } = {}) {
   const clock = { now: Date.now() };
   const { state, paths } = await lenders(t, names, clock, gone);
   const api = anthropic(t);
@@ -106,15 +110,15 @@ async function setup(t, names = ['main', 'spare'], { gone } = {}) {
   const cwd = await privateDir('claude-routes-run-');
   const routes = names.map(name => `${name}=${paths[name]}`).join(',');
   const runtime = await createRuntime({ storePath: join(cwd, 'state.sqlite'), limits: { maxRetries: 0, frameIntervalMs: 5 },
-    claudeRoutes: { routes, secret: SECRET } }, {
-    authorize: async requested => ({ ...requested, allowed: true, cwd }), invoke: async () => ({ status: 'done', result: { saved: true } }),
-    frame: async () => {}, now: () => clock.now });
+    ...(anthropicApiKey ? { anthropicApiKey } : { claudeRoutes: { routes, secret: SECRET } }) }, {
+    authorize: async requested => ({ ...requested, allowed: true, cwd, ...(own && 'gateway' in requested ? { modelCredential: { kind: 'claude_sub', key: own } } : {}) }),
+    invoke: async () => ({ status: 'done', result: { saved: true } }), frame: async () => {}, now: () => clock.now });
   t.after(() => runtime.close());
-  const conversation = async claudeRoute => {
+  const conversation = async (claudeRoute, modelOptions) => {
     const { id } = await runtime.create({ ...scope, requestId: `create-${claudeRoute ?? 'default'}-${Math.random()}` });
     let n = 0;
     const run = async (content = 'Remember my dentist') => {
-      const submitted = await runtime.submit(id, { ...scope, requestId: `r-${++n}`, content, definition: definition(claudeRoute) });
+      const submitted = await runtime.submit(id, { ...scope, requestId: `r-${++n}`, content, definition: definition(claudeRoute, modelOptions) });
       const outcome = await (await runtime.harness.submission(submitted.id, ctx)).wait(ctx);
       const entries = (await runtime.entries(id, scope)).entries;
       const view = await runtime.snapshot(id, scope);
@@ -125,6 +129,68 @@ async function setup(t, names = ['main', 'spare'], { gone } = {}) {
   const routesView = async () => (await runtime.subscriptions.anthropic.status()).routes;
   return { clock, state, api, logged, runtime, conversation, routesView };
 }
+
+test('Opus subscription turns send selected effort at the top level, not as a final message', async t => {
+  const f = await setup(t);
+  const wires = [];
+  const model = 'anthropic/claude-opus-5-5';
+  const opus = await f.conversation('main', { model, thinkingLevel: 'medium' });
+  let rejected = 0;
+  f.api.inspect = body => {
+    wires.push(body);
+    if (body.messages.at(-1)?.role !== 'user') {
+      rejected++;
+      return new Response(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'fixture requires a terminal user role' } }),
+        { status: 400, headers: { 'content-type': 'application/json' } });
+    }
+  };
+  assert.equal((await opus.run('standalone fixture')).status, 'done', `invalid tail HTTP 400 count: ${rejected}`);
+  const first = wires.shift();
+  assert.deepEqual(first.messages.map(message => message.role), ['user']);
+  assert.equal(first.output_config.effort, 'medium');
+  assert.equal(first.thinking.type, 'adaptive');
+
+  const stored = await f.runtime.harness.conversation(opus.id, ctx);
+  await stored.commit(tx => tx.appendEntry(opus.id, { kind: 'app.message',
+    data: { phone: true, requestId: 'voice-call:10:held' },
+    model: [{ role: 'user', content: 'fixture legacy raw input', timestamp: 1 }] }), ctx);
+  f.api.toolFirst = true;
+  assert.equal((await opus.run('take a fixture note')).status, 'done');
+  assert.equal(wires.length, 2);
+  for (const wire of wires) {
+    assert.equal(wire.output_config.effort, 'medium');
+    assert.equal(wire.messages.at(-1).role, 'user');
+    assert.doesNotMatch(JSON.stringify(wire.messages), /fixture legacy raw input/);
+  }
+  const followUp = wires.at(-1);
+  assert.deepEqual(followUp.thread, { type: 'continue', previous_message_id: 'msg_tool' });
+  assert.equal(followUp.messages.at(-1).content[0].type, 'tool_result');
+  assert.equal(followUp.messages.at(-1).content[0].tool_use_id, 'toolu_1');
+  assert.deepEqual(f.api.calls, ['main', 'main', 'main']);
+  assert.equal(rejected, 0);
+
+  f.api.inspect = body => { wires.push(body); };
+  const sonnet = await f.conversation('main', { thinkingLevel: 'medium' });
+  assert.equal((await sonnet.run()).status, 'done');
+  assert.equal(wires.at(-1).model, 'claude-sonnet-5-5');
+  assert.equal(wires.at(-1).messages.at(-1).output_config.effort, 'medium');
+
+  await f.runtime.phoneSummary(opus.id, { ...scope, requestId: 'voice-call-summary:10',
+    transcript: 'fixture isolated summary input', model, thinkingLevel: 'medium', claudeRoute: 'main' });
+  assert.equal(wires.length, 4, 'the isolated summary makes one attempt');
+  assert.equal(wires.at(-1).model, 'claude-opus-5-5');
+  assert.equal(wires.at(-1).messages.at(-1).output_config.effort, 'medium');
+});
+
+test('Opus with an API key keeps its existing effort encoding', async t => {
+  const f = await setup(t, [], { anthropicApiKey: 'synthetic-api-key' });
+  let wire;
+  f.api.inspect = body => { wire = body; };
+  const opus = await f.conversation(undefined, { model: 'anthropic/claude-opus-5-5', thinkingLevel: 'medium' });
+  assert.equal((await opus.run()).status, 'done');
+  assert.equal(wire.model, 'claude-opus-5-5');
+  assert.equal(wire.messages.at(-1).output_config.effort, 'medium');
+});
 
 test('the setting is an ordered list of named sockets, checked at boot', () => {
   assert.deepEqual(claudeRouteList('main=/srv/lending/main.sock, spare=/srv/lending/spare.sock'),
@@ -312,6 +378,50 @@ test('a fallback whose socket nobody answers is told plainly too', async t => {
   assert.deepEqual(f.api.calls, ['main']);
 });
 
+// With every route held, a call goes where it may soonest answer: never back
+// to the first route just because it is first, while its known reset is days
+// away and another's is unknown.
+test('every route held: the next call goes to one with no known reset, the one held longest, never the first by order alone', async t => {
+  const f = await setup(t, ['main', 'spare', 'third']);
+  const person = await f.conversation();
+  f.api.limited.set('main', Math.floor((f.clock.now + 2 * 24 * HOUR) / 1000));
+  f.api.limited.set('spare', null);
+  f.api.limited.set('third', null);
+  assert.deepEqual((await person.run()).failure, { reason: 'rate_limited' });
+  assert.deepEqual(f.api.calls, ['main', 'spare', 'third']);
+
+  f.clock.now += 1000;
+  assert.deepEqual((await person.run()).failure, { reason: 'rate_limited' });
+  assert.deepEqual(f.api.calls.slice(3), ['spare'], 'not main, held two days; spare and third tie, so the install\'s order');
+
+  f.clock.now += 1000;
+  f.api.limited.delete('third');
+  const turn = await person.run();
+  assert.equal(turn.reply, 'Answered on third', JSON.stringify([turn, f.api.calls, f.logged]));
+  assert.deepEqual(f.api.calls.slice(4), ['third'], 'third was held longest of those with no known reset');
+});
+
+// A lender that is down for a moment is asked again soon; an account at its
+// usage limit is not, as asking it again changes nothing.
+const HALF_MINUTE = 30 * 1000;
+test('a lender\'s 503 is asked again after half a minute, while a 429 with no reset keeps its longer hold', async t => {
+  const f = await setup(t);
+  const person = await f.conversation();
+  f.state.signedOut.add('main');
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  f.state.signedOut.delete('main');
+  f.clock.now += HALF_MINUTE + 1000;
+  assert.equal((await person.run()).reply, 'Answered on main', JSON.stringify([f.api.calls, f.logged]));
+
+  const g = await setup(t);
+  const someone = await g.conversation();
+  g.api.limited.set('main', null);
+  assert.equal((await someone.run()).reply, 'Answered on spare');
+  g.api.limited.delete('main');
+  g.clock.now += HALF_MINUTE + 1000;
+  assert.equal((await someone.run()).reply, 'Answered on spare', 'a 429 is held PROBE_MS, not half a minute');
+});
+
 test('two agents use their own sockets; the exact route label appears in status and logs', async t => {
   const owner = 'owner@example.test';
   const f = await setup(t, ['main', owner]);
@@ -479,4 +589,99 @@ test('a failed refresh: borrowers get 503, and own calls move to the next route 
   assert.ok(f.refresh.count >= 1);
   assert.equal(f.refresh.refreshed, 'sk-ant-ort01-home-padding', 'only the install\'s own grant was ever refreshed');
   assert.deepEqual(await f.lendAnswer(), { status: 503, body: { error: 'subscription_unavailable', lender: 'home' } });
+});
+
+// ---- web search, on the same routes as the agent's model calls
+
+// What Anthropic streams for one web search (web-search.mjs), its answer naming the account it ran on.
+const searched = account => new Response(sse([
+  ['message_start', { type: 'message_start', message: { id: 'msg_s', type: 'message', role: 'assistant', model: 'claude-haiku-5-5', content: [], usage } }],
+  ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+  ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `Searched on ${account}` } }],
+  ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+  ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage }],
+  ['message_stop', { type: 'message_stop' }]]), { headers: { 'content-type': 'text/event-stream' } });
+
+// The agent asks for one web search, then answers. The search's own request is
+// told apart by its web_search tool, and answered by `search(account)`; a model
+// call on an account at its limit gets its 429. `between` runs as the search
+// is asked for: time passing, a lender going away. `claudeRoute`: the agent's own.
+async function searching(f, { between = () => {}, search = searched, claudeRoute } = {}) {
+  let asked = false;
+  f.api.inspect = body => {
+    const account = f.api.calls.at(-1);
+    if (body.tools?.some(tool => tool.type === 'web_search_20250305')) return search(account);
+    if (asked || f.api.limited.has(account)) return undefined;
+    asked = true;
+    between();
+    return reply(body.model, [{ type: 'tool_use', id: 'toolu_s', name: 'web_search', input: { query: 'rails 8.2' } }], 'tool_use');
+  };
+  const { id } = await f.runtime.create({ ...scope, requestId: `create-search-${Math.random()}` });
+  const submitted = await f.runtime.submit(id, { ...scope, requestId: 'search', content: 'what is new in rails',
+    definition: definition(claudeRoute, { capabilities: ['web_search'] }) });
+  await (await f.runtime.harness.submission(submitted.id, ctx)).wait(ctx);
+  return (await f.runtime.entries(id, scope)).entries.find(entry => entry.role === 'toolResult' && entry.toolName === 'web_search');
+}
+
+test('an agent with a working model credential and no separate sign-in can search: past a lender whose socket is absent, as its model calls go', async t => {
+  const f = await setup(t, ['main', 'spare'], { gone: ['main'] });
+  // The turn's model call went past main; the search comes after main's hold, as it may.
+  const result = await searching(f, { between: () => { f.clock.now += LENDER_RETRY_MS + 1000; } });
+  assert.equal(result.isError, undefined, result.content);
+  assert.match(result.content, /^Searched on spare/);
+  assert.match(f.logged.join('\n'), /Claude route main refused \(lender socket ENOENT\)/);
+});
+
+test('a web search with every Claude route\'s lender unreachable says so, not that nobody is signed in', async t => {
+  const f = await setup(t, ['main', 'spare'], { gone: ['main'] });
+  // Past the few minutes a borrowed token is kept (subscription-lending.mjs KEEP_MS), so spare's lender is asked again.
+  const result = await searching(f, { between: () => { f.clock.now += 6 * 60 * 1000; f.state.signedOut.add('spare'); } });
+  assert.equal(result.isError, true);
+  assert.equal(result.content, 'Web search failed: the credential lender is unreachable on every Claude route.');
+});
+
+test('an agent\'s own sign-in, handed by Rails, is what it searches on, even with Claude routes: no lender is asked', async t => {
+  const f = await setup(t, ['main', 'spare'], { own: token('own') });
+  const result = await searching(f);
+  assert.equal(result.content, 'Searched on own');
+  assert.deepEqual(f.state.asked, [], 'a route\'s lender was asked');
+});
+
+test('a web search goes on the agent\'s own Claude route, as its model calls do, not the chain\'s head', async t => {
+  const f = await setup(t, ['main', 'spare']);
+  const result = await searching(f, { claudeRoute: 'spare' });
+  assert.equal(result.content, 'Searched on spare');
+  assert.equal(f.api.calls.includes('main'), false, `asked on main: ${f.api.calls}`);
+});
+
+test('a web search refused at a route\'s usage limit (429) is answered on the next route, and the first is held', async t => {
+  const f = await setup(t, ['main', 'spare']);
+  const limitedSearch = account => account === 'main'
+    ? new Response(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'usage limit reached' } }),
+      { status: 429, headers: { 'content-type': 'application/json', ...limitedHeaders(null) } })
+    : searched(account);
+  const result = await searching(f, { search: limitedSearch });
+  assert.equal(result.content, 'Searched on spare');
+  assert.equal((await f.routesView()).find(route => route.name === 'main').state, 'limited');
+});
+
+test('a web search on a route with no token says nobody is signed in, and is neither sent nor tried on the next route', async t => {
+  const f = await setup(t, ['main', 'spare']);
+  let before;
+  // Past the borrowed token's keep, main's lender lends nothing.
+  const result = await searching(f, { between: () => { f.clock.now += 6 * 60 * 1000; f.state.empty.add('main'); before = f.api.calls.length; } });
+  assert.equal(result.content, 'Web search needs the Claude subscription; it is not signed in.');
+  assert.equal(f.api.calls.slice(before).some(account => account !== 'main'), false, `went on to another route: ${f.api.calls.slice(before)}`);
+  assert.equal(f.api.calls.slice(before).includes('none'), false, 'sent with no token');
+});
+
+test('a held route that answers a web search is held no longer', async t => {
+  const f = await setup(t, ['main', 'spare']);
+  f.api.limited.set('main', null);
+  // main is held for its 429; its probe comes due before the search, and only the search may answer on it.
+  const result = await searching(f, {
+    between: () => { f.clock.now += PROBE_MS + 1000; f.api.limited.delete('main'); },
+    search: account => { f.api.fails.set('main', () => new Response('{}', { status: 500 })); return searched(account); } });
+  assert.equal(result.content, 'Searched on main');
+  assert.notEqual((await f.routesView()).find(route => route.name === 'main').state, 'limited');
 });

@@ -260,6 +260,11 @@ export function realBackend(env = process.env) {
       const { stdout } = await run("xdotool", ["getdisplaygeometry"]);
       return stdout.trim();
     },
+    // A visible Chromium window; xdotool fails when it finds none.
+    async browserWindow() {
+      const { stdout } = await run("xdotool", ["search", "--onlyvisible", "--class", "chromium"]);
+      return stdout.trim() !== "";
+    },
     async capture({ signal } = {}) {
       const path = join(tmpdir(), `shot-${process.pid}-${randomBytes(4).toString("hex")}.png`);
       try {
@@ -341,9 +346,24 @@ class HttpError extends Error {
   }
 }
 
-export function buildHandler({ token, backend, control = {}, actionTimeoutMs = EXEC_TIMEOUT_MS }) {
+// A Sprite just woken takes a while to show Chromium's window: a screenshot
+// before then is blank. An action waits up to windowWaitMs for one, polling.
+export const BROWSER_STARTING = "the browser is still starting";
+
+export function buildHandler({ token, backend, control = {}, actionTimeoutMs = EXEC_TIMEOUT_MS, windowWaitMs = 20000, windowPollMs = 500 }) {
   if (!token) throw new Error("PI_DESKTOP_TOKEN is required");
   const submit = serialize();
+  // Whether a browser window showed in time. Once one has, no action waits.
+  let windowSeen = false;
+  const browserShown = async () => {
+    if (windowSeen || !backend.browserWindow) return true;
+    const deadline = Date.now() + windowWaitMs;
+    for (;;) {
+      if (await backend.browserWindow().catch(() => false)) return (windowSeen = true);
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, windowPollMs));
+    }
+  };
   let inputOwner = "agent";
   const status = () => ({
     input_owner: inputOwner,
@@ -480,8 +500,10 @@ export function buildHandler({ token, backend, control = {}, actionTimeoutMs = E
           if (inputOwner === "operator" && MUTATING_ACTIONS.has(v.action.action)) {
             throw new HttpError(409, "operator owns input; resume agent control first");
           }
+          const shown = await browserShown();
           const budget = v.action.action === "wait" ? v.action.ms + actionTimeoutMs : actionTimeoutMs;
-          const summary = await runInputWithTimeout(backend, v.action, budget);
+          const done = await runInputWithTimeout(backend, v.action, budget);
+          const summary = shown ? done : `${done}; ${BROWSER_STARTING}`;
           let shot;
           try {
             shot = await runCaptureWithTimeout(backend, EXEC_TIMEOUT_MS);

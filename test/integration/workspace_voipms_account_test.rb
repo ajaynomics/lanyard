@@ -22,7 +22,7 @@ class WorkspaceVoipmsAccountTest < ActionDispatch::IntegrationTest
 
   test "the owner names the workspace's voip.ms account by its vault entry; the password is never asked for or shown" do
     get workspace_path(@workspace)
-    assert_select "#voipms_account", /the install's voip\.ms account/
+    assert_select "#voipms_account", /the install’s voip\.ms account/
     assert_select "#voipms_account input[name='workspace[voipms_vault_entry]']"
     assert_select "#voipms_account input[type=password]", count: 0
 
@@ -40,6 +40,19 @@ class WorkspaceVoipmsAccountTest < ActionDispatch::IntegrationTest
     delete workspace_voipms_account_path(@workspace)
     assert_redirected_to workspace_path(@workspace)
     assert_nil @workspace.reload.voipms_vault_entry, "without one, the install's as before"
+  end
+
+  # Her welcome email's step for adding a +1 cell points at Your cell, shown only where her assistant texts through the
+  # install's account (User#texting_agent): her own self-serve workspace, personal, can never name another.
+  test "a self-serve owner's own workspace can't have its own voip.ms account" do
+    personal = @owner.personal_workspace
+    personal.update!(self_serve: true)
+
+    patch workspace_voipms_account_path(personal), params: { workspace: { voipms_vault_entry: "Her voip.ms" } }
+    assert_response :not_found
+    delete workspace_voipms_account_path(personal)
+    assert_response :not_found
+    assert_nil personal.reload.voipms_vault_entry
   end
 
   test "a member sees that the workspace has its own account, not the entry's name, and can neither name nor remove one" do

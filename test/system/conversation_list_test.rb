@@ -8,6 +8,7 @@ class ConversationListTest < ApplicationSystemTestCase
   setup do
     install_sidecar_settings
     sign_in_via_ajent
+    choose_the_list
     # Each row here is an agent the test makes, not the starter.
     @user = User.find_by!(oidc_sub: "42") # tenancy-ok: the test reads the person it signed in
     @user.made_agents.destroy_all
@@ -39,7 +40,7 @@ class ConversationListTest < ApplicationSystemTestCase
     assert_includes URI.decode_www_form_component(current_url), "q=pastéis"
 
     fill_in "Search agents", with: "zebra\n"
-    assert_text 'Nothing matches "zebra".'
+    assert_text "Nothing matches “zebra”."
     click_on "Clear"
     assert_selector ".conversation-row", count: 2
   end

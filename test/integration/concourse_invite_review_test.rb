@@ -44,20 +44,6 @@ class ConcourseInviteReviewTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "another person using the single-owner account does not see the link" do
-    access = Rails.application.config.x.access
-    previous_owner = access[:owner]
-    access[:owner] = "operator@example.com"
-    agent = own_agent
-    sign_in_via_ajent subject: "member", email: "member@example.com"
-
-    get agent_path(agent)
-    assert_response :success
-    assert_select LINK, count: 0
-  ensure
-    access[:owner] = previous_owner
-  end
-
   test "missing and untrusted origins do not offer a link" do
     agent = own_agent
     [ nil, "http://concourse.example.com", "https://", "//concourse.example.com",

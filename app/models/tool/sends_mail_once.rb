@@ -61,12 +61,12 @@ module Tool::SendsMailOnce
 
     # Yields the Message-ID to send under; the block's answer is the call's
     # once it went. `parts` are what make it the same message again.
-    def send_once(to:, sender:, domain:, tool_name:, parts:, dispatch_recorder: nil)
+    def send_once(to:, sender:, domain:, tool_name:, parts:, dispatch_recorder: nil, recipients: nil)
       fingerprint = Dispatch.fingerprint(tool_name, sender, *parts)
       refuse_repeated_mail(to, fingerprint)
       message_id = "#{SecureRandom.alphanumeric(24)}@#{domain}"
       attributes = { tool_name: tool_name, sender: sender, fingerprint: fingerprint, provider_id: message_id }
-      dispatch = dispatch_recorder ? dispatch_recorder.call(**attributes) : Dispatch.record(invocation, **attributes)
+      dispatch = dispatch_recorder ? dispatch_recorder.call(**attributes) : Dispatch.record(invocation, **attributes, recipients: recipients)
       return if dispatch_recorder && !dispatch && !invocation.calling_outside?
       return mail_tried(invocation.reload_dispatch, to) unless dispatch
       begin

@@ -126,7 +126,6 @@ class Sidecar::ForgeFilesTest < ActionDispatch::IntegrationTest
           assert_equal 0, body.reads
         end
         with_setting(:pi_durable, :forge_files, bound.merge(workspace_id: other.workspace_id)) { assert_unread(403, headers, bytes) }
-        with_setting(:access, :emails, []) { assert_unread(403, headers, bytes) }
         @conversation.agent.update!(paused_at: Time.current)
         assert_unread 403, headers, bytes
         @conversation.agent.update!(paused_at: nil)
@@ -175,9 +174,7 @@ class Sidecar::ForgeFilesTest < ActionDispatch::IntegrationTest
     end
 
     def with_binding(agent = @conversation.agent)
-      with_setting(:access, :emails, [ @user.email ]) do
-        with_setting(:pi_durable, :forge_files, { agent_id: agent.id, workspace_id: agent.workspace_id }) { yield }
-      end
+      with_setting(:pi_durable, :forge_files, { agent_id: agent.id, workspace_id: agent.workspace_id }) { yield }
     end
 
     def forge_headers(mode, transfer)

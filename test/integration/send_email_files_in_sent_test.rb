@@ -172,14 +172,6 @@ class SendEmailFilesInSentTest < ActiveSupport::TestCase
     assert_match(/Mail account #{@account.id}: sent mail not filed in Sent \(no Sent folder\)/, log)
   end
 
-  test "mail held for the sending hours is filed when it goes" do
-    invocation = run_call("c1", MAIL) && @conversation.invocations.find_by!(call_id: "c1")
-    @sent_box.appended.clear
-    Tool::SendEmail.new(invocation).send_held
-
-    assert_equal [ [ "Sent Items", TakingServer.taken.last, [ :Seen ] ] ], @sent_box.appended
-  end
-
   test "an account with no incoming server has no Sent folder to file it in" do
     @account.update!(imap_host: nil)
     outcome = run_call("c1", MAIL)
@@ -198,7 +190,7 @@ class SendEmailFilesInSentTest < ActiveSupport::TestCase
   end
 
   test "the app's notice that an agent needs its person goes the install's way, and is never filed" do
-    AgentMailer.needs_you(@conversation, to: "alice@example.com", title: "Waiting on you", body: "Allow the email?").deliver_now
+    AgentMailer.needs_you(@conversation.invocations.create!(task_id: "7", call_id: "notice", tool_name: "send_email", arguments: {}, digest: "d"), to: "alice@example.com").deliver_now
 
     assert_equal 1, TakingServer.taken.size
     assert_empty @opened
@@ -222,10 +214,10 @@ class SendEmailFilesInSentTest < ActiveSupport::TestCase
     end
 
     def run_call(call_id, arguments)
-      with_setting(:access, :emails, [ "alice@example.com" ]) do
-        receive(arguments, call_id: call_id)
-        perform_enqueued_jobs(only: InvocationCallJob)
-        receive(arguments, call_id: call_id)
-      end
+      receive(arguments, call_id: call_id)
+      approve_if_waiting(@conversation, call_id)
+      receive(arguments, call_id: call_id)
+      perform_enqueued_jobs(only: InvocationCallJob)
+      receive(arguments, call_id: call_id)
     end
 end

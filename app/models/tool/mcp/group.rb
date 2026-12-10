@@ -37,6 +37,7 @@ class Tool::Mcp::Group
 
   def declaration = { name: tool_name, description: description, parameters: schema, files: members.first.files_declaration }.compact
   def files_limits = members.first.files_limits
+  def drive_upload? = members.first.drive_upload?
 
   def errors_for(values)
     values = values.to_h

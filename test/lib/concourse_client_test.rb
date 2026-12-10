@@ -8,7 +8,7 @@ class ConcourseClientTest < ActiveSupport::TestCase
     @client = DurableAssistants::Concourse::Client.new(organization: "acme", handle: "acme/assistant", client_id: "client-1", client_secret: "secret-1")
   end
 
-  test "a token comes from Ajent's client_credentials grant and is kept in the cache until a minute before it expires" do
+  test "a token comes from the provider's client_credentials grant and is kept in the cache until a minute before it expires" do
     token = stub_concourse_token(expires_in: 3600)
     stub_concourse_identity
     with_memory_cache do |cache|
@@ -34,11 +34,11 @@ class ConcourseClientTest < ActiveSupport::TestCase
     end
   end
 
-  test "Ajent refusing the secret is said plainly" do
+  test "the provider refusing the secret is said plainly" do
     stub_request(:post, TOKEN_URL).to_return(status: 401, body: { error: "invalid_client" }.to_json)
 
     error = assert_raises(DurableAssistants::Concourse::Client::Error) { @client.identity }
-    assert_equal "Ajent refused the client id and secret.", error.message
+    assert_equal "The provider refused the client id and secret.", error.message
   end
 
   test "identity must be the organization, handle and client entered" do
@@ -98,6 +98,30 @@ class ConcourseClientTest < ActiveSupport::TestCase
     assert lost.uncertain?
 
     assert_raises(DurableAssistants::Concourse::Client::Error) { @client.send_message("https://evil.example/x", message_id: "m", text: "Hi") }
+  end
+
+  # A finished task takes no more messages (A2A §3.1.1). Concourse says so after
+  # the spec's own reason, in one of its own (concourse docs, a2a/error.rb).
+  test "a refusal keeps Concourse's own reason, and a send may name the earlier task it follows" do
+    stub_concourse_session
+    info = ->(reason, domain) { { "@type" => "type.googleapis.com/google.rpc.ErrorInfo", "reason" => reason, "domain" => domain } }
+    stub_request(:post, "#{ORIGIN}/a2a/acme/acme/travel").to_return(body: { jsonrpc: "2.0", id: "m", error: { code: -32004,
+      message: "Task is already in a terminal state", data: [ info.("UNSUPPORTED_OPERATION", "a2a-protocol.org"), info.("TASK_TERMINAL", "concourse.example") ] } }.to_json)
+    refused = assert_raises(DurableAssistants::Concourse::Client::Error) { @client.send_message("acme/travel", message_id: "m", text: "Hi", task_id: "task-9") }
+    assert_equal "TASK_TERMINAL", refused.reason
+    assert_not refused.uncertain?
+
+    stub_request(:post, "#{ORIGIN}/a2a/acme/acme/travel").to_return(body: { jsonrpc: "2.0", id: "m", error: { code: -32004,
+      message: "Unsupported operation", data: [ info.("UNSUPPORTED_OPERATION", "a2a-protocol.org") ] } }.to_json)
+    assert_equal "UNSUPPORTED_OPERATION", assert_raises(DurableAssistants::Concourse::Client::Error) {
+      @client.send_message("acme/travel", message_id: "m", text: "Hi", task_id: "task-9") }.reason
+
+    send = stub_request(:post, "#{ORIGIN}/a2a/acme/acme/travel")
+      .with { |request| JSON.parse(request.body).dig("params", "message") ==
+        { "messageId" => "m", "role" => "ROLE_USER", "parts" => [ { "text" => "Hi" } ], "contextId" => "ctx-9", "referenceTaskIds" => [ "task-9" ] } }
+      .to_return(body: { jsonrpc: "2.0", id: "m", result: { task: concourse_task(id: "task-10", context_id: "ctx-9") } }.to_json)
+    assert_equal "task-10", @client.send_message("acme/travel", message_id: "m", text: "Hi", context_id: "ctx-9", reference_task_ids: [ "task-9" ])["id"]
+    assert_requested send
   end
 
   test "a receipt asks the network agent for a send by its messageId: a new one by its recipient, a continuation on its task" do

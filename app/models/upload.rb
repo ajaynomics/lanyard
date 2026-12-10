@@ -12,6 +12,20 @@ class Upload < ApplicationRecord
 
   validates :path, presence: true, length: { maximum: 1_024 }
 
+  # Rails checks the claimed path; a symlink under home still reads from the agent's own computer, like any attachment.
+  def self.in_agent_home?(conversation, path)
+    computer = conversation.agent.computer&.descriptor
+    home = case computer&.fetch(:provider)
+    when "sprites" then "/home/agent"
+    when "ssh" then computer[:folder]
+    end
+    return false if home.blank?
+
+    root = Pathname.new(home).cleanpath.to_s
+    root != "/" && path.start_with?("#{root}/") && !path.match?(/[\0\r\n]/) &&
+      path.delete_prefix("#{root}/").split("/", -1).then { it.any? && (it & [ "", ".", ".." ]).empty? }
+  end
+
   # Keeps the bytes for one path of one call, in place of any read before (a
   # call replayed after a restart reads its files again). Until it runs, a
   # changed file shows on the card, or voids the person's approval

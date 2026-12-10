@@ -13,26 +13,39 @@ module Agents
       def show
         client = DurableAssistants::PiDurable::Client.new
         @public_key = client.ssh_key(keyring: @computer.ssh_keyring)["publicKey"]
-        @host_key = client.ssh_host(host: @computer.ssh_host, user: @computer.ssh_user, keyring: @computer.ssh_keyring)
+        @host_key = client.ssh_host(**@endpoint)
+        @key_confirmation = key_signer.generate(key_preview(@host_key.fetch("fingerprints"))) unless @host_key["trusted"]
       rescue DurableAssistants::PiDurable::Client::Error
         @unreachable = true
       end
 
       def create
-        DurableAssistants::PiDurable::Client.new.trust_ssh_host(host: @computer.ssh_host, user: @computer.ssh_user,
-          keyring: @computer.ssh_keyring, fingerprints: Array(params[:fingerprints]))
-        redirect_to agent_computer_path(@agent), notice: "Trusted #{@computer.ssh_host}.", status: :see_other
+        fingerprints = Array(params[:fingerprints])
+        unless fingerprints.all?(String) && key_signer.verified(params[:key_confirmation].to_s) == key_preview(fingerprints)
+          return redirect_to agent_section_path(@agent, :computer), alert: "Check the host key for the current machine and SSH port. Nothing was trusted.", status: :see_other
+        end
+
+        DurableAssistants::PiDurable::Client.new.trust_ssh_host(**@endpoint, fingerprints: fingerprints)
+        redirect_to agent_section_path(@agent, :computer), notice: "Trusted #{@computer.ssh_endpoint_name}.", status: :see_other
       rescue DurableAssistants::PiDurable::Client::Error => error
-        redirect_to agent_computer_path(@agent), status: :see_other, alert: error.status == 409 ?
-          "#{@computer.ssh_host}'s key is not the one you saw. Nothing was trusted; check it with whoever runs the machine." :
-          "#{@computer.ssh_host} could not be reached. Nothing was trusted."
+        redirect_to agent_section_path(@agent, :computer), status: :see_other, alert: error.status == 409 ?
+          "#{@computer.ssh_endpoint_name}’s key is not the one you saw. Nothing was trusted; check it with whoever runs the machine." :
+          "#{@computer.ssh_endpoint_name} could not be reached. Nothing was trusted."
       end
 
       private
         def set_computer
+          raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve?
+
           @computer = @agent.computer
           raise ActiveRecord::RecordNotFound unless @computer&.ssh? && @computer.valid?
+
+          @endpoint = @computer.ssh_endpoint
         end
+
+        # The same key can be served on different ports; the form may outlive a settings edit.
+        def key_preview(fingerprints) = Agent::Canonical.digest([ @computer.id, @endpoint, fingerprints ])
+        def key_signer = Rails.application.message_verifier(:ssh_host_key)
     end
   end
 end

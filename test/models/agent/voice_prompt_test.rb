@@ -18,10 +18,10 @@ class Agent::VoicePromptTest < ActiveSupport::TestCase
     assert_operator prompt.size, :<, Agent::VoicePrompt::INSTRUCTIONS_LIMIT + 1_000
   end
 
-  test "says nothing about who is calling, even with the owner's number on record" do
+  test "says nothing about an unverified caller, even with the owner's number on record" do
     agent = create_user(name: "Robin Example").agents.sole
     agent.workspace.owner_membership.update!(phone_number: "416 555 0100")
-    prompt = Agent::VoicePrompt.new(agent, reach: "owner").to_s
+    prompt = Agent::VoicePrompt.new(agent).to_s
 
     assert_not_includes prompt, "5550100"
     assert_no_match(/speaking with|caller/i, prompt)
@@ -35,7 +35,7 @@ class Agent::VoicePromptTest < ActiveSupport::TestCase
     messages.create!(entry_id: 3, entry_key: "3", role: "user", content: "Find a hotel near the river.")
     messages.create!(entry_id: 4, entry_key: "4", role: "toolResult", content: "Tool output")
     messages.create!(entry_id: 5, entry_key: "5", role: "assistant", content: "[tool: web_search] Three hotels by the river.")
-    prompt = Agent::VoicePrompt.new(agent, reach: "owner").to_s
+    prompt = Agent::VoicePrompt.new(agent, caller: verified_caller(agent)).to_s
 
     assert_includes prompt, "Robin is planning a trip to Lisbon."
     assert_includes prompt, "Robin Example: Find a hotel near the river.\nYou: Three hotels by the river."
@@ -43,7 +43,7 @@ class Agent::VoicePromptTest < ActiveSupport::TestCase
     assert_not_includes prompt, "Tool output"
 
     40.times { messages.create!(entry_id: 10 + it, entry_key: "long-#{it}", role: "assistant", content: "Reply #{it} " + "words " * 100) }
-    long = Agent::VoicePrompt.new(agent, reach: "owner").to_s
+    long = Agent::VoicePrompt.new(agent, caller: verified_caller(agent)).to_s
     assert_includes long, "Reply 39 words"
     assert_operator long.size - prompt.size, :<, Agent::VoicePrompt::CONVERSATION_LIMIT
   end
@@ -52,18 +52,20 @@ class Agent::VoicePromptTest < ActiveSupport::TestCase
     agent = create_user(name: "Robin Example").agents.sole
     agent.conversation.messages.create!(entry_id: 1, entry_key: "1", role: "user", content: "Our own words")
     create_user(name: "Other Owner").agents.sole.conversation.messages.create!(entry_id: 2, entry_key: "2", role: "assistant", content: "Someone else's secret")
-    prompt = Agent::VoicePrompt.new(agent, reach: "owner").to_s
+    prompt = Agent::VoicePrompt.new(agent, caller: verified_caller(agent)).to_s
 
     assert_includes prompt, "Our own words"
     assert_not_includes prompt, "Someone else's secret"
   end
 
-  test "a stranger's call, as any call is unless it comes from the owner's number, carries no thread" do
+  test "a stranger's call carries no thread" do
     agent = create_user(name: "Robin Example").agents.sole
     agent.conversation.messages.create!(entry_id: 1, entry_key: "1", role: "user", content: "Our own words")
 
     assert_not_includes Agent::VoicePrompt.new(agent).to_s, "Our own words"
-    assert_equal Agent::VoicePrompt.new(agent).to_s, Agent::VoicePrompt.new(agent, reach: "stranger").to_s
-    assert_includes Agent::VoicePrompt.new(agent, reach: "owner").to_s, "Our own words"
+    assert_includes Agent::VoicePrompt.new(agent, caller: verified_caller(agent)).to_s, "Our own words"
   end
+
+  private
+    def verified_caller(agent) = Agent::VoiceCall::Caller.new(:verified, agent.workspace.owner_membership)
 end

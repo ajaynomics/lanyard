@@ -48,10 +48,13 @@ class Agent::MailAccount < ApplicationRecord
   normalizes :address, :forced_bcc, :smtp_host, :imap_host, with: -> { it.strip.downcase.delete_suffix(".").presence }
   normalizes :display_name, :vault_entry, with: -> { it.squish.presence }
 
+  encrypts_content :display_name, :forced_bcc, :inbox_error
+  encrypts_content :address, deterministic: true
+
   scope :sending, -> { where(read_only: false) }
 
   validates :agent_id, uniqueness: { conditions: -> { sending.where(only_when_named: false) } }, unless: -> { read_only? || only_when_named? }
-  validates :only_when_named, absence: { message: "can't be a mailbox it only reads or its only address" }, if: -> { read_only? || primary? }
+  validates :only_when_named, absence: { message: "can’t be a mailbox it only reads or its only address" }, if: -> { read_only? || primary? }
   validates :address, presence: true, format: { with: ADDRESS, message: "must be one plain email address" }, length: { maximum: 254 }
   validates :address, uniqueness: { scope: :agent_id, message: "is already one of its mailboxes" }
   validates :forced_bcc, format: { with: ADDRESS, message: "must be one plain email address" }, length: { maximum: 254 }, allow_nil: true
@@ -62,7 +65,7 @@ class Agent::MailAccount < ApplicationRecord
   validates :smtp_port, :imap_port, numericality: { only_integer: true, in: 1..65_535 }
   validates :display_name, length: { maximum: 100 }
   validates :vault_entry, presence: true, length: { maximum: 200 }
-  validates :primary, absence: { message: "can't be a mailbox it only reads" }, if: :read_only?
+  validates :primary, absence: { message: "can’t be a mailbox it only reads" }, if: :read_only?
   # A mailbox read only never becomes one to send from, nor the other way.
   attr_readonly :read_only
 

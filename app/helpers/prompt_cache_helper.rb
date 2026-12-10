@@ -1,12 +1,12 @@
-# The prompt cache in words (Message::PromptCache): under a reply that missed
-# it, on the status line, and on the settings pages whose changes start it
+# The prompt cache in words (Message::PromptCache): in Details, for a reply that
+# missed it and for the cache's minutes, and on the settings pages whose changes start it
 # over. "Read again in full" is what a miss costs, whoever pays: an API key at
 # the full price, a subscription out of its usage limit.
 module PromptCacheHelper
   CACHE_MISS_REASONS = {
     "summary" => "after earlier messages were summarized",
     "model" => "after the model changed",
-    "changed" => "after the agent's instructions, notes, skills or tools changed"
+    "changed" => "after the agent’s instructions, notes, skills or tools changed"
   }.freeze
 
   # "Cache missed: 84k tokens read again in full, after 2 hours idle (the cache keeps an hour)."
@@ -26,7 +26,7 @@ module PromptCacheHelper
     "Cache missed: #{thousands(miss["tokens"].to_i)} tokens read again in full, #{why}."
   end
 
-  # What the status line says of the cache, kept current by cache_timer_controller,
+  # What Details says of the cache, kept current by cache_timer_controller,
   # which says the same three things.
   def cache_timer_text(expires_at, tokens, warning)
     left = expires_at - Time.current

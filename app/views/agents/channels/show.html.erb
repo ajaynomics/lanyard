@@ -1,8 +1,9 @@
-<% content_for :title, "Channels · #{@agent.name}" %>
+<% self_serve = @agent.workspace.self_serve? %>
+<% content_for :title, "#{self_serve ? "How to reach her" : "Channels"} · #{@agent.name}" %>
 
-<header class="settings__header"><h1>Channels</h1></header>
+<header class="settings__header"><h1><%= self_serve ? "How to reach her" : "Channels" %></h1></header>
 <%= render "agents/cache_warning", agent: @agent %>
-<p class="muted">How people and other agents reach <%= @agent.name %>, besides you here.</p>
+<p class="muted"><%= self_serve ? "Her email address, phone number and calendar." : "How people and other agents reach #{@agent.name}, besides you here." %></p>
 
 <% if @agent.workspace.agents_mail? %>
   <section class="ui-group" aria-labelledby="channel_email">
@@ -13,11 +14,25 @@
         <span class="ui-row__value"><%= @agent.own_address %></span>
       </li>
     </ul>
-    <p class="ui-group__help"><%= @agent.mail_primary? ? "#{@agent.name} uses its own mail account alone, and mail to its address here is turned away." : "Mail to this address reaches #{@agent.name}." %> Sending mail asks you first, unless you allowed it "Always".</p>
+    <% if self_serve && !@agent.mail_primary? %>
+    <p class="ui-group__help">Mail to this address reaches her. Her replies to you don’t need your OK. Other mail she sends waits for it, unless you told her “Always” for that person.</p>
+    <% else %>
+    <p class="ui-group__help"><%= @agent.mail_primary? ? "#{@agent.name} uses its own mail account alone, and mail to its address here is turned away." : "Mail to this address reaches #{@agent.name}." %> Sending mail asks you first, unless you allowed it “Always”.</p>
+    <% end %>
   </section>
 <% end %>
-<%= render "agents/sending_hours", agent: @agent if @agent.owned_by?(Current.user) && @agent.sends_email? %>
-<% if DurableAssistants::Voipms.configured?(@agent.voipms_account) %>
+<%# A self-serve workspace has her number, her email (and when her mail goes) and her calendar, which her reminders and routines reach her through. -%>
+<% if DurableAssistants::Voipms.configured?(@agent.voipms_account) && self_serve %>
+  <section class="ui-group" aria-labelledby="channel_phone" id="phone_number">
+    <h2 class="ui-group__title" id="channel_phone">Phone</h2>
+    <ul class="ui-group__rows">
+      <li class="ui-row">
+        <span class="ui-row__label">Number</span>
+        <span class="ui-row__value"><%= @agent.phone_label || "None" %></span>
+      </li>
+    </ul>
+  </section>
+<% elsif DurableAssistants::Voipms.configured?(@agent.voipms_account) %>
   <%= form_with model: @agent, url: agent_phone_number_path(@agent), method: :patch, id: "phone_number",
         data: { controller: "autosave", action: "change->autosave#save" } do |form| %>
     <section class="ui-group" aria-labelledby="channel_phone">
@@ -30,9 +45,9 @@
       </ul>
       <p class="ui-group__help">
         <% if @agent.phone_number %>
-          <%= @agent.name %> texts from this number. Each text asks you first, unless you allowed it "Always", and it sends at most <%= Tool::SendText::DAILY_LIMIT %> a day. Texts to the number reach <%= @agent.name %> as email, once the number forwards them<%= " to #{@agent.own_address}" if @agent.own_address %>. Clear it to stop.
+          <%= @agent.name %> texts from this number. Each text asks you first, unless you allowed it “Always”, and it sends at most <%= Tool::SendText::DAILY_LIMIT %> a day. Texts to the number reach <%= @agent.name %> as email, once the number forwards them<%= " to #{@agent.own_address}" if @agent.own_address %>. Clear it to stop.
         <% else %>
-          One of the install's voip.ms numbers, for <%= @agent.name %> to send texts from.
+          One of the install’s voip.ms numbers, for <%= @agent.name %> to send texts from.
         <% end %>
       </p>
     </section>
@@ -50,22 +65,24 @@
         </li>
         <li class="ui-row">
           <%= form.label :caldav_password, "App password", class: "ui-row__label" %>
-          <span class="ui-row__value"><%= form.password_field :caldav_password, value: nil, class: "input", autocomplete: "new-password",
+          <span class="ui-row__value"><%= secret_field form, :caldav_password, value: nil, class: "input",
                 placeholder: @agent.caldav_password ? "Saved" : "None" %></span>
         </li>
       </ul>
       <p class="ui-group__help">
         <% if @agent.own_calendar_server? %>
-          <%= @agent.name %> uses its own calendar server instead, which only the workspace's owner changes.
+          <%= @agent.name %> uses its own calendar server instead, which only the workspace’s owner changes.
         <% elsif @agent.install_calendar? %>
-          <%= @agent.name %> reads and changes the calendars and task lists of this account, and any shared with it. Inviting someone asks you first, unless you allowed it "Always". Clear the account to stop.
+          <%= @agent.name %> reads and changes the calendars and task lists of this account, and any shared with it. Inviting someone asks you first, unless you allowed it “Always”. Clear the account to stop.
         <% else %>
-          <%= @agent.name %>'s own account on <%= URI(DurableAssistants::Caldav.url).host %>, and its app password, for its calendars and task lists.
+          <%= @agent.name %>’s own account on <%= URI(DurableAssistants::Caldav.url).host %>, and its app password, for its calendars and task lists.
         <% end %>
       </p>
     </section>
   <% end %>
 <% end %>
+<%= render "agents/phone_calendar", agent: @agent if @agent.owned_by?(Current.user) %>
+<% unless self_serve %>
 <% if DurableAssistants::Passbolt.configured?(@agent) %>
   <%# All three are linked together, by the button, and unlinked together: one alone means nothing (Agent::LinkedCalendar). -%>
   <% linked = %w[ linked_calendar_server linked_calendar linked_calendar_entry ].any? { @agent.attribute_in_database(it) } %>
@@ -95,7 +112,7 @@
       <% if @agent.linked_calendar? && @agent.errors.none? %>
         <%= @agent.name %> reads and changes <%= @agent.linked_calendar_collections.many? ? "these calendars" : "this one calendar" %>, and nothing else in its account, signing in with the saved username and app password, which it never sees. Unlink to stop.
       <% else %>
-        One calendar from another account, such as a shared family calendar, or several from the same account, one a line. The sign-in is saved in the password manager, with the server's address, and shared with <%= @agent.name %>. Give all three, then Link calendar.
+        One calendar from another account, such as a shared family calendar, or several from the same account, one a line. The sign-in is saved in the password manager, with the server’s address, and shared with <%= @agent.name %>. Give all three, then Link calendar.
       <% end %>
     </p>
     <% if linked %>
@@ -126,6 +143,7 @@
       <%= render "agents/campfire_bot", agent: @agent %>
     </div>
   </section>
+<% end %>
 <% end %>
 <% unless channels?(@agent) %>
   <div class="settings__empty"><p>This install has no channels set up: no email, phone, calendar, password manager, Concourse or Campfire.</p></div>

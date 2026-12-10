@@ -74,13 +74,28 @@ module DurableAssistants
       # The owned submission already froze its JSON, including its scope.
       # Transport credentials are deliberately read afresh, never persisted.
       def submit_prepared(access, id, body:, phone: false)
-        # A sidecar from before the phone boundary refuses this route, not the scope.
-        route = phone ? "phone-submissions" : "submissions"
+        # Fail closed on an older sidecar rather than dispatch under its old phone policy.
+        route = phone ? "phone-chat-submissions" : "submissions"
         request("POST", "#{path(id)}/#{route}", access, body)
       end
 
       def phone_reply(access, id, submission_id)
         request("GET", "#{path(id)}/phone-submissions/#{escape(submission_id.to_s)}", access, {}, 16.kilobytes, 2)
+      end
+
+      def summarize_phone_report(access, id, request_id:, transcript:, model:, thinking_level:, claude_route:)
+        request("POST", "#{path(id)}/phone-summaries", access,
+          { requestId: request_id, transcript:, model:, thinkingLevel: thinking_level, claudeRoute: claude_route }.compact, 4.kilobytes, 22)
+      end
+
+      def post_phone_report(access, id, request_id:, content:)
+        request("POST", "#{path(id)}/phone-reports", access, { requestId: request_id, content: }, 4.kilobytes, 5)
+      end
+
+      # A run again on the thread as it stands, when its newest stopped because
+      # its computer couldn't start (Conversation::ComputerRetry): { "continued" => bool }.
+      def continue_after_computer(access, id)
+        request("POST", "#{path(id)}/continuations", access)
       end
 
       # A doorbell for one waiting tool call; it carries no decision.
@@ -236,14 +251,14 @@ module DurableAssistants
 
       # Whether a host's key is trusted, and its fingerprints: the trusted
       # ones, or what the host presents now. Reaching the host takes seconds.
-      def ssh_host(host:, user:, keyring:)
-        request("GET", "/v1/computers/ssh/host", nil, { host: host, user: user, keyring: keyring }, 1.megabyte, 70)
+      def ssh_host(host:, user:, keyring:, port: nil)
+        request("GET", ssh_host_path(port), nil, { host: host, user: user, keyring: keyring, port: port }.compact, 1.megabyte, 70)
       end
 
       # Trusts the host's key, only if it still has the fingerprints the
       # person saw (409 when it does not).
-      def trust_ssh_host(host:, user:, keyring:, fingerprints:)
-        request("POST", "/v1/computers/ssh/host", nil, { host: host, user: user, keyring: keyring, fingerprints: fingerprints }, 1.megabyte, 70)
+      def trust_ssh_host(host:, user:, keyring:, port: nil, fingerprints:)
+        request("POST", ssh_host_path(port), nil, { host: host, user: user, keyring: keyring, port: port, fingerprints: fingerprints }.compact, 1.megabyte, 70)
       end
 
       # One JSON-RPC message to a command connector, which the sidecar runs on
@@ -271,11 +286,18 @@ module DurableAssistants
       # conversation's Sprite (up to two minutes) and pipes it to the screen's
       # websockify. `computer` is the agent's Sprite name prefix, and `size`
       # what the Sprite is made with if this makes it ("4,8192,16384"; nil for
-      # the install's default). Yields the open connection; runs in the
+      # the install's default). `keep_image` leaves the guest files its image
+      # made (Computer#descriptor): an ordinary screen says only true, a
+      # retained one (no `computer`) either way, since unsaid there leaves
+      # them alone. `idle_stop` makes it a Sprite that sleeps when idle
+      # (Computer#self_serve?). Yields the open connection; runs in the
       # request's fiber under Falcon.
-      def screen(access, id, computer:, size: nil, &block)
+      def screen(access, id, computer:, size: nil, keep_image: nil, idle_stop: nil, ssh_screen: nil, &block)
         token, base, unix = transport
-        query = URI.encode_www_form({ actorId: access.actor_id, workspaceId: access.workspace_id, computer: computer, size: size }.compact)
+        query = { actorId: access.actor_id, workspaceId: access.workspace_id, computer: computer, size: size,
+                  keepImage: (computer ? (true if keep_image) : keep_image), idleStop: (true if computer && idle_stop) }.compact
+        query.merge!(sshScreen: true, screenBinding: ssh_screen) if ssh_screen
+        query = URI.encode_www_form(query)
         url = "#{unix ? "http://sidecar.local" : "#{base.scheme}://#{base.host}:#{base.port}"}#{path(id)}/screen?#{query}"
         endpoint = Async::HTTP::Endpoint.parse(url, (IO::Endpoint.unix(base.path) if unix))
         Async::WebSocket::Client.connect(endpoint, headers: [ [ "authorization", "Bearer #{token}" ] ], &block)
@@ -284,6 +306,9 @@ module DurableAssistants
       end
 
       private
+        # An older sidecar ignores extra fields on its port-22 route. Fail closed instead.
+        def ssh_host_path(port) = (port.nil? ? "/v1/computers/ssh/host" : "/v1/computers/ssh/endpoint")
+
         def path(id)
           "/v1/conversations/#{escape(id)}"
         end

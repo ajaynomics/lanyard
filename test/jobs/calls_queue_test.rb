@@ -1,4 +1,5 @@
 require "test_helper"
+require_relative "../../config/job_role"
 
 # A tool call waited minutes behind sweeps and broadcasts on the job role's
 # three shared threads, past Invocation::RUN_LIMIT (#238). What an agent or
@@ -17,12 +18,13 @@ class CallsQueueTest < ActiveSupport::TestCase
     assert_equal "voice", VoiceAnswerJob.new.queue_name
   end
 
-  test "production has a worker for the calls queue alone, beside the one for every queue, each within its database pool" do
+  test "production has a worker for the calls queue alone, beside the one for every queue, all within the job role's database pool" do
     workers = production_queue["workers"]
     assert_equal [ "calls", "mail", "voice", "*" ], workers.map { it["queues"] }
-    # Each worker process's pool is RAILS_MAX_THREADS (config/database.yml);
-    # Solid Queue needs its threads plus 2 for polling and the heartbeat.
-    workers.each { assert_operator it["threads"] + 2, :<=, 5, it["queues"] }
+    # The workers are threads of one process, whose pool bin/jobs sizes
+    # (config/job_role.rb): every worker's threads, plus 2 each for polling
+    # and the heartbeat.
+    assert_operator DurableAssistants::JobRole.connections("production"), :>=, workers.sum { it["threads"] + 2 }
   end
 
   private

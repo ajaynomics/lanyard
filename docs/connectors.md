@@ -108,7 +108,15 @@ A token about to expire is renewed before the call, and one the server turns
 away (401) is refreshed once by the `mcp` gem and the call tried again. That
 is all, for every connector but those whose gallery entry says
 `rotating_refresh: true`: today only Slack, whose refresh token works once.
-Google, GitHub and the rest keep exactly that.
+GitHub and other remote connectors keep that.
+
+The built-in Google tools use a separate claim for the exact sign-in. If
+that exchange fails, its caller never uses the old access token or tries
+again. After five minutes a separate call can claim another exchange for
+the same sign-in; until then it sends nothing. This also holds when Google
+turned away an unexpired access token: only a fresh token may be used.
+An old claim without a recorded failure, for example after a worker crash,
+is not taken over. A refused grant (`invalid_grant`) still requires sign-in.
 
 A connector marked `rotating_refresh` renews through `McpServer::Renewal`,
 which never holds the database while the service answers, and each of its
@@ -435,8 +443,22 @@ the hosted servers' names:
   by the Message-ID the app gave it, never sent again (docs/email.md, "When
   the mail server doesn't answer"). New and updated drafts and messages carry
   the agent's plain text and an HTML alternative with its paragraphs and line
-  breaks. `send_draft` sends the stored draft as it stands. Labelling and the
-  trash need `gmail.modify`, which the gallery doesn't ask for, so they aren't offered.
+  breaks. `send_draft` sends the stored draft as it stands. `archive_threads`
+  takes 1–100 thread IDs, removes only `INBOX`, and reports each distinct ID
+  in order. It cannot add labels, move mail to trash, or delete mail. A
+  timeout after a request leaves that outcome unconfirmed; it does not retry.
+  Archive follows the connector’s existing write approval policy. If its
+  saved grant lacks `gmail.modify`, it asks you to reconnect on the Connectors
+  page without starting sign-in or showing an approval card. Existing Gmail
+  gallery accounts keep their current grant until a person signs in again
+  and grants the new scope. Search-only agent grants stay search-only.
+  To page `search_threads`, pass `next_page_token` back as `page_token` with
+  the same query, account and page size. In code mode, do that in one script
+  or save those arguments, including the cursor, with `store()` and retrieve
+  them in a later script with `load()`. Return the results and whether another
+  page exists, not the cursor. If a script prints a cursor and redaction
+  replaces it with `[masked]`, Gmail search refuses that placeholder rather
+  than requesting another copy of page one.
   `get_thread` always answers whole JSON under 40,000 bytes: every message's
   id, sender, date and size, and each message in full while it fits. Past
   that it says `truncated: true`, and the rest carry a note to read them with
@@ -469,21 +491,38 @@ the hosted servers' names:
 - **Drive and Docs**, one connector: `search_files`, `read_file` (a Doc as
   Markdown or text, a Sheet's first sheet as CSV, Slides as text, a text file
   as it is, any other file saved as below), `list_permissions` (read); `create_document`, `edit_document`
-  (the Docs API's own edits, `documents.batchUpdate`), `share_file` (ask,
-  unless the install approves everything; a share outside the Google account's
-  own domain, or to anyone with the link, asks every time, even then). The
+  (the Docs API's own edits, `documents.batchUpdate`), `rename_file`,
+  `upload_file` and `share_file` (writes follow the connector's approval policy).
+  Rename changes only the name. It requires one exact match and lists any
+  duplicates by ID, owner and link when Drive provides them. Upload takes
+  one absolute path under the agent's home folder in `attachments` (up to
+  5 MB, subject to the install's attachment limit). It creates a file in
+  My Drive's root under its existing name without replacing or sharing it.
+  A share outside the Google account's own domain, or to anyone with the
+  link, asks every time, even where the install approves everything. The
   account's domain counts as its own only when it is an organisation's: an
   account at gmail.com shares outside with anyone but itself and the person's
-  sign-in address. There is no tool to delete. The gallery offers it twice,
-  by what it asks for:
+  sign-in address. In a self-serve workspace no domain counts: only the
+  account and the owner's sign-in address are hers. There is no tool to
+  delete. The gallery offers it twice, by what it asks for:
   - **Google Drive and Docs** (`drive.file` and `drive.readonly`): reads every
-    file, but makes, edits and shares only the files it made (Google's Docs
-    API takes `drive.file` for `documents.create` and `documents.batchUpdate`).
-  - **Google Drive and Docs, every file** (`drive` and `documents`): edits and
-    shares any of them.
+    file the person can see, but edits, renames and shares only files the app
+    created or was granted access to. It can make Docs and upload files.
+  - **Google Drive and Docs, every file** (`drive` and `documents`): can edit,
+    rename and share any file the person can, and upload files.
 
   A connector added from the old Google Docs entry still talks to Google's
   hosted Docs server; add Google Drive and Docs in its place.
+
+  With `drive.file` the connector opens only the files it made or was given.
+  Its page offers **Choose files**, Google's Picker, where the install's own
+  Google app has a browser key (`CONNECTORS__GOOGLE__PICKER_API_KEY`, from
+  the same Google project, with the Picker API on and restricted to the
+  app's address). A file picked there is given to the connector by Google
+  and listed on its page. Only the person who signed the connector in sees
+  it, since the Picker runs in their browser on the connector's sign-in
+  (`Connectors::PickersController` hands it a current access token, not
+  kept). A connector with the person's own Google app offers no Picker.
 - **Chat** (`chat.spaces`, `chat.messages`): `list_spaces` (spaces, group
   chats and direct messages, with their last activity), `list_messages` (one
   space, newest first, between two times or in one thread), `get_message`
@@ -568,9 +607,9 @@ saves every one on the agent's computer as it does a Gmail attachment
 fetched by its place there (`POST /agent/files` with `index`); the sidecar
 saves each under its own name in the call's folder (`a.zip`, then
 `a (2).zip`), and the model reads each one's name, type, size and saved
-path, and for a PDF the path of its words (`full_text`). A long answer that
-carries files gets both: the files, and the whole answer as one more file.
-A file that fails says why; the others are kept.
+path. Saving does not extract text or run OCR. A long answer that carries
+files gets both: the files, and the whole answer as one more file. A file
+that fails says why; the others are kept.
 
 - **Embedded bytes** wait on the call in Active Storage
   (`Invocation#held_files`), like a long answer, and go after ten minutes.
@@ -589,11 +628,15 @@ A file that fails says why; the others are kept.
 
 ### Files and PDFs
 
-`get_attachment` (an email's attachment, by the `attachment_id` that
-`get_thread` and `get_message` list) and `read_file` on a PDF save the file on
-the agent's computer, in `~/files/<folder>/<name>`, where its shell can open
-it. The tool says where, with the file's name, type and size; Gmail's read
-scope is enough, and nothing is asked for again.
+`get_attachment` takes the `attachment_id` that Gmail's `get_thread` or
+`get_message` lists. It saves the original bytes under `~/files/<folder>/`
+and returns the name, type, size and saved path, without extracting text
+or running OCR. Gmail's read scope is enough.
+
+To read a saved PDF on a Sprite, run `node /opt/agent/pdf-text.mjs` with
+the saved path as its argument. This extracts the text, runs OCR on pages
+with no text layer, and writes the whole text beside the PDF as `<name>.txt`.
+On an SSH or local computer, use the PDF tools installed there.
 
 `read_file` saves a text whole the same way when it is too long to read into
 the answer: a Doc, Sheet or Slides export, or a text file, over 40,000 bytes
@@ -629,7 +672,7 @@ Doc, Sheet or Slides asked for with `format: "docx"`, `"xlsx"`, `"pptx"` or
   after a fixed total time. When Rails says the file's length, the sidecar
   first checks the computer's free space (`df`), and refuses a file that
   won't fit, saying how many MB it needs and how many are free.
-- **A PDF's words** are read on the computer, by `agent/guest/pdf-text.mjs`
+- **Drive's `read_file`** saves the original PDF and reads its words on the computer, by `agent/guest/pdf-text.mjs`
   with poppler's `pdftotext -layout`, each page under `--- page N ---`. A page
   with no text layer, a scan, is drawn at 200 dpi and read by tesseract
   (English). The first 30 pages, up to 60,000 characters, come back with the
@@ -638,20 +681,17 @@ Doc, Sheet or Slides asked for with `format: "docx"`, `"xlsx"`, `"pptx"` or
 - **Names.** A name keeps no folders, control characters or leading dots,
   and at most 120 characters. Nothing on the computer reaches the network for
   this; Rails reaches only Google.
-- **Where.** Only on a Sprite: the computer image carries poppler and
-  tesseract. On an SSH or local computer the tool says what the file is and
-  saves nothing.
+- **Where.** A Sprite's image carries poppler and tesseract. An SSH or local
+  computer saves in its working folder; `read_file` needs poppler there to
+  extract PDF text, and tesseract to read scans.
 - **When reading fails** the note says how, never just that it failed: the
   command that failed and its exit code, signal or spawn error, and the end
   of what the reader wrote to stderr. A computer made from an image older
   than the reader says it must be made again (`docs/deployments.md`). A
   Sprite keeps the image it was made from, and making it again deletes its
   disk, `/home/agent` included: copy out what it holds first.
-  `bin/check-pdf-reader <image>` runs the shipped reader on a text PDF, a
-  scanned page and a broken file; CI runs it on each computer image before
-  publishing it, and `agent/test/pdf-reader-image.test.mjs` drives the
-  sidecar's half through the image's real pi-env when `PDF_READER_IMAGE` names
-  an image.
+  `agent/test/pdf-reader-image.test.mjs` drives the sidecar's half through
+  the image's real pi-env when `PDF_READER_IMAGE` names an image.
 ## IMAP, headers only
 
 The gallery's **IMAP (headers only)** reads any mailbox that speaks IMAP over

@@ -15,6 +15,8 @@ module Tool::Calendar
   WHEN_HELP = "A date, 2026-11-12, for all day; or a date and time, 2026-11-12T15:00, in your time zone unless it ends with an offset."
   REPEAT_HELP = "An iCalendar RRULE, as FREQ=WEEKLY;BYDAY=MO,WE or FREQ=MONTHLY;BYMONTHDAY=1; empty to stop repeating."
   ID = "^[A-Za-z0-9][A-Za-z0-9_.@-]*$".freeze
+  # The trigger phones give an alarm that never fires (RFC 9074).
+  NEVER = "19760401T005545Z".freeze
 
   included do
     effect :external
@@ -65,12 +67,14 @@ module Tool::Calendar
     end
 
     # One reminder, so many minutes before (0: at the time); a negative
-    # number clears them, and none leaves them as they are. A reminder on
+    # number leaves none, kept as an alarm that never fires (ACTION:NONE, as
+    # phones keep "no alarm"), so a task is not reminded at its due time
+    # either (Agent::Alarm). None leaves them as they are. A reminder on
     # arriving somewhere or leaving is not one of these, and stays.
     def alarm!(component, minutes, related: nil)
       return if minutes.nil?
       component.alarms.select! { Place.alarm?(it) }
-      return if minutes.negative?
+      return component.alarm { it.action = "NONE"; it.trigger = Icalendar::Values::DateTime.new(NEVER) } if minutes.negative?
       component.alarm do |alarm|
         alarm.action = "DISPLAY"
         alarm.description = component.summary.to_s
@@ -107,11 +111,17 @@ module Tool::Calendar
 
     def save(list, id, calendar, component, etag)
       stamp!(component) if etag
+      Agent::OwnersReminder.seal!(agent, component) if owners_own_call?
       caldav.put(list, id, calendar, etag: etag)
     rescue DurableAssistants::Caldav::Error => error
       raise Tool::Refusal, error.message unless error.uncertain?
       return if landed?(list, id, component, error, created: etag.nil?)
       raise Tool::Refusal, "#{error.message} Reading it back shows it did not land, so it is safe to try again."
+    end
+
+    # A self-serve owner's own ask, or her own answer to its card, and not an Always or another member's yes.
+    def owners_own_call?
+      agent.workspace.self_serve? && (owners_ask? || invocation.approval&.decided_by == agent.workspace.owner)
     end
 
     # Whether a save the server failed or never answered landed, from the
@@ -154,7 +164,7 @@ module Tool::Calendar
     # place, and one a phone marks never to fire (ACTION:NONE, RFC 9074) is
     # no reminder at all.
     def alarms_shown(component)
-      component.alarms.reject { Place.alarm?(it) || it.action.to_s.casecmp?("NONE") }.filter_map do |alarm|
+      component.alarms.reject { Place.alarm?(it) || Agent::Alarm.silent?(it) }.filter_map do |alarm|
         action = text(alarm.action)&.downcase
         case (trigger = alarm.trigger)
         when Icalendar::Values::Duration

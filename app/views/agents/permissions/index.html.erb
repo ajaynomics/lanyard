@@ -10,14 +10,19 @@
   <h2 class="ui-group__title" id="sending_approvals">Sending approvals</h2>
   <ul class="ui-group__rows">
     <% Tool::AsksEverySend::SETTINGS.each do |tool_name, (flag, label)| %>
+      <% next if tool_name == "concourse_send" && !DurableAssistants::Concourse.on? %>
       <% source = @agent.workspace.asks_every_source(tool_name) %>
       <%= render "settings/switch_row", id: "agent_#{flag}", url: agent_path(@agent), on: source.present? || @agent.public_send(flag),
             param: "agent[#{flag}]", label: label, disabled: source.present?, note: ("Set for #{source}" if source) %>
       <%= render "agents/permissions/unasked", agent: @agent, tool_name: tool_name %>
     <% end %>
   </ul>
-  <p class="ui-group__help">Each switch asks you before every send of that kind, even where this install approves everything. Saved recipient grants apply only when the send switch is off at every level. Concourse sends include replies to linked tasks. Campfire is unchanged.</p>
+  <p class="ui-group__help">Each switch asks you before every send of that kind, even where this install approves everything. Saved recipient grants apply only when the send switch is off at every level.<%= " Concourse sends include replies to linked tasks." if DurableAssistants::Concourse.on? %><%= " Campfire is unchanged." if DurableAssistants::Campfire.on? %></p>
 </section>
+
+<%= render "agents/permissions/approval_changes", agent: @agent %>
+
+<%= render "agents/permissions/saved_sign_in_grants", agent: @agent %>
 <% tool_settings = Tool::AsksEverySend::TOOL_SETTINGS %>
 <% every_send = tool_settings.keys.select { @agent.asks_every_send?(it) } %>
 <% required = every_send + (asks_for_instructions ? [ "change_yourself" ] : []) %>
@@ -26,14 +31,14 @@
 <%# Tools looked up when needed (tool_search), its own or a connector's, count as much as those always ready. -%>
 <% declared, lookup = @agent.toolset(@agent.conversation&.connectors || []) %>
 <% offered = (@agent.own_tools + declared + lookup + Tool::Catalog::ALWAYS + Tool::Catalog::SAVED_SIGN_INS).uniq %>
-<% asking = offered.reject { @agent.tool_off?(it.tool_name) || (it.tool_name == "change_yourself" && !asks_for_instructions) }
+<% asking = offered.reject { @agent.tool_off?(it.tool_name) || (it.tool_name == "change_yourself" && !asks_for_instructions) || it == Tool::SignInWithSavedPassword }
                    .select { it.respond_to?(:always?) && (it.asks == :approval || every_send.include?(it.tool_name)) } %>
 <%# An "Always" from before its connector was set to ask before every write, which no longer counts. -%>
 <% every_write = asking.flat_map { it.try(:members) || [ it ] }.select { it.try(:asks_every_write?) }.index_by(&:tool_name) %>
 <%# What asks every time but for an "Always" with each of a call's recipients (Tool.always_with_recipients). -%>
 <% scoped_tools = asking.select { it.try(:always_with_recipients?) && !it.always? && !every_send.include?(it.tool_name) } %>
 <% scoped = scoped_tools.map { it.label.downcase_first } %>
-<% scoped_line = "To #{scoped.to_sentence(two_words_connector: ' or ', last_word_connector: ', or ')} only an \"Always\" for every recipient of it, or for its chat, lets it go without asking; another recipient beside them asks." if scoped.any? %>
+<% scoped_line = "To #{scoped.to_sentence(two_words_connector: ' or ', last_word_connector: ', or ')} only an “Always” for every recipient of it, or for its chat, lets it go without asking; another recipient beside them asks." if scoped.any? %>
 <% never = (asking - scoped_tools).select { !it.always? || required.include?(it.tool_name) }.map { it.label.downcase_first } %>
 <% every_time = asking.select(&:every_time?).reject { it.even_approving_everything? || required.include?(it.tool_name) }.map { it.label.downcase_first } %>
 <% regardless = asking.select { it.even_approving_everything? || required.include?(it.tool_name) }.map { it.label.downcase_first } %>
@@ -56,7 +61,7 @@
               if permission.tool_name == "change_yourself"
                 " · not used: own-instruction approval is set separately"
               elsif permission.never_honoured?
-                " · not used: it is only ever \"Always\" for a recipient"
+                " · not used: it is only ever “Always” for a recipient"
               elsif every_send.include?(permission.tool_name)
                 " · not used: #{@agent} is set to #{tool_settings.fetch(permission.tool_name).last.downcase_first}"
               elsif paused
@@ -72,8 +77,8 @@
     </ul>
   <% else %>
     <div class="settings__empty">
-      <p>Nothing yet. When <%= @agent.name %> asks to do something, answer "Always" to let it do that again without asking, and it shows here.</p>
-      <%= link_to "Go to #{@agent.name}", conversation_path(@agent.conversation), class: "button" %>
+      <p>Nothing yet. When <%= @agent.name %> asks to do something, answer “Always” to let it do that again without asking, and it shows here.</p>
+      <%= link_to "Go to #{@agent.name}", conversation_page_path(@agent.conversation), class: "button" %>
     </div>
   <% end %>
   <%# Its approval policy: its workspace's, the install's where it chose none, or the install's for this agent (Agent#approvals). -%>
@@ -89,7 +94,7 @@
       <%= outside_line %>
       Each call is still recorded in its thread. It still asks you its questions, and asks you to sign in where only you can.
     <% elsif policy.allow? %>
-      <%= whose %> allows everything: <%= @agent.name %> does all of it without asking you, even what is never "Always".
+      <%= whose %> allows everything: <%= @agent.name %> does all of it without asking you, even what is never “Always”.
       <% if (every_time + regardless).any? %>To <%= (every_time + regardless).to_sentence %> it still asks every time.<% end %>
       <%= scoped_line %>
       <%= guests_line %>
@@ -104,7 +109,7 @@
       <%= outside_line %>
       It still asks you its questions, and asks you to sign in where only you can.
     <% else %>
-      Everything else that changes something outside <%= @agent.name %> asks you first. To <%= never.to_sentence %> it asks every time; these are never "Always".
+      Everything else that changes something outside <%= @agent.name %> asks you first. To <%= never.to_sentence %> it asks every time; these are never “Always”.
       <%= scoped_line %>
     <% end %>
   </p>

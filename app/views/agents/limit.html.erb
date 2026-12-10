@@ -1,0 +1,8 @@
+<% content_for :title, t("agents.limit.heading") %>
+<% content_for :back, link_to("Your office", conversations_path, class: "app-header__back", data: { up: true }) %>
+
+<section class="page">
+  <header class="page__header"><h1><%= t("agents.limit.heading") %></h1></header>
+  <p><%= t("agents.limit.line", address: DurableAssistants.config(:app, :support_address)) %></p>
+  <p><%= link_to t("agents.limit.button"), "mailto:#{DurableAssistants.config(:app, :support_address)}?subject=#{ERB::Util.url_encode(t("agents.limit.subject"))}", class: "button" %></p>
+</section>

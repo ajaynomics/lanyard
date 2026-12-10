@@ -6,6 +6,10 @@ module Agents
   class ToolsController < ApplicationController
     include AgentSettings
 
+    # A self-serve workspace's tools are the install's to choose (Tool::Catalog::SELF_SERVE_OFF): no page to switch them.
+    before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
+    before_action :go_to_address, only: :index
+
     def index
       @connectors = @agent.conversation.connectors
     end
@@ -14,9 +18,9 @@ module Agents
       name = params[:name]
       raise ActiveRecord::RecordNotFound, "No tool #{name}" unless switchable?(name)
       if @agent.switch_tool(name, params[:on] == "1")
-        saved agent_tools_path(@agent)
+        saved agent_section_path(@agent, :tools)
       else
-        redirect_back_or_to agent_tools_path(@agent), alert: @agent.errors.full_messages.to_sentence, status: :see_other
+        redirect_back_or_to agent_section_path(@agent, :tools), alert: @agent.errors.full_messages.to_sentence, status: :see_other
       end
     end
 

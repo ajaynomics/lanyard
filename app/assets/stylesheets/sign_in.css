@@ -1,0 +1,78 @@
+@layer reset, base, components, app;
+
+/* The front door (sessions/new): dark, with one bright way in; in the office's paperwork (APP__PAPERWORK_LOOK), paper
+   and ink with a green way in, light only. Loaded only here, on the prices and on Privacy, so it costs an agent's thread nothing
+   (FirstLoadBudgetTest). The paperwork's faces, self-hosted from app/assets/fonts with their OFL texts, download only
+   where these pages use them. */
+@font-face { font-family: "Redaction"; src: url("redaction-bold.woff2") format("woff2"); font-weight: 700; font-display: swap; }
+@font-face { font-family: "Atkinson Hyperlegible Next"; src: url("atkinson-hyperlegible-next-var.woff2") format("woff2"); font-weight: 200 800; font-display: swap; }
+
+@layer app {
+  :root:not(.paperwork) body:has(.sign-in--door) { background: oklch(0.2 0.02 255); color: oklch(0.97 0 0); }
+  .sign-in--door {
+    & h1 { font-size: var(--text-3xl, 2rem); }
+    :root:not(.paperwork) & p { color: oklch(0.8 0.01 255); }
+  }
+  /* The approved mark, drawn inline in the text's colour (SignInMarkHelper):
+     the cream of its pictures' ground. */
+  :root:not(.paperwork) .sign-in--door .sign-in__mark { color: #faf6ee; }
+  :root:not(.paperwork) .sign-in__door { background: oklch(0.94 0.13 125); color: oklch(0.2 0.02 255); font-weight: 600; }
+  /* The install's Terms and Privacy where it has them (APP__LEGAL_PAGES), and its prices: quiet, under the way in. */
+  /* "Hire yours" is a sign-in POST (OmniAuth), drawn as a link. */
+  .sign-in__new-form { display: inline; }
+  .sign-in__new-link { all: unset; cursor: pointer; text-decoration: underline; color: inherit; }
+  .sign-in__new-link:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  .sign-in__footer {
+    display: flex; justify-content: center; gap: 1.5rem; margin: 3rem auto 2rem;
+    font-size: 0.875rem; color: oklch(0.8 0.01 255);
+  }
+
+  /* The prices (pricing_pages/show), in the front door's colours: a card a
+     plan, side by side where they fit and one under another on a phone. */
+  :root:not(.paperwork) body:has(.pricing) { background: oklch(0.2 0.02 255); color: oklch(0.97 0 0); }
+  .pricing { max-width: 72rem; margin: 8vh auto 4rem; padding: 0 1rem; }
+  /* The sign-in page's mark, home. */
+  .pricing__home { display: block; width: fit-content; margin: 0 auto 1.5rem; color: inherit; }
+  :root.paperwork .pricing__home { color: #1d211e; }
+  .pricing__header {
+    text-align: center; margin-block-end: 2.5rem;
+    & h1 { font-size: var(--text-3xl, 2rem); }
+    :root:not(.paperwork) & p { color: oklch(0.8 0.01 255); }
+  }
+  .pricing__plans { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); }
+  .pricing__plan {
+    display: flex; flex-direction: column; gap: 0.75rem; padding: 1.5rem;
+    border: 1px solid oklch(0.35 0.02 255); border-radius: var(--radius-lg);
+    & ul { flex: 1; margin: 0; padding-inline-start: 1.25rem; color: oklch(0.85 0.01 255); }
+    & li + li { margin-block-start: 0.375rem; }
+  }
+  .pricing__name { font-size: var(--text-xl, 1.25rem); margin: 0; }
+  .pricing__price { margin: 0; font-weight: 600; }
+
+  /* The paperwork: the site's ground and ink, its display face for the heading and its text face for the rest, and
+     one green way in. */
+  :root.paperwork body:is(:has(.sign-in--door), :has(.pricing)) {
+    background: #faf6ee; color: #1d211e;
+    font-family: "Atkinson Hyperlegible Next", Arial, sans-serif;
+    /* The heading's face goes through the token: tokens.css's unlayered paperwork heading rule reads it, and an
+       unlayered rule beats any face set here in @layer app. */
+    --font-heading: "Redaction", Georgia, serif;
+    & h1, & h2 { font-weight: 700; letter-spacing: -0.01em; text-wrap: balance; }
+    & .sign-in__door { background: #1f3d2f; color: #faf6ee; font-weight: 600; min-height: 44px; }
+    & .sign-in__door:hover { background: color-mix(in oklch, #1f3d2f 88%, white); }
+  }
+  :root.paperwork .sign-in--door {
+    max-width: 26rem;
+    & h1 { font-size: clamp(2.25rem, 1.48rem + 3.15vw, 3rem); line-height: 1.05; margin: 0; }
+    & .sign-in__mark { color: #1d211e; }
+    & .sign-in__lede { font-size: 1.125rem; margin: 0; text-wrap: pretty; }
+    & .sign-in__small { font-size: 0.875rem; color: #5d655f; margin: 0.5rem 0 0; }
+    & .sign-in__new { margin: 0; }
+    & .sign-in__new .sign-in__new-link { color: #1f3d2f; font-weight: 600; display: inline-block; padding-block: 0.75rem; }
+  }
+  :root.paperwork .sign-in__footer { color: #5d655f; & a { color: inherit; } }
+  :root.paperwork .pricing__plan { background: #fffdf8; border-color: #e4ddcf; & ul { color: #1d211e; } }
+  :root.paperwork .pricing__header p { color: #5d655f; }
+  /* Privacy's scopes (`gmail.readonly`) read as its words, not in the signed-in pages' mono face. */
+  .legal code { font-family: var(--font-sans); }
+}

@@ -1,0 +1,8 @@
+<% name = @conversation.agent.name %>
+<% content_for :title, "#{name}'s screen" %>
+<% content_for :head, stylesheet_link_tag("screen") %>
+<div class="screen-share screen-share--visitor">
+  <h1>See <%= name %>’s screen live</h1>
+  <p>It opens on this device only, for 10 minutes.</p>
+  <%= button_to "Open #{name}'s screen", screen_pass_path(params[:token]), method: :post, class: "button", data: { turbo: false } %>
+</div>

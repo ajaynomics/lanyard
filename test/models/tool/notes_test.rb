@@ -44,6 +44,49 @@ class Tool::NotesTest < ActiveSupport::TestCase
     assert note[:cut]
   end
 
+  test "words match a key or a body in any language's case" do
+    @agent.notes.create!(key: "summer", body: "Trip in ÉTÉ")
+    @agent.notes.create!(key: "winter", body: "Snow")
+
+    assert_equal %w[ summer ], use("list_notes", { "query" => "été" })[:notes].pluck(:key)
+  end
+
+  test "a match older than one batch is found by calling again from where the search stopped" do
+    @agent.notes.create!(key: "oldest", body: "The rare word")
+    # Timestamps written as a record writes them: SQLite's own clock keeps fewer digits.
+    Note.insert_all!((1..ContentSearch::BATCH).map { { agent_id: @agent.id, key: "n#{it}", body: "Routine", created_at: Time.current, updated_at: Time.current } })
+
+    first = use("list_notes", { "query" => "rare" })
+    assert_empty first[:notes]
+    before = first[:more][/before: ([\d-]+)/, 1]
+    second = use("list_notes", { "query" => "rare", "before" => before }, call_id: "toolu_2")
+    assert_equal %w[ oldest ], second[:notes].pluck(:key)
+    assert_nil second[:more]
+  end
+
+  test "a search goes on exactly where it stopped, the latest change first, across batches" do
+    edited = @agent.notes.create!(key: "trip-0", body: "Packing")
+    start = Time.utc(2026, 1, 1)
+    # Ids rise while changes are shuffled, so neither order is the other.
+    Note.insert_all!((1..ContentSearch::BATCH + 100).map do |n|
+      { agent_id: @agent.id, key: "n#{n}", body: n.odd? ? "Trip #{n}" : "Routine", updated_at: start + (n * 7 % 600).minutes, created_at: start }
+    end)
+    edited.update_columns(updated_at: start + 1.day)
+    matches = @agent.notes.select { "#{it.key} #{it.body}".downcase.include?("trip") }.sort_by { [ it.updated_at, it.id ] }.reverse.map(&:key)
+
+    listed, before = [], nil
+    20.times do |n|
+      result = use("list_notes", { "query" => "trip", "before" => before }.compact, call_id: "toolu_#{n}")
+      assert_operator result[:notes].size, :<=, Tool::ListNotes::LIMIT
+      listed += result[:notes].pluck(:key)
+      assert_equal "trip-0", listed.first, "the one changed last comes first, though its id is the oldest" if n.zero?
+      break unless (before = result[:more]&.[](/before: ([\d-]+)/, 1))
+    end
+
+    assert_operator matches.size, :>, Tool::ListNotes::LIMIT
+    assert_equal matches, listed, "every match once, in the order of its last change"
+  end
+
   test "the tools say how to read a note whole, and that saving replaces it" do
     assert_match "pass its exact key to get it whole", @conversation.tool("list_notes").description
     assert_match "read it whole first", @conversation.tool("remember_note").description

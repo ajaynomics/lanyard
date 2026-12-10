@@ -66,6 +66,7 @@ module CrossWorkspaceWorld
       "an address's name is unique across the install, so it names one agent whatever its domain. " \
       "Shared only where a workspace sets none of its own.",
     caldav: "One CalDAV server; each agent its own account on it. Removed in step 2: per-workspace secrets and identities.",
+    mxroute: "The install's mail host account, which makes each agent's own mailbox at its address. Removed in step 2: per-workspace secrets and identities.",
     connectors: "The OAuth apps (the Google client) every workspace's connectors sign in through, the gallery, " \
       "and the internal hosts the operator lets a workspace's office connector address name. " \
       "Removed in step 2: per-workspace secrets and identities.",
@@ -78,17 +79,23 @@ module CrossWorkspaceWorld
   # Install-wide settings that hold nothing of any workspace's: where the app
   # is, how people sign in, and where errors, traces and notices go.
   INSTALL_PLUMBING = {
+    gateway: "Which workspaces are client workspaces (GATEWAY__WORKSPACE_IDS, AiGateway): each workspace's agents are held " \
+      "to its own side of the AI gateway's line, and no workspace is shown another's.",
     app: "The app's address, name, colour and starter agent, and tool restrictions applied to every workspace. " \
       "A workspace may go by its own name, colour and link host (Brand), shown and linked only for its own people: " \
       "CrossWorkspaceLeakTest finds B's name on none of A's pages.",
     oidc: "The sign-in provider every person signs in through.",
+    database_store: "The install's Rails database adapter and primary, cache, queue and cable connections; no workspace owns or selects them.",
     glitchtip: "Where errors are reported, scrubbed of content.",
     analytics: "Rybbit's site: page views, masked.",
     web_push: "The install's Web Push keys; each notice goes to its own person's browsers.",
     apns: "The install's Apple push key; each notice goes to its own person's phones.",
-    turnstile_preview: "A dedicated release-vault reader for one configured preview project, hostname, workspace and owner.",
     voice: "One signed voice endpoint binds to one operator-selected agent; no workspace can read the settings or receipts.",
-    forge: "A local socket restricted to one workspace and its one configured agent; it is not shared."
+    forge: "A local socket restricted to one workspace and its one configured agent; it is not shared.",
+    usernames: "A private word list self-serve usernames are checked against (TenantUsername.dictionary); " \
+      "usernames are install-wide, and the list holds nothing of any workspace's.",
+    alerts: "The install operators' addresses emailed when every computer allowed is awake (ALERTS__EMAILS, AlertMailer); " \
+      "no workspace reads or sets it, and it grants no powers."
   }.freeze
 
   def build_world
@@ -109,6 +116,11 @@ module CrossWorkspaceWorld
 
     build_a
     build_b
+    # Each agent's own page is at its maker's username (/alice/agents/ada).
+    @alice.update!(username: "alice")
+    @carol.update!(username: "carol")
+    # Not MARK: an error page shows the path asked for, which names B's agent by her handle.
+    @b_agent.update!(handle: "bea")
   end
 
   # Bob's own, in A: the parents a nested route is asked under, with B's record at its end.
@@ -123,17 +135,19 @@ module CrossWorkspaceWorld
     @a_prompt = @a_agent.prompts.create!(name: "a-prompt", body: "A")
     @a_routine = @a_agent.routines.create!(schedule: "every day at 8am", prompt: "A")
     @a_permission = @a_agent.permissions.create!(tool_name: "forget_note", granted_by: @alice)
+    @a_saved_sign_in_grant = @a_agent.saved_sign_in_grants.create!(workspace: @a, grantor: @alice, vault_scope: "a-vault",
+      vault_item_id: "a-item", saved_site_origin: "https://bank.example", item_name: "Bank")
     @a_document = @a_agent.documents.create!(title: "A doc").tap { it.revise("A body", by: "agent") }
     @a_invocation = @a_conversation.invocations.create!(task_id: "7", call_id: "toolu_a", tool_name: "ask_person",
       arguments: { "question" => "A?" }, digest: "a", state: "awaiting_person", expires_at: 1.hour.from_now)
     @a_helper = @a_conversation.helpers.create!(call_id: "toolu_ah", task: "A helper")
-    @a_held_email = @a_conversation.held_emails.create!(invocation: @a_invocation, send_at: 1.hour.from_now)
     @a_screen_pass, = ScreenPass.issue!(@a_conversation, by: @alice)
     @a_sign_in_link, = SignInLink.issue!(@a_invocation, entry_id: "a-entry", name: "A bank")
     @a_run = @a_conversation.workflows.create!(name: "A flow", kind: "fan_out", steps: [ { "task" => "A" } ]).start(call_id: "toolu_aw")
     @a_concourse = @a_agent.concourse_agents.create!(organization: "anet", handle: "anet/ada", client_id: "a-client", client_secret: "a-secret")
     @a_invitation = @a.invitations.create!(email: "frank@example.com", inviter: @alice)
     @a_route = @a.contact_routes.create!(contact: "grace@example.com", agent: @a_agent)
+    @a_credential = @a.credentials.create!(kind: "anthropic_key", name: "Claude API key", secret: { "key" => "sk-ant-api03-made-up-a-workspace-key" })
     @a.change_instructions("Be kind in A.", by: @alice)
     @a_proposal = @a.proposals.create!(proposed_by: @bob, instructions: "Be brief in A.")
     @a_push = @bob.push_subscriptions.create!(endpoint: "https://fcm.googleapis.com/fcm/send/a-bob", p256dh_key: "a-key", auth_key: "a-auth")
@@ -163,7 +177,6 @@ module CrossWorkspaceWorld
     @b_note = @b_agent.notes.create!(key: "#{MARK}-note", body: "#{MARK}-note-body")
     @b_routine = @b_agent.routines.create!(schedule: "every day at 9am", prompt: "#{MARK}-routine")
     @b_helper = @b_conversation.helpers.create!(call_id: "toolu_bh", task: "#{MARK}-helper")
-    @b_held_email = @b_conversation.held_emails.create!(invocation: @b_card, send_at: 1.hour.from_now)
     @b_screen_pass, = ScreenPass.issue!(@b_conversation, by: @carol)
     @b_sign_in_link, = SignInLink.issue!(@b_card, entry_id: "b-entry", name: "#{MARK}-bank")
     @b_run = @b_conversation.workflows.create!(name: "#{MARK}-flow", kind: "fan_out", steps: [ { "task" => "#{MARK}-step" } ]).start(call_id: "toolu_bw")
@@ -176,6 +189,8 @@ module CrossWorkspaceWorld
     @b_skill = @b_agent.skills.create!(name: "#{MARK}-skill", description: "#{MARK}-skill-description", body: "#{MARK}-skill-body")
     @b_prompt = @b_agent.prompts.create!(name: "#{MARK}-prompt", body: "#{MARK}-prompt-body")
     @b_permission = @b_agent.permissions.create!(tool_name: "send_email", recipient: "#{MARK}@example.com", granted_by: @carol)
+    @b_saved_sign_in_grant = @b_agent.saved_sign_in_grants.create!(workspace: @b, grantor: @carol, vault_scope: "b-vault",
+      vault_item_id: "b-item", saved_site_origin: "https://#{MARK}.example", item_name: "#{MARK}-bank")
     @b_concourse = @b_agent.concourse_agents.create!(organization: "bnet", handle: "bnet/bea", client_id: "#{MARK}-client", client_secret: "#{MARK}-secret")
     @b_peer_task = @b_conversation.peer_tasks.create!(task_id: "#{MARK}-task", peer: "bnet/friend", direction: "inbound",
       state: "TASK_STATE_SUBMITTED", concourse_agent: @b_concourse)
@@ -193,7 +208,9 @@ module CrossWorkspaceWorld
     @b_share.files.attach(io: StringIO.new("#{MARK}-picture"), filename: "picture.txt", content_type: "text/plain")
     @b_invitation = @b.invitations.create!(email: "erin@example.com", inviter: @carol)
     @b_route = @b.contact_routes.create!(contact: "#{MARK}@example.net", agent: @b_agent)
+    @b_credential = @b.credentials.create!(kind: "anthropic_key", name: "Claude API key", secret: { "key" => "sk-ant-api03-#{MARK}-b-workspace-key" })
     @daves_membership.update!(sole_contact: @b_agent, phone_number: "4165550142")
+    @b_notice_preference = @daves_membership.notification_preferences.create!(agent: @b_agent, enabled: false)
     @b_revision = @b.change_instructions("#{MARK}-shared-instructions", by: @carol, proposed_by: @b_agent)
     @b_proposal = @b.proposals.create!(proposed_by: @dave, instructions: "#{MARK}-proposal")
     @b_agent.update!(paused_at: 1.minute.ago)
@@ -203,6 +220,7 @@ module CrossWorkspaceWorld
     @b_mailbox = @b_agent.mail_accounts.create!(read_only: true, address: "#{MARK}@example.com", imap_host: "imap.#{MARK}.example.com", vault_entry: "#{MARK}-old")
     @b_read_only_calendar = @b_agent.calendar_servers.create!(read_only: true, url: "https://dav.#{MARK}.example.com/calendars/old/", vault_entry: "#{MARK}-old")
     @b.update!(payer: @b)
+    @b.export.attach(io: StringIO.new("#{MARK}-export"), filename: "export.zip", content_type: "application/zip")
     @b_usage = @b.model_usages.create!(agent: @b_agent, agent_name: @b_agent.name, conversation: @b_conversation, payer: @b,
       model: "anthropic/claude-#{MARK}-5", input: 7_777, output: 3, total_tokens: 7_780, cost: 0.5)
   end
@@ -211,13 +229,13 @@ module CrossWorkspaceWorld
   # this reads the same after.
   def b_state
     records = [ @b, @b_agent, @b_conversation, @b_message, @b_card, @b_payment, @b_document, @b_version, @b_upload, @b_note,
-      @b_routine, @b_helper, @b_run, @b_computer, @b_connector, @b_thread_connector, @b_core, @b_skill, @b_prompt, @b_permission,
+      @b_routine, @b_helper, @b_run, @b_computer, @b_connector, @b_thread_connector, @b_core, @b_skill, @b_prompt, @b_permission, @b_saved_sign_in_grant,
       @b_concourse, @b_peer_task, @b_bot, @b_telegram, @b_telegram_message, @b_room, @b_device, @b_push, @b_watch, @b_share, @b_invitation, @b_held,
-      @b_mailbox, @b_mail_domain, @b_read_only_calendar, @b_sign_in_link, @b_usage, @b_revision, @b_proposal, @daves_membership, @b_route, @carol, @dave ]
+      @b_mailbox, @b_mail_domain, @b_read_only_calendar, @b_sign_in_link, @b_usage, @b_revision, @b_proposal, @daves_membership, @b_notice_preference, @b_route, @carol, @dave ]
     rows = records.to_h { [ "#{it.class.name}##{it.id}", it.class.unscoped.find_by(id: it.id)&.attributes ] }
     counts = {
       workspace: %i[ memberships invitations revisions proposals contact_routes agents mcp_servers install_connectors conversations messages invocations helpers workflow_runs model_usages campfire_rooms ],
-      agent: %i[ notes documents skills prompts routines permissions concourse_agents core_connectors campfire_bot telegram_bot revisions mail_accounts calendar_servers ],
+      agent: %i[ notes documents skills prompts routines permissions saved_sign_in_grants concourse_agents core_connectors campfire_bot telegram_bot revisions mail_accounts calendar_servers ],
       conversation: %i[ submissions uploads peer_tasks mcp_servers workflows sign_in_links ],
       telegram_bot: %i[ messages ],
       carol: %i[ shares push_devices push_subscriptions watches ],
@@ -241,9 +259,17 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
       "(test/controllers/sidecar/). Out of scope here.",
     %r{\Acampfire_webhooks\z} => "Campfire's webhook: the bot's secret token admits it, never a session.",
     %r{\Atelegram_webhooks\z} => "Telegram's webhook: the bot's secret in Telegram's header admits it, never a session.",
+    %r{\Atext_webhooks\z} => "voip.ms's text callback: the install's own token (VOIPMS__SMS_TOKEN) admits it, never a session; " \
+      "it names no record (approval_texts_test.rb).",
     %r{\Aconcourse_pushes\z} => "Concourse's doorbell: the agent's push token admits it, never a session.",
+    %r{\Avoice_call_transcripts\z} => "The voice gateway's transcript post: the call trigger's bearer admits it, never a session, and only from inside the host " \
+      "(voice_call_transcripts_controller_test.rb).",
     %r{\Ascreen_passes\z} => "A one-time link to one screen: its own token admits it, never a session (screen_passes_test.rb).",
+    %r{\Aconnect_google_links\z} => "Her welcome email's link to connect her Gmail: its own signed token admits it, never a session, and the " \
+      "Google start it posts to takes only her owner's own Gmail (connect_google_link_test.rb).",
     %r{\Asign_in_links(/|\z)} => "A one-time link to fill one empty vault entry: its own token admits it, never a session (sign_in_links_test.rb).",
+    %r{\Acalendar_feeds\z} => "An agent's read-only calendar feed: its own token admits it, never a session, and its owner resets it " \
+      "(agent_phone_calendar_test.rb).",
     %r{\Aicons\z} => "Fixed icon variants, no record.",
     %r{\Aconfigurations\z} => "The phone app's fixed path configurations, no record.",
     %r{\Aaction_mailbox/} => "Inbound mail's ingress: its own password, no session.",
@@ -270,7 +296,7 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
     sign_in_via_ajent(subject: "sub-bob", email: "bob@example.com", name: "Bob")
     get workspace_path(@a)
     assert_equal @a.id, session[:workspace_id]
-    get conversation_path(@a_conversation)
+    get conversation_page_path(@a_conversation.reload)
     assert_response :success, "Bob reaches his own workspace's thread"
   end
   teardown { remove_sidecar_settings }
@@ -287,6 +313,25 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
 
     assert_empty reached, "#{reached.size} of #{requests.size} requests reached B:\n#{reached.join("\n")}"
     assert_equal before, b_state, "B is unchanged"
+  end
+
+  # The walk above asks for a page; these answer only a stream, which an open page fetches when a broadcast says
+  # what it shows changed (the refetch stream action). Asked for that way, B's answer nothing too.
+  test "the streams a page fetches when told to find nothing of B" do
+    paths = [ conversation_document_view_path(@b_conversation, @b_document), conversation_document_view_path(@a_conversation, @b_document),
+      conversation_workflow_run_path(@b_conversation, @b_run), conversation_workflow_run_path(@a_conversation, @b_run),
+      agent_helpers_panel_path(@b_agent), workspace_helpers_panel_path(@b) ]
+    before = b_state
+
+    reached = paths.filter_map do |path|
+      get path, headers: { "Accept" => "text/vnd.turbo-stream.html" }
+      "#{path} (#{response.status})" unless response.not_found? && !response.body.include?(MARK)
+    end
+
+    assert_empty reached, "B's streams answered:\n#{reached.join("\n")}"
+    assert_equal before, b_state, "B is unchanged"
+    get conversation_workflow_run_path(@a_conversation, @a_run), headers: { "Accept" => "text/vnd.turbo-stream.html" }
+    assert_response :success, "Bob's own run answers"
   end
 
   # A record named in a form or a query rather than the path: B's ids in
@@ -335,7 +380,7 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
     get workspaces_overview_path
     assert_response :success
     assert_select "a[href=?]", approval_path(@a_invocation), text: /A\?/
-    assert_select "a[href=?]", conversation_path(@a_conversation), text: /Ada/
+    assert_select "a[href=?]", conversation_page_path(@a_conversation.reload), text: /Ada/
     assert_select "a[href=?]", workspace_path(@a, anchor: "campfire"), text: /Room 5/
     assert_not_includes response.body, MARK
     assert_not_includes response.body, "Room 99"
@@ -371,10 +416,10 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
   test "a picture of B's, by its link, is not Bob's to fetch" do
     Rails.application.eager_load!
     attached = ApplicationRecord.descendants.select { it.reflect_on_all_attachments.any? }.map(&:name).sort
-    assert_equal %w[ Conversation::Submission Invocation Message Share Upload ], attached, "A record with attachments says who reaches them in ReachableBlobs"
+    assert_equal %w[ Conversation::Submission Invocation Message Share Upload Workspace ], attached, "A record with attachments says who reaches them in ReachableBlobs"
 
     file = @b_share.files.sole
-    [ rails_blob_path(file, disposition: :attachment), rails_storage_proxy_path(file) ].each do |path|
+    [ file, @b.export ].flat_map { [ rails_blob_path(it, disposition: :attachment), rails_storage_proxy_path(it) ] }.each do |path|
       get path
       assert_response :not_found, path
       assert_not_includes response.body, MARK
@@ -459,7 +504,7 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
     end
 
     def b_paths
-      [ "/agents/#{@b_agent.id}", "/conversations/#{@b_conversation.id}", "/connectors/#{@b_connector.id}", "/connectors/#{@b_gmail.id}", "/workspaces/#{@b.id}" ]
+      [ "/agents/#{@b_agent.id}", "/carol/agents/#{@b_agent.handle}", "/conversations/#{@b_conversation.id}", "/connectors/#{@b_connector.id}", "/connectors/#{@b_gmail.id}", "/workspaces/#{@b.id}" ]
     end
 
     # A path for the route: every parameter B's (:b), Bob's own (:a), or
@@ -481,10 +526,13 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
       segment = "#{spec[%r{\A/([a-z_]+)/}, 1]}/#{segment}" if %w[ helpers subscriptions ].include?(segment) && spec.match?(%r{\A/(conversations|push)/})
       segment = "#{spec[%r{\A/([a-z_]+)/}, 1]}/#{segment}" if segment == "instruction_revisions"
       segment = "gmail_connectors" if segment == "connectors" && spec.include?("/gmail_reply_grants")
+      segment = spec[%r{/([a-z_]+)/:token(?:/|\z)}, 1] || segment if name == "token"
       records = records_by_segment.fetch(segment) { flunk "#{spec}: which record is :#{name}? Add #{segment.inspect} to records_by_segment" }
       value = records.fetch(owner)
       value.respond_to?(:to_param) ? value.to_param : value
     end
+
+    def screen_link(conversation) = Tool::ScreenLink.token(conversation, @bob)
 
     def records_by_segment
       @records_by_segment ||= {
@@ -494,8 +542,12 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
         "memberships" => { a: @bobs_membership, b: @daves_membership },
         "invitations" => { a: @a_invitation, b: @b_invitation },
         "contact_routes" => { a: @a_route, b: @b_route },
+        "credentials" => { a: @a_credential, b: @b_credential },
         "proposals" => { a: @a_proposal, b: @b_proposal },
         "agents" => { a: @a_agent, b: @b_agent },
+        # An agent's own page, /:username/agents/:handle: its maker's username, and its handle.
+        "usernames" => { a: @alice.username, b: @carol.username },
+        "handles" => { a: @a_agent.handle, b: @b_agent.handle },
         "agents/instruction_revisions" => { a: @a_agent.revisions.last!, b: @b_agent.revisions.last! },
         "workspaces/instruction_revisions" => { a: @a.revisions.first!, b: @b.revisions.first! },
         "mailboxes" => { a: @a_mailbox, b: @b_mailbox },
@@ -505,6 +557,7 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
         "prompts" => { a: @a_prompt, b: @b_prompt },
         "routines" => { a: @a_routine, b: @b_routine },
         "permissions" => { a: @a_permission, b: @b_permission },
+        "saved_sign_in_grants" => { a: @a_saved_sign_in_grant, b: @b_saved_sign_in_grant },
         "concourse_agents" => { a: @a_concourse, b: @b_concourse },
         "tools" => { a: "mcp__alook__lookup", b: "mcp__bvault__lookup" },
         "names" => { a: "mcp__alook__lookup", b: "mcp__bvault__lookup" },
@@ -515,9 +568,10 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
         "approvals" => { a: @a_invocation, b: @b_card },
         "conversations/helpers" => { a: @a_helper, b: @b_helper },
         "workflow_runs" => { a: @a_run, b: @b_run },
-        "held_emails" => { a: @a_held_email, b: @b_held_email },
         "screen_passes" => { a: @a_screen_pass, b: @b_screen_pass },
         "sign_in_links" => { a: @a_sign_in_link, b: @b_sign_in_link },
+        # Signed for Bob himself: a link to B's thread is still refused.
+        "s" => { a: screen_link(@a_conversation), b: screen_link(@b_conversation) },
         # Kept in the sidecar under the thread's own conversation: B's thread is asked for by its id.
         "queued_messages" => { a: "q-1", b: "q-b" },
         "held_messages" => { a: "0", b: @b_held },
@@ -526,7 +580,12 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
         "gmail_reply_grants" => { a: @a_gmail_grant, b: @b_gmail_grant },
         "shares" => { a: @a_share, b: @b_share },
         "push/subscriptions" => { a: @a_push, b: @b_push },
-        "watches" => { a: @a_watch, b: @b_watch }
+        "watches" => { a: @a_watch, b: @b_watch },
+        # An export's link (Workspace::Exportable): its signed token names the workspace.
+        "exports" => { a: @a.generate_token_for(:export), b: @b.generate_token_for(:export) },
+        # A link an agent sends its owner (Tool::LinkToConnect): a service's name, and the agent's signed id.
+        "services" => { a: "computer", b: "computer" },
+        "tokens" => { a: @a_agent.signed_id(purpose: "connect_computer"), b: @b_agent.signed_id(purpose: "connect_computer") }
       }
     end
 
@@ -537,7 +596,7 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
       @references ||= {
         conversation_id: @b_conversation.id, document_id: @b_document.id, version_id: @b_version.id, share_id: @b_share.id,
         share: @b_share.id, from: @b_message.id, invocation_id: @b_card.id, helper_id: @b_helper.call_id, version: "1",
-        request_id: "leak-1", when_busy: "followUp", to: "up", on: "0", decision: "deny", text: "x", content: "x",
+        request_id: "leak-1", when_busy: "followUp", to: "up", on: "0", decision: "deny", choice: "on", text: "x", content: "x",
         tool: "send_email", setting: "asks_every",
         confirm_name: "Ada", digest: "x", sha: "x", source: "https://github.com/acme/skills", fingerprints: [ "x" ],
         agent: { title: "x", instructions: "x", phone_number: "", caldav_username: "", caldav_password: "",
@@ -616,8 +675,10 @@ class CrossWorkspaceToolsTest < ActiveSupport::TestCase
       "another's); folder, uids, message_id, to and label are mail names, not records.",
     "Tool::SendText" => "Sends from its own number.",
     "Tool::PlaceCall" => "Rings a phone number, for the install's one voice agent; names no record.",
-    "Tool::PhoneNumberSettings" => "Reads numbers on its own workspace's voip.ms account (or the install's); the number is a DID, not an app record.",
-    "Tool::ChangePhoneNumberSettings" => "Changes its own number, on its workspace's voip.ms account (or the install's).",
+    "Tool::PhoneNumberSettings" => "Reads numbers on its own workspace's voip.ms account (or the install's); the number is a DID, not an app record. " \
+      "Off in a self-serve workspace (Tool::Catalog::SELF_SERVE_OFF; self_serve_phone_test.rb), whose agents would read the install's.",
+    "Tool::ChangePhoneNumberSettings" => "Changes its own number, on its workspace's voip.ms account (or the install's). " \
+      "Off in a self-serve workspace, as phone_number_settings.",
     "Tool::CalendarLists" => "Its own CalDAV account (SHARED_ACROSS_WORKSPACES[:caldav] is only the server).",
     "Tool::CalendarFind" => "Its own CalDAV account.",
     "Tool::CalendarSaveEvent" => "Its own CalDAV account; id is a calendar event's.",
@@ -631,8 +692,9 @@ class CrossWorkspaceToolsTest < ActiveSupport::TestCase
     "Tool::SignInWithSavedPassword" => "Its workspace's Passbolt user, or the install's: SHARED_ACROSS_WORKSPACES[:passbolt].",
     "Tool::AskForSignIn" => "Its workspace's Passbolt user, or the install's: SHARED_ACROSS_WORKSPACES[:passbolt].",
     "Tool::AskOutsideForSignIn" => "Its workspace's Passbolt user, or the install's: SHARED_ACROSS_WORKSPACES[:passbolt]; its link is of its own call.",
+    "Tool::SaveSignInFile" => "Saves a file from its own agent's filled sign-in links (Agent#sign_in_links); name and file_name are words, not ids.",
     "Tool::CallApiWithSavedKey" => "Its workspace's Passbolt user, or the install's: SHARED_ACROSS_WORKSPACES[:passbolt].",
-    "Tool::CreateTurnstilePreview" => "Only the configured preview hostname and workspace; TurnstilePreviewTest proves isolation.",
+    "Tool::ScreenLink" => "Names no record: a link to its own thread's screen, for its own workspace's owner.",
     "Tool::Forge" => "Names no app record; the persisted agent and workspace and live invocation bind it (forge_invocations_test.rb).",
     "Tool::CampfireSay" => "Posts as its own bot, on its workspace's Campfire; its relay is asked below.",
     "Tool::CampfireRooms" => "Lists its own bot's rooms, on its workspace's Campfire.",
@@ -640,11 +702,14 @@ class CrossWorkspaceToolsTest < ActiveSupport::TestCase
     "Tool::CampfireMakeRoom" => "Names agents and people of its own workspace only (test/lib/campfire_test.rb).",
     "Tool::CampfireDeleteRoom" => "Deletes a room on its workspace's Campfire: SHARED_ACROSS_WORKSPACES[:campfire] where that is the install's.",
     "Tool::TelegramSend" => "Sends as its own agent's bot; chat is Telegram's id, not a record.",
+    "Tool::TelegramPin" => "Pins as its own agent's bot; chat and message_id are Telegram's ids, not records.",
     "Tool::TelegramFile" => "Saves a file its own agent's bot was sent; file is Telegram's id, not a record.",
     "Tool::TelegramMessages" => "Searches its own agent's bot's kept posts and its own sends; chat is Telegram's id or a title, not a record " \
       "(telegram_bot_test.rb and telegram_messages_test.rb: another agent's bot's chat is refused, and its sends never show, " \
       "even in a group both bots are in).",
     "Tool::ConcourseFind" => "Searches the agent's own networks, a bridge only once approved: SHARED_ACROSS_WORKSPACES[:concourse].",
+    "Tool::LinkToConnect" => "Names a gallery service or computer; its link is its own agent's signed id, which opens only for that " \
+      "agent's workspace owner (agent_connectors_test.rb; connect/:service/:token is asked with B's above).",
     "Tool::Mcp::Call" => "A connector's tool: B's are asked by name below.",
     "Tool::Mcp::Group::Call" => "A connector's tool: B's are asked by name below.",
     "Tool::Mcp::Group::Gone" => "A connector's tool gone since: nothing to reach."
@@ -781,6 +846,7 @@ class CrossWorkspaceToolsTest < ActiveSupport::TestCase
           { "workspace" => @b.name, "email" => @b_invitation.email, "change" => "remove" } ] },
         "Tool::WithdrawQuestion" => -> { { "question_id" => @b_card.id } },
         "Tool::WithdrawCard" => -> { { "card_id" => @b_card.id } },
+        "Tool::DisconnectConnector" => -> { { "name" => @b_connector.name } },
         "Tool::MoveAgent" => -> { [ { "agent" => @b_agent.name, "to" => "Acorn" }, { "to" => @b.name } ] }
       }
     end

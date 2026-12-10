@@ -82,7 +82,7 @@ class GoogleAccountStartTextTest < ActionDispatch::IntegrationTest
     Rails.logger = ActionController::Base.logger = ActiveRecord::Base.logger = logger
     post path, params: text
     assert_response :service_unavailable
-    assert_select "p", "We couldn't confirm the text was sent. Check your phone before trying again."
+    assert_select "p", "We couldn’t confirm the text was sent. Check your phone before trying again."
     assert_not_includes response.body, failure.message
     assert_equal 2, sends.size
     [ sender, membership.phone_number, expected, sends.last.fetch(:body), failure.message ].each do |private_value|

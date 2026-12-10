@@ -9,6 +9,9 @@ class Agent::GmailInbox < ApplicationRecord
   has_many :receipts, dependent: :delete_all
 
   normalizes :mailbox, with: -> { it.strip.downcase.presence }
+
+  encrypts_content :mailbox
+
   validates :mailbox, presence: true
   validate :connector_in_workspace
 
@@ -19,13 +22,14 @@ class Agent::GmailInbox < ApplicationRecord
       agent.workspace.memberships.owner.exists?(user_id: person.id)
   end
 
-  def self.supports?(connector) = connector&.google == :gmail && !connector.gmail_grant? && !connector.authorized_by_header?
+  def self.supports?(connector) = connector&.google == :gmail && !connector.unavailable_in_self_serve? && !connector.gmail_grant? && !connector.authorized_by_header?
 
   def self.connectors_for(workspace) = workspace.mcp_servers.select { supports?(it) }
 
   def activate(connector:, by:, verified_email:, mailbox:)
-    return false unless self.class.owner_at_sign_in?(agent, by, verified_email)
-    connector = agent.workspace.mcp_servers.find(connector.id)
+    workspace = agent.workspace
+    return false unless activation_owner?(workspace, by, verified_email)
+    connector = workspace.mcp_servers.find(connector.id)
     return false unless self.class.supports?(connector)
 
     mailbox = self.class.normalize_value_for(:mailbox, mailbox)
@@ -34,15 +38,19 @@ class Agent::GmailInbox < ApplicationRecord
       return false
     end
 
-    profile = McpServer::Google.new(connector).read_gmail_inbox { it.profile }
+    profile = McpServer::Google.new(connector).read_gmail_inbox do |gmail|
+      # Verification is for a new opt-in; no enabled inbox is required yet.
+      return false unless activation_owner?(workspace, by, verified_email)
+      gmail.profile
+    end
     unless profile.email == mailbox
-      errors.add(:base, "The connector's Gmail account must match the mailbox you entered.")
+      errors.add(:base, "The connector’s Gmail account must match the mailbox you entered.")
       return false
     end
 
     # Check again after the Google request; the workspace may have changed hands.
-    agent.workspace.with_lock do
-      return false unless self.class.owner_at_sign_in?(agent, by.reload, verified_email)
+    workspace.with_lock do
+      return false unless activation_owner?(workspace, by, verified_email)
       reload if persisted?
       return true if enabled? && mcp_server_id == connector.id && enabled_by_id == by.id && self.mailbox == mailbox
 
@@ -80,6 +88,15 @@ class Agent::GmailInbox < ApplicationRecord
   end
 
   private
+    def activation_owner?(workspace, person, verified_email)
+      self.class.uncached do
+        current_agent = workspace.agents.find_by(id: agent_id)
+        current_agent && self.class.owner_at_sign_in?(current_agent, person&.reload, verified_email)
+      end
+    rescue ActiveRecord::RecordNotFound
+      false
+    end
+
     def connector_in_workspace
       errors.add(:mcp_server, "must be a Gmail connector in this workspace") unless connector
     end

@@ -5,6 +5,13 @@ An agent can be a Campfire bot: the third channel, after Concourse and email
 (`docs/office.md`); the app reaches it inside the host, or at `CAMPFIRE__URL`
 for one somewhere else.
 
+Campfire is off unless the install sets `APP__CAMPFIRE=true`. Off, the whole
+install has none, a workspace's own Campfire too: no bot for a new agent, no
+section on the workspace's page, no channel, no tools, and its pages and
+webhook are not found (`DurableAssistants::Campfire.on?`). Bots and settings
+stay; switched on again, they are as they were. An install that had Campfire
+before the switch sets `APP__CAMPFIRE=true` before upgrading, or loses it.
+
 ## Setting one up
 
 With `CAMPFIRE__ADMIN_EMAIL` and `CAMPFIRE__ADMIN_PASSWORD`, a Campfire
@@ -46,7 +53,7 @@ Campfire, so one person can't steer or remove another's bot by its number.
 Campfire posts every message that mentions the bot, and every message in a
 direct room with it, to `POST /campfire/<token>`. Only those start a turn:
 a room post that doesn't @mention the agent stays in the room, and the agent
-reads it with `campfire_history` when it chooses (Ajay, 18 Nov, #258). The app
+reads it with `campfire_history` when it chooses (#258). The app
 checks this itself rather than trusting Campfire's choice: a mention in the
 message's HTML, or a direct room, which is the room Campfire posts with no
 name. The token, 32 random

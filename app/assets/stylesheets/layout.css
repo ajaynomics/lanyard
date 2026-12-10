@@ -7,7 +7,7 @@
     display: flex; align-items: center; justify-content: space-between; gap: 1rem;
     height: var(--header-height); padding: 0 max(1rem, env(safe-area-inset-right)) 0 max(1rem, env(safe-area-inset-left));
     border-bottom: 1px solid var(--border);
-    background: color-mix(in oklch, var(--background) 78%, transparent);
+    background: var(--bar);
     -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
   }
   /* At the top of a page the bar has no edge, as iOS's has none: it draws one once the page scrolls under it. */
@@ -109,7 +109,9 @@
   .chat__earlier { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--thread-gap); }
 
   /* Above the status line and the composer (.chat__footer), never over them, and on top of the thread. */
-  .chat__footer { position: relative; }
+  .chat__footer { position: relative; anchor-name: --chat-footer; }
+  /* A flash, too (components.css): over what she types it would hide it. */
+  :root:has(.chat__footer) .toasts { bottom: 9rem; bottom: calc(anchor(--chat-footer top) + 0.5rem); }
   .chat__jump {
     position: absolute; bottom: calc(100% + 0.5rem); left: 50%; translate: -50% 0; z-index: 2;
     min-height: 2.75rem; border-radius: 999px; box-shadow: 0 2px 8px oklch(0 0 0 / 12%);
@@ -238,9 +240,6 @@
   .needs-you__more { color: var(--muted-foreground); }
   .message__queued-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; & .button { min-height: 44px; } & .button[aria-label] { min-width: 44px; } }
   .message__usage { font-size: 0.75rem; color: var(--muted-foreground); }
-  /* A reply that missed the prompt cache. */
-  .message__cache-miss { color: var(--foreground); font-weight: 500; }
-  .message__cache-miss { font-size: 0.75rem; &::before { content: "● " / ""; color: var(--warning); } }
   .message-summary { max-width: var(--measure); }
   .question__form { display: grid; gap: 0.75rem; }
   .question__options { display: flex; flex-wrap: wrap; gap: 0.5rem; border: 0; padding: 0; margin: 0; }
@@ -253,7 +252,7 @@
 }
 
 @layer app {
-  .chat__messages:has(> .ui-message) > .chat__empty { display: none; }
+  .chat__messages:has(> .ui-message) > .chat__empty:not([data-connect]) { display: none; }
 }
 
 @layer app {
@@ -315,7 +314,7 @@
     /* Translucent, as a Mac's sidebar is. */
     .chat-sidebar {
       border-right: 1px solid var(--border);
-      background: color-mix(in oklch, var(--muted) 65%, transparent); backdrop-filter: blur(24px) saturate(1.6);
+      background: var(--sidebar); backdrop-filter: blur(24px) saturate(1.6);
     }
     .chat__new { display: none; }
   }
@@ -416,7 +415,7 @@
        Solid where there is no blur, so the name stays readable over anything. */
     @supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
       .chat__header {
-        background: color-mix(in oklch, var(--background) 78%, transparent);
+        background: var(--bar);
         -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
       }
     }
@@ -444,9 +443,9 @@
     }
   }
 
-  .chat__empty { display: grid; justify-items: center; gap: 1rem; padding: 12vh 0 2rem; text-align: center; }
-  .chat__empty-title { font-size: 1.25rem; margin: 0; }
-  .chat__suggestions { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem; max-width: 36rem; }
+  /* The agent's first words, as its turn in the thread, and the three starters under them. */
+  .chat__empty { display: grid; gap: 0.75rem; padding: 1rem 0 2rem; }
+  .chat__suggestions { display: flex; flex-wrap: wrap; gap: 0.5rem; max-width: 36rem; }
   .chat__suggestion {
     padding: 0.5rem 0.875rem; border: 1px solid var(--border); border-radius: 999px;
     background: var(--background); font-size: 0.875rem; cursor: pointer;
@@ -481,8 +480,6 @@
      its date, on hover or when a tap reveals it. */
   .message__time { display: none; font-size: var(--text-xs); color: var(--muted-foreground); user-select: none; }
   .message__time[data-last], .ui-message[data-revealed] .message__time { display: block; }
-  .message__usage > .message__time { display: none; &::after { content: " · "; } }
-  .message__usage > .message__time[data-last], .ui-message[data-revealed] .message__usage > .message__time { display: inline; }
   /* A time ends a run, so the same sender's next turn stands apart from it. */
   .ui-message[data-align="end"]:has(.message__time[data-last]) + .ui-message[data-align="end"],
   .ui-message[data-role="assistant"]:has(.message__time[data-last]) + .ui-message[data-role="assistant"] {
@@ -492,7 +489,6 @@
   .ui-message[data-revealed] .message__time span + span { display: inline; }
   @media (hover: hover) {
     .ui-message:hover .message__time { display: block; }
-    .ui-message:hover .message__usage > .message__time { display: inline; }
     .ui-message:hover .message__time span:first-child { display: none; }
     .ui-message:hover .message__time span + span { display: inline; }
   }
@@ -629,7 +625,6 @@
     font-size: 0.75rem; color: var(--muted-foreground);
   }
   .status-line__summary { display: contents; }
-  .status-line__summary .chat__cache[data-level="warm"] { display: none; }
   .status-line__room {
     display: inline-block; width: 3.5rem; height: 0.25rem; border-radius: 999px; background: var(--muted); overflow: hidden;
     & > span { display: block; height: 100%; background: var(--muted-foreground); }

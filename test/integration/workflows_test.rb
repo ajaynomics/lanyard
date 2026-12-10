@@ -53,8 +53,11 @@ class WorkflowsTest < ActionDispatch::IntegrationTest
     assert_includes started.select { it["target"] == "status_summary_conversation_#{@conversation.id}" }.last.to_html, "3 helpers working"
 
     shown = capture_turbo_stream_broadcasts(@conversation) { report run.steps.first, state: "running", tools: [ { callId: "t1", name: "web_search", status: "running" } ], count: 1 }
-    assert_includes shown.select { it["target"] == "workflow_run_#{run.id}" }.last.to_html, "1. Working: Find hotels in Lisbon. · 1 call"
+    signal = shown.select { it["target"] == "workflow_run_#{run.id}" }.last
+    assert_equal [ "refetch", conversation_workflow_run_path(@conversation, run) ], [ signal["action"], signal["src"] ]
     assert_nil shown.find { it["target"] == "status_summary_conversation_#{@conversation.id}" }, "the count was right before the report"
+    sign_in_as @alice
+    assert_includes fetch(signal).to_html, "1. Working: Find hotels in Lisbon. · 1 call"
 
     @room = 1
     perform_enqueued_jobs { report run.steps.first, state: "done", answer: "Lisbon: the Corner Inn." }
@@ -264,6 +267,29 @@ class WorkflowsTest < ActionDispatch::IntegrationTest
     delete conversation_workflow_run_path(@conversation, run)
     assert_response :not_found
     assert_predicate run.reload, :running?
+    get conversation_workflow_run_path(@conversation, run), headers: { "Accept" => "text/vnd.turbo-stream.html" }
+    assert_response :not_found
+  end
+
+  # What its thread's page fetches when a broadcast says the run moved (the refetch stream action): the run as
+  # the database has it now, drawn as the thread draws it, never a job's older copy.
+  test "a run's fetch draws it as the database has it, as a stream alone, under its own thread only" do
+    perform_enqueued_jobs { run_workflow kind: "fan_out", steps: [ { "task" => "Find hotels in Lisbon." }, { "task" => "Find hotels in Porto." } ] }
+    run = @conversation.workflow_runs.sole
+    Workflow::Step.where(id: run.steps.first.id).update_all(state: "done", answer: "Found.") # tenancy-ok: a report, in another process
+    sign_in_as @alice
+
+    shown = fetch({ "src" => conversation_workflow_run_path(@conversation, run), "target" => "workflow_run_#{run.id}" })
+    assert_select shown, "#workflow_run_#{run.id}[data-state=running]" do
+      assert_select ".workflow-step[data-state=done] .ui-trace__title", /\A1\. Done: Find hotels in Lisbon\./
+      assert_select "form[action=?] button", conversation_workflow_run_path(@conversation, run), text: "Cancel workflow"
+    end
+
+    get conversation_workflow_run_path(@conversation, run)
+    assert_response :not_acceptable, "the run's page is its thread"
+    other = create_conversation(@agent, durable_id: "13")
+    get conversation_workflow_run_path(other, run), headers: { "Accept" => "text/vnd.turbo-stream.html" }
+    assert_response :not_found
   end
 
   private
@@ -293,6 +319,16 @@ class WorkflowsTest < ActionDispatch::IntegrationTest
       post "/agent/helpers", params: { actorId: @alice.id.to_s, workspaceId: @agent.id.to_s, conversationId: "12", callId: step.call_id,
         task: step.task, tools: [], count: 0 }.merge(data), headers: rails_bearer, as: :json
       @room += 1 if data[:state].in?(%w[ done failed ])
+    end
+
+    # The stream a page fetches from a broadcast's src: one replace of its target, nothing else.
+    def fetch(signal)
+      get signal["src"], headers: { "Accept" => "text/vnd.turbo-stream.html" }
+      assert_response :ok
+      assert_equal "text/vnd.turbo-stream.html", response.media_type
+      stream = Nokogiri::HTML5.fragment(response.body)
+      assert_equal [ [ "replace", signal["target"], nil ] ], stream.css("turbo-stream").map { [ it["action"], it["target"], it["method"] ] }
+      stream
     end
 
     def sign_in_as(user, email: user == @alice ? "operator@example.com" : "member@example.com") =

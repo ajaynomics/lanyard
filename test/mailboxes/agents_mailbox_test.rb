@@ -4,6 +4,7 @@ require_relative "../test_helpers/email_test_helper"
 require_relative "../test_helpers/voipms_test_helper"
 
 class AgentsMailboxTest < ActionMailbox::TestCase
+  include ActiveJob::TestHelper, ActionMailer::TestHelper
   include AgentTestHelper
 
   # Mail no person wrote just now: an auto-reply, a bounce, a list, a no-reply sender.
@@ -26,6 +27,7 @@ class AgentsMailboxTest < ActionMailbox::TestCase
     Agent.where(id: @agent.id).update_all(name: "Travel", email_name: "travel")
     @agent.reload
     @submissions = []
+    ActionMailer::Base.deliveries.clear
     stub_request(:post, "#{SIDECAR}/v1/conversations").to_return(status: 201, body: { id: "c-thread" }.to_json)
     stub_request(:post, %r{\A#{SIDECAR}/v1/conversations/c-thread/submissions\z}).to_return { |request|
       @submissions << JSON.parse(request.body)
@@ -57,6 +59,25 @@ class AgentsMailboxTest < ActionMailbox::TestCase
     assert_equal "email:#{@agent.id}:abc@aircanada.example", @submissions.sole["requestId"]
     assert_equal "followUp", @submissions.sole["whenBusy"], "a person's email waits in the agent's inbox (#85)"
     assert_no_match "If this arrived while you were working", content
+  end
+
+  # Seen on a live install: routing hit a deadlock once and was never tried again, so the mail was lost. A deadlock is a
+  # moment's contention, not a bad mail: routing is tried again, and the mail reaches the agent's thread.
+  test "routing that deadlocks once is tried again, and the mail reaches the agent's thread" do
+    tries = 0
+    original = AgentsMailbox.instance_method(:process)
+    AgentsMailbox.define_method(:process) { (tries += 1) == 1 ? raise(ActiveRecord::Deadlocked, "deadlock detected") : original.bind_call(self) }
+
+    inbound = create_inbound_email_from_mail(from: "maya@example.com", to: "travel@agents.example", subject: "Lunch", body: "Tuesday?",
+      message_id: "deadlock@example.com")
+    # As its after_create_commit does, which a test's transaction holds back: routing goes by RoutingJob.
+    perform_enqueued_jobs { inbound.route_later }
+
+    assert_equal 2, tries, "routed once more after the deadlock"
+    assert ActionMailbox::InboundEmail.find_by!(message_id: "deadlock@example.com").delivered?
+    assert_equal "email:#{@agent.id}:deadlock@example.com", @submissions.sole["requestId"]
+  ensure
+    AgentsMailbox.define_method(:process, original)
   end
 
   test "mail to a renamed agent's address still reaches the same agent's thread" do
@@ -214,6 +235,133 @@ class AgentsMailboxTest < ActionMailbox::TestCase
     assert_empty @submissions
   end
 
+  test "mail naming no agent is marked bounced, with one log line and nothing of the message, and no mail goes back" do
+    log = StringIO.new
+    previous, Rails.logger = Rails.logger, ActiveSupport::Logger.new(log)
+    email = nil
+    begin
+      assert_no_emails do
+        email = receive_inbound_email_from_mail(from: "maya@example.com", to: "nobody@agents.example, else@agents.example", subject: "Secret plans",
+          body: "Meet at noon.", message_id: "u1@example.com")
+      end
+    ensure
+      Rails.logger = previous
+    end
+
+    assert email.bounced?
+    assert_empty ActionMailer::Base.deliveries
+    assert_empty @submissions
+    assert_equal [ "Email #{email.id} not delivered: it names no agent (2 addresses at agents.example)\n" ], log.string.lines.grep(/not delivered/)
+    assert_no_match(/Secret plans|Meet at noon|maya@example\.com|nobody|else@/, log.string)
+  end
+
+  # The rule: mail goes only to the agent its address names. Mail that
+  # names none is unrouted, whoever sent it and whatever it answers.
+  test "mail to no agent from a contact the workspace routes to another agent is bounced, and reaches no thread" do
+    trips = replaced_by_travel.tap { it.update!(mail_to_agent: nil) }
+    @agent.workspace.contact_routes.create!(contact: "maya@example.com", agent: trips)
+
+    email = nil
+    assert_no_difference [ "Message.count", "Conversation::Submission.count" ] do
+      email = receive_inbound_email_from_mail(from: "maya@example.com", to: "nobody@agents.example", subject: "Hi", body: "Hi",
+        message_id: "route-u1@example.com")
+    end
+
+    assert email.bounced?
+    assert_empty @submissions
+  end
+
+  test "a reply to an agent's own sent mail that names no agent is bounced, and does not reach that agent" do
+    call = @agent.conversation.invocations.create!(task_id: "7", call_id: "ask-u", tool_name: "send_email", digest: "d", state: "succeeded",
+      arguments: { "to" => [ "maya@example.com" ], "subject" => "Lisbon", "body" => "Shall I book?" })
+    Dispatch.record(call, tool_name: "send_email", sender: "travel@agents.example", fingerprint: "ask-u", provider_id: "ask-u@agents.example")
+
+    [ "nobody@agents.example", "someone@example.com" ].each_with_index do |to, index|
+      email = nil
+      assert_no_difference [ "@agent.conversation.messages.count", "Conversation::Submission.count" ], to do
+        email = receive_inbound_email_from_mail(from: "maya@example.com", to: to, subject: "Re: Lisbon", body: "Yes.",
+          message_id: "reply-u#{index}@example.com", in_reply_to: "<ask-u@agents.example>", references: "<ask-u@agents.example>")
+      end
+      assert email.bounced?, to
+    end
+    assert_empty @submissions
+  end
+
+  test "mail from the agent itself, or turned away, names an agent and is not bounced" do
+    @agent.create_mail_account!(address: "desk@mail.example.com", smtp_host: "smtp.mail.example.com", vault_entry: "Agent mailbox", primary: true)
+    turned_away = receive_inbound_email_from_mail(from: "maya@example.com", to: "travel@agents.example", subject: "Hi", body: "Hi")
+    @agent.mail_account.update!(primary: false)
+    loop = receive_inbound_email_from_mail(from: "travel@agents.example", to: "travel@agents.example", subject: "Loop", body: "Loop")
+
+    assert turned_away.delivered?
+    assert loop.delivered?
+    assert_empty @submissions
+  end
+
+  # A help-desk address at another domain, forwarded to the catch-all box,
+  # arrives still addressed to itself: only the install's setting names its agent.
+  def forwarded_to_help(message_id)
+    mail = Mail.new(from: "maya@example.com", to: "Help <help@desk.example>", subject: "Refund", body: "Where is it?", message_id: "<#{message_id}>")
+    mail.header["Delivered-To"] = "catchall@agents.example"
+    receive_inbound_email_from_source(mail.to_s)
+  end
+
+  test "mail to an address the install gives an agent reaches it, as its own address does" do
+    Rails.application.config.x.mail[:aliases] = "Help@Desk.example = travel, robin@desk.example=travel"
+
+    email = forwarded_to_help("h1@example.com")
+
+    assert email.delivered?
+    assert_equal "email:#{@agent.id}:h1@example.com", @submissions.sole["requestId"]
+    assert_match "To: Help <help@desk.example>\n", @submissions.sole["content"]
+
+    receive_inbound_email_from_mail(from: "travel@agents.example", to: "help@desk.example", subject: "Loop", body: "Loop")
+    receive_inbound_email_from_mail(from: "a@example.com", to: "help@desk.example.net", subject: "Hi", body: "Hi")
+    receive_inbound_email_from_mail(from: "a@example.com", to: "help@agents.example", subject: "Hi", body: "Hi")
+    assert_equal 1, @submissions.size, "not from the agent itself, and only at the very address"
+  end
+
+  test "without the setting, mail to that address reaches no one" do
+    email = forwarded_to_help("h2@example.com")
+
+    assert email.bounced?
+    assert_empty @submissions
+  end
+
+  test "an alias naming no agent delivers to no one, with one log line and nothing of the message" do
+    Rails.application.config.x.mail[:aliases] = "help@desk.example=nobody"
+    log = StringIO.new
+    previous, Rails.logger = Rails.logger, ActiveSupport::Logger.new(log)
+    begin
+      forwarded_to_help("h3@example.com")
+    ensure
+      Rails.logger = previous
+    end
+
+    assert_empty @submissions
+    assert_equal [ "Email to help@desk.example not delivered: its alias names no agent (nobody)\n" ], log.string.lines.grep(/alias/)
+    assert_no_match(/Refund|Where is it|maya@example\.com/, log.string)
+  end
+
+  test "mail to her address with a +tag reaches her, as her plain address does" do
+    email = receive_inbound_email_from_mail(from: "maya@example.com", to: "travel+receipts@agents.example", subject: "Receipt", body: "Paid.",
+      message_id: "tagged@example.com")
+
+    assert email.delivered?
+    assert_equal "email:#{@agent.id}:tagged@example.com", @submissions.sole["requestId"]
+  end
+
+  test "a reply with a +tag to the old address she started a thread from still reaches her by the thread" do
+    call = @agent.conversation.invocations.create!(task_id: "7", call_id: "ask-tag", tool_name: "send_email", digest: "d", state: "succeeded",
+      arguments: { "to" => [ "maya@example.com" ], "subject" => "Lisbon", "body" => "Shall I book?" })
+    Dispatch.record(call, tool_name: "send_email", sender: "travel@agents.example", fingerprint: "ask-tag", provider_id: "ask-tag@agents.example")
+    @agent.update!(email_name: "voyage")
+
+    receive_inbound_email_from_mail(from: "maya@example.com", to: "travel+lisbon@agents.example", subject: "Re: Lisbon", body: "Yes.",
+      message_id: "tag-reply@example.com", in_reply_to: "<ask-tag@agents.example>")
+    assert_equal "email:#{@agent.id}:tag-reply@example.com", @submissions.sole["requestId"]
+  end
+
   # Its owner changed its address from travel@ to voyage@ (Agents::EmailAddressesController).
   test "a changed address takes its mail, and new mail to the old one reaches nobody" do
     @agent.update!(email_name: "voyage")
@@ -312,4 +460,140 @@ class AgentsMailboxTest < ActionMailbox::TestCase
     receive_inbound_email_from_mail(from: "Alice <ALICE@example.com>", to: "travel@agents.example", subject: "Plans", body: "Use the window seat.", message_id: "w5@example.com")
     assert_equal "steer", @submissions.last["whenBusy"], "the owner's own mail always steers"
   end
+
+  # An owner's assistant ended her run with an answer and sent no mail, so
+  # nothing went back (submission 39).
+  test "mail from her person, answered in words and no mail, is replied to once with those words, in its thread" do
+    receive_inbound_email_from_mail(from: "Alice <alice@example.com>", to: "travel@agents.example", subject: "Lunch", body: "Tuesday?", message_id: "l1@example.com")
+    assert_match "Your final answer is emailed back to alice@example.com unless you send mail", @submissions.sole["content"]
+
+    run_ends("email:#{@agent.id}:l1@example.com", "Tuesday works. **Noon** at Dina's?")
+
+    mail = ActionMailer::Base.deliveries.sole
+    assert_equal [ "travel@agents.example" ], mail.from
+    assert_equal [ "alice@example.com" ], mail.to
+    assert_equal "Re: Lunch", mail.subject
+    assert_equal "l1@example.com", mail.in_reply_to
+    assert_equal "l1@example.com", mail.references
+    assert_match "Tuesday works. **Noon** at Dina's?", mail.text_part.decoded
+  end
+
+  test "a replayed end of the run sends nothing more, nor does a subject already a reply gain another Re:" do
+    receive_inbound_email_from_mail(from: "alice@example.com", to: "travel@agents.example", subject: "RE: Lunch", body: "Tuesday?", message_id: "l2@example.com")
+    run_ends("email:#{@agent.id}:l2@example.com", "Tuesday works.")
+    @agent.conversation.reload.receive_frame(seq: 3, busy: false, tail: "", failure: nil)
+    run_ends("email:#{@agent.id}:l2@example.com", "Tuesday works.")
+
+    assert_equal [ "RE: Lunch" ], ActionMailer::Base.deliveries.map(&:subject)
+  end
+
+  test "no reply goes when she sent mail in the run, to someone outside, or to a text" do
+    receive_inbound_email_from_mail(from: "alice@example.com", to: "travel@agents.example", subject: "Lunch", body: "Tuesday?", message_id: "l3@example.com")
+    @agent.conversation.invocations.create!(task_id: "t1", call_id: "c1", tool_name: "send_email", digest: "d1")
+    run_ends("email:#{@agent.id}:l3@example.com", "Sent.")
+
+    receive_inbound_email_from_mail(from: "maya@example.com", to: "travel@agents.example", subject: "Lunch", body: "Tuesday?", message_id: "l4@example.com")
+    assert_match "ending your turn does not reply", @submissions.last["content"]
+    run_ends("email:#{@agent.id}:l4@example.com", "Maya asks about lunch.")
+
+    install_voipms_settings
+    @agent.update!(phone_number: "4165550123")
+    receive_inbound_email_from_mail(from: "9055550188 <sms@voip.ms>", to: "travel@agents.example",
+      subject: "Message received from number 9055550188 to number 4165550123 [#a1b2c3]", body: "Lunch?", message_id: "t3@voip.ms")
+    run_ends("email:#{@agent.id}:t3@voip.ms", "Yes.")
+
+    assert_empty ActionMailer::Base.deliveries
+  ensure
+    remove_voipms_settings
+  end
+
+  test "another member of her workspace and a contact the workspace routes to her are both replied to, unasked" do
+    @agent.workspace.memberships.create!(user: create_user(name: "Bob"), role: "member")
+    @agent.workspace.contact_routes.create!(contact: "maya@example.com", agent: @agent)
+    receive_inbound_email_from_mail(from: "maya@example.com", to: "travel@agents.example", subject: "Lunch", body: "Tuesday?", message_id: "l5@example.com")
+    assert_match "Your final answer is emailed back to maya@example.com unless you send mail", @submissions.last["content"]
+    run_ends("email:#{@agent.id}:l5@example.com", "Tuesday works.")
+    receive_inbound_email_from_mail(from: "bob@example.com", to: "travel@agents.example", subject: "Lunch", body: "Tuesday?", message_id: "l6@example.com")
+    run_ends("email:#{@agent.id}:l6@example.com", "Tuesday works.")
+
+    assert_equal [ [ "maya@example.com" ], [ "bob@example.com" ] ], ActionMailer::Base.deliveries.map(&:to)
+    assert_empty @agent.conversation.invocations, "no card: it goes unasked"
+  end
+
+  test "a member's mail is not replied to by an agent that asks before every email" do
+    @agent.update!(asks_every_email: true)
+    receive_inbound_email_from_mail(from: "alice@example.com", to: "travel@agents.example", subject: "Lunch", body: "Tuesday?", message_id: "l7@example.com")
+    assert_match "ending your turn does not reply", @submissions.last["content"]
+    run_ends("email:#{@agent.id}:l7@example.com", "Tuesday works.")
+
+    assert_empty ActionMailer::Base.deliveries
+  end
+
+  test "mail no person wrote just now is never replied to, even from a member; Auto-Submitted: no is a person's" do
+    [ *AUTOMATED, [ "alice@example.com", { "Auto-Submitted" => "no" } ] ].each_with_index do |(from, headers), index|
+      if index.even? && !@agent.workspace.memberships.includes(:user).any? { it.user.email.casecmp?(from) }
+        @agent.workspace.memberships.create!(user: create_user(name: "Sender#{index}", email: from.downcase), role: "member")
+      elsif from != "alice@example.com"
+        @agent.workspace.contact_routes.find_or_create_by!(contact: from.downcase, agent: @agent)
+      end
+      mail = Mail.new(from: from, to: "travel@agents.example", subject: "Notice", body: "Automatic.", message_id: "<a#{index}@example.com>")
+      headers.each { |name, value| mail.header[name] = value }
+      receive_inbound_email_from_source(mail.to_s)
+      run_ends("email:#{@agent.id}:a#{index}@example.com", "Noted.")
+    end
+
+    assert_equal [ [ "alice@example.com" ] ], ActionMailer::Base.deliveries.map(&:to)
+  end
+
+  # Jane's owner mailed her "Re-walk test 2"; she answered with send_email in
+  # its thread, and it waited on an approval card (invocation 45).
+  test "her owner's mail answered with send_email in its thread goes at once, with no card" do
+    assert @agent.workspace.memberships.find_by!(user: @agent.user).owner?
+    receive_inbound_email_from_mail(from: "Alice <alice@example.com>", to: "travel@agents.example", subject: "Re-walk test 2", body: "Still there?",
+      message_id: "walk2@example.com")
+    conversation = @agent.conversation.reload
+    arguments = { "to" => [ "alice@example.com" ], "subject" => "Re: Re-walk test 2", "body" => "Yes, here.", "in_reply_to" => "walk2@example.com" }
+    payload = invocation_payload(conversation, tool: "send_email", arguments: arguments, call_id: "c45")
+    call = -> { Invocation.receive(conversation, task_id: payload[:taskId], call_id: "c45", tool: "send_email", arguments: arguments, digest: payload[:digest]) }
+
+    call.call
+    assert_not conversation.invocations.find_by!(call_id: "c45").awaiting_person?, "no card"
+    perform_enqueued_jobs(only: InvocationCallJob)
+    assert_equal "done", call.call.deep_symbolize_keys[:status]
+
+    assert_nil conversation.invocations.find_by!(call_id: "c45").approval
+    assert_empty ApprovalText.all
+    mail = ActionMailer::Base.deliveries.sole
+    assert_equal [ "alice@example.com" ], mail.to
+    assert_equal "Re: Re-walk test 2", mail.subject
+    assert_equal "walk2@example.com", mail.in_reply_to
+  end
+
+  # Two agents routed to each other's address would answer each other for
+  # ever: hers says it is automatic (RFC 3834), and none goes to an agent.
+  test "an answer back is marked automatic, and none goes to another agent's address, even one routed to her" do
+    receive_inbound_email_from_mail(from: "alice@example.com", to: "travel@agents.example", subject: "Lunch", body: "Tuesday?", message_id: "l8@example.com")
+    run_ends("email:#{@agent.id}:l8@example.com", "Tuesday works.")
+    assert_equal "auto-replied", ActionMailer::Base.deliveries.sole["Auto-Submitted"].to_s
+
+    other = create_user(name: "Sam").agents.sole
+    Agent.where(id: other.id).update_all(email_name: "scout")
+    @agent.workspace.contact_routes.create!(contact: "scout@agents.example", agent: @agent)
+    receive_inbound_email_from_mail(from: "scout@agents.example", to: "travel@agents.example", subject: "Lunch", body: "Tuesday?", message_id: "l9@example.com")
+    run_ends("email:#{@agent.id}:l9@example.com", "Tuesday works.")
+
+    assert_equal [ [ "alice@example.com" ] ], ActionMailer::Base.deliveries.map(&:to)
+  end
+
+  private
+    # Her run on it ends with a reply: the thread takes it in, and the last frame settles the run.
+    def run_ends(request_id, reply)
+      @entry = @entry.to_i + 2
+      stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/c-thread/entries}).to_return(body: { entries: [
+        { id: "u-#{request_id}", entryId: @entry - 1, role: "user", content: "[Email]", requestId: request_id },
+        { id: "a-#{request_id}", entryId: @entry, role: "assistant", content: reply } ], cursor: nil, more: false }.to_json)
+      conversation = @agent.conversation.reload
+      conversation.receive_frame(seq: 1, busy: true, tail: reply, failure: nil)
+      perform_enqueued_jobs { conversation.receive_frame(seq: 2, busy: false, tail: "", failure: nil) }
+    end
 end

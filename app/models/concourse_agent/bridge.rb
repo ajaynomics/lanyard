@@ -42,6 +42,6 @@ module ConcourseAgent::Bridge
     return approve_bridge(joiner) if joiner == owner
     Push.deliver owner, kind: "needs_you", agent: agent, title: "#{agent} waits for you",
       body: "#{joiner} joined #{agent} to #{organization}, outside #{agent.workspace}'s home network. Approve the bridge or disconnect it.",
-      url: Rails.application.routes.url_helpers.agent_channels_path(agent), tag: "concourse-bridge-#{id}"
+      url: Rails.application.routes.url_helpers.agent_section_path(agent, :channels, only_path: true), tag: "concourse-bridge-#{id}"
   end
 end

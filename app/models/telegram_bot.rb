@@ -11,6 +11,8 @@
 # someone else's, as mail and Campfire's do. The agent answers with
 # telegram_send, which its person approves every time.
 class TelegramBot < ApplicationRecord
+  encrypts_content :chats
+
   # The vault entry is missing, isn't a bot token or is saved for another
   # address; in words a person or a model can read, never with the token.
   class SignInError < StandardError; end
@@ -22,10 +24,13 @@ class TelegramBot < ApplicationRecord
   has_many :messages, class_name: "TelegramMessage"
   broadcasts_refreshes_to :agent
   has_secure_token :webhook_secret, length: 32
-  encrypts :webhook_secret
+  encrypts :webhook_secret, support_unencrypted_data: false
 
   normalizes :vault_entry, with: -> { it.squish.presence }
   validates :vault_entry, presence: true, length: { maximum: 200 }
+  # Telegram reaches people past the daily cap on new recipients (docs/permissions.md).
+  UNAVAILABLE = "Telegram is not available in self-serve workspaces.".freeze
+  validate -> { errors.add(:base, UNAVAILABLE) if agent&.workspace&.self_serve? }, if: -> { new_record? || will_save_change_to_vault_entry? }
 
   # Usable only where the agent can read the vault.
   def usable? = DurableAssistants::Passbolt.configured?(agent)
@@ -108,17 +113,26 @@ class TelegramBot < ApplicationRecord
   # record (TelegramMessage); its own posts come from the send ledger, since
   # Telegram never echoes a bot its own messages. One whose answer never came
   # is shown as unknown, so the agent can see whether it arrived before
-  # sending anything again (#249).
+  # sending anything again (#249). Words search one batch of posts
+  # (ContentSearch); one that stops short says where the next starts.
   def posts(chat: nil, query: nil, since: nil, before: nil, limit:)
-    heard = messages.in_chat(chat).saying(query).sent_between(since, before).newest_first.limit(limit)
+    heard = messages.in_chat(chat).sent_between(since, before).newest_first
+    if query.present?
+      search = ContentSearch.new(heard, query)
+      heard, oldest = search.matching(&:text), search.oldest&.sent_at
+    end
     mine = Tool::TelegramSend.sent_to(agent, chat, saying: query, between: (since..before if since || before)).last(limit)
+    mine = mine.select { it.created_at >= oldest } if oldest
     # Each list is newest first already; the newest of both together is what it asked for.
-    (heard.map { [ it.sent_at, it.listed(chat_name(it.chat_id), agent.time_zone) ] } + mine.map { [ it.created_at, listed_send(it) ] })
-      .max_by(limit) { it.first }.map { it.last }
+    newest = (heard.first(limit).map { [ it.sent_at, it.listed(chat_name(it.chat_id), agent.time_zone) ] } +
+      mine.map { [ it.created_at, listed_send(it) ] }).max_by(limit) { it.first }.map { it.last }
+    { messages: newest, more: ("Searched the newest #{ContentSearch::BATCH} posts. For older ones, call again with until: #{oldest.iso8601(6)}." if oldest) }.compact
   end
 
   # Posts as the bot; Telegram's id for the message.
   def say(chat, text) = DurableAssistants::Telegram.send_message(token, chat: Integer(chat), text: text)
+
+  def pin(chat, message) = DurableAssistants::Telegram.pin_message(token, chat: Integer(chat), message: Integer(message))
 
   # What getFile says of a file the bot was sent.
   def file_info(id)

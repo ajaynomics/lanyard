@@ -3,9 +3,9 @@ require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/email_test_helper"
 require_relative "../test_helpers/voipms_test_helper"
 
-# A workspace's contact routing: mail or a text from a routed contact to any
-# of its agents reaches the agent that answers them, alone, saying it was
-# routed there. Another workspace's agents are not routed.
+# A workspace's contact routing, and where it stops: mail or a text whose
+# address names one of its agents goes to that agent, whoever sent it. Only
+# mail found in an agent's own inbox is routed (MailAccountFetchJobTest).
 class ContactRoutingTest < ActionMailbox::TestCase
   include AgentTestHelper
   include EmailTestHelper
@@ -38,23 +38,23 @@ class ContactRoutingTest < ActionMailbox::TestCase
     remove_sidecar_settings
   end
 
-  test "a routed contact's mail to another agent reaches the routed agent alone, saying so" do
+  test "a routed contact's mail to another of the workspace's agents reaches the agent it names, not the routed one" do
     receive_inbound_email_from_mail(from: "Client <client@example.net>", to: "bo@agents.example", subject: "Invoice",
       body: "Where is it?", message_id: "m1@example.net")
 
-    assert_empty @received[@bo.id], "Bo, to whom it was sent, is not woken"
-    content = @received[@ada.id].sole["content"]
-    assert_match "Sent to bo@agents.example, the address of Bo; routed here by the workspace's contact routing.", content
+    assert_empty @received[@ada.id], "Ada, to whom the contact is routed, is not woken"
+    content = @received[@bo.id].sole["content"]
+    assert_no_match "contact routing", content
     assert_match "send_email to client@example.net", content
     assert_match "Where is it?", content
   end
 
-  test "sent to several of the workspace's agents, it reaches the routed one once" do
+  test "sent to several of the workspace's agents, the routed one among them, it reaches each once, unrouted" do
     receive_inbound_email_from_mail(from: "client@example.net", to: "bo@agents.example", cc: "ada@agents.example",
       subject: "Invoice", body: "Where is it?", message_id: "m2@example.net")
 
-    assert_empty @received[@bo.id]
-    assert_equal 1, @received[@ada.id].size
+    assert_equal [ 1, 1 ], [ @received[@ada.id].size, @received[@bo.id].size ]
+    assert_no_match "contact routing", @received[@ada.id].sole["content"]
   end
 
   test "a routed number's text reaches the routed agent" do
@@ -65,6 +65,17 @@ class ContactRoutingTest < ActionMailbox::TestCase
     content = @received[@ada.id].sole["content"]
     assert_match(/\A\[Text from 9055550188\./, content)
     assert_match "routed here by the workspace's contact routing", content
+  end
+
+  # voip.ms forwards every text to the agent's own address, so that address
+  # names the number's agent, not who answers the texter: texts keep their routes.
+  test "a routed number's text to an agent's address still moves to the routed agent; the contact's mail there does not" do
+    receive_inbound_email_from_mail(from: "client@example.net", to: "bo@agents.example", subject: "Hi", body: "Mail.", message_id: "m5@example.net")
+    receive_inbound_email_from_mail(from: "9055550188 <sms@voip.ms>", to: "bo@agents.example",
+      subject: "Message received from number 9055550188 to number 4165550123 [#a1b2c3]", body: "Text.", message_id: "t2@voip.ms")
+
+    assert_equal [ "email:#{@bo.id}:m5@example.net" ], @received[@bo.id].pluck("requestId")
+    assert_equal [ "email:#{@ada.id}:t2@voip.ms" ], @received[@ada.id].pluck("requestId")
   end
 
   test "anyone else's mail reaches the agent it was sent to" do

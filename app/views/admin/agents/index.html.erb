@@ -1,0 +1,41 @@
+<% content_for :title, "All assistants · Settings" %>
+<%# For the install's admins: every workspace's assistants, newest first. Opening one asks why first (show). -%>
+<header class="settings__header"><h1>All assistants</h1></header>
+
+<section class="ui-group" aria-labelledby="admin_agents_title">
+  <h2 class="ui-group__title" id="admin_agents_title">Newest first</h2>
+  <ul class="ui-group__rows" id="admin_agents">
+    <% @agents.each do |agent| %>
+      <li class="ui-row" id="<%= dom_id(agent, :admin) %>">
+        <span class="ui-row__label">
+          <%= link_to agent.name, admin_agent_path(agent) %>
+          <span class="ui-row__detail"><%= agent.workspace %> · made by <%= agent.user.email %>
+            <%= tag.time "#{time_ago_in_words(agent.created_at)} ago", datetime: agent.created_at.iso8601 %></span>
+        </span>
+        <span class="ui-row__value"><%= agent.paused? ? "Paused" : agent.conversation&.status&.humanize %></span>
+      </li>
+    <% end %>
+    <% if @agents.none? %>
+      <li class="ui-row"><span class="ui-row__label">No assistants yet.</span></li>
+    <% end %>
+  </ul>
+  <p class="ui-group__help">Opening one asks why, and records who opened it, when and why.</p>
+</section>
+
+<section class="ui-group" aria-labelledby="admin_unrouted_mail_title">
+  <h2 class="ui-group__title" id="admin_unrouted_mail_title">Mail that reached no one</h2>
+  <ul class="ui-group__rows" id="admin_unrouted_mail">
+    <% @unrouted.each do |email| %>
+      <li class="ui-row" id="<%= dom_id(email, :admin) %>">
+        <span class="ui-row__label"><%= Array(email.mail.to).join(", ") %>
+          <span class="ui-row__detail">from <%= Array(email.mail.from).join(", ") %></span>
+        </span>
+        <span class="ui-row__value"><%= tag.time l(email.created_at, format: :short), datetime: email.created_at.iso8601 %></span>
+      </li>
+    <% end %>
+    <% if @unrouted.none? %>
+      <li class="ui-row"><span class="ui-row__label">None in the last week.</span></li>
+    <% end %>
+  </ul>
+  <p class="ui-group__help">The last week’s mail to this install that named no assistant, newest first, up to 50. Nothing was sent back.</p>
+</section>

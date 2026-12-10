@@ -6,6 +6,8 @@ module DurableAssistants
           @clients = urls.map { |collection| EventOnly.new(agent, collection:, entry:) }.index_by(&:list)
         end
 
+        def strict_reads! = @clients.each_value(&:strict_reads!)
+
         def lists = @clients.values.flat_map(&:lists)
         def items(list, ...) = pinned(list).items(list, ...)
         def item(list, ...) = pinned(list).item(list, ...)

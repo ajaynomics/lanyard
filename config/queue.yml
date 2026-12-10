@@ -16,9 +16,9 @@ default: &default
     # and mail reached an agent in 10-66 s (#262). This worker's process also
     # holds the connections that say the moment a message lands
     # (config/initializers/solid_queue.rb, MailIdler), so there is one idler
-    # and no new role in the deploy. Two threads, not three: a watcher takes a
-    # database connection of its own for the moment it enqueues a read, and
-    # this process's pool is the same five as any other's (config/database.yml).
+    # and no new role in the deploy. A watcher takes a database connection of
+    # its own for the moment it enqueues a read; config/job_role.rb counts it
+    # in the pool of the role's one process.
     - queues: mail
       threads: 2
       processes: 1
@@ -29,6 +29,8 @@ default: &default
       threads: 2
       processes: 1
       polling_interval: 1
+    # Processes count only when forked (SOLID_QUEUE_SUPERVISOR_MODE=fork):
+    # bin/jobs runs every worker as threads of one process (config/job_role.rb).
     - queues: "*"
       threads: 3
       processes: <%= ENV.fetch("JOB_CONCURRENCY", 1) %>

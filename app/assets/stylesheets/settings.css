@@ -52,6 +52,9 @@
   .wallet__phrase { font-size: var(--text-lg); white-space: nowrap; overflow-wrap: normal; margin-block: var(--space-1); }
   /* On a phone its two buttons go under the words, which keep the row's width. */
   @media (max-width: 599px) { .wallet__sign-in > .ui-row__value { flex-basis: 100%; } }
+  /* An agent's address's domain and Change, kept together; on a phone, one line under the field. */
+  .agent-email__change { display: flex; align-items: center; gap: var(--space-2); white-space: nowrap; }
+  @media (max-width: 599px) { .agent-email__change { flex-basis: 100%; justify-content: flex-end; } }
   /* The whole row opens its page; its own buttons sit above that. */
   .ui-row__stretch { text-decoration: none; &::after { content: ""; position: absolute; inset: 0; } }
   .ui-row__stretch ~ .ui-row__value { position: relative; z-index: 1; }
@@ -115,23 +118,23 @@
   /* A logo, or a place: an initial or an icon on a rounded tile. */
   .ui-tile {
     flex: none; display: inline-grid; place-items: center; width: 1.75rem; height: 1.75rem; border-radius: 0.4375rem;
-    background: var(--avatar); color: white; font-size: var(--text-sm); font-weight: 600; --avatar: var(--avatar-5);
+    background: var(--tile); color: var(--tile-foreground); font-size: var(--text-sm); font-weight: 600;
     &[data-initials]::before { content: attr(data-initials); }
-    &[data-colour="0"] { --avatar: var(--avatar-0); } &[data-colour="1"] { --avatar: var(--avatar-1); } &[data-colour="2"] { --avatar: var(--avatar-2); }
-    &[data-colour="3"] { --avatar: var(--avatar-3); } &[data-colour="4"] { --avatar: var(--avatar-4); } &[data-colour="6"] { --avatar: var(--avatar-6); }
-    &[data-colour="7"] { --avatar: var(--avatar-7); }
-    &[data-icon]::before { content: ""; width: 1rem; height: 1rem; background: white; mask: var(--icon) center / contain no-repeat; }
-    &[data-icon="models"] { --avatar: var(--avatar-6); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5'%3E%3Crect x='5' y='5' width='14' height='14' rx='2'/%3E%3Cpath d='M9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M1 15h4M19 9h4M19 15h4'/%3E%3C/svg%3E"); }
-    &[data-icon="invitations"] { --avatar: var(--avatar-5); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linejoin='round'%3E%3Crect x='2' y='5' width='20' height='14' rx='2'/%3E%3Cpath d='M2 7l10 7 10-7'/%3E%3C/svg%3E"); }
-    &[data-icon="wallet"] { --avatar: var(--avatar-2); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linejoin='round'%3E%3Crect x='2' y='5' width='20' height='14' rx='2'/%3E%3Cpath d='M2 10h20'/%3E%3C/svg%3E"); }
-    &[data-icon="helpers"] { --avatar: var(--avatar-4); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round'%3E%3Ccircle cx='9' cy='8' r='4'/%3E%3Cpath d='M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6.3'/%3E%3C/svg%3E"); }
-    &[data-icon="workspaces"] { --avatar: var(--avatar-7); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='7' height='7' rx='1'/%3E%3Crect x='14' y='3' width='7' height='7' rx='1'/%3E%3Crect x='3' y='14' width='7' height='7' rx='1'/%3E%3Crect x='14' y='14' width='7' height='7' rx='1'/%3E%3C/svg%3E"); }
-    &[data-icon="usage"] { --avatar: var(--avatar-0); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round'%3E%3Cpath d='M4 20h16M7 16v-5M12 16V6M17 16v-8'/%3E%3C/svg%3E"); }
-    &[data-icon="connectors"] { --avatar: var(--avatar-3); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round'%3E%3Cpath d='M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4'/%3E%3C/svg%3E"); }
-    &[data-icon="notifications"] { --avatar: var(--avatar-1); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9a6 6 0 0 1 12 0c0 6 3 8 3 8H3s3-2 3-8M10 21h4'/%3E%3C/svg%3E"); }
-    &[data-icon="about"] { --avatar: oklch(0.6 0.01 260); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 11v6M12 7.5v.5'/%3E%3C/svg%3E"); }
-    &[data-icon="watch"] { --avatar: var(--avatar-7); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linejoin='round'%3E%3Crect x='6' y='6' width='12' height='12' rx='3'/%3E%3Cpath d='M9 6l1-4h4l1 4M9 18l1 4h4l1-4'/%3E%3C/svg%3E"); }
+    &[data-icon]::before { content: ""; width: 1rem; height: 1rem; background: currentColor; mask: var(--icon) center / contain no-repeat; }
+    &[data-icon="models"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5'%3E%3Crect x='5' y='5' width='14' height='14' rx='2'/%3E%3Cpath d='M9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M1 15h4M19 9h4M19 15h4'/%3E%3C/svg%3E"); }
+    &[data-icon="invitations"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linejoin='round'%3E%3Crect x='2' y='5' width='20' height='14' rx='2'/%3E%3Cpath d='M2 7l10 7 10-7'/%3E%3C/svg%3E"); }
+    &[data-icon="wallet"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linejoin='round'%3E%3Crect x='2' y='5' width='20' height='14' rx='2'/%3E%3Cpath d='M2 10h20'/%3E%3C/svg%3E"); }
+    &[data-icon="helpers"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round'%3E%3Ccircle cx='9' cy='8' r='4'/%3E%3Cpath d='M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6.3'/%3E%3C/svg%3E"); }
+    &[data-icon="workspaces"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='7' height='7' rx='1'/%3E%3Crect x='14' y='3' width='7' height='7' rx='1'/%3E%3Crect x='3' y='14' width='7' height='7' rx='1'/%3E%3Crect x='14' y='14' width='7' height='7' rx='1'/%3E%3C/svg%3E"); }
+    &[data-icon="all_agents"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linejoin='round'%3E%3Cpath d='M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E"); }
+    &[data-icon="usage"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round'%3E%3Cpath d='M4 20h16M7 16v-5M12 16V6M17 16v-8'/%3E%3C/svg%3E"); }
+    &[data-icon="connectors"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round'%3E%3Cpath d='M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4'/%3E%3C/svg%3E"); }
+    &[data-icon="notifications"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9a6 6 0 0 1 12 0c0 6 3 8 3 8H3s3-2 3-8M10 21h4'/%3E%3C/svg%3E"); }
+    &[data-icon="about"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 11v6M12 7.5v.5'/%3E%3C/svg%3E"); }
+    &[data-icon="watch"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linejoin='round'%3E%3Crect x='6' y='6' width='12' height='12' rx='3'/%3E%3Cpath d='M9 6l1-4h4l1 4M9 18l1 4h4l1-4'/%3E%3C/svg%3E"); }
   }
+  /* In the paperwork look every tile is one: the sage of its bubbles, with the brand's green mark. */
+  :root.paperwork .ui-tile { background: var(--bubble); color: var(--brand); &[data-icon]::before { background: currentColor; } }
   .ui-avatar[data-size="lg"] { width: 2.75rem; height: 2.75rem; font-size: var(--text-base); }
 }
 
@@ -145,6 +148,7 @@
     padding: var(--space-2) max(var(--space-4), env(safe-area-inset-right)) max(var(--space-12), env(safe-area-inset-bottom)) max(var(--space-4), env(safe-area-inset-left));
     & > form { display: grid; gap: var(--space-5); }
   }
+  .settings__header .agent-face { border-radius: 999px; }
   .settings__header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); & h1 { margin: 0; flex: 1; } }
   .settings__empty { margin: var(--space-12) 0 0; text-align: center; color: var(--muted-foreground); }
   /* A choice's warning (Move), marked as the cache miss is: the warning colour is too pale for the words themselves. */
@@ -164,6 +168,8 @@
     & > span::before { content: "✓ "; color: var(--success); }
   }
   .settings__empty { display: grid; justify-items: start; gap: var(--space-3); padding: var(--space-4); }
+  /* In a group, the box follows its title as rows do, with the group's gap and no margin of its own. */
+  .ui-group > .settings__empty { margin: 0; }
   .settings__problem {
     display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding: var(--space-3) var(--space-4);
     border: 1px solid var(--destructive); border-radius: var(--radius); & p { flex: 1 1 14rem; }
@@ -267,7 +273,7 @@
     .settings { grid-template-columns: 16rem minmax(0, 1fr); }
     .settings__nav {
       position: sticky; top: var(--header-height); height: calc(100dvh - var(--header-height)); overflow-y: auto;
-      border-right: 1px solid var(--border); background: color-mix(in oklch, var(--muted) 65%, transparent); backdrop-filter: blur(24px) saturate(1.6);
+      border-right: 1px solid var(--border); background: var(--sidebar); backdrop-filter: blur(24px) saturate(1.6);
     }
     .settings__pane { padding-top: var(--space-6); }
     .settings-nav__out { margin-bottom: var(--space-2); color: var(--muted-foreground); }
@@ -326,8 +332,11 @@
   :root:has(.settings) { --group: var(--card); }
   .settings :is(.input, .ui-row__input:focus) { background: var(--card); }
 }
+/* The paperwork (APP__PAPERWORK_LOOK) keeps its own ground, paper and lines at every width, as the sign-in and home
+   do: rows on its paper (--card), not on a mix of its ground, and no phone's grey page. */
+:root.paperwork:has(.settings) { --group: var(--card); }
 @media (max-width: 959px) and (prefers-color-scheme: light) {
-  :root:has(.settings) {
+  :root:not(.paperwork):has(.settings) {
     --background: oklch(0.962 0.004 286); --muted: oklch(0.925 0.004 286); --accent: var(--muted); --secondary: var(--muted);
     --muted-foreground: oklch(0.49 0.016 285.9); --border: oklch(0.9 0.004 286.3);
   }
@@ -388,3 +397,6 @@
   .ui-switch, .ui-switch::before { transition: none; }
   .settings__saved > span { animation: none; }
 }
+
+/* A key's prefix in an error stays on one line, as plain text people can copy. */
+.field__error .nowrap { white-space: nowrap; }

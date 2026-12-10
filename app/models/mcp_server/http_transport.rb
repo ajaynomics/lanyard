@@ -11,7 +11,7 @@ class McpServer::HttpTransport < MCP::Client::HTTP
 
   private
     # The gem has no public hook for this refresh, so this overrides its
-    # private MCP::Client::HTTP#attempt_refresh (pinned in the
+    # private MCP::Client::HTTP#attempt_refresh (mcp 1.10.0, pinned in the
     # Gemfile; test/models/mcp_server/http_transport_test.rb fails by name if
     # it moves). True sends the request once more, with the tokens the
     # connector now holds. With no refresh token the gem goes on as before,

@@ -29,6 +29,8 @@ module Workspaces
       def set_workspace
         scope = %w[ new create ].include?(action_name) ? Current.user.owned_workspaces : Current.user.workspaces
         @workspace = scope.find(params[:workspace_id])
+        # A self-serve workspace has no agent setups to approve.
+        raise ActiveRecord::RecordNotFound if @workspace.self_serve?
         work_in @workspace
       end
 

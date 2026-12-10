@@ -10,7 +10,7 @@ class Tool::CalendarSaveTask < Tool
   argument :notes, :string, required: false, max_length: 10_000
   argument :done, :boolean, required: false
   argument :repeat, :string, required: false, max_length: 200, description: Tool::Calendar::REPEAT_HELP
-  argument :alarm_minutes, :integer, required: false, minimum: -1, maximum: 40_320, description: "A reminder this many minutes before it is due; -1 removes the reminders."
+  argument :alarm_minutes, :integer, required: false, minimum: -1, maximum: 40_320, description: "A reminder this many minutes before it is due; -1 for no reminder at all, not even when it is due."
   argument :location, :string, required: false, max_length: 200,
     description: "A reminder on arriving at or leaving a saved place, by its name, beside any reminder at a time; empty removes it. " \
       "Places are those already on location reminders, as a phone sets them; an unknown one is refused, naming the saved ones."

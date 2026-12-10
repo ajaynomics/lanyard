@@ -6,6 +6,8 @@
 # gets it, which the session alone decides.
 class Push::DevicesController < ApplicationController
   def create
+    # A self-serve workspace's install has no iPhone app (Settings::WatchesController).
+    raise ActiveRecord::RecordNotFound if Current.workspace.self_serve?
     token = params.expect(:token).to_s.strip.downcase
     # The token belongs to the phone, not to an account: whoever signs in on it now is whom it notifies.
     Push::Device.where(token: token).where.not(user: Current.user).delete_all # tenancy-ok: one phone's token, taken over by the person now using it

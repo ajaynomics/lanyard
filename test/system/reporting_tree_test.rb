@@ -7,6 +7,7 @@ class ReportingTreeTest < ApplicationSystemTestCase
   setup do
     install_sidecar_settings
     sign_in_via_ajent
+    choose_the_list
     @owner = User.find_by!(oidc_sub: "42")
     @workspace = Workspace.make(name: "Juniper Studio", owner: @owner)
     @aster, @rill, @pip, @sable, @cove = %w[ Aster Rill Pip Sable Cove ].map { @owner.start_agent(it, workspace: @workspace) }
@@ -43,7 +44,7 @@ class ReportingTreeTest < ApplicationSystemTestCase
 
   test "on the phone reports expand, indent and move with their branch" do
     page.current_window.resize_to(390, 844)
-    visit root_path
+    visit conversations_path
     within(group) do
       assert_link "Rill"
       assert_selector ".tree-toggle[title='1 direct report']", text: "1"
@@ -55,7 +56,7 @@ class ReportingTreeTest < ApplicationSystemTestCase
           const root = rail.closest('.tree-branch')
           const leaf = rail.querySelector(':scope > .tree-branch > details > .tree-children > .tree-branch')
           return [getComputedStyle(rail).borderInlineStartWidth, leaf.getBoundingClientRect().left - root.getBoundingClientRect().left,
-            document.documentElement.scrollWidth - window.innerWidth]
+            Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)]
         })(arguments[0])
       JS
       assert_equal [ "1px", 24, 0 ], geometry
@@ -156,7 +157,8 @@ class ReportingTreeTest < ApplicationSystemTestCase
       fill_in "Type Rill to confirm", with: "Rill"
       click_button "Delete Rill"
     end
-    assert_selector "h1", text: "Agents"
+    assert_selector ".home-card"
+    visit conversations_path
     assert_selector "#{reports(@aster)} #{row(@pip)}"
     assert_no_link "Rill"
   end
@@ -198,7 +200,8 @@ class ReportingTreeTest < ApplicationSystemTestCase
     page.current_window.resize_to(390, 844)
     [ conversations_path, conversations_path(lens: "chart") ].each do |path|
       visit path
-      assert_no_selector ".agent-lenses"
+      assert_selector ".agent-lenses"
+      within(".agent-lenses") { assert_no_link "Chart" }
       leaf = find("#{reports(@aster)} #{reports(@rill)} #{row(@pip)}")
       assert_equal 24, leaf.evaluate_script("this.closest('.tree-branch').getBoundingClientRect().left - this.closest('.tree').firstElementChild.getBoundingClientRect().left")
     end
@@ -206,15 +209,16 @@ class ReportingTreeTest < ApplicationSystemTestCase
     assert_current_path conversation_path(@pip.conversation)
   end
 
-  test "on a phone an open thread's Agents goes back to the indented list" do
+  test "on a phone an open thread's Your office goes back to the indented list" do
     page.current_window.resize_to(390, 844)
     visit conversation_path(@pip.conversation)
     # A phone has no side panel over the thread: Agents is a way back, as Messages has.
     assert_no_button "Agents"
-    click_link "Agents"
-    assert_current_path root_path
-    assert_selector "h1", text: "Agents"
-    assert_no_selector ".agent-lenses"
+    click_link "Your office"
+    assert_current_path conversations_path
+    assert_selector "h1", text: "Your office"
+    assert_selector ".agent-lenses"
+    within(".agent-lenses") { assert_no_link "Chart" }
     leaf = find("#{reports(@aster)} #{reports(@rill)} #{row(@pip)}")
     assert_equal 24, leaf.evaluate_script("this.closest('.tree-branch').getBoundingClientRect().left - this.closest('.tree').firstElementChild.getBoundingClientRect().left")
   end
@@ -284,7 +288,7 @@ class ReportingTreeTest < ApplicationSystemTestCase
         assert_no_selector selector
         trigger.click
         assert_selector selector
-        find("h1", text: "Agents").click
+        find("h1", text: "Your office").click
         assert_no_selector selector
       end
     end

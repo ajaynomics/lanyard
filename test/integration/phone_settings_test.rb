@@ -65,7 +65,7 @@ class PhoneSettingsTest < ActionDispatch::IntegrationTest
       assert_select "input[name=_method][value=delete]"
       assert_select "button[data-turbo-confirm*='signs out your Watch']", "Sign out"
     end
-    assert_select "#settings_sign_out_help", /Also signs out the Watch and stops this iPhone's notifications/
+    assert_select "#settings_sign_out_help", /Also signs out the Watch and stops this iPhone’s notifications/
 
     @user.watches.create!(name: "Robin's Watch")
     get settings_path, headers: APP_V3
@@ -201,6 +201,16 @@ class PhoneSettingsTest < ActionDispatch::IntegrationTest
     assert_redirected_to settings_watches_path
   end
 
+  test "a self-serve workspace has no Apple Watch: its install has no iPhone app to hand a Watch its token" do
+    @user.workspaces.sole.update!(self_serve: true)
+
+    get settings_path, headers: APP_V3
+    assert_select ".settings-nav__link[href=?]", settings_watches_path, count: 0
+    assert_select ".settings-nav__link[href=?]", settings_notifications_path, 1
+    get settings_watches_path
+    assert_response :not_found
+  end
+
   test "Notifications is a page of its own, and on this iPhone means this phone, not another of the person's" do
     with_apns do
       @user.push_devices.create!(token: "b2" * 32, environment: "sandbox") # another phone, signed in elsewhere
@@ -227,21 +237,23 @@ class PhoneSettingsTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "the app's Settings tab is drawn from /settings.json: each place once, Models and Invitations for an admin only" do
+  test "the app's Settings tab is drawn from /settings.json: each place once, Invitations and All assistants for an admin only, Models the workspace's own for an owner" do
     get settings_path(format: :json)
     assert_response :success
     sections = response.parsed_body.fetch("sections")
     assert_equal [ "Profile", nil, nil, "Agents" ], sections.pluck("title")
     places = sections.flat_map { it["places"] }
-    assert_equal [ "account", "notifications", "watch", "models", "invitations", "workspaces", "connectors", "helpers", "usage", "agent" ], places.pluck("id")
+    assert_equal [ "account", "notifications", "watch", "models", "invitations", "all_agents", "workspaces", "connectors", "helpers", "usage", "agent" ], places.pluck("id")
     assert_equal places.pluck("path").uniq, places.pluck("path"), "no two rows open the same page"
     assert_equal [ "You", "/settings/account" ], places.first.values_at("name", "path")
     assert_equal [ @agent.name, agent_path(@agent) ], places.last.values_at("name", "path")
 
     with_setting(:access, :admins, []) { get settings_path(format: :json) }
-    ids = response.parsed_body["sections"].flat_map { it["places"] }.pluck("id")
-    assert_not_includes ids, "models"
-    assert_not_includes ids, "invitations"
+    places = response.parsed_body["sections"].flat_map { it["places"] }
+    assert_equal workspace_credentials_path(@agent.workspace), places.find { it["id"] == "models" }&.dig("path"),
+      "anyone else's Models is their own workspace's sign-ins and keys"
+    assert_not_includes places.pluck("id"), "invitations"
+    assert_not_includes places.pluck("id"), "all_agents"
   end
 
   # Before, the row said nothing once it was drawn from /settings.json; before

@@ -12,7 +12,7 @@ module Agents
     def create
       @mailbox = @agent.mail_accounts.new(params.expect(mailbox: %i[ address imap_host imap_port vault_entry folder_names ]).merge(read_only: true))
       if @mailbox.save
-        saved agent_channels_path(@agent)
+        saved agent_section_path(@agent, :channels)
       else
         render "agents/channels/show", status: :unprocessable_entity
       end
@@ -20,7 +20,7 @@ module Agents
 
     def destroy
       @agent.mail_accounts.where(read_only: true).find(params[:id]).destroy!
-      saved agent_channels_path(@agent)
+      saved agent_section_path(@agent, :channels)
     end
   end
 end

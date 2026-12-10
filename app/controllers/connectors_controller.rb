@@ -10,6 +10,8 @@ class ConnectorsController < ApplicationController
 
   layout "settings", only: %i[ index show ]
 
+  before_action :set_return_conversation, only: :create
+
   def index
     @connectors = Current.workspace.mcp_servers.global
   end
@@ -19,9 +21,13 @@ class ConnectorsController < ApplicationController
   def show
     @connector = find_in_workspace(:connectors, params[:id])
     raise ActiveRecord::RecordNotFound, "#{@connector} is one agent's" if @connector.conversation_id
+    render :unavailable if @connector.unavailable_in_self_serve?
   end
 
   def create
+    unfinished = unfinished_gallery_connector
+    return sign_in_to(unfinished) if unfinished
+
     connectors = new_connectors
     if (invalid = connectors.find(&:invalid?))
       return redirect_to added_from, alert: "#{invalid.name}: #{invalid.errors.full_messages.to_sentence}"
@@ -40,7 +46,7 @@ class ConnectorsController < ApplicationController
     changes = params.expect(connector: %i[ enabled loaded asks_every_write ])
     # A person's connector is core or lookup for each agent, on its Tools (Agents::CoreConnectorsController).
     changes = changes.except(:loaded) if connector.conversation_id.nil?
-    return redirect_to connector_page(connector), alert: "Only #{Current.workspace.owner} or the install's owner turns #{connector} on." if turning_on_an_office_connector?(connector, changes)
+    return redirect_to connector_page(connector), alert: "Only #{Current.workspace.owner} or the install’s owner turns #{connector} on." if turning_on_an_office_connector?(connector, changes)
     updated = connector.with_lock do
       raise ActiveRecord::RecordNotFound if connector.gmail_grant?
       connector.update(changes)
@@ -51,7 +57,7 @@ class ConnectorsController < ApplicationController
 
   def destroy
     connector = find_in_workspace(:connectors, params[:id])
-    return redirect_to(connector_page(connector), alert: "#{connector} is the install's; switch it off instead.") if connector.install
+    return redirect_to(connector_page(connector), alert: "#{connector} is the install’s; switch it off instead.") if connector.install
     connector.with_lock do
       if connector.gmail_grant?
         raise ActiveRecord::RecordNotFound unless connector.gmail_grant_owner?(Current.user) && connector.gmail_grant["revoked_at"]
@@ -80,6 +86,29 @@ class ConnectorsController < ApplicationController
       else [ fields.except(:json, :conversation_id, :gallery) ]
       end
       entries.map { Current.workspace.mcp_servers.new(it.merge(user: Current.user, conversation: conversation)) }
+    end
+
+    # The chat's Connect offer (only a name and a gallery entry) pressed again on one this
+    # person added and never signed in to (they left the service's page) carries on with its
+    # sign-in, as its own page's Sign in does. A form with more in it adds a connector as ever.
+    def unfinished_gallery_connector
+      fields = params[:connector]
+      return unless fields.try(:keys)&.sort == %w[ gallery name ]
+      Current.workspace.mcp_servers.global
+        .find_by(user: Current.user, name: fields[:name], url: McpServer.gallery_attributes(fields[:gallery])[:url])
+        &.then { it if it.resumable_by?(Current.user) }
+    end
+
+    # A Connect pressed in a thread (return_to_conversation_id) comes back to that thread
+    # once the service lets the person in (Connectors::CallbacksController); any other, to the connector's page.
+    def sign_in_to(connector)
+      session[:connect_return] = (@return_conversation && [ connector.id, @return_conversation.id ])
+      super
+    end
+
+    def set_return_conversation
+      id = params[:return_to_conversation_id]
+      @return_conversation = Current.workspace.conversations.find(id) if id.present?
     end
 
     def conversation

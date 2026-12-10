@@ -5,8 +5,9 @@
 <% manager = tree.unlisted_manager(conversation) %>
 <%= tag.li class: ["tree-branch", ("tree-branch--group" if children.any?)], data: { agent: agent.id },
       style: ("--tree-offset: #{tree.depth(conversation)}" if manager) do %>
-  <div class="tree-row">
-    <%= render "conversations/conversation", conversation: conversation, current: current, waiting: tree.waiting(conversation) %>
+  <%# In the phone app, holding the row opens its menu as the app's own sheet (native--context-menu). -%>
+  <%= tag.div class: "tree-row", data: { controller: "native--context-menu", native__context_menu_title_value: agent.to_s, action: context_menu_hold } do %>
+    <%= render "conversations/conversation", conversation: conversation, current: current, waiting: tree.waiting(conversation), waiting_for: tree.waiting_for(conversation) %>
     <%= render "conversations/row_menu", conversation: conversation, owner: owner %>
     <% if children.any? %>
       <% waiting = tree.waiting_below(conversation) %>
@@ -17,7 +18,7 @@
     <% if manager %>
       <span class="tree-manager">Reports to <%= manager %></span>
     <% end %>
-  </div>
+  <% end %>
   <% if children.any? %>
     <%= tag.details open: expanded, data: { action: "toggle->reporting-tree#remember", group: agent.id, was_open: expanded, name: agent.name } do %>
       <%= tag.summary class: "button tree-control tree-toggle", title: pluralize(children.size, "direct report"), data: { variant: "ghost", size: "icon" },

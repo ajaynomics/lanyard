@@ -46,7 +46,7 @@ class CampfireBotTest < ActionDispatch::IntegrationTest
     assert @bot.reload.heard_in?(3)
   end
 
-  # Ajay, 18 Nov (#258): a room post starts a turn only when it @mentions the
+  # #258: a room post starts a turn only when it @mentions the
   # agent; any other stays in the room, for campfire_history. Campfire posts a
   # bot only those and direct-room messages, but the app checks for itself.
   test "a room post that doesn't mention the agent starts no turn; a mention, or a direct room, does" do

@@ -48,7 +48,7 @@ class WorkspacesOverviewTest < ActionDispatch::IntegrationTest
       assert_no_match "An old failure.", response.body, "a call that failed more than a day ago is no longer news"
     end
     assert_select "#workspace_health_#{@bob.personal_workspace.id}" do
-      assert_select "a[href=?]", conversation_path(@bob.agents.find_by!(workspace: @bob.personal_workspace).conversation), text: /Bob's assistant.*Idle/m
+      assert_select "a[href=?]", conversation_path(@bob.agents.find_by!(workspace: @bob.personal_workspace).conversation), text: /Assistant.*Idle/m
       assert_select "section[aria-label^='Waiting']", text: /Nothing is waiting/
       assert_select "section[aria-label^='Errors']", text: /None in the last 24 hours/
     end
@@ -153,7 +153,7 @@ class WorkspacesOverviewTest < ActionDispatch::IntegrationTest
     get workspaces_path
     assert_select "a[href=?]", workspaces_overview_path, text: /Overview/
 
-    get root_path
+    get conversations_path
     assert_select ".agent-groups__more a[href=?]", workspaces_overview_path, text: "Overview"
   end
 

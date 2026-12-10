@@ -168,6 +168,11 @@ class Tool
   # Whether a person answers first; a tool may decide by its arguments (Tool::SendEmail).
   def asks = self.class.asks
 
+  # Whether the workspace owner's own message started this call's run, with
+  # nothing from anyone since (Conversation#owners_message): typed in the app,
+  # texted from her confirmed phone, or mailed from her address, authenticated.
+  def owners_ask? = conversation.owners_message(before: invocation.created_at || Time.current).present?
+
   # A tool's own condition beyond the agent listing it, checked before it runs
   # and again after a person approves.
   def permitted? = true

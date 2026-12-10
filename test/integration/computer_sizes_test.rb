@@ -22,7 +22,7 @@ class ComputerSizesTest < ActionDispatch::IntegrationTest
 
   test "the owner sets the workspace's default size, and its agents' Sprites are made with it" do
     get workspace_path(@workspace)
-    assert_select "#computer_size", /Each new conversation's computer: 2 CPUs, 2 GiB memory, 8 GiB disk/
+    assert_select "#computer_size", /Each new conversation’s computer: 2 CPUs, 2 GiB memory, 8 GiB disk/
 
     patch workspace_computer_size_path(@workspace), params: { workspace: { computer_cpus: "1", computer_memory_mib: "1024", computer_disk_mib: "" } }
     assert_redirected_to workspace_path(@workspace)
@@ -37,7 +37,7 @@ class ComputerSizesTest < ActionDispatch::IntegrationTest
 
     assert_response :unprocessable_entity
     assert_select "#computer_size p.field__error", text: "Memory can be at most 2 GiB on this install"
-    assert_select "#computer_size", /Each new conversation's computer: 2 CPUs, 2 GiB memory, 8 GiB disk/, "what is in use, not what was refused"
+    assert_select "#computer_size", /Each new conversation’s computer: 2 CPUs, 2 GiB memory, 8 GiB disk/, "what is in use, not what was refused"
     assert_nil @workspace.reload.computer_memory_mib
   end
 
@@ -46,7 +46,7 @@ class ComputerSizesTest < ActionDispatch::IntegrationTest
       @workspace.update!(computer_memory_mib: 4096)
       get agent_computer_path(@agent)
       assert_select "#computer_size", /2 CPUs, 4 GiB memory, 8 GiB disk/
-      assert_select "#computer_size select[name='computer[memory_mib]'] option[selected]", /Workspace's \(4 GiB\)/
+      assert_select "#computer_size select[name='computer[memory_mib]'] option[selected]", /Workspace’s \(4 GiB\)/
       assert_select "#computer_size", /made from now on/
       assert_select "#computer_size", /an operator remakes it/
 

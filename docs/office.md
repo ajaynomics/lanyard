@@ -48,6 +48,14 @@ patterns over the server's tool names, with the policy above each:
 - **Everywhere.** Deleting, merging and restoring are people's. No pattern
   matches those verbs.
 
+### Wiki document edits
+
+After a patch, append or prepend, the office wiki's `update_document` returns
+a success flag, document ID, title and URL when it recognizes the receipt.
+It never echoes the page. If the receipt is unavailable, the edit may still
+have landed. Use `fetch` to check before retrying. Replace, errors and
+approvals are unchanged.
+
 ### Wiki attachments
 
 **Upload.** `mcp__wiki__upload_attachment(attachments, name?, content_type?)`
@@ -133,6 +141,11 @@ above are the owner's: only a workspace the install's owner owns uses them. Any 
 workspace turns one on only with a key of its own (below), so a person who is
 not the install's owner never reaches, through their own workspace, what the
 install's key reaches.
+
+`APP__CRM=false` takes the CRM out of the office's connectors for the whole
+install (`McpServer.crm?`): it shows on no page, its pages are not found, and
+no agent has its tools. A workspace that had turned it on loses it on the next
+run of `InstallConnectorsJob`, as when its entry goes.
 
 Any member switches one off on its page; only the workspace's owner or the
 install's switches it back on. The install never switches one back on by

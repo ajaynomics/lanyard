@@ -1,8 +1,9 @@
 <%# locals: (workspace:, connectors:) -%>
 <%# The install's connectors (wiki, CRM) this workspace hasn't turned on. Its owner, or the install's owner, turns
-    one on. The install's own key works only in a workspace the install's owner owns; any other needs its own. -%>
+    one on. The install's own key works only in a workspace the install's owner owns; any other needs its own.
+    A self-serve workspace has none (McpServer::SelfServe), so none is offered. -%>
 <% entries = workspace.install_entries.except(*connectors.filter_map(&:install)) %>
-<% if entries.any? %>
+<% if entries.any? && !workspace.self_serve? %>
   <% may = workspace.turns_on_install_connectors?(Current.user) %>
   <section class="ui-group" aria-labelledby="office_connectors_title">
     <h2 class="ui-group__title" id="office_connectors_title">Office connectors</h2>
@@ -17,7 +18,7 @@
               <% elsif entry[:api_key].blank? && workspace.installs_keys? %>
                 Off. The install has no key for it, so it works here once this workspace has one of its own.
               <% elsif entry[:api_key].blank? %>
-                Off. The install's key is only for its owner's workspaces; this one needs its own.
+                Off. The install’s key is only for its owner’s workspaces; this one needs its own.
               <% elsif may %>
                 Off. Turn it on and every agent here can use it.
               <% else %>

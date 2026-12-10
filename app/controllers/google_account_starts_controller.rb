@@ -1,4 +1,6 @@
 class GoogleAccountStartsController < ApplicationController
+  include GoogleSignInStart
+
   allow_unauthenticated_access only: %i[ show create callback ]
   # Visit analytics keep the full landing URL, including the provider query.
   skip_before_action :track_ahoy_visit
@@ -29,15 +31,7 @@ class GoogleAccountStartsController < ApplicationController
     return head :bad_request unless (fields.keys - allowed).empty?
     return preview if preview?
 
-    browser = cookies[browser_cookie]
-    browser = SecureRandom.urlsafe_base64(32) unless GoogleAccountStart.browser_nonce?(browser)
-    url = GoogleAccountStart.start(fields["start_token"], browser: browser)
-    return failed(:gone) unless url
-
-    cookies[browser_cookie] = { value: browser, httponly: true, secure: request.ssl?, same_site: :lax,
-      path: "/", expires: GoogleAccountStart::LASTS.from_now }
-    # The provider URL includes state. Don't emit Rails' redirect log for it.
-    head :see_other, location: url
+    start_google_sign_in(fields["start_token"]) || failed(:gone)
   end
 
   def callback
@@ -55,14 +49,13 @@ class GoogleAccountStartsController < ApplicationController
     return failed(:unprocessable_content) unless identity_matches?(attempt, connector, grant, tokens)
     return failed(:gone) unless attempt.save_grant(tokens)
     @agent_name = connector.conversation.agent.name if connector.gmail_grant?
+    @self_serve = connector.workspace&.self_serve?
     render :complete
   rescue DurableAssistants::Google::Error
     failed(:unprocessable_content)
   end
 
   private
-    def browser_cookie = request.ssl? ? "__Host-google_account_start" : "google_account_start"
-
     def preview?
       request.media_type == "application/x-www-form-urlencoded" && request.request_parameters["preview"] == "1"
     end

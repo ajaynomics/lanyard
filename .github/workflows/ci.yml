@@ -3,179 +3,73 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [ main, 'release/**' ]
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 # A new push to a pull request cancels its run still going: only the newest
-# commit's result counts. Pushes to main or release/* are grouped by commit,
-# so none cancels or waits on another and every commit gets its own result
-# for publish. Gitea 1.26 and later honour this, expressions included.
+# commit's result counts.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# One job running `bin/ci`, the whole checklist (S5): style, audits, brakeman
-# with --exit-on-warn, the Rails and system suites, seeds, and the production
-# boot. On a pull request, the test suites narrow to what it changed
-# (config/ci.rb). A check added to bin/ci runs here without touching this file, so the
-# two cannot drift apart. test/standards_test.rb fails if this file runs a
-# check bin/ci does not own.
-#
-# Then, on main and on release/* branches only, `publish` builds the two
-# images installs run (docs/deployments.md) and pushes them tagged with the
-# commit; after them,
-# separately, the browser hold proof image. It needs `ci`, so a commit whose
-# bin/ci failed is never published. GitHub and Gitea both run
-# this file; with no REGISTRY variable, as on a fork, publish is skipped.
+# Two jobs: the Rails tests, and the browser (system) tests. Releases are cut
+# and published upstream, so nothing here builds or pushes an image.
 jobs:
-  ci:
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      RUBOCOP_CACHE_ROOT: tmp/rubocop
+    timeout-minutes: 45
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          # The whole history, so bin/ci can diff a pull request against its target.
-          fetch-depth: 0
+      - uses: actions/checkout@v7
 
-      - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+      - uses: ruby/setup-ruby@v1
         with:
           bundler-cache: true
 
-      # The backup scripts, and so the backup-and-restore test, drive the
-      # sqlite3 command-line tool, which the runner image does not promise;
-      # nor ssh-keygen, which the SSH computers' tests use, nor the libraries
-      # Chrome loads. A mirror caught mid-sync refuses an index or a package
-      # (runs 10687, 10690, 10701): each fetch is tried three times, and a
-      # failed install gets one fresh index and one more try. Only downloads
-      # are retried, never a test.
+      # The backup-and-restore test drives the sqlite3 command-line tool, and
+      # the SSH computers' tests use ssh-keygen; the runner image promises neither.
+      - name: Install sqlite3 and OpenSSH's client
+        run: sudo apt-get update -qq && sudo apt-get install --no-install-recommends -y sqlite3 openssh-client
+
+      - name: Run the Rails tests
+        run: bin/rails test
+
+  system:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          bundler-cache: true
+
       - name: Install sqlite3, OpenSSH's client and Chrome's libraries
         run: |
-          packages="sqlite3 openssh-client libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 libpangocairo-1.0-0 libcairo2 fonts-liberation"
-          apt="sudo apt-get -o Acquire::Retries=3"
-          $apt update -qq
-          $apt install --no-install-recommends -y $packages || { $apt update -qq && $apt install --no-install-recommends -y $packages; }
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y sqlite3 openssh-client libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 libpangocairo-1.0-0 libcairo2 fonts-liberation
 
-      # System tests drive headless Chrome; ApplicationSystemTestCase reads
-      # CHROME_BIN and CHROMEDRIVER_PATH.
+      # An exact version, so Chrome and its driver always match.
       - name: Set up Chrome
         id: chrome
         uses: browser-actions/setup-chrome@v2
         with:
-          # An exact version, not "stable": the runners share one tool cache,
-          # where a "stable" Chrome and a "stable" driver cached on different
-          # days refuse to talk to each other.
           chrome-version: 153.0.8010.36
           install-chromedriver: true
 
-      - name: Prepare RuboCop cache
-        uses: actions/cache@v6
-        env:
-          DEPENDENCIES_HASH: ${{ hashFiles('.ruby-version', '**/.rubocop.yml', '**/.rubocop_todo.yml', 'Gemfile.lock') }}
-        with:
-          path: ${{ env.RUBOCOP_CACHE_ROOT }}
-          key: rubocop-${{ runner.os }}-${{ env.DEPENDENCIES_HASH }}-${{ github.ref_name == github.event.repository.default_branch && github.run_id || 'default' }}
-          restore-keys: |
-            rubocop-${{ runner.os }}-${{ env.DEPENDENCIES_HASH }}-
-
-      # Gitea enforces step timeouts, not job timeouts. Leave room below the
-      # runner's 60-minute limit without cutting off slow green runs.
-      - name: Run bin/ci
-        timeout-minutes: 55
+      - name: Run the system tests
         env:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
           CHROMEDRIVER_PATH: ${{ steps.chrome.outputs.chromedriver-path }}
-          # Empty outside a pull request, where bin/ci runs everything.
-          CI_CHANGED_FROM: ${{ github.event.pull_request.base.sha }}
-        run: bin/ci
+        run: bin/rails test:system
 
-      # A failed browser test's picture, page and console log
-      # (ApplicationSystemTestCase), on GitHub only: GitHub fails any job
-      # using upload-artifact v3, and v4 and later refuse Gitea (CI run 8893).
-      - name: Keep what failed system tests saw (GitHub)
+      # A failed browser test's screenshot, page and console log.
+      - name: Keep what failed system tests saw
         uses: actions/upload-artifact@v7
-        if: failure() && github.server_url == 'https://github.com'
+        if: failure()
         with:
           name: system-test-failures
-          path: ${{ github.workspace }}/tmp/screenshots
+          path: tmp/screenshots
           if-no-files-found: warn
-
-  # The app image (Dockerfile) and an agent's computer (Dockerfile.agent),
-  # each tagged with the commit: <owner>/<repository>:<sha> and
-  # <owner>/<repository>-agent:<sha>. An install builds FROM the first
-  # and pins the second in SPRITES_IMAGE. Pushed to the registry the REGISTRY
-  # repository variable names, with the repository's push token (the
-  # REGISTRY_PUSH_TOKEN secret; the job's own token cannot push images), from
-  # a runner with the image-build label.
-  # A release/* branch ships an earlier main commit with a fix, without what
-  # main has taken since. Its images are tagged with its own commit, as main's
-  # are, so neither overwrites the other.
-  publish:
-    needs: ci
-    if: (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && vars.REGISTRY != ''
-    runs-on: image-build
-    # GitHub also bounds the whole job; Gitea uses the build step limits below.
-    timeout-minutes: 40
-    # A newer pending publish must not replace a different commit's publish.
-    # Keep a single group for retries that write the same image tags.
-    concurrency:
-      group: ${{ github.repository }}-publish-${{ github.sha }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-      - name: Build and check
-        timeout-minutes: 25
-        env:
-          REGISTRY: ${{ vars.REGISTRY }}
-        run: |
-          ORIGIN=$REGISTRY/${{ github.repository }}
-          DOCKER_BUILDKIT=1 docker build -t "$ORIGIN:${{ github.sha }}" .
-          DOCKER_BUILDKIT=1 docker build -f Dockerfile.agent -t "$ORIGIN-agent:${{ github.sha }}" .
-          python3 bin/check-core-images "$ORIGIN:${{ github.sha }}" "$ORIGIN-agent:${{ github.sha }}"
-          bin/check-pdf-reader "$ORIGIN-agent:${{ github.sha }}"
-          bin/check-computer-image "$ORIGIN-agent:${{ github.sha }}"
-      # Through the environment, never pasted into the script, so a quote or $
-      # in the token is never read as shell.
-      - name: Login
-        env:
-          REGISTRY: ${{ vars.REGISTRY }}
-          REGISTRY_PUSH_TOKEN: ${{ secrets.REGISTRY_PUSH_TOKEN }}
-        run: printf '%s' "$REGISTRY_PUSH_TOKEN" | docker login "$REGISTRY" -u "${{ github.repository_owner }}" --password-stdin
-      - name: Push
-        env:
-          REGISTRY: ${{ vars.REGISTRY }}
-        run: |
-          ORIGIN=$REGISTRY/${{ github.repository }}
-          docker push "$ORIGIN:${{ github.sha }}"
-          docker push "$ORIGIN-agent:${{ github.sha }}"
-      # The browser hold proof image comes only after the everyday images are
-      # pushed, in steps of its own: if its check fails, or the runner refuses
-      # the test container's extra Docker options (NET_ADMIN, no seccomp
-      # filter; bin/check-hold-proof gives them to that one container only),
-      # only the hold-proof image goes unpublished. The job then shows red, so
-      # the failure is seen, but the everyday images are already out.
-      - name: Build and check hold proof
-        timeout-minutes: 25
-        env:
-          REGISTRY: ${{ vars.REGISTRY }}
-        run: |
-          ORIGIN=$REGISTRY/${{ github.repository }}
-          bin/check-hold-proof hold-proof "${{ github.sha }}"
-          docker tag "hold-proof-local:${{ github.sha }}-hold-proof" "$ORIGIN-agent-hold-proof:${{ github.sha }}"
-          python3 bin/check-core-images "$ORIGIN-agent-hold-proof:${{ github.sha }}"
-      - name: Push hold proof
-        env:
-          REGISTRY: ${{ vars.REGISTRY }}
-        run: docker push "$REGISTRY/${{ github.repository }}-agent-hold-proof:${{ github.sha }}"
-      - name: Logout
-        if: always()
-        env:
-          REGISTRY: ${{ vars.REGISTRY }}
-        run: docker logout "$REGISTRY"

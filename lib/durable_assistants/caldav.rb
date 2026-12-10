@@ -12,6 +12,7 @@ module DurableAssistants
     TIMEOUT = 15 # seconds
     SEGMENT = /\A[A-Za-z0-9][\w.@-]*\z/ # a list's or an item's name in a path
     KINDS = { "events" => "VEVENT", "tasks" => "VTODO" }.freeze
+    DAV_NAMESPACES = { "d" => "DAV:", "c" => "urn:ietf:params:xml:ns:caldav" }.freeze
 
     # Its message is written for the agent: what failed and why, never what
     # an item holds. The status is the server's answer, if it gave one.
@@ -38,12 +39,25 @@ module DurableAssistants
       REQUEST_HAS_BODY = RESPONSE_HAS_BODY = true
     end
 
+    class MakeCalendar < Net::HTTPRequest
+      METHOD = "MKCALENDAR"
+      REQUEST_HAS_BODY = RESPONSE_HAS_BODY = true
+    end
+
     def self.url = DurableAssistants.config(:caldav, :url).presence
     def self.configured? = url.present?
 
-    def initialize(username, password)
+    # On the install's server her home is /<username>/; on her mailbox's
+    # (Agent::Mailbox) it is the whole address it is given.
+    def initialize(username, password, home: nil)
       @username, @password = username, password
-      @base = URI(self.class.url.to_s.delete_suffix("/") + "/")
+      @base = URI(home || self.class.url.to_s.delete_suffix("/") + "/")
+      @home = home ? @base.path : "/#{username}/"
+    end
+
+    def strict_reads!
+      @strict_reads = true
+      self
     end
 
     # Every list in the account's home that holds events or tasks, each saying
@@ -58,7 +72,9 @@ module DurableAssistants
     def items(list, kind, from: nil, to: nil)
       multistatus("REPORT", path(list), calendar_query(kind, from, to), depth: 1).filter_map do |response|
         id, data = name_in(response, under: path(list))&.delete_suffix(".ics"), response.at_xpath(".//calendar-data")&.text
-        [ id, etag(response.at_xpath(".//getetag")&.text), Icalendar::Calendar.parse(data).first ] if id && data.present?
+        calendar = Icalendar::Calendar.parse(data).first if id && data.present?
+        incomplete_calendar! if @strict_reads && (!calendar || (kind == "events" && calendar.events.empty?))
+        [ id, etag(response.at_xpath(".//getetag")&.text), calendar ] if id && data.present?
       end
     end
 
@@ -78,6 +94,19 @@ module DurableAssistants
 
     def delete(list, id, etag)
       ensure!(request(Net::HTTP::Delete, path(list, id), nil, { "If-Match" => etag }), "delete #{id}")
+    end
+
+    # One list in the home for her events and reminders both. One there
+    # already is hers to keep: MXroute answers 409 for it, RFC 4791 405.
+    def make_calendar(list = "calendar", name:)
+      response = request(MakeCalendar, path(list), <<~XML, { "Content-Type" => "application/xml; charset=utf-8" })
+        <?xml version="1.0" encoding="utf-8"?>
+        <C:mkcalendar xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:set><D:prop>
+          <D:displayname>#{name.encode(xml: :text)}</D:displayname>
+          <C:supported-calendar-component-set><C:comp name="VEVENT"/><C:comp name="VTODO"/></C:supported-calendar-component-set>
+        </D:prop></D:set></C:mkcalendar>
+      XML
+      ensure!(response, "make the calendar") unless response.is_a?(Net::HTTPConflict) || response.is_a?(Net::HTTPMethodNotAllowed)
     end
 
     private
@@ -101,7 +130,7 @@ module DurableAssistants
         </D:propfind>
       XML
 
-      def home = "/#{@username}/"
+      def home = @home
 
       def path(list, id = nil)
         raise Error, "#{list.inspect} is not a list's name." unless list.to_s.match?(SEGMENT)
@@ -145,10 +174,13 @@ module DurableAssistants
         nil
       end
 
-      # A collection the PROPFIND described, as the tools name it, if it holds events or tasks.
+      # A calendar the PROPFIND described, as the tools name it, if it holds events or tasks.
+      # Radicale gives an address book the components of a calendar too, and
+      # refuses an event or a task put in it, so only a calendar is a list.
       def described(response, list, own: false)
+        return unless list && response.at_xpath(".//resourcetype/calendar")
         kinds = KINDS.select { |_, component| response.at_xpath(".//comp[@name='#{component}']") }.keys
-        { list: list, name: response.at_xpath(".//displayname")&.text.presence || list, kinds: kinds, own: own } if list && kinds.any?
+        { list: list, name: response.at_xpath(".//displayname")&.text.presence || list, kinds: kinds, own: own } if kinds.any?
       end
 
       def stamp(time) = time.utc.strftime("%Y%m%dT%H%M%SZ")
@@ -159,8 +191,41 @@ module DurableAssistants
       def multistatus(verb, path, body, depth:)
         response = request(verb == "REPORT" ? Report : Net::HTTP::Propfind, path, body, { "Depth" => depth.to_s, "Content-Type" => "application/xml; charset=utf-8" })
         ensure!(response, verb == "PROPFIND" ? "list the calendars" : "read the list")
-        Nokogiri::XML(response.body).tap(&:remove_namespaces!).xpath("/multistatus/response")
+        calendar_responses(response, report: verb == "REPORT")
       end
+
+      # Do not let an incomplete provider response masquerade as an empty phone schedule.
+      def calendar_responses(response, report:, namespaced: false)
+        xml = Nokogiri::XML(response.body) { |options| options.strict.nonet if @strict_reads }
+        if @strict_reads
+          incomplete_calendar! unless response.code == "207" && xml.root&.name == "multistatus" && xml.root.namespace&.href == DAV_NAMESPACES.fetch("d")
+        end
+        # Pinned calendars check namespaced hrefs and properties; older readers use bare paths.
+        rows = if namespaced
+          pinned = xml.xpath("/d:multistatus/d:response", DAV_NAMESPACES)
+          incomplete_calendar! unless pinned.size == xml.xpath("/d:multistatus/*[local-name()='response']", DAV_NAMESPACES).size
+          pinned
+        else
+          xml.remove_namespaces!.xpath("/multistatus/response")
+        end
+        if @strict_reads && rows.any? { incomplete_row?(it, report:, namespaced:) }
+          incomplete_calendar!
+        end
+        rows
+      rescue Nokogiri::XML::SyntaxError
+        incomplete_calendar!
+      end
+
+      def incomplete_row?(row, report:, namespaced:)
+        dav, cal = %w[ d: c: ] if namespaced
+        status = row.at_xpath("./#{dav}status", DAV_NAMESPACES)&.text
+        successful = row.xpath("./#{dav}propstat", DAV_NAMESPACES).select { dav_success?(it.at_xpath("./#{dav}status", DAV_NAMESPACES)&.text) }
+        (status && !dav_success?(status)) || successful.empty? ||
+          (report && successful.flat_map { it.xpath("./#{dav}prop/#{cal}calendar-data", DAV_NAMESPACES) }.size != 1)
+      end
+
+      def dav_success?(status) = status.to_s.match?(%r{\AHTTP/\d(?:\.\d)? 200(?: |\z)})
+      def incomplete_calendar! = raise(Error, "The calendar server returned an incomplete read.")
 
       def ensure!(response, what)
         return response if response.is_a?(Net::HTTPSuccess)
@@ -174,13 +239,17 @@ module DurableAssistants
       end
 
       # The one place a request is made, so Caldav::Scoped guards it here.
+      # Whatever built the path, nothing goes outside the account's own home.
       def request(kind, path, body = nil, headers = {}, username: @username, password: @password)
         uri = URI.join(@base, path)
+        unless [ uri.host, uri.port ] == [ @base.host, @base.port ] && uri.path.start_with?(home)
+          raise Error, "This agent may reach only its own calendars."
+        end
         message = kind.new(uri, headers)
         message.basic_auth(username, password)
         message.body = body if body
         Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: TIMEOUT, read_timeout: TIMEOUT) do |http|
-          http.max_retries = 0 unless retry_requests?
+          http.max_retries = 0 if @strict_reads || !retry_requests?
           http.request(message)
         end
       rescue IOError, SystemCallError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError => problem

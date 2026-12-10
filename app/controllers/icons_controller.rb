@@ -8,6 +8,8 @@ class IconsController < ActionController::Base
   self.etaggers = []
 
   def show
+    return send_ak if Icon.ak?
+
     icon = Icon.for(hue)
     _, full_bleed = Icon::VARIANTS.fetch(params[:id])
     expires_in 1.day, public: true
@@ -21,6 +23,14 @@ class IconsController < ActionController::Base
   end
 
   private
+    # The approved brand mark, as drawn: one file per variant and format.
+    def send_ak
+      expires_in 1.day, public: true
+      icon = Icon.ak(params[:id], request.format.symbol)
+      return head :not_found unless icon
+      send_data icon, disposition: :inline, type: request.format.symbol
+    end
+
     # The vector in a workspace's own hue (Brand), for its pages' header.
     # Pictures, kept once drawn, are the install's alone: any hue asked of
     # them would be another set kept.

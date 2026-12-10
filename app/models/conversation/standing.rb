@@ -73,9 +73,11 @@ module Conversation::Standing
     end
   end
 
-  # What the card waiting on the person asks, for the row's line.
+  # What the card waiting on the person asks, for the row's line: the card's
+  # own title, as the card and Needs you say it.
   def waiting_for
-    Invocation.where(conversation_id: id).awaiting_person.order(:id).last&.card_title # tenancy-ok: this conversation's own cards
+    card = Invocation.where(conversation_id: id).awaiting_person.order(:id).last # tenancy-ok: this conversation's own cards
+    Invocation::Card.new(card).title if card
   end
 
   def broadcast_row

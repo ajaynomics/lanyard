@@ -29,20 +29,21 @@ class Document < ApplicationRecord
   validates :language, format: { with: /\A[\w+#.-]{1,32}\z/ }, allow_blank: true
 
   normalizes :title, with: -> { it.squish }
+
+  encrypts_content :title, deterministic: true
+
   normalizes :language, with: -> { it.strip.downcase.presence }
 
-  # Titles containing the words, in any case; all of them for none.
-  scope :titled, ->(words) { words.present? ? where("documents.title LIKE ? ESCAPE '\\'", "%#{sanitize_sql_like(words)}%") : all }
-
   # Each with its body's length, read beside it rather than its body (#size).
+  # A version saved before the length was kept reads -1, and #size its body.
   scope :with_size, -> {
-    select("documents.*", "(SELECT LENGTH(body) FROM document_versions WHERE document_versions.document_id = documents.id " \
+    select("documents.*", "(SELECT COALESCE(body_characters, -1) FROM document_versions WHERE document_versions.document_id = documents.id " \
       "ORDER BY number DESC LIMIT 1) AS body_size")
   }
 
   # The documents with a version the agent has not seen: the person's.
   scope :changed_since_seen, -> {
-    where("documents.seen_version_id IS NOT (SELECT MAX(document_versions.id) FROM document_versions WHERE document_versions.document_id = documents.id)")
+    where("documents.seen_version_id IS DISTINCT FROM (SELECT MAX(document_versions.id) FROM document_versions WHERE document_versions.document_id = documents.id)")
   }
 
   # What goes after the person's words for the agent: each changed
@@ -136,7 +137,7 @@ class Document < ApplicationRecord
   def code? = kind == "code"
 
   # Its length in characters.
-  def size = has_attribute?(:body_size) ? body_size.to_i : body.length
+  def size = has_attribute?(:body_size) && body_size != -1 ? body_size.to_i : body.length
 
   def kind_name = code? && language ? "#{LANGUAGE_NAMES.fetch(language) { language.upcase_first }} code" : KINDS.fetch(kind)
 

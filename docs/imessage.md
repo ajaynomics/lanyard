@@ -25,9 +25,12 @@ reactions and replies to a bubble are not built.
 ## What the app allows
 
 - **Four tools.** `imessage_chats` finds chats by a name, number or address,
-  named from the Mac's contacts, each with its GUID. `imessage_history` reads
-  one chat a page at a time, newest first; what others wrote is marked as
-  theirs, and each attachment comes with its GUID, name and type.
+  named from the Mac’s contacts, each with its GUID. It filters the existing
+  list of up to 1,000 chats before returning a page, newest first and by GUID
+  for equal times. `limit` defaults to 20 (at most 50); `offset` skips that
+  many matching chats, and `more` counts matches after this page.
+  `imessage_history` reads one chat a page at a time, newest first; what others
+  wrote is marked as theirs, and each attachment comes with its GUID, name and type.
   `imessage_attachment` saves one attachment, by that GUID, on the agent's
   computer. `imessage_send` sends one or more bubbles, in order, into one chat.
 - **Photos.** `imessage_attachment` works as Gmail's `get_attachment` does

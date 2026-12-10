@@ -21,10 +21,15 @@ module Agent::Movable
   def destinations_for(person) = person.workspaces.where.not(id: workspace_id).personal_first
 
   def move_to(destination, by:)
+    source_id = workspace_id
     from = nil
     leaving_campfire = false
-    with_lock do
+    with_reporting_lock(destination.id) do
       errors.clear
+      if workspace_id != source_id
+        errors.add(:base, "This agent moved to another workspace. Open the Move page again.")
+        return false
+      end
       if (problem = move_refusal(destination, by:))
         errors.add(:base, problem)
         return false
@@ -38,6 +43,7 @@ module Agent::Movable
       end
       core_connectors.delete_all
       connector_moves.delete_all
+      saved_sign_in_grants.delete_all
       update!(workspace: destination)
       conversations.each do |conversation|
         # The connector goes with the agent; the old workspace's permission does not.
@@ -64,6 +70,8 @@ module Agent::Movable
     if !movable_by?(by) then "Only #{workspace.owner}, who owns #{called(workspace)}, can move #{name}."
     elsif destination == workspace then "#{name} is in #{called(workspace)} already."
     elsif !destination.member?(by) then "#{by} isn't in #{called(destination)}, so #{name} can't go there."
+    # It would carry in a computer, channels or connectors self-serve never allows (docs/permissions.md).
+    elsif destination.self_serve? then "#{name} can't move into #{called(destination)}: it is self-serve."
     else mail_link
     end
   end

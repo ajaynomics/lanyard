@@ -153,7 +153,7 @@ class ConnectorCallbackWithoutSessionTest < ActionDispatch::IntegrationTest
     end
     assert_redirected_to connector_path(connector)
     assert_private_callback response
-    assert_equal @owner.id, session[:user_id]
+    assert_equal @owner, signed_in_session&.user
     assert connector.reload.signed_in?
   ensure
     Ahoy.track_bots = track_bots
@@ -244,7 +244,7 @@ class ConnectorCallbackWithoutSessionTest < ActionDispatch::IntegrationTest
     # Names no connector, workspace or person, and leaves the browser signed out.
     def assert_plain(client)
       assert_no_match Regexp.union([ "fake", "clio", "Clio", @owner.name, @owner.email, @owner.personal_workspace.name ].compact), client.css_select("main").text
-      assert_nil client.session[:user_id]
+      assert_nil signed_in_session(client)
       assert_not client.response.headers["Set-Cookie"].to_s.include?("_durable_assistants_session"), "starts no session"
       assert_private_callback client.response
     end

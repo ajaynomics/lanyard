@@ -19,12 +19,13 @@ import { privateDir } from './processes.mjs';
 
 const scope = { actorId: 'alice', workspaceId: 'one' };
 const toolUse = (name, args, id) => message(call(name, args, { id }), { stopReason: 'toolUse' });
-async function fixture(t, responses, { deps = {}, ...config } = {}) {
+// `deps.answer(requested, allowed)`: Rails' answer, given the fixture's own.
+async function fixture(t, responses, { deps: { answer = (_requested, allowed) => allowed, ...deps } = {}, ...config } = {}) {
   const cwd = await privateDir('omakase-capabilities-');
   const provider = deps.models ? {} : scriptedProvider(responses);
   const rails = railsStandIn();
   const runtime = await createRuntime({ storePath: join(cwd, 'state.sqlite'), ...config }, { ...provider,
-    authorize: async requested => ({ ...requested, allowed: requested.actorId === 'alice' && requested.workspaceId === 'one', cwd }),
+    authorize: async requested => answer(requested, { ...requested, allowed: requested.actorId === 'alice' && requested.workspaceId === 'one', cwd }),
     invoke: rails.invoke, ...deps });
   t.after(() => runtime.close());
   const { id } = await runtime.create({ ...scope, requestId: 'create' });
@@ -224,6 +225,23 @@ test('web search on a Claude subscription asks Anthropic as Claude Code and answ
   assert.equal(usage.tools.web_search.output, 40);
   assert.ok(usage.tools.web_search.cost.total > 0);
   assert.equal(nonLocalAttempts(), before);
+});
+
+test('a web search says it is not the AI gateway, so a client workspace\'s is refused and never sent', async t => {
+  const requests = [], asked = [];
+  const provider = scriptedProvider([toolUse('web_search', { query: 'rails 8.2' }, 'toolu_w'), message('No search.')], { provider: 'anthropic' });
+  const f = await fixture(t, [], { deps: { ...provider, model: { provider: 'anthropic', modelId: 'scripted' },
+    credential: async id => id === 'anthropic' ? { type: 'api_key', key: 'sk-ant-oat01-synthetic-not-a-token' } : undefined,
+    // As Rails answers a client workspace that let this model through (AiGateway): searches are refused.
+    answer: (requested, allowed) => { asked.push(requested); return requested.gateway === false && asked.filter(r => 'gateway' in r).length > 1
+      ? { allowed: false, refused: 'gateway_only' } : allowed; },
+    fetch: async (url, init) => { requests.push({ url, init }); return anthropicSearch(); } } });
+  await wait(f.runtime, await f.runtime.submit(f.id, { ...scope, requestId: 'search', content: 'what is new', definition: definition({ model: 'anthropic/scripted' }) }));
+
+  assert.equal(requests.length, 0, 'nothing reached the search');
+  assert.ok(asked.filter(requested => requested.gateway === false).length >= 2, 'the search asked, saying it is not the gateway');
+  const result = (await f.runtime.entries(f.id, scope)).entries.find(e => e.role === 'toolResult' && e.toolName === 'web_search');
+  assert.match(result.content, /not allowed now/);
 });
 
 test('web search on the pasted Anthropic API key asks the same search as plain API traffic: x-api-key, no Claude Code', async t => {

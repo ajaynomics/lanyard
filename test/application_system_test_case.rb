@@ -10,19 +10,16 @@ Capybara.register_server :falcon do |app, port, host|
 end
 Capybara.server = :falcon
 
+# Capybara's own two seconds ran out on a CI host loaded near 40, on pages
+# that were slow, not wrong. A check that should fail still fails, only later;
+# one that must not wait says so with its own wait:.
+Capybara.default_max_wait_time = 10
+
 # This machine's Chromium is /usr/bin/chromium; CI's comes from setup-chrome,
 # which says where it put Chrome and its driver (CHROME_BIN, CHROMEDRIVER_PATH).
 # Naming the driver stops Selenium Manager reaching for the network to find one.
 driver = ENV.fetch("CHROMEDRIVER_PATH") { %w[/usr/bin/chromedriver /usr/local/bin/chromedriver].find { |path| File.executable?(path) } }
 Selenium::WebDriver::Chrome::Service.driver_path = driver if driver
-
-# chromedriver makes each browser a fresh profile in TMPDIR and removes it at
-# quit. A form's POST goes through that profile's HTTP cache before it is sent,
-# and in CI /tmp is on the disk the jobs contend for: a stall there held forms
-# busy past every wait, and a new browser's first page past Selenium's 30
-# seconds (CI 10253, 10256, 10265). With room in /dev/shm the profiles, and
-# these tests' other scratch files, are kept there instead.
-ENV["TMPDIR"] = "/dev/shm" if ChromeSharedMemory.room?
 
 # A Turbo refresh replaces the page while Capybara is checking an element, and
 # Chrome says so with an "unknown error" ("Node with given id does not belong
@@ -86,8 +83,19 @@ Turbo::SystemTestHelper.prepend(ExplainsUnconnectedStreamSources)
 # the drawn check lets that intersection check run, for any lazy frame to
 # start, and then waits for every frame loading or drawing.
 module ActOnSettledPage
-  UNSETTLED = <<~'JS'
+  # What holds a page, as a failure names it: each element by tag and id, and
+  # the address it waits on (a form's action, a frame's src).
+  HELD = <<~'JS'
+    const held = element => {
+      const [ name, address ] = element.localName == "form" ? [ "action", element.getAttribute("action") ] : [ "src", element.getAttribute("src") ]
+      return `${element.localName}${element.id ? `#${element.id}` : ""}${address ? ` (${name} ${address})` : ""}`
+    }
+    const busy = () => [ ...document.querySelectorAll("[aria-busy]:not(html)") ].map(held)
+  JS
+
+  UNSETTLED = <<~'JS'.sub("/* HELD */", HELD)
     (() => {
+      /* HELD */
       window.formAnswersBeingRead ??= (() => {
         const reading = new Set
         addEventListener("turbo:submit-end", ({ detail: { fetchResponse } }) => {
@@ -105,7 +113,7 @@ module ActOnSettledPage
         addEventListener("turbo:frame-render", ({ target }) => frames.drawing.delete(target))
         return frames
       })()
-      if (document.documentElement.hasAttribute("aria-busy")) return [ "html[aria-busy]" ]
+      if (document.documentElement.hasAttribute("aria-busy")) return [ "html[aria-busy]", ...busy() ]
       const importmap = document.querySelector("script[type=importmap]")
       if (!importmap) return []
       if (!window.Stimulus) return [ "Stimulus" ]
@@ -118,22 +126,25 @@ module ActOnSettledPage
     })()
   JS
 
-  ANSWERED = <<~'JS'
+  ANSWERED = <<~'JS'.sub("/* HELD */", HELD)
     (() => {
-      if (document.querySelector("form[aria-busy]")) return [ "form[aria-busy]" ]
+      /* HELD */
+      const forms = [ ...document.querySelectorAll("form[aria-busy]") ].map(held)
+      if (forms.length) return forms
       if (window.formAnswersBeingRead?.size) return [ "a form's answer" ]
       return []
     })()
   JS
 
-  DRAWN = <<~'JS'
+  DRAWN = <<~'JS'.sub("/* HELD */", HELD)
+    /* HELD */
     const done = arguments[arguments.length - 1]
     const unsettled = () => {
       const { drawing = [], loading = [] } = window.framesInFlight ?? {}
       const frames = [ ...drawing, ...[ ...loading ].filter(frame => frame.matches("[src]:not([complete])")) ]
       return [
-        ...document.documentElement.hasAttribute("aria-busy") ? [ "html[aria-busy]" ] : [],
-        ...frames.filter(frame => frame.isConnected).map(frame => `turbo-frame#${frame.id}`)
+        ...document.documentElement.hasAttribute("aria-busy") ? [ "html[aria-busy]", ...busy() ] : [],
+        ...frames.filter(frame => frame.isConnected).map(held)
       ]
     }
     const lazy = document.querySelectorAll("turbo-frame[loading=lazy][src]:not([complete])")
@@ -207,10 +218,28 @@ end
 Capybara::Selenium::Driver.prepend(RestoreResizedBrowserWindows)
 
 class ApplicationSystemTestCase < ActionDispatch::SystemTestCase
-  # One browser at a time, as when there were fewer than Rails' threshold of
-  # 50 of these: past it, every test got its own Chrome at once, and on a busy
-  # machine unrelated ones failed by chance (a click that landed mid-visit).
-  parallelize(workers: 1)
+  parallelize(workers: :number_of_processors)
+
+  # chromedriver makes each browser a fresh profile in TMPDIR and removes it at
+  # quit. A form's POST goes through that profile's HTTP cache before it is sent,
+  # and in CI /tmp is on the disk the jobs contend for: a stall there held forms
+  # busy past every wait, and a new browser's first page past Selenium's 30
+  # seconds (CI 10253, 10256, 10265). With room in /dev/shm the profiles, and
+  # these tests' other scratch files, are kept there instead. Every worker's
+  # Chrome shares it, so it needs room for all of them. Only while a system
+  # test runs: /dev/shm is often noexec, and a test beside them in the same
+  # process may run a script it writes to a temporary folder.
+  WORKERS = Minitest.parallel_executor.size
+  SCRATCH = ("/dev/shm" if ChromeSharedMemory.room?(workers: WORKERS))
+
+  # Each worker logs to a file of its own, so a failed test's slice of the log
+  # (save_test_log) holds only its own requests.
+  cattr_accessor :worker_log, instance_writer: false, default: Rails.application.paths["log"].first
+  parallelize_setup do |worker|
+    self.worker_log = Rails.root.join("log/test-#{worker}.log").to_s
+    Rails.logger.broadcasts.dup.each { Rails.logger.stop_broadcasting_to(it) }
+    Rails.logger.broadcast_to(ActiveSupport::TaggedLogging.new(ActiveSupport::Logger.new(worker_log)))
+  end
 
   # Selenium waits two minutes for each answer from the browser. One that has
   # stopped answering answers nothing again, so a shorter wait bounds what it
@@ -219,12 +248,17 @@ class ApplicationSystemTestCase < ActionDispatch::SystemTestCase
     chromium = ENV.fetch("CHROME_BIN") { %w[/usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome /usr/bin/google-chrome-stable].find { |path| File.executable?(path) } }
     options.binary = chromium if chromium
     options.add_argument("--no-sandbox")
-    ChromeSharedMemory.arguments.each { options.add_argument(it) }
+    ChromeSharedMemory.arguments(workers: WORKERS).each { options.add_argument(it) }
     options.add_argument("--force-prefers-reduced-motion")
     options.add_option("goog:loggingPrefs", { browser: "ALL" })
   end
 
   include OmniAuthTestHelper
+
+  # Home is the directory's cards; a test of the agents' threads as a list chooses it, as the person does.
+  def choose_the_list
+    visit conversations_path(lens: "list")
+  end
 
   # The app's public address is the test server's, as APP__URL is the real one's:
   # OmniAuth builds its redirects on it.
@@ -234,25 +268,49 @@ class ApplicationSystemTestCase < ActionDispatch::SystemTestCase
   end
   teardown { Rails.application.config.x.app[:url] = @app_url }
 
-  # Where this test's part of log/test.log begins (save_test_log).
+  # Where this test's part of its worker's log begins (save_test_log).
   def before_setup
-    @test_log_start = File.size?(test_log) || 0
+    @tmpdir, ENV["TMPDIR"] = ENV["TMPDIR"], SCRATCH if SCRATCH
+    @test_log_start = File.size?(worker_log) || 0
     super
   end
 
   # A test can end while its last request is still being answered (one that
-  # checks what reached the sidecar, say). Capybara clears the browser's
-  # cookies first, then that answer's session cookie arrives, and the next
-  # test starts signed in as someone the rollback removed (#61). The answer
-  # comes first; Capybara's reset follows in super.
-  #
+  # checks what reached the sidecar, say), and its page can start another (a
+  # read, a stream reconnecting, a send the test never waited for). Answered
+  # after Capybara's reset clears the cookies, its session cookie arrives and
+  # the next test starts signed in as someone the rollback removed (#61).
+  # Answered after WebMock forgets this test's stubs and what was asked, in
+  # Minitest's teardown, it counts against the next test: a suggestion's send
+  # to a thread with the same sidecar id failed conversation_test's paused
+  # refusal (seed 10597). So the page is left first, then every answer comes,
+  # and only then do WebMock and Capybara forget, even when waiting fails
+  # (Capybara's 60 seconds).
+  def teardown
+    leave_the_page
+  ensure
+    super
+  end
+
   # A browser that stopped answering is let go, so the next test starts a
   # fresh one rather than waiting it out on every command (CI run 8303).
   def after_teardown
     session = Capybara.current_session
-    session.server&.wait_for_pending_requests
     super
     session.driver.restore_resized_windows if session.driver.respond_to?(:restore_resized_windows)
+  rescue Net::ReadTimeout
+    quit_browser
+    raise
+  ensure
+    ENV["TMPDIR"] = @tmpdir if SCRATCH
+  end
+
+  # A browser that stopped answering is let go here, so Capybara's reset does
+  # not wait it out again.
+  def leave_the_page
+    session = Capybara.current_session
+    session.driver.browser.navigate.to("about:blank") if session.driver.is_a?(Capybara::Selenium::Driver)
+    session.server&.wait_for_pending_requests
   rescue Net::ReadTimeout
     quit_browser
     raise
@@ -297,6 +355,18 @@ class ApplicationSystemTestCase < ActionDispatch::SystemTestCase
     end
   end
 
+  # Sign-up is open, and puts someone new in a self-serve workspace (Admission),
+  # where most connectors, computers and channels are not offered. So whoever a
+  # test signs in as is someone the install already knows, in an ordinary
+  # workspace, as the integration tests' sign_in_via_ajent does: every way a
+  # system test signs in mocks the provider here first. `ordinary: false` signs up
+  # someone new.
+  def mock_ajent_auth(ordinary: true, **options)
+    super(**options)
+    auth = OmniAuth.config.mock_auth[:ajent]
+    User.find_or_create_by!(oidc_sub: auth.uid) { it.email = auth.info.email } if ordinary # tenancy-ok: the test's own person
+  end
+
   def sign_in_via_ajent(**options)
     mock_ajent_auth(**options)
     visit "/auth/ajent/callback"
@@ -310,13 +380,11 @@ class ApplicationSystemTestCase < ActionDispatch::SystemTestCase
 
     def save_test_log
       FileUtils.mkdir_p(File.dirname(absolute_path))
-      File.open(test_log) do |log|
+      File.open(worker_log) do |log|
         log.seek([ @test_log_start.to_i, log.size ].min)
         File.write("#{absolute_path}.log", log.read)
       end
     end
-
-    def test_log = Rails.application.paths["log"].first
 
     def browser_console
       page.driver.browser.logs.get(:browser).map { "#{Time.at(it.timestamp / 1000.0).utc.iso8601(3)} #{it.level} #{it.message}\n" }.join

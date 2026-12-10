@@ -19,7 +19,7 @@ class RateLimitsTest < ActionDispatch::IntegrationTest
 
   # Through the whole middleware stack: OmniAuth answers these itself, ahead of
   # any controller, so the limit must stand in front of it.
-  test "Ajent's callback: 10 per 3 minutes per address, even one OmniAuth turns away itself" do
+  test "the provider's callback: 10 per 3 minutes per address, even one OmniAuth turns away itself" do
     OmniAuth.config.test_mode = false
     10.times { get "/auth/ajent/callback", params: { state: "forged", code: "x" } }
     assert_redirected_to %r{/auth/failure}
@@ -35,13 +35,35 @@ class RateLimitsTest < ActionDispatch::IntegrationTest
     OmniAuth.config.test_mode = true
   end
 
-  test "starting a sign-in: 10 per 3 minutes per address, before Ajent is asked" do
+  test "starting a sign-in: 10 per 3 minutes per address, before the provider is asked" do
     mock_ajent_auth(email: "stranger@example.com")
     10.times { post "/auth/ajent" }
     assert_redirected_to %r{/auth/ajent/callback}
     post "/auth/ajent"
     assert_response :too_many_requests
     assert_equal "180", response.headers["Retry-After"]
+  end
+
+  test "the callback limit also stops a first account before it is created" do
+    emails = (1..11).map { |number| "person-#{number}@example.com" }
+    assert_difference "User.count", 10 do
+      emails.first(10).each do |email|
+        mock_ajent_auth(subject: email, email: email)
+        get "/auth/ajent/callback"
+        assert_response :redirect
+      end
+    end
+
+    mock_ajent_auth(subject: emails.last, email: emails.last)
+    assert_no_difference [ "User.count", "Workspace.count", "Agent.count" ] do
+      get "/auth/ajent/callback"
+      assert_response :too_many_requests
+    end
+
+    assert_difference "User.count", 1 do
+      get "/auth/ajent/callback", headers: { "REMOTE_ADDR" => "198.51.100.2" }
+      assert_response :redirect
+    end
   end
 
   test "OmniAuth's redirects are built on APP__URL, not the request's Host" do
@@ -147,5 +169,16 @@ class RateLimitsTest < ActionDispatch::IntegrationTest
     assert_response :not_found
     post telegram_webhook_path(bot.id + 1000), params: {}, as: :json
     assert_response :too_many_requests, "guessing bots from one address"
+  end
+
+  test "voip.ms's text callback: 600 a minute per address" do
+    with_setting(:voipms, :sms_token, "s" * 40) do
+      600.times { get text_webhook_path("guess-#{it}") }
+      assert_response :not_found
+      get text_webhook_path("one-more")
+      assert_response :too_many_requests
+      get text_webhook_path("one-more"), headers: { "REMOTE_ADDR" => "198.51.100.2" }
+      assert_response :not_found, "another address has its own count"
+    end
   end
 end

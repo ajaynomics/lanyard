@@ -29,6 +29,36 @@
 
 en:
   hello: "Hello world"
+  # A self-serve person's second agent, past APP__SELF_SERVE_AGENT_LIMIT (agents/limit).
+  agents:
+    limit:
+      heading: "One assistant per office, for now."
+      line: "Want another? Write to %{address} and we’ll sort it out."
+      button: "Email support"
+      subject: "Another assistant"
+  # A self-serve assistant with no plan of her own (Conversation::Failure::PLAN_NEEDED).
+  # The approved words: the thread's stop, the one text (plain GSM-7, no link) and the
+  # email, which links her Models page. %{first} is her owner's first name,
+  # %{name} the assistant's.
+  own_plan:
+    thread: "I work on your own Claude plan, so I can’t start until it’s connected. Connect it in Settings, then Models, and write to me again."
+    text: "Connect your Claude plan in Settings, then Models, so I can start."
+    subject: "Connect your Claude plan so I can start"
+    email: |-
+      Hi %{first},
+
+      I work on your own Claude plan, so I can’t start until it’s connected. Open Settings, then Models, and connect your Claude plan or paste a Claude API key:
+      %{link}
+
+      Then write to me again and I’ll get to work.
+
+      %{name}
+  # Rails' own messages with an apostrophe, in the curly marks every screen uses (test/views/quote_marks_test.rb).
+  errors:
+    messages:
+      blank: "can’t be blank"
+      empty: "can’t be empty"
+      confirmation: "doesn’t match %{attribute}"
   activerecord:
     attributes:
       # As its General page labels it, so a refusal reads as the row does.

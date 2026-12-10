@@ -57,7 +57,7 @@ class ClioConnectorTest < ActionDispatch::IntegrationTest
     assert_no_match "clio-refresh-1", stored, "kept encrypted"
 
     get connectors_callback_path(code: "code-4410", state: query["state"])
-    assert_match(/doesn't match one you started/, flash[:alert])
+    assert_match(/doesn’t match one you started/, flash[:alert])
     assert_requested exchanged, times: 1
 
     perform_enqueued_jobs
@@ -103,7 +103,7 @@ class ClioConnectorTest < ActionDispatch::IntegrationTest
     assert_response :not_found
     get connectors_callback_path(code: "code-1", state: "their-state-1")
     assert_redirected_to connectors_path
-    assert_match(/doesn't match one you started/, flash[:alert])
+    assert_match(/doesn’t match one you started/, flash[:alert])
     assert_not_requested token
     assert_not theirs.reload.signed_in?
     assert_equal "their-state-1", theirs.oauth_state

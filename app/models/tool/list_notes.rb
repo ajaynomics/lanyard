@@ -1,4 +1,8 @@
+# The agent's saved notes, newest first. A search reads one batch in that
+# same order and goes on where it stopped (Tool::SearchesNewestFirst).
 class Tool::ListNotes < Tool
+  include Tool::SearchesNewestFirst
+
   LIMIT = 50
   PREVIEW = 2_000
 
@@ -6,14 +10,21 @@ class Tool::ListNotes < Tool
     "A long note shows its start, marked cut; pass its exact key to get it whole."
   argument :query, :string, required: false, max_length: 200,
     description: "Words the note's key or body contains, or a note's exact key to get it whole."
+  argument :before, :string, required: false, max_length: 50, pattern: "^\\d+-\\d+$",
+    description: "Go on with a search where the last one stopped; it says what to pass."
 
   # A note named exactly comes whole and first: an agent adds to a note by
   # reading it and saving it back, and remember_note replaces the whole body,
   # so a preview read back would cut the note short for good.
-  def call(query: nil)
+  def call(query: nil, before: nil)
     whole = agent.notes.find_by(key: query) if query.present?
-    notes = agent.notes.matching(query).where.not(id: whole).order(updated_at: :desc).limit(LIMIT - (whole ? 1 : 0))
-    { notes: [ (entry(whole, whole: true) if whole), *notes.map { entry(it) } ].compact }
+    notes, limit = agent.notes.where.not(id: whole), LIMIT - (whole ? 1 : 0)
+    if query.present?
+      notes, more = search_newest_first(notes, query, limit:, before:) { [ it.key, it.body ] }
+    else
+      notes = newest_first(notes).first(limit)
+    end
+    { notes: [ (entry(whole, whole: true) if whole), *notes.map { entry(it) } ].compact, more: }.compact
   end
 
   private

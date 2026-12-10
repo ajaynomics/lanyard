@@ -22,13 +22,15 @@ class SubmissionsController < ApplicationController
     raise ActionController::BadRequest unless (content.present? || images.any? || files.any?) && content.bytesize <= 65_536 &&
       Conversation::BUSY_MODES.include?(busy) && Agent::Access.valid_id?(params[:request_id])
 
-    conversation.submit(content, request_id: params[:request_id], when_busy: busy, images: images, files: files, author: Current.user)
+    # Typed in her own signed-in session, not sent by the Watch's token.
+    conversation.submit(content, request_id: params[:request_id], when_busy: busy, images: images, files: files, author: Current.user,
+      typed: !watch_request?)
     # A share's pictures went with the message as the composer's own; the staged copies go now.
     Current.user.shares.find_by(id: params[:share_id])&.destroy if params[:share_id].present?
     ahoy.track "Message sent", agent_id: conversation.agent_id, pictures: images.size, files: files.size, when_busy: busy
     respond_to do |format|
       format.turbo_stream { render turbo_stream: submission_streams(conversation) }
-      format.html { redirect_to conversation, status: :see_other }
+      format.html { redirect_to conversation_page_path(conversation), status: :see_other }
       # Accepted by the agent's server under this request id, not yet answered:
       # the same id again is the same message (the sidecar keeps one per id).
       format.json { render json: { conversation_id: conversation.id, request_id: params[:request_id], accepted: true }, status: :accepted }
@@ -73,7 +75,7 @@ class SubmissionsController < ApplicationController
           share = Current.user.shares.new(text: content, submission_request_id: params[:request_id])
           refusals = share.stage(images)
           share.save!
-          redirect_to conversation_path(conversation, share: share), alert: ([ refusal.message ] + refusals).join(" "), status: :see_other
+          redirect_to conversation_page_path(conversation, share: share), alert: ([ refusal.message ] + refusals).join(" "), status: :see_other
         end
         format.json { render json: { error: error, message: refusal.message }, status: status }
       end

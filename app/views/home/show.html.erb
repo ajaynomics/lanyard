@@ -1,0 +1,17 @@
+<% content_for :title, "Your office" %>
+<% content_for :head, stylesheet_link_tag("home") %>
+<div class="home">
+  <%# The page's name for a screen reader; each card's heading is her name. -%>
+  <h1 class="visually-hidden">Your office</h1>
+  <% if @code_phone %>
+    <div class="home__step">
+      <% if @code_phone.held? %>
+        <p>One step left: <%= @code_phone.agent.name %> will text a code to <%= @code_phone.label %> once her number is ready.</p>
+      <% else %>
+        <p>One step left: type the code <%= @code_phone.agent.name %> texted to <%= @code_phone.label %>.</p>
+        <%= link_to "Enter the code", setup_path, class: "button" %>
+      <% end %>
+    </div>
+  <% end %>
+  <%= render partial: "home/card", collection: @agents, as: :agent, locals: { waiting: @waiting } %>
+</div>

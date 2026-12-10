@@ -5,6 +5,8 @@
 class Push::SubscriptionsController < ApplicationController
   def create
     raise ActionController::RoutingError, "Not Found" unless Push.configured?
+    # Not for a self-serve owner until push works for her: her Notifications page offers none.
+    raise ActiveRecord::RecordNotFound if Current.workspace.self_serve?
     fields = params.expect(push_subscription: %i[ endpoint p256dh_key auth_key ])
     # The address belongs to the browser, not to an account: whoever turns
     # notifications on in it now is whom it notifies, and nobody before them.

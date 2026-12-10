@@ -43,10 +43,33 @@ document.addEventListener("turbo:visit", event => {
   if (event.detail.action !== "restore") document.documentElement.removeAttribute("data-swiped")
 })
 
-// A morph leaves the text box being typed in as it is (docs/design.md, "Typing survives"), and a waiting
-// message the person opened open (conversations/_queued).
+// <turbo-stream action="refetch" target src>: a part too large to broadcast (Refetched) is fetched by a page that
+// shows it. One fetch per part at a time; signals during one ask for exactly one more after it, so the last shown
+// has everything saved before the last signal. A failed fetch waits for the next signal or page.
+const refetching = new Map
+
+Turbo.StreamActions.refetch = function() {
+  const target = this.getAttribute("target"), src = this.getAttribute("src")
+  if (!src || !document.getElementById(target)) return
+  if (refetching.has(target)) return refetching.set(target, src)
+  refetching.set(target, null)
+  refetch(target, src)
+}
+
+async function refetch(target, src) {
+  try {
+    const response = await fetch(src, { headers: { Accept: "text/vnd.turbo-stream.html" }, credentials: "same-origin" })
+    // Not a stream (a sign-in page): Turbo would add it to the page as it is.
+    if (response.ok && response.headers.get("Content-Type")?.startsWith("text/vnd.turbo-stream.html")) Turbo.renderStreamMessage(await response.text())
+  } catch {}
+  const again = refetching.get(target)
+  refetching.set(target, null)
+  again ? refetch(target, again) : refetching.delete(target)
+}
+
+// Morphs keep drafts, request IDs, and open disclosures.
 document.addEventListener("turbo:before-morph-attribute", event => {
   const { target, detail: { attributeName } } = event
-  if (attributeName === "value" && target instanceof HTMLTextAreaElement && target === document.activeElement) event.preventDefault()
+  if (attributeName === "value" && (target.id === "composer_request_id" || target instanceof HTMLTextAreaElement && target === document.activeElement)) event.preventDefault()
   if (attributeName === "open" && target.matches(".message__queued-other")) event.preventDefault()
 })

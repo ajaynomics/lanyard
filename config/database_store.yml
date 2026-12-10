@@ -1,0 +1,6 @@
+production:
+  adapter: <%= Rails.app.creds.option(:database_store, :adapter).to_json %>
+  primary_url: <%= Rails.app.creds.option(:database_store, :primary_url).to_json %>
+  cache_url: <%= Rails.app.creds.option(:database_store, :cache_url).to_json %>
+  queue_url: <%= Rails.app.creds.option(:database_store, :queue_url).to_json %>
+  cable_url: <%= Rails.app.creds.option(:database_store, :cable_url).to_json %>

@@ -50,21 +50,19 @@ class NoteToApproverTest < ActionView::TestCase
   end
 
   test "the mail that goes holds no trace of the note, and another tool's call never receives it" do
-    with_setting(:access, :emails, [ "alice@example.com" ]) do
-      arguments = EMAIL.merge("note_to_approver" => NOTE)
-      receive("send_email", arguments, call_id: "c1")
-      @conversation.invocations.find_by!(call_id: "c1").approve!(by: @alice)
-      receive("send_email", arguments, call_id: "c1")
-      perform_enqueued_jobs(only: InvocationCallJob)
+    arguments = EMAIL.merge("note_to_approver" => NOTE)
+    receive("send_email", arguments, call_id: "c1")
+    @conversation.invocations.find_by!(call_id: "c1").approve!(by: @alice)
+    receive("send_email", arguments, call_id: "c1")
+    perform_enqueued_jobs(only: InvocationCallJob)
 
-      assert_equal "done", receive("send_email", arguments, call_id: "c1")[:status]
-      mail = ActionMailer::Base.deliveries.sole
-      assert_equal [ "hotel@example.net" ], mail.to
-      [ "Robin", "breakfast", "note_to_approver", "Note from" ].each do |text|
-        assert_not_includes mail.encoded, text
-        assert_not_includes mail.text_part.decoded, text
-        assert_not_includes mail.html_part.decoded, text
-      end
+    assert_equal "done", receive("send_email", arguments, call_id: "c1")[:status]
+    mail = ActionMailer::Base.deliveries.sole
+    assert_equal [ "hotel@example.net" ], mail.to
+    [ "Robin", "breakfast", "note_to_approver", "Note from" ].each do |text|
+      assert_not_includes mail.encoded, text
+      assert_not_includes mail.text_part.decoded, text
+      assert_not_includes mail.html_part.decoded, text
     end
 
     @agent.notes.remember("old", "x")
@@ -80,22 +78,20 @@ class NoteToApproverTest < ActionView::TestCase
   # Allow binds the card the person saw, note included: a run whose note differs
   # is another call, refused by the digest check before anything acts.
   test "a call whose note changed after Allow is refused, and nothing is sent" do
-    with_setting(:access, :emails, [ "alice@example.com" ]) do
-      shown = EMAIL.merge("note_to_approver" => "Robin agreed to two nights.")
-      receive("send_email", shown, call_id: "c1")
-      invocation = @conversation.invocations.find_by!(call_id: "c1")
-      assert_includes card_for(nil).at(".approval__note").text, "Robin agreed to two nights."
-      invocation.approve!(by: @alice)
+    shown = EMAIL.merge("note_to_approver" => "Robin agreed to two nights.")
+    receive("send_email", shown, call_id: "c1")
+    invocation = @conversation.invocations.find_by!(call_id: "c1")
+    assert_includes card_for(nil).at(".approval__note").text, "Robin agreed to two nights."
+    invocation.approve!(by: @alice)
 
-      changed = shown.merge("note_to_approver" => "Robin agreed to five nights.")
-      assert_equal shown.except("note_to_approver"), changed.except("note_to_approver")
-      assert_raises(Invocation::Conflict) { receive("send_email", changed, call_id: "c1") }
-      perform_enqueued_jobs(only: InvocationCallJob)
+    changed = shown.merge("note_to_approver" => "Robin agreed to five nights.")
+    assert_equal shown.except("note_to_approver"), changed.except("note_to_approver")
+    assert_raises(Invocation::Conflict) { receive("send_email", changed, call_id: "c1") }
+    perform_enqueued_jobs(only: InvocationCallJob)
 
-      assert invocation.reload.approved?, "the approved call has not run"
-      assert_equal shown, invocation.arguments
-      assert_empty ActionMailer::Base.deliveries
-    end
+    assert invocation.reload.approved?, "the approved call has not run"
+    assert_equal shown, invocation.arguments
+    assert_empty ActionMailer::Base.deliveries
   end
 
   test "a note is at most 1,000 characters" do
@@ -117,18 +113,11 @@ class NoteToApproverTest < ActionView::TestCase
     assert_not_includes names, "note_to_approver"
     assert_operator names.size, :<=, Agent::TOOL_LIMIT
 
-    with_setting(:access, :emails, [ "alice@example.com" ]) do
-      inside = { "to" => [ "alice@example.com" ], "subject" => "Trip", "body" => "Booked.", "note_to_approver" => "FYI" }
-      receive("send_email", inside, call_id: "in")
-      perform_enqueued_jobs(only: InvocationCallJob)
-      assert_equal "done", receive("send_email", inside, call_id: "in")[:status], "mail to the install's own people still goes at once"
-
-      plain = @conversation.invocations.find_by!(call_id: receive_id("send_email", EMAIL, "out1"))
-      noted = @conversation.invocations.find_by!(call_id: receive_id("send_email", EMAIL.merge("note_to_approver" => "FYI"), "out2"))
-      assert noted.awaiting_person?
-      assert_equal plain.always_choices, noted.always_choices
-      assert_equal plain.recipients, noted.recipients
-    end
+    plain = @conversation.invocations.find_by!(call_id: receive_id("send_email", EMAIL, "out1"))
+    noted = @conversation.invocations.find_by!(call_id: receive_id("send_email", EMAIL.merge("note_to_approver" => "FYI"), "out2"))
+    assert noted.awaiting_person?
+    assert_equal plain.always_choices, noted.always_choices
+    assert_equal plain.recipients, noted.recipients
   end
 
   private

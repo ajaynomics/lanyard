@@ -1,0 +1,33 @@
+<% content_for :title, "Your mobile number" %>
+<% content_for :head, stylesheet_link_tag("handle") %>
+<%# Signing up, after the handle: the mobile the starter texts, its code typed back here. Its code waits for the
+    starter's number, so the page looks again every few seconds and texts it once the number lands (MobilesController). -%>
+<% content_for :head, tag.meta("http-equiv": "refresh", content: "5") if @phone&.held? %>
+<section class="handle">
+  <div class="handle__intro">
+    <h1>Your mobile number</h1>
+    <p><%= @starter.name %> texts you here, and gets a number near yours. It only texts when something needs your yes.</p>
+  </div>
+  <% if @phone %>
+    <%= form_with model: @phone, url: settings_approval_phone_path, method: :patch, class: "handle__form" do |form| %>
+      <%= form.label :code, "Code", class: "handle__label" %>
+      <div class="handle__field">
+        <%= form.text_field :code, value: nil, required: true, inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6,
+              aria: { describedby: "mobile_code_hint" } %>
+      </div>
+      <p class="handle__hint" id="mobile_code_hint">
+        <%= @phone.held? ? "#{@starter.name} will text a code to #{@phone.label} in a minute, from its new number." : "We texted a code to #{@phone.label}." %>
+      </p>
+      <%= form.submit "Confirm", class: "handle__claim" %>
+    <% end %>
+  <% else %>
+    <%= form_with model: ApprovalPhone.new, url: mobile_path, method: :patch, class: "handle__form" do |form| %>
+      <%= form.label :number, "Your mobile number", class: "handle__label" %>
+      <div class="handle__field">
+        <%= form.telephone_field :number, value: nil, required: true, autocomplete: "tel", inputmode: "tel" %>
+      </div>
+      <%= form.submit "Text me a code", class: "handle__claim" %>
+    <% end %>
+  <% end %>
+  <%= button_to "Skip for now", mobile_path, method: :patch, params: { skip: 1 }, class: "button", data: { variant: "link" }, form_class: "inline" %>
+</section>

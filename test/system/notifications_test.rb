@@ -52,13 +52,13 @@ class NotificationsTest < ApplicationSystemTestCase
     visit settings_notifications_path
     assert_selector "#notifications[data-state=blocked]"
     assert_text "Notifications on this device"
-    assert_text "Blocked in this browser's site settings"
+    assert_text "Blocked in this browser’s site settings"
     assert find("#notifications_switch", visible: :all).disabled?
 
     with_setting(:web_push, :public_key, nil) do
       visit settings_notifications_path
       assert_selector "#notifications[data-state=unconfigured]"
-      assert_text "This app isn't set up to send notifications yet."
+      assert_text "This app isn’t set up to send notifications yet."
       assert_selector "#notifications .ui-row__note", text: "Not available"
       assert find("#notifications_switch", visible: :all).disabled?
     end
@@ -150,7 +150,7 @@ class NotificationsTest < ApplicationSystemTestCase
     before_each_page "Object.defineProperty(Notification, 'permission', { get: () => 'denied' })"
     visit settings_notifications_path
     assert_selector "#notifications[data-state=blocked]"
-    assert_selector ".notifications__reason", text: "Blocked in this browser's site settings."
+    assert_selector ".notifications__reason", text: "Blocked in this browser’s site settings."
     assert_no_text "iOS Settings"
     assert_equal [ true, true, true ], choices.map(&:disabled?)
     assert find_button("Send test notification", disabled: true)

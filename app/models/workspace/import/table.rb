@@ -8,6 +8,11 @@ class Workspace::Import::Table
   AGENT = { "agent_id" => "agents" }.freeze
   CONVERSATION = { "conversation_id" => "conversations" }.freeze
   INVOCATION = { "invocation_id" => "invocations" }.freeze
+  # SQLite stores booleans as integers. A different value is not a choice we can carry.
+  BOOLEANS = { 0 => false, 1 => true, false => false, true => true, nil => nil }.freeze
+  # Kept beside a row's words (Message.content_metadata, Document::Version),
+  # so made afresh from them: a copy from before has none.
+  METADATA = { "messages" => %w[ list_preview concourse_mail ], "document_versions" => %w[ body_characters ] }.freeze
 
   # In order: each after the tables it names, but for a reference filled in once all have come.
   def self.all
@@ -26,8 +31,11 @@ class Workspace::Import::Table
       # A Sprite's name is the other install's, under a prefix this install's
       # Sprites token is refused (#167): it takes this install's name for its
       # agent. Its old Sprites are named where its files are (Threads.host_steps).
+      # Its Sprites here are new, so made from this install's image, nothing is
+      # told yet, and a mark to keep the old Sprite as it was stays behind with it.
       new("computers", Computer, references: AGENT,
-        set: { "name" => ->(row, run) { row["provider"] == "sprites" ? Computer.named_after(run.id("agents", row["agent_id"])) : row["name"] } },
+        set: { "name" => ->(row, run) { row["provider"] == "sprites" ? Computer.named_after(run.id("agents", row["agent_id"])) : row["name"] },
+               "image" => ->(row, _) { Computer.image_for(row["provider"]) }, "image_told_at" => nil, "keep_image" => false },
         drop: { "ssh_keyring" => "an SSH key held by the other install's sidecar; the agent's own key here is used instead" }),
       new("concourse_agents", ConcourseAgent, references: AGENT.merge("bridge_approved_by_id" => "users")),
       new("campfire_bots", CampfireBot, references: AGENT),
@@ -40,7 +48,8 @@ class Workspace::Import::Table
       new("conversations", Conversation, references: { "user_id" => "users", "agent_id" => "agents", "parent_id" => "conversations", "root_id" => "conversations" },
         set: { "forked_at_entry_id" => ->(row, run) { run.entries.id(row["forked_at_entry_id"]) } },
         drop: { "durable_id" => "the other sidecar's id for the thread; it is carried into this sidecar under one of its own (Threads below)",
-                "last_entry_id" => "how far the other sidecar's thread was read; the carried thread is read from where it was carried" }),
+                "last_entry_id" => "how far the other sidecar's thread was read; the carried thread is read from where it was carried",
+                "sprite_image" => "the image of the other install's Sprite; the thread's Sprite here says its own when it is made" }),
       # Only the owner's own, switched on, with their settings and which
       # agents use them: a connector holds the credentials of whoever set it
       # up, and in a shared workspace every member reaches it. Nothing it
@@ -71,8 +80,7 @@ class Workspace::Import::Table
       new("peer_tasks", PeerTask, references: CONVERSATION.merge("concourse_agent_id" => "concourse_agents"), before: { "notes_followed" => false }),
       new("workflows", Workflow, references: CONVERSATION),
       new("workflow_runs", Workflow::Run, references: { "workflow_id" => "workflows" }),
-      new("workflow_steps", Workflow::Step, references: { "run_id" => "workflow_runs" }),
-      new("held_emails", HeldEmail, references: CONVERSATION.merge(INVOCATION, "cancelled_by_id" => "users"))
+      new("workflow_steps", Workflow::Step, references: { "run_id" => "workflow_runs" })
     ]
   end
 
@@ -114,21 +122,22 @@ class Workspace::Import::Table
   # reference as the id here of the record it names, or, until that record
   # has come, :deferred; :missing if that record stays behind.
   def values(row, run, final: false)
-    columns(run.source).index_with do |column|
+    values = (columns(run.source) - METADATA.fetch(name, [])).index_with do |column|
       if @set.key?(column) then @set[column].respond_to?(:call) ? @set[column].(row, run) : @set[column]
       elsif @drop.key?(column) then nil
       elsif !row.key?(column) then @before.fetch(column)
       elsif references.key?(column) then reference(column, row, run, final:)
-      elsif encrypted?(column) then row[column] && run.keys.decrypt(row[column])
+      elsif encrypted?(column) then read_source(column, row[column], run.keys)
       else row[column]
       end
     end
+    values.merge(metadata(values))
   end
 
   # The columns written: those both releases have, those set afresh, and
   # those the copy predates that take a value of their own.
   def columns(source)
-    (source.columns(name) | @set.keys | @drop.keys | @before.keys) & (model.column_names - %w[ id ])
+    (source.columns(name) | @set.keys | @drop.keys | @before.keys | METADATA.fetch(name, [])) & (model.column_names - %w[ id ])
   end
 
   def encrypted?(column) = model.encrypted_attributes.to_a.include?(column.to_sym)
@@ -136,13 +145,20 @@ class Workspace::Import::Table
   # Those read and written again: a dropped one is never read.
   def encrypted_columns(source) = (source.columns(name) & model.column_names - @drop.keys).select { encrypted?(it) }
 
+  # A value as the copy holds it, an encrypted one read with the other
+  # install's keys by its column's own scheme: plaintext where the column
+  # still reads plaintext, as a value from before it was encrypted.
+  def read_source(column, value, keys)
+    return value if value.nil? || !encrypted?(column)
+    type = encryption(column)
+    type.cast_type.serialize(type.cast_type.deserialize(keys.decrypt(value, allow_plain: type.support_unencrypted_data?)))
+  end
+
   # The plaintext of an encrypted column as written here, under this install's keys.
   def plaintext(column, ciphertext)
     type = encryption(column)
     ciphertext && type.cast_type.serialize(type.deserialize(ciphertext))
   end
-
-  def binary?(column) = model.columns_hash.fetch(column).type == :binary
 
   def not_carried(source)
     dropped = @drop.select { |column, _| source.columns(name).include?(column) }.map { |column, reason| "#{name}.#{column}: #{reason}" }
@@ -151,6 +167,15 @@ class Workspace::Import::Table
   end
 
   private
+    def metadata(values)
+      case name
+      when "messages"
+        Message.content_metadata(values["role"], values["content"], Message.type_for_attribute("tool_calls").deserialize(values["tool_calls"])).stringify_keys
+      when "document_versions" then { "body_characters" => values.fetch("body").length }
+      else {}
+      end
+    end
+
     def reference(column, row, run, final:)
       source_id = row[column]
       return if source_id.nil?
@@ -168,11 +193,18 @@ class Workspace::Import::Table
 
     def insert(values)
       connection = model.connection
-      quoted = values.map do |column, value|
-        value = encrypt(column, value) if encrypted?(column)
-        connection.quote(binary?(column) && value ? ActiveModel::Type::Binary::Data.new(value) : value)
-      end
+      quoted = values.map { |column, value| connection.quote(value_for_sql(column, value)) }
       connection.insert("INSERT INTO #{connection.quote_table_name(name)} (#{values.keys.map { connection.quote_column_name(it) }.join(", ")}) VALUES (#{quoted.join(", ")})")
+    end
+
+    def value_for_sql(column, value)
+      value = encrypt(column, value) if encrypted?(column)
+      case model.columns_hash.fetch(column).type
+      when :binary then value && ActiveModel::Type::Binary::Data.new(value)
+      when :boolean
+        BOOLEANS.fetch(value) { raise Workspace::Import::Refused, "#{name}.#{column} has an invalid SQLite boolean" }
+      else value
+      end
     end
 
     def encrypt(column, plaintext)
@@ -181,10 +213,13 @@ class Workspace::Import::Table
     end
 
     # The column's encryption, beneath any normalizing: what is carried is
-    # what was stored, not what a person would type today.
+    # what was stored, not what a person would type today. Content is
+    # encrypted outside its normalizing (EncryptsContent).
     def encryption(column)
       type = model.type_for_attribute(column)
       type = type.cast_type until type.is_a?(ActiveRecord::Encryption::EncryptedAttributeType)
-      type
+      stored = type.cast_type
+      stored = stored.cast_type while stored.is_a?(ActiveModel::Attributes::Normalization::NormalizedValueType)
+      stored.equal?(type.cast_type) ? type : ActiveRecord::Encryption::EncryptedAttributeType.new(scheme: type.scheme, cast_type: stored)
     end
 end

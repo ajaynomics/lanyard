@@ -1,0 +1,27 @@
+#!/bin/sh
+# Builds, checks and pushes both Core images for one commit on main:
+#   CORE_IMAGE=<registry>/<owner>/durable-assistants bin/build <full sha>
+# CORE_IMAGE names the registry and repository; there is no default host.
+set -eu
+sha=${1:?usage: CORE_IMAGE=<registry>/<owner>/durable-assistants bin/build <full sha>}
+image=${CORE_IMAGE:?set CORE_IMAGE to <registry>/<owner>/durable-assistants}
+
+git fetch --quiet origin main
+git merge-base --is-ancestor "$sha" origin/main || { echo "$sha is not on origin/main" >&2; exit 1; }
+
+dir=$(mktemp -d)
+trap 'git worktree remove --force "$dir"' EXIT
+git worktree add --quiet --detach "$dir" "$sha"
+cd "$dir"
+
+docker build -t "$image:$sha" .
+docker build -f Dockerfile.agent -t "$image-agent:$sha" .
+bin/check-core-images "$image:$sha" "$image-agent:$sha"
+docker push "$image:$sha"
+docker push "$image-agent:$sha"
+
+# The pins an install takes: each image by tag and by the digest just pushed.
+for name in "$image" "$image-agent"; do
+  digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$name:$sha" | sed -n "s|^$name@||p" | head -n 1)
+  echo "$name:$sha@$digest"
+done

@@ -16,6 +16,7 @@ class PhoneAppTest < ActionDispatch::IntegrationTest
   setup do
     install_sidecar_settings
     sign_in_via_ajent
+    claim_username
     @user = User.find_by!(oidc_sub: "42") # tenancy-ok: test reads the person it signed in
     @agent = @user.agents.sole
     @conversation = create_conversation(@agent)
@@ -52,11 +53,11 @@ class PhoneAppTest < ActionDispatch::IntegrationTest
   end
 
   test "a thread's actions are the app's menu, its title the bar's, and New agent the list's bar button" do
-    get conversation_path(@conversation), headers: APP
+    get conversation_page_path(@conversation), headers: APP
     assert_select "title", text: @conversation.to_s
     assert_select "#chat_actions[data-controller~='bridge--menu']"
     assert_select "#chat_actions [data-bridge--menu-target=item][data-bridge-destructive=true]", text: "Archive agent"
-    assert_select "#chat_actions [data-controller~='bridge--share'][data-bridge-url='#{conversation_url(@conversation)}']"
+    assert_select "#chat_actions [data-controller~='bridge--share'][data-bridge-url='#{conversation_page_url(@conversation)}']"
 
     get root_path, headers: APP
     assert_select "title", text: "Agents"
@@ -65,6 +66,27 @@ class PhoneAppTest < ActionDispatch::IntegrationTest
 
     get new_agent_path, headers: APP
     assert_select "form[data-controller~='bridge--form'] input[type=submit][data-bridge--form-target=submit]"
+  end
+
+  # Each row and workspace has its menu on the web; in the app, holding the row or tapping its button opens the
+  # same items as an iOS action sheet, which presses the page's own (native--context-menu).
+  test "an agent's row and its workspace hand their menus to the app, held or from their buttons" do
+    workspace = @agent.workspace
+    get root_path, headers: APP
+
+    assert_select ".tree-row[data-controller~='native--context-menu'][data-action~='pointerdown->native--context-menu#press']" \
+                  "[data-native--context-menu-title-value=?]", @agent.to_s do
+      assert_select "#reporting_actions_agent_#{@agent.id}[data-action~='native--context-menu#open']"
+      assert_select "#row_menu_agent_#{@agent.id} [data-native--context-menu-target=item]", text: "Move in reporting tree…"
+      assert_select "#row_menu_agent_#{@agent.id} [data-native--context-menu-target=item][data-bridge-destructive=true]", text: "Archive"
+    end
+
+    assert_select "#group_workspace_#{workspace.id}[data-controller~='native--context-menu'][data-native--context-menu-title-value=?]", workspace.to_s do
+      assert_select "h2[data-action~='pointerdown->native--context-menu#press']"
+      assert_select ".agent-group__more[data-action~='native--context-menu#open']"
+      assert_equal [ "New agent here", "Connectors", "Helpers", "Rename", "Workspace settings" ],
+        css_select("#menu_workspace_#{workspace.id} [data-native--context-menu-target=item]").map { it.text.strip } - [ "Invite people…" ]
+    end
   end
 
   # Review, 2026-11-16: the New workspace sheet kept its own "Create Workspace" button, where every other form hands

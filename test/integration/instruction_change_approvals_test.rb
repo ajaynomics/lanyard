@@ -131,7 +131,7 @@ class InstructionChangeApprovalsTest < ActionDispatch::IntegrationTest
     end
     assert_equal @before, @agent.reload.instructions
     assert_select "#permission_#{grant.id}", /not used: own-instruction approval is set separately/
-    assert_select "#permissions .ui-group__help", /To change yourself, add routine, sign in with saved password, and ask outside for sign in it still asks every time/
+    assert_select "#permissions .ui-group__help", /To change yourself, disconnect connector, add routine, and ask outside for sign in it still asks every time/
   end
 
   test "change_yourself cannot change the approval setting, by argument or by its instructions" do

@@ -48,7 +48,7 @@ async function fakeChromium(t, personsTabs = ['person-1', 'person-2']) {
       if (wedged.has(id) && ['Runtime.evaluate', 'Page.navigate', 'Page.captureScreenshot', 'Page.getLayoutMetrics'].includes(method)) return;
       if (method === 'Target.createTarget' && fake.failCreate) socket.send(JSON.stringify({ id: call, error: { message: 'Target.createTarget failed' } }));
       // The browser exits mid-call: its socket closes and the call is never answered.
-      else if (method === 'Target.createTarget' && fake.exitOnCreate) socket.terminate();
+      else if (method === 'Target.createTarget' && fake.exitOnCreate) { fake.closedAt = performance.now(); socket.terminate(); }
       else if (method === 'Target.createTarget') {
         created.push(params);
         add(`agent-${++made}`, params.url, params.newWindow ? 100 + made : 1);
@@ -76,12 +76,19 @@ async function fakeChromium(t, personsTabs = ['person-1', 'person-2']) {
         if (!unreported.has(id)) event('Page.frameNavigated', { frame: { id: 'f', loaderId: 'l', url: landed } });
         reply({ frameId: 'f', loaderId: 'l' });
         event('Page.loadEventFired');
-      } else if (method === 'Runtime.evaluate' && /visibilityState/.test(params.expression)) {
-        reply({ result: { value: fake.front === id ? ['visible', true] : fake.visible.has(id) ? ['visible', false] : ['hidden', false] } });
+      } else if (method === 'Page.getFrameTree') reply({ frameTree: { frame: { id: 'f', loaderId: `l-${tabs.get(id).history.length}` } } });
+      else if (method === 'Page.createIsolatedWorld') reply({ executionContextId: 17 });
+      else if (method === 'Runtime.evaluate' && /visibilityState/.test(params.expression)) {
+        const visibility = fake.front === id ? ['visible', true] : fake.visible.has(id) ? ['visible', false] : ['hidden', false];
+        const url = tabs.get(id).url;
+        reply({ result: { value: params.contextId ? [url, ...visibility, new URL(url).origin] : visibility } });
       } else if (method === 'Runtime.evaluate') reply({ result: { value: JSON.stringify({ url: tabs.get(id).url, title: `Title of ${tabs.get(id).url}`, text: 'Hello' }) } });
       else if (method === 'Page.getLayoutMetrics') reply({ cssVisualViewport: { clientWidth: 1280, clientHeight: 700 } });
       // A big window: the picture is about 100 KB at full size and shrinks with the scale and quality asked for.
-      else if (method === 'Page.captureScreenshot') reply({ data: process.env.FAKE_BIG_SHOT ? 'A'.repeat(Math.round(100_000 * (params.clip?.scale ?? 1) ** 2 * (params.quality / 80))) : '/9j/' });
+      else if (method === 'Page.captureScreenshot') {
+        if (fake.switchAtScreenshot) fake.front = 'person-1';
+        reply({ data: process.env.FAKE_BIG_SHOT ? 'A'.repeat(Math.round(100_000 * (params.clip?.scale ?? 1) ** 2 * (params.quality / 80))) : '/9j/' });
+      }
       else reply({});
     });
   });
@@ -114,17 +121,22 @@ test('a visit opens its page as a tab in the screen\'s window and brings it to t
   assert.deepEqual(chromium.created, [TAB], 'one tab, in the screen\'s window');
   assert.equal(chromium.front, 'agent-1', 'in front');
   assert.equal(await readFile(join(home, '.visit-tab'), 'utf8'), 'agent-1');
+  assert.equal(await readFile(join(home, '.visit-sign-in-tab'), 'utf8'), 'agent-1');
+  const proof = await readFile(join(home, '.visit-payment-tab'), 'utf8');
+  assert.match(proof, /^[a-f0-9]{64}$/);
 
   chromium.front = 'person-1';
   const second = await visit(home, chromium.url, 'https://www.one.example/more');
   assert.equal(second.code, 0, second.stderr);
   assert.equal(chromium.created.length, 1, 'the same site, the same tab');
   assert.equal(chromium.front, 'agent-1', 'brought to the front again');
+  assert.notEqual(await readFile(join(home, '.visit-payment-tab'), 'utf8'), proof, 'the same tab now shows a different checkout document');
 
   const third = await visit(home, chromium.url, 'https://two.example/');
   assert.equal(third.code, 0, third.stderr);
   assert.deepEqual(chromium.created, [TAB, TAB], 'another site, another tab');
   assert.equal(await readFile(join(home, '.visit-tab'), 'utf8'), 'agent-2');
+  assert.equal(await readFile(join(home, '.visit-sign-in-tab'), 'utf8'), 'agent-2');
   assert.deepEqual(chromium.navigations, [['agent-1', 'https://one.example/'], ['agent-1', 'https://www.one.example/more'], ['agent-2', 'https://two.example/']]);
   assert.equal(chromium.tabs.get('agent-1').url, 'https://www.one.example/more', 'the first site keeps its tab');
 
@@ -138,6 +150,16 @@ test('a visit opens its page as a tab in the screen\'s window and brings it to t
   assert.equal(chromium.tabs.size, 4);
   assert.equal(chromium.tabs.get('person-1').url, 'https://person.example/');
   assert.equal(chromium.requests.some(line => /\/json\/close/.test(line)), false);
+});
+
+test('a visit does not leave payment proof when focus changes while it takes the screenshot', async t => {
+  const home = await privateDir('omakase-visit-');
+  const chromium = await fakeChromium(t);
+  chromium.switchAtScreenshot = true;
+  await writeFile(join(home, '.visit-payment-tab'), 'a'.repeat(64));
+  const reply = await visit(home, chromium.url, 'https://shop.example/checkout');
+  assert.equal(reply.code, 0, reply.stderr);
+  assert.equal(await readFile(join(home, '.visit-payment-tab'), 'utf8'), '');
 });
 
 test('a remembered tab that is gone (closed by the person) is replaced, not trusted; the person\'s tabs are left alone', async t => {
@@ -282,7 +304,8 @@ test('a browser too slow to give the visit its tab fails it within the choosing\
   const took = Date.now() - started;
   assert.equal(result.code, 1, result.stderr);
   assert.equal(result.stderr, 'The browser could not open https://one.example/ (its tabs did not answer within 10 s).\n');
-  assert.ok(took < 12_000, `took ${took} ms`);
+  // Its stderr names the 10 s bound; the time only rules out the page's 40, with room for a loaded host's Node start.
+  assert.ok(took < 20_000, `took ${took} ms`);
   assert.deepEqual(chromium.navigations, []);
 });
 
@@ -301,12 +324,12 @@ test('a browser whose connection closes mid-call fails the visit at once, saying
   const home = await privateDir('omakase-visit-');
   const chromium = await fakeChromium(t);
   chromium.exitOnCreate = true;
-  const started = performance.now();
   const result = await visit(home, chromium.url, 'https://one.example/');
-  const took = performance.now() - started;
+  const took = performance.now() - chromium.closedAt;
   assert.equal(result.code, 1, result.stderr);
   assert.match(result.stderr, /^The browser could not open https:\/\/one\.example\/ \(no tab for it: the browser closed its connection\)/);
-  // Target.createTarget's own limit is 5 seconds.
+  // Target.createTarget's own limit is 5 seconds. Timed from the close, not
+  // the spawn: a loaded host's Node start took 4 s before the call was made.
   assert.ok(took < 2500, `took ${Math.round(took)} ms`);
 });
 

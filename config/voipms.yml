@@ -5,3 +5,14 @@
 shared:
   username: <%= Rails.app.creds.option(:voipms, :username).to_json %>
   password: <%= Rails.app.creds.option(:voipms, :password).to_json %>
+  # The secret in the SMS URL callback set on each agent's number (TextWebhooksController); 32 characters or more. Blank reads no texts.
+  sms_token: <%= Rails.app.creds.option(:voipms, :sms_token).to_json %>
+  pool: <%= Array(Rails.app.creds.option(:voipms, :pool)).join(",").split(",").map(&:strip).compact_blank.to_json %>
+  # Ordering a number for a new agent that has none (PhoneNumberOrder). It
+  # spends money, so it is off, and the install holds at most order_cap
+  # numbers through ordering. A new number rings `order_routing` ("account:<sub
+  # account>") through the server `order_pop`; without both, nothing is ordered.
+  order: <%= Rails.app.creds.option(:voipms, :order).to_s == "true" %>
+  order_cap: <%= Rails.app.creds.option(:voipms, :order_cap).to_i %>
+  order_routing: <%= Rails.app.creds.option(:voipms, :order_routing).to_json %>
+  order_pop: <%= Rails.app.creds.option(:voipms, :order_pop).to_json %>

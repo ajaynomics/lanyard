@@ -8,10 +8,12 @@
 class Workspace::InstallConnector < ApplicationRecord
   belongs_to :workspace
 
-  encrypts :api_key
+  encrypts :api_key, support_unencrypted_data: false
   normalizes :url, :api_key, with: -> { it.strip.presence }
 
-  validates :name, inclusion: { in: ->(_) { McpServer.install_entries.keys }, message: "is not one of the install's connectors" },
+  encrypts_content :url
+
+  validates :name, inclusion: { in: ->(_) { McpServer.install_entries.keys }, message: "is not one of the install’s connectors" },
     uniqueness: { scope: :workspace }
   validates :api_key, presence: true
   validate :public_or_the_installs, if: :url
@@ -32,7 +34,7 @@ class Workspace::InstallConnector < ApplicationRecord
       uri = URI.parse(url)
       return if uri.is_a?(URI::HTTP) && McpServer.inside_the_install?(name, uri)
       return errors.add(:url, "must start with https://") unless uri.is_a?(URI::HTTPS) && uri.host.present?
-      errors.add(:url, "can't be this server or its private network") if McpServer.internal?(uri.host)
+      errors.add(:url, "can’t be this server or its private network") if McpServer.internal?(uri.host)
     rescue URI::InvalidURIError
       errors.add(:url, "is not a web address")
     end

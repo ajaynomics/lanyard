@@ -1,9 +1,11 @@
-<%# A shared workspace's billing, on its page: who pays for its agents' model calls, and what they used. -%>
+<%# A shared workspace's billing, on its page: who pays for its agents' model calls, and what they used. A self-serve
+    workspace pays for its own, so it has no choice of payer, and no Usage: no Billing. -%>
 <%# locals: (workspace:) -%>
+<% return if workspace.self_serve? %>
 <section class="ui-group" id="billing" aria-labelledby="billing_title">
   <h2 class="ui-group__title" id="billing_title">Billing</h2>
   <ul class="ui-group__rows">
-    <%= render "workspaces/payer", workspace: workspace %>
+    <%= render "workspaces/payer", workspace: workspace unless workspace.self_serve? %>
     <li><%= link_to workspace_usage_path(workspace), class: "ui-row", data: { kind: "link" } do %>
       <span class="ui-row__label">Usage<span class="ui-row__detail">What its agents used, this month and last.</span></span>
     <% end %></li>

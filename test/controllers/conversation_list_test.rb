@@ -74,6 +74,7 @@ class ConversationListTest < ActionDispatch::IntegrationTest
   end
 
   test "each row shows its newest words, a person's or a reply's, without tool markers; a new agent says it has none" do
+    choose_the_list
     trip = conversation("Trip")
     trip.messages.create!(entry_key: "1", entry_id: 1, role: "user", content: "Book Lisbon")
     trip.messages.create!(entry_key: "2", entry_id: 2, role: "assistant", content: "Booked the\n**Friday** flight.[tool: book]")
@@ -94,6 +95,7 @@ class ConversationListTest < ActionDispatch::IntegrationTest
   end
 
   test "an empty list says why" do
+    choose_the_list
     get conversations_path
     assert_select ".agent-group__empty", text: "No agents yet. Make your first."
     assert_select ".agent-group__empty a[href=?]", new_agent_path(workspace_id: @user.personal_workspace.id)
@@ -106,7 +108,7 @@ class ConversationListTest < ActionDispatch::IntegrationTest
     get conversations_path(filter: "archived")
     assert_select ".ui-marker", text: "Nothing archived."
     get conversations_path(q: "zebra", filter: "all")
-    assert_select ".ui-marker", text: /Nothing matches "zebra"\./
+    assert_select ".ui-marker", text: /Nothing matches “zebra”\./
     assert_select ".ui-marker a[href=?]", conversations_path(filter: "all", lens: "list"), text: "Clear"
   end
 

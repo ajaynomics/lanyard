@@ -32,8 +32,30 @@ class Conversation::Page
   # Ledger rows by call id: the page's calls, the results it shows and the
   # calls a script or a helper made inside one of them.
   def invocations
-    @invocations ||= conversation.invocations.includes(:approval, :answer, :dispatch)
-      .where("substr(call_id, 1, instr(call_id || '/', '/') - 1) IN (?)", call_ids).index_by(&:call_id)
+    @invocations ||= begin
+      # Match the expression index so a page only looks up the roots it shows.
+      root = if Invocation.connection_pool.db_config.adapter == "postgresql"
+        "split_part(call_id, '/', 1)"
+      else
+        "substr(call_id, 1, instr(call_id || '/', '/') - 1)"
+      end
+      conversation.invocations.includes(:approval, :answer, :dispatch)
+        .where("#{root} IN (?)", call_ids).index_by(&:call_id)
+        .each_value { |invocation| prompts[invocation.call_id.split("/").first]&.then { invocation.prompt = it } }
+    end
+  end
+
+  # The person's message each of the page's replies answered, by the calls the
+  # reply made: what a card follows, with no lookup of its own. A reply whose
+  # message is on an earlier page is left for the card to look up.
+  def prompts
+    @prompts ||= begin
+      asked = nil
+      messages.each_with_object({}) do |message, prompts|
+        asked = message if message.role == "user"
+        message.tool_calls.each { prompts[it["id"]] = asked } if message.role == "assistant" && asked
+      end
+    end
   end
 
   def results = @results ||= messages.select { it.role == "toolResult" }.index_by(&:tool_call_id)

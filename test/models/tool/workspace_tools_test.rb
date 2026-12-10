@@ -66,6 +66,15 @@ class Tool::WorkspaceToolsTest < ActiveSupport::TestCase
     assert_equal @alice, Workspace.find_by!(name: "Studio").owner
   end
 
+  test "make_workspace from a self-serve workspace makes a self-serve one; from an ordinary one, an ordinary one" do
+    approve("make", "make_workspace", { "name" => "Studio" })
+    assert_not Workspace.find_by!(name: "Studio").self_serve?
+
+    @conversation.agent.workspace.update!(self_serve: true)
+    approve("make-self-serve", "make_workspace", { "name" => "Lab" })
+    assert Workspace.find_by!(name: "Lab").self_serve?
+  end
+
   test "rename_workspace renames one of hers by name" do
     approve("rename", "rename_workspace", { "workspace" => "Team", "name" => "Crew" })
     assert_equal "Crew", @team.reload.name
@@ -78,13 +87,23 @@ class Tool::WorkspaceToolsTest < ActiveSupport::TestCase
     assert_not @team.invitations.exists?
 
     result = approve("inv", "invite_to_workspace", { "workspace" => "Team", "email" => "carol@example.com" })[:result]
-    assert_equal({ invited: "carol@example.com", waits_for_an_admin: true }, result)
-    assert @team.invitations.find_by!(email: "carol@example.com").awaiting_approval?
+    assert_equal({ invited: "carol@example.com" }, result)
+    assert_not @team.invitations.find_by!(email: "carol@example.com").awaiting_approval?
 
     studio = Workspace.create!(name: "Studio").tap { it.memberships.create!(user: @alice, role: "owner") }
     result = approve("inv-bob", "invite_to_workspace", { "workspace" => "Studio", "email" => "bob@example.com" })[:result]
     assert_equal({ added: "Bob" }, result, "someone the install already lets in joins at once")
     assert studio.member?(@bob)
+  end
+
+  test "invite_to_workspace invites for an admin of a workspace someone else owns, as its Invite button does" do
+    studio = Workspace.create!(name: "Studio").tap { it.memberships.create!(user: @bob, role: "owner") }
+    studio.memberships.create!(user: @alice, role: "admin")
+
+    result = approve("inv", "invite_to_workspace", { "workspace" => "Studio", "email" => "carol@example.com" })[:result]
+    assert_equal({ invited: "carol@example.com" }, result)
+    assert_not studio.invitations.find_by!(email: "carol@example.com").awaiting_approval?
+    assert_equal @alice, studio.invitations.sole.inviter
   end
 
   test "invite_to_workspace invites nobody where the install serves one person, as the Invite button doesn't" do
@@ -93,7 +112,7 @@ class Tool::WorkspaceToolsTest < ActiveSupport::TestCase
       @conversation.invocations.find_by!(call_id: "inv").approve!(by: @alice)
       refused = call("invite_to_workspace", { "workspace" => "Team", "email" => "carol@example.com" }, call_id: "inv")
 
-      assert_equal Workspace::Invitation::REFUSED_FOR_ONE_OWNER, refused.dig(:result, :error)
+      assert_equal "Approved, but it failed: #{Workspace::Invitation::REFUSED_FOR_ONE_OWNER}", refused.dig(:result, :error)
       assert_not @team.invitations.exists?
     end
   end
@@ -146,7 +165,7 @@ class Tool::WorkspaceToolsTest < ActiveSupport::TestCase
     studio.memberships.create!(user: @alice, role: "member")
 
     refused = call("invite_to_workspace", { "workspace" => "Studio", "email" => "carol@example.com" }, call_id: "inv")
-    assert_match(/Only Bob, who owns Studio, can invite/, refused.dig(:result, :error))
+    assert_match(/Only Bob, who owns Studio, or its admins can invite/, refused.dig(:result, :error))
     refused = call("rename_workspace", { "workspace" => "Alice", "name" => "Mine" }, call_id: "rename")
     assert_match(/goes by its person's name/, refused.dig(:result, :error))
     refused = call("move_agent", { "agent" => "Nobody", "to" => "Team" }, call_id: "move")

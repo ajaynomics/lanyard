@@ -17,11 +17,11 @@
   <p class="ui-group__help">
     <% if level == "ok" %>
       An agent starts with up to <%= Agent::TOOL_LIMIT %> tools, those it brings itself among them. That leaves room to load more during a conversation.
-      Only a core connector's tools count; any number looked up count as one, tool_search.
+      Only a core connector’s tools count; any number looked up count as one, tool_search.
     <% else %>
       <% biggest = @connectors.select { @agent.core?(it, core_ids) }.reject(&:needs_sign_in?).max_by { it.tool_classes.size } %>
       <strong><%= level == "over" ? "Over the limit." : "Close to the limit." %></strong>
-      <% if level == "over" %>Tools that don't fit are looked up instead.<% end %>
+      <% if level == "over" %>Tools that don’t fit are looked up instead.<% end %>
       <% if biggest %>
         Make <%= link_to biggest.name, biggest.conversation ? conversation_connectors_path(biggest.conversation) : "##{dom_id(biggest, :tools)}" %>
         (<%= pluralize(biggest.tool_classes.size, "tool") %>) looked up rather than core, or turn tools off below.
@@ -34,7 +34,7 @@
 
 <div class="settings__search" data-controller="search-list" data-action="turbo:morph@document->search-list#apply">
   <div class="field">
-    <label for="tools_filter" class="visually-hidden">Search <%= @agent.name %>'s tools</label>
+    <label for="tools_filter" class="visually-hidden">Search <%= @agent.name %>’s tools</label>
     <input type="search" id="tools_filter" class="input" placeholder="Search tools" autocomplete="off"
            data-search-list-target="query" data-action="input->search-list#apply" data-turbo-permanent>
   </div>
@@ -70,7 +70,7 @@
         <% end %>
       <% end %>
     </ul>
-    <p class="ui-group__help">"Always on" comes with every agent, or with a channel it is on.</p>
+    <p class="ui-group__help">“Always on” comes with every agent, or with a channel it is on.</p>
   </section>
 
   <% @connectors.each do |connector| %>
@@ -132,7 +132,7 @@
       <% end %>
     </ul>
     <p class="ui-group__help">
-      <%= @agent.name %> finds a looked-up connector's tools with tool_search and calls them by name<%= ", or from a script" if @agent.codemode? %>,
+      <%= @agent.name %> finds a looked-up connector’s tools with tool_search and calls them by name<%= ", or from a script" if @agent.codemode? %>,
       with the same approvals and switches as its own.
       A connector that no longer fits beside its other tools moves here by itself, for <%= @agent.name %> only, and is listed above.
     </p>
@@ -151,7 +151,7 @@
     <% if @agent.skills.none? %>
       <p class="ui-group__help">No skills yet. <%= link_to "Add a skill", new_agent_skill_path(@agent) %> to teach <%= @agent.name %> how to do something.</p>
     <% else %>
-      <p class="ui-group__help"><%= link_to "Skills", agent_skills_path(@agent) %> are instructions it opens when a task calls for one.</p>
+      <p class="ui-group__help"><%= link_to "Skills", agent_section_path(@agent, :skills) %> are instructions it opens when a task calls for one.</p>
     <% end %>
   </section>
   <p class="muted" data-search-list-target="empty" hidden>No tools match.</p>

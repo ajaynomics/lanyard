@@ -6,6 +6,10 @@ class Settings::NotificationsController < ApplicationController
 
   def show
     @this_iphone = Current.user.push_devices.this_session(session) if hotwire_native_app?
+    if personal_sign_in?
+      @notification_memberships = Current.user.memberships.includes(:notification_preferences, workspace: :agents).to_a
+        .sort_by { |membership| [ membership.workspace.personal? ? 0 : 1, membership.workspace.to_s.downcase ] }
+    end
   end
 
   def update

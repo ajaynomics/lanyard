@@ -10,6 +10,8 @@
 # in again only if Rails could not the first time, so a repeated report
 # never delivers twice and a failed delivery is never lost.
 class Helper < ApplicationRecord
+  encrypts_content :task, :answer, :calls, :messages
+
   include ListedInHelpersPanel
 
   STATES = %w[ running done failed cancelled ].freeze

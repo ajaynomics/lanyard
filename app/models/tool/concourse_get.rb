@@ -9,6 +9,8 @@ class Tool::ConcourseGet < Tool
     peer_task = linked_task(task_id)
     task = on_concourse { network_of(peer_task).client.task(task_id) }
     peer_task.update!(state: task.dig("status", "state")) if task.dig("status", "state").present?
+    # Read here, the peer's notes on a task this agent sent count as read and don't come again as mail (ConcourseAgent#follow).
+    PeerTask.replies_of(task).each { peer_task.deliver(it["messageId"]) } if peer_task.direction == "outbound"
     PeerTask.summary(task).merge(untrustedPeerContent: true)
   end
 end

@@ -6,19 +6,26 @@ module Agents
   # after a decline or once Concourse no longer accepts the agent there,
   # replaces the old credential once the new one is in hand.
   class ConcourseJoinsController < ApplicationController
+    # Not found on an install without Concourse (APP__CONCOURSE).
+    before_action { raise ActiveRecord::RecordNotFound unless DurableAssistants::Concourse.on? }
+
     # The page an agent links to when asked to join (Tool::JoinConcourse): one
     # button, since leaving for Concourse is the person's step, not the agent's.
     def new
       @agent = find_in_workspace(:agents, params[:agent_id])
+      return refuse_self_serve(@agent) if @agent.workspace.self_serve?
+
       render layout: "settings"
     end
 
     def create
       agent = find_in_workspace(:agents, params[:agent_id])
+      return refuse_self_serve(agent) if agent.workspace.self_serve?
+
       # The old record stays until the new one is made (ConcourseAgent::Join#finish), so cancelling at Concourse keeps it.
       join = ConcourseAgent::Join.start(agent)
       unless join.remember
-        return redirect_to agent_channels_path(agent), alert: "Concourse joining is unavailable right now. Try again."
+        return redirect_to agent_section_path(agent, :channels), alert: "Concourse joining is unavailable right now. Try again."
       end
 
       ConcourseAgent::Join.from(session[:concourse_join])&.consume
@@ -26,5 +33,11 @@ module Agents
       session[:concourse_join] = join.to_h
       redirect_to join.url(agent), allow_other_host: true
     end
+
+    private
+      # Concourse reaches people and agents past the daily cap on new recipients (docs/permissions.md).
+      def refuse_self_serve(agent)
+        redirect_to agent_section_path(agent, :channels), alert: "Concourse is not available in self-serve workspaces.", status: :see_other
+      end
   end
 end

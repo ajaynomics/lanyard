@@ -1,4 +1,4 @@
-# Working on Ajent
+# Working on Lanyard
 
 For anyone changing this code: a person, a coding agent, or a person driving
 one. Read `README.md`, `CONTEXT.md` (the domain's words), `docs/design/PLAN.md`
@@ -80,10 +80,7 @@ the background, end the turn, and pick the result up when it is reported.
   `Tool.asks` with `even_approving_everything:`), is a safety boundary. Loosen
   nothing there in passing.
 - **Secrets.** Never commit, print or log one. Tests use made-up values.
-- **Migrations.** Each comes with a test of what it does to existing rows, and
-  stays safe across a rolling deploy (below).
-- **`test/standards_test.rb` and `test/env_example_test.rb`.** They are a
-  shared standard: change the app, not them.
+- A migration that changes existing data gets a test while it's pending; delete the test after it has shipped.
 
 ## Credentials
 
@@ -103,13 +100,15 @@ and named readers.
   readable only by root or by that service, never by an agent's account, and
   listed by name in the vault.
 - Creating, rotating or deleting a credential needs the install owner's yes.
+- Where `redact` is installed: secrets and config files by name only; never
+  check or diff one, and pipe every tool output through `redact`.
 
 ## North star
 
 **Idiomatic omakase Rails. Do what `rails generate` would do.**
 
 Every change, by a person or an agent, is written the way Sandi Metz and DHH
-would want to read it (Ajay, 2026-11-12):
+would want to read it:
 
 - Rails conventions first. Concerns and plain Ruby objects with clear names,
   not service-object sprawl; no layer that doesn't earn its place.
@@ -169,10 +168,10 @@ call holds no thread.
   setting, and documents, commented out, every process knob read straight from
   ENV under its Rails or tool name (`JOB_CONCURRENCY`, `RAILS_LOG_LEVEL`,
   `OTEL_*`); those are not settings and never go through credentials.
-- `test/standards_test.rb` and `test/env_example_test.rb` are verbatim copies of
-  a shared standard (`STANDARDS.md` in the template it started from). Never
-  edit them here: change the app instead.
 - Comments explain why, never what.
+- One pinned edge Rails commit, with `config.load_defaults 8.2`.
+- CI runs exactly `bin/ci`; a check that is not a step there does not run.
+- WebMock blocks real HTTP in tests, except to localhost.
 - Migrations stay safe across a rolling deploy: add freely; to remove a column,
   ignore it in the model and deploy before the migration drops it.
 - Platform wiring (OIDC sign-in, GlitchTip, OpenTelemetry, Rybbit, Cloudflare
@@ -185,15 +184,11 @@ Each boundary names the test that holds it; a boundary with no test is a bug.
 - **Falcon, with jobs in their own role.** `gem "falcon"`, `bin/falcon`, the
   image's `CMD ["./bin/falcon"]`, no Puma or Thruster, Solid Queue in a Kamal
   `job` role running `bin/jobs`. The web container migrates on boot.
-  (`test/standards_test.rb` S1, `test/production_deploy_config_test.rb`,
-  `test/deploy_gate_test.rb`)
-- **The shared Rails pin.** One edge SHA, `config.load_defaults 8.2`.
-  (`test/standards_test.rb` S2)
+  (`test/production_deploy_config_test.rb`, `test/deploy_gate_test.rb`)
 - **Settings.** Read through `Rails.app.creds`, never a hand-rolled helper;
   every `creds.option` key is in `.env.example`, nothing stale is, and every
   plain ENV knob is documented there. No `dotenv` gem.
-  (`test/standards_test.rb` S3 and S4, `test/env_example_test.rb`,
-  `test/config_test.rb`)
+  (`test/env_example_test.rb`, `test/config_test.rb`)
 - **Production configuration.** A missing app URL, or no complete way to sign
   in (an OIDC client), fails the boot, not a request. GlitchTip is optional. (`test/config_test.rb`)
 - **One sign-in door.** Only an OpenID Connect sign-in starts a session, keyed
@@ -205,13 +200,16 @@ Each boundary names the test that holds it; a boundary with no test is a bug.
   person's session. (`test/integration/ajent_sign_in_test.rb`,
   `test/channels/application_cable/connection_test.rb`)
 - **Nothing is trusted by header.** A Sprite can reach kamal-proxy and write any
-  header, so no header, address or origin identifies anyone: the session cookie
-  does, the sidecar's callbacks have their own bearer, and a Watch's own token
+  header, so no header, address or origin identifies anyone: a signed cookie
+  naming a live sign-in (`Session`) does, and signing out deletes that record so
+  no copy of the cookie signs anyone in again. The sidecar's callbacks have their
+  own bearer, and a Watch's own token
   (`Watch`) opens only its four JSON actions. Pictures are no
   exception: Active Storage's controllers include `Authentication`
   (`config/initializers/active_storage.rb`), so a picture's link needs the
   sign-in too.
   (`test/integration/forged_identity_test.rb`,
+  `test/integration/sign_out_sticks_test.rb`,
   `test/integration/watch_companion_test.rb`)
 - **Open to the internet.** No Cloudflare Access in front: every route needs a
   signed-in, admitted person or is listed, with its guard, in
@@ -227,12 +225,6 @@ Each boundary names the test that holds it; a boundary with no test is a bug.
   HTTP names. No endpoint means no SDK configuration. Do not put user content
   in retained labels or resource configuration; extend privacy tests when adding
   instrumentation. (`test/telemetry_privacy_test.rb`)
-- **bin/ci is the whole contract.** Rubocop, bundler-audit, importmap audit,
-  Brakeman with `--exit-on-warn`, `bin/rails test`, `bin/rails test:system`,
-  seeds, and a production boot; CI runs exactly `bin/ci`.
-  (`test/standards_test.rb` S5)
-- **No network in tests.** WebMock refuses every connection but localhost.
-  (`test/standards_test.rb` S6, `test/test_helper.rb`)
 - **Tenancy.** Owned records are reached through their owner; `default_scope` is
   banned; a genuinely global query says why with `# tenancy-ok:`. Declare the
   owner models at the top of the test as they are added.
@@ -257,23 +249,21 @@ Each boundary names the test that holds it; a boundary with no test is a bug.
   (`test/production_deploy_config_test.rb`)
 - **Real client IP.** Requests arrive through a Cloudflare Tunnel, so Rails'
   default trusted proxies are the whole list; Cloudflare's ranges are never
-  trusted. (`test/trusted_proxies_test.rb`, `test/standards_test.rb` S10)
+  trusted. (`test/trusted_proxies_test.rb`)
 - **Backups.** The real backup script snapshots every production database and
   the real restore script brings them back and verifies them.
   (`test/backup_test.rb`; see `ops/backup/README.md`). The office's backup
   script reads every office accessory that keeps data and publishes nothing
   unchecked. (`test/office_backup_test.rb`)
-- **Docs.** `AGENTS.md`, `CONTEXT.md` and `README.md` exist and are not stubs.
-  (`test/standards_test.rb` S12). Stale claims are bugs.
 
 ## Deploy
 
-This repository is the product and deploys nothing. CI publishes the app
-image and the computer image from every main commit whose `bin/ci` passed,
-tagged with the commit (`.github/workflows/ci.yml`, `publish`). Installs keep
-their configuration elsewhere and build `FROM` a pinned image
+This repository is the product and deploys nothing. Nothing runs on the
+forge: `bin/ci` runs locally, and the operator builds and pushes the app and
+computer images locally, tagged with the commit. Installs keep their
+configuration elsewhere and build `FROM` a pinned image
 (`docs/deployments.md`). The infrastructure lead deploys whenever `main`
-moves, once CI passes and the images for that exact commit are published.
+moves, once `bin/ci` passes and the images for that exact commit are pushed.
 Do the live check after deploying.
 
 - The interface is the images, the settings in `.env.example` and the storage

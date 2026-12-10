@@ -26,26 +26,18 @@ class McpServer::VaultAppRenewalTest < ActiveSupport::TestCase
   CLIENT_ID = "4410.7731".freeze
 
   setup do
-    @saved = ActiveRecord::Base.connection_db_config
-    @path = Rails.root.join("tmp/vault-app-renewal-#{Process.pid}.sqlite3").to_s
-    primary = ActiveRecord::Base.configurations.configs_for(env_name: "production", name: "primary")
-    config = ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary", primary.configuration_hash.merge(database: @path))
-    ActiveRecord::Migration.suppress_messages do
-      ActiveRecord::Tasks::DatabaseTasks.with_temporary_connection(config) { load Rails.root.join("db/schema.rb") }
-    end
-    ActiveRecord::Base.establish_connection(config)
-
     install_fake_passbolt(name: "Household Slack app", uri: "https://slack.com", username: CLIENT_ID)
     install_fake_native_vault
-    user = create_user
-    user.personal_workspace.update!(passbolt_url: "https://vault.example.test", passbolt_private_key: KEY, passbolt_passphrase: PASS)
+    @user = create_user(name: "Vault Renewal", email: "vault-renewal@example.test")
+    @workspace = @user.personal_workspace
+    @workspace.update!(passbolt_url: "https://vault.example.test", passbolt_private_key: KEY, passbolt_passphrase: PASS)
     @fake = FakeOauthMcp.new(token_endpoint: TOKEN)
     @fake.know_client(CLIENT_ID)
     # A refresh that takes a moment, so the second call arrives while the first is still waiting on Slack.
     slack = ->(env) { sleep 0.5 if env["PATH_INFO"] == URI(TOKEN).path && @signed_in; @fake.call(env) }
     [ SLACK, %r{\Ahttps://slack\.com/}, %r{\Ahttps://evil\.example\.test/} ].each { stub_request(:any, it).to_rack(slack) }
 
-    @connector = user.mcp_servers.create!(name: "slack", **McpServer.gallery_attributes(:slack), vault_entry: "Household Slack app")
+    @connector = @user.mcp_servers.create!(name: "slack", **McpServer.gallery_attributes(:slack), vault_entry: "Household Slack app")
     @connector.finish_sign_in(Rack::Utils.parse_query(URI(Rack::MockRequest.new(@fake).get(@connector.sign_in_url).location).query))
     @signed_in = true
     @connector.update!(oauth_tokens: @connector.oauth_tokens.merge("expires_at" => 1.minute.ago.to_i))
@@ -56,8 +48,10 @@ class McpServer::VaultAppRenewalTest < ActiveSupport::TestCase
 
   teardown do
     remove_fake_passbolt
-    ActiveRecord::Base.establish_connection(@saved)
-    FileUtils.rm_f(Dir["#{@path}*"])
+    @workspace&.mcp_servers&.destroy_all
+    @user&.made_agents&.destroy_all
+    @workspace&.destroy!
+    @user&.destroy!
   end
 
   test "two calls that find the token expired send one refresh; the other uses its token or is told to try again; kept encrypted and never in the vault" do

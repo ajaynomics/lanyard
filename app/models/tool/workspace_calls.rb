@@ -40,6 +40,14 @@ module Tool::WorkspaceCalls
       end
     end
 
+    # One the person shares and manages, as its owner and admins invite from its page (Workspace#managed_by?).
+    def managed_workspace_named(name, to:)
+      workspace_named(name).tap do |workspace|
+        raise Tool::Refusal, "#{workspace} is #{person}'s own workspace, which nobody else joins." if workspace.personal?
+        raise Tool::Refusal, "Only #{workspace.owner}, who owns #{workspace}, or its admins can #{to}." unless workspace.managed_by?(person)
+      end
+    end
+
     def refuse_unless_saved(record)
       raise Tool::Refusal, record.errors.full_messages.to_sentence if record.errors.any? || record.new_record?
     end

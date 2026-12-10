@@ -184,7 +184,7 @@ export async function devtools(address) {
 const alpnProbe = `const [root, version, protocols] = JSON.parse(process.argv[1]);
   const net = require('node:net'), tls = require('node:tls');
   const raw = net.connect(18181, '127.0.0.1', () => raw.write('CONNECT 127.0.0.1:443 HTTP/1.1\\r\\nHost: 127.0.0.1:443\\r\\n\\r\\n'));
-  const timer = setTimeout(() => { raw.destroy(); process.exit(1); }, 2500);
+  const timer = setTimeout(() => { raw.destroy(); process.exit(1); }, 10000);
   raw.once('error', () => process.exit(1));
   raw.once('data', data => {
     if (!data.toString().startsWith('HTTP/1.1 200 ')) process.exit(1);

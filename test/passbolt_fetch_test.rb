@@ -7,6 +7,9 @@ require "open3"
 # records each call; the real Kamal parser reads the secrets file, so this is
 # the path a deploy takes, minus the vault.
 class PassboltFetchTest < ActiveSupport::TestCase
+  # These cases exercise files and subprocesses, not database records.
+  self.use_transactional_tests = false
+
   HELPER = Rails.root.join("bin/passbolt-fetch").to_s
   A = "11111111-1111-1111-1111-111111111111"
   B = "22222222-2222-2222-2222-222222222222"
@@ -77,7 +80,7 @@ class PassboltFetchTest < ActiveSupport::TestCase
     end
   end
 
-  # S9 passes the whole bundle to `kamal secrets extract`, which looks like a
+  # The deploy passes the whole bundle to `kamal secrets extract`, which looks like a
   # process argument but is not: Kamal runs that command inside its own
   # process (Kamal::Secrets::Dotenv::InlineCommandSubstitution). Any other
   # $(...) goes to a shell with its variables already written in, so "pipe it

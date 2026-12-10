@@ -51,7 +51,7 @@ class McpServer::GoogleTest < ActiveSupport::TestCase
     conversation = @agent.conversation
 
     %w[ mcp__gmail__search_threads mcp__gmail__get_thread mcp__calendar__list_events ].each { assert_nil conversation.tool(it).asks, it }
-    %w[ mcp__gmail__send_message mcp__gmail__send_draft mcp__gmail__delete_draft mcp__gmail__create_draft
+    %w[ mcp__gmail__send_message mcp__gmail__send_draft mcp__gmail__delete_draft mcp__gmail__create_draft mcp__gmail__archive_threads
         mcp__calendar__create_event mcp__calendar__delete_event ].each { assert_equal :approval, conversation.tool(it).asks, it }
   end
 
@@ -187,7 +187,7 @@ class McpServer::GoogleTest < ActiveSupport::TestCase
     assert call.reload.preview["error"]
     assert_not call.approvable?
     html = ApplicationController.render(partial: "invocations/invocation", locals: { invocation: call })
-    assert_includes html, "Couldn&#39;t fetch the draft"
+    assert_includes html, "Couldn’t fetch the draft"
     assert_not_includes html, "Allow once"
     call.deny!(by: @agent.user)
     assert call.denied?
@@ -215,27 +215,31 @@ class McpServer::GoogleTest < ActiveSupport::TestCase
     connector("calendar")
     with_setting(:app, :approve_everything, true) do
       html = ApplicationController.render("agents/permissions/index", assigns: { agent: @agent }, layout: false)
-      assert_match "To change yourself, add routine, delete event (calendar), send draft (gmail), send message (gmail), delete draft (gmail), sign in with saved password, and ask outside for sign in it still asks every time.", html
+      assert_match "To change yourself, disconnect connector, delete event (calendar), send draft (gmail), send message (gmail), delete draft (gmail), add routine, and ask outside for sign in it still asks every time.", html
       assert_match "To create event (calendar) or update event (calendar) with guests other than you, or emailing guests, it asks every time too.", html
     end
   end
 
-  test "a Drive connector carries Drive and Docs, has no tool to delete, and asks for what its gallery entry chose" do
+  test "a Drive connector carries Drive and Docs, has no tool to delete, and an earlier full Drive grant keeps its scope" do
     narrow = connector("drive")
-    full = connector("drive_full")
+    full = connector("drive", name: "drive_full").tap { it.update!(oauth_scope: "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/documents") }
 
     assert_equal [ :drive, :drive ], [ narrow.google, full.google ]
-    assert_equal "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly", narrow.oauth_scope
+    assert_equal "https://www.googleapis.com/auth/drive.file", narrow.oauth_scope
     assert_equal "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/documents", full.oauth_scope
-    assert_equal [ :drive, :drive_full ], [ narrow.gallery.first, full.gallery.first ], "each is known as the entry it was added from"
-    assert_equal %w[ search_files read_file create_document edit_document share_file list_permissions ], McpServer::Google.listing(:drive).pluck("name")
+    assert_equal [ :drive, :drive ], [ narrow.gallery.first, full.gallery.first ], "the gallery has one Drive entry"
+    assert_equal %w[ search_files read_file rename_file upload_file create_document edit_document share_file list_permissions ], McpServer::Google.listing(:drive).pluck("name")
+    assert_empty %w[ rename_file upload_file ] - narrow.listing.pluck("name")
+    assert_includes full.listing.pluck("name"), "rename_file"
     assert_empty McpServer::Google.listing(:drive).select { it["name"].match?(/delete|trash|remove/) || it.dig("annotations", "destructiveHint") }
 
     names = @agent.conversation.tools.map(&:tool_name)
     assert_includes names, "mcp__drive__edit_document"
     assert_equal %w[ drive drive_full ], @agent.conversation.tool("mcp__drive__edit_document").schema.dig("properties", "account", "enum")
     %w[ mcp__drive__search_files mcp__drive__read_file mcp__drive__list_permissions ].each { assert_nil @agent.conversation.tool(it).asks, it }
-    %w[ mcp__drive__create_document mcp__drive__edit_document mcp__drive__share_file ].each { assert_equal :approval, @agent.conversation.tool(it).asks, it }
+    %w[ rename_file upload_file create_document edit_document share_file ].each do |name|
+      assert_equal :approval, @agent.conversation.tool("mcp__drive__#{name}").asks, name
+    end
   end
 
   test "files are found newest first, with Drive's query and the connector's token" do
@@ -343,6 +347,28 @@ class McpServer::GoogleTest < ActiveSupport::TestCase
     end
   end
 
+  test "in a self-serve workspace only the owner's own addresses are inside: a share at her domain asks; Lanyard's runs" do
+    server = connector("drive")
+    conversation = @invocation.conversation
+    stub_request(:get, "#{DRIVE}/about").with(query: hash_including({})).to_return(json(user: { emailAddress: "sam@example.com" }))
+    share = { "file_id" => "f1", "role" => "reader" }
+
+    with_setting(:app, :approve_everything, true) do
+      assert_not receive(conversation, "mcp__drive__share_file", share.merge("email_address" => "maya@example.com"), "l1").awaiting_person?, "Lanyard: her domain"
+      assert_not receive(conversation, "mcp__drive__share_file", share.merge("email_address" => "Sam@Example.com"), "l2").awaiting_person?, "Lanyard: her account"
+      assert_not receive(conversation, "mcp__drive__share_file", share.merge("email_address" => @agent.user.email), "l3").awaiting_person?, "Lanyard: her sign-in"
+    end
+
+    server.workspace.update!(self_serve: true)
+    # Self-serve offers no share_file today (McpServer::SelfServe::TOOLS); this rule is there if it ever does.
+    assert_nil conversation.reload.tool("mcp__drive__share_file")
+    google = McpServer::Google.new(server.reload)
+    assert google.reaches_others?("share_file", share.merge("email_address" => "maya@example.com")), "self-serve: someone else at her domain"
+    assert google.reaches_others?("share_file", share.merge("type" => "domain", "domain" => "example.com")), "self-serve: the whole domain"
+    assert_not google.reaches_others?("share_file", share.merge("email_address" => "Sam@Example.com")), "self-serve: her account"
+    assert_not google.reaches_others?("share_file", share.merge("email_address" => @agent.user.email)), "self-serve: her sign-in"
+  end
+
   test "a share the person denies does nothing; one they allow is made once" do
     connector("drive")
     conversation = @invocation.conversation
@@ -374,11 +400,12 @@ class McpServer::GoogleTest < ActiveSupport::TestCase
     end
   end
 
-  test "a Chat connector reads, posts and reacts; posting and reacting ask every time, and one added to read only isn't offered them" do
+  test "a Chat connector reads, posts and reacts; posting and reacting ask every time, one added to read only isn't offered them, and one added for the broad scopes keeps them all" do
     chat = connector("chat")
 
     assert_equal :chat, chat.google
-    assert_equal "https://www.googleapis.com/auth/chat.spaces https://www.googleapis.com/auth/chat.messages", chat.oauth_scope
+    assert_equal %w[ chat.spaces.readonly chat.messages.readonly chat.messages.create chat.messages.reactions.create ].map { "https://www.googleapis.com/auth/#{it}" }.join(" "),
+      chat.oauth_scope
     assert_equal %w[ list_spaces list_messages get_message send_message react ], McpServer::Google.listing(:chat).pluck("name")
     %w[ mcp__chat__list_spaces mcp__chat__list_messages mcp__chat__get_message ].each { assert_nil @agent.conversation.tool(it).asks, it }
     with_setting(:app, :approve_everything, true) do
@@ -396,6 +423,9 @@ class McpServer::GoogleTest < ActiveSupport::TestCase
     assert_empty names & %w[ mcp__chat__send_message mcp__chat__react ]
     chat.update!(oauth_scope: "https://www.googleapis.com/auth/chat.messages.reactions.create https://www.googleapis.com/auth/chat.spaces.readonly")
     assert_equal [ "mcp__chat__react" ], @agent.reload.conversation.tools.map(&:tool_name) & %w[ mcp__chat__send_message mcp__chat__react ]
+    chat.update!(oauth_scope: "https://www.googleapis.com/auth/chat.spaces https://www.googleapis.com/auth/chat.messages")
+    assert_equal %w[ mcp__chat__send_message mcp__chat__react ], @agent.reload.conversation.tools.map(&:tool_name) & %w[ mcp__chat__send_message mcp__chat__react ],
+      "one added for the gallery's old broad scopes keeps posting and reacting"
   end
 
   test "a message is posted as the person, into a thread when named, and a reaction is one emoji" do
@@ -525,6 +555,16 @@ class McpServer::GoogleTest < ActiveSupport::TestCase
     thread = result["threads"].sole
     assert_equal [ "t1", "Lunch", "Sam <sam@example.com>", "Tuesday works", 2, true ], thread.values_at("thread_id", "subject", "from", "snippet", "messages", "unread")
     assert_equal "p2", result["next_page_token"]
+  end
+
+  test "search refuses a masked page cursor without requesting page one again" do
+    connector("gmail")
+    listing = stub_request(:get, "#{GMAIL}/threads").with(query: hash_including(q: "from:sam"))
+      .to_return(json(threads: []))
+
+    error = assert_raises(Tool::Refusal) { call("mcp__gmail__search_threads", query: "from:sam", page_size: 2, page_token: "[masked]") }
+    assert_match "Gmail pagination cursor was masked", error.message
+    assert_not_requested listing
   end
 
   test "a thread reads as text: plain where it has it, its HTML without markup where not" do
@@ -797,6 +837,92 @@ class McpServer::GoogleTest < ActiveSupport::TestCase
     assert_operator tokens["expires_at"], :>, 50.minutes.from_now.to_i
   end
 
+  test "a separate call can renew after a failed Google claim cools off" do
+    server = connector("calendar", expires_at: 1.minute.ago.to_i)
+    failure = Net::ReadTimeout.new("fictional-private-transport")
+    refresh = stub_request(:post, "https://oauth2.googleapis.com/token")
+      .to_raise(failure).then.to_return(json(access_token: "access-2", expires_in: 3600))
+    calendars = "#{CALENDAR}/users/me/calendarList"
+    renewed = stub_request(:get, calendars).with(headers: { "Authorization" => "Bearer access-2" }).to_return(json(items: []))
+
+    logged = capture_log { assert_raises(Tool::Refusal) { call("mcp__calendar__list_calendars") } }
+    travel 4.minutes do
+      assert_raises(Tool::Refusal) { call("mcp__calendar__list_calendars") }
+    end
+    assert_requested refresh, times: 1
+    assert_not_requested :get, calendars
+    assert_equal "access-1", server.reload.oauth_tokens["access_token"]
+
+    result = travel(6.minutes) { call("mcp__calendar__list_calendars") }
+    assert_equal({ "calendars" => [] }, result)
+    assert_requested refresh, times: 2
+    assert_requested renewed, times: 1
+    assert_equal "access-2", server.reload.oauth_tokens["access_token"]
+    assert_match "class=Net::ReadTimeout", logged
+    assert_no_match(/fictional-private-transport|oauth2\.googleapis\.com|refresh-1|access-[12]/, logged)
+  end
+
+  test "a failed forced renewal fences the rejected token even after the cool-off" do
+    server = connector("calendar")
+    calendars = "#{CALENDAR}/users/me/calendarList"
+    rejected = stub_request(:get, calendars).with(headers: { "Authorization" => "Bearer access-1" }).to_return(status: 401)
+    accepted = stub_request(:get, calendars).with(headers: { "Authorization" => "Bearer access-2" }).to_return(json(items: []))
+    refresh = stub_request(:post, "https://oauth2.googleapis.com/token").to_return(
+      { status: 503, body: { error: "temporarily_unavailable", error_description: "fictional-private-response" }.to_json },
+      json(access_token: "access-2", expires_in: 3600))
+
+    logged = capture_log { assert_raises(Tool::Refusal) { call("mcp__calendar__list_calendars") } }
+    assert_raises(Tool::Refusal) { call("mcp__calendar__list_calendars") }
+    assert_requested rejected, times: 1
+    assert_requested refresh, times: 1
+    assert_not_requested accepted
+    assert_operator server.reload.oauth_tokens["expires_at"], :>, 6.minutes.from_now.to_i
+
+    result = travel(6.minutes) { call("mcp__calendar__list_calendars") }
+    assert_equal({ "calendars" => [] }, result)
+    assert_requested rejected, times: 1
+    assert_requested refresh, times: 2
+    assert_requested accepted, times: 1
+    assert_match "status=503 code=temporarily_unavailable", logged
+    assert_no_match(/fictional-private-response|oauth2\.googleapis\.com|refresh-1|access-[12]/, logged)
+  end
+
+  test "a failed exchange keeps the cause private and does not settle a replacement claim" do
+    server = connector("calendar", expires_at: 1.minute.ago.to_i)
+    renewal = McpServer::Google::Renewal.new(server, for_inbox: false)
+    failure = IOError.new("fictional-private-transport")
+    logged = capture_log do
+      error = assert_raises(DurableAssistants::Google::Error) { renewal.call { raise failure } }
+      assert_same failure, error.cause
+      assert_no_match(/fictional-private-transport/, error.message)
+    end
+    assert_no_match(/fictional-private-transport/, logged)
+
+    replacement = server.reload.oauth_tokens.merge("refresh_token" => "fictional-replacement-refresh")
+    travel 6.minutes do
+      renewal = McpServer::Google::Renewal.new(server, for_inbox: false)
+      error = assert_raises(DurableAssistants::Google::Error) do
+        renewal.call do
+          server.reload.update!(oauth_tokens: replacement, refresh_claim: "fictional-replacement-claim", refresh_claimed_at: Time.current)
+          raise failure
+        end
+      end
+      assert_match "sign-in changed", error.message
+      assert_equal [ "fictional-replacement-claim", Time.current.to_i ],
+        [ server.reload.refresh_claim, server.refresh_claimed_at.to_i ]
+      assert_equal replacement, server.oauth_tokens
+    end
+  end
+
+  test "a renewal refusal logs only a known HTTP status and OAuth code" do
+    connector("calendar", expires_at: 1.minute.ago.to_i)
+    stub_request(:post, "https://oauth2.googleapis.com/token").to_return(
+      status: 502, body: { error: "fictional_private_code", error_description: "https://private.example.test" }.to_json)
+    logged = capture_log { assert_raises(Tool::Refusal) { call("mcp__calendar__list_calendars") } }
+    assert_includes logged, "Google renewal failed: status=502\n"
+    assert_no_match(/fictional_private_code|private\.example\.test/, logged)
+  end
+
   test "a token Google turns away is renewed once; a sign-in it won't renew asks the person" do
     server = connector("calendar")
     stub_request(:get, "#{CALENDAR}/users/me/calendarList").with(headers: { "Authorization" => "Bearer access-1" }).to_return(status: 401)
@@ -847,7 +973,114 @@ class McpServer::GoogleTest < ActiveSupport::TestCase
     assert_match "insufficient authentication scopes", error.message
   end
 
+  test "archive threads removes only INBOX using Gmail threads modify" do
+    gmail = archive_connector
+    modify = stub_request(:post, "#{GMAIL}/threads/a1/modify")
+      .with(body: '{"removeLabelIds":["INBOX"]}', headers: { "Authorization" => "Bearer access-1" }).to_return(json(id: "a1"))
+
+    result = gmail.call_tool("archive_threads", { thread_ids: [ "a1" ] })
+
+    assert_equal [ { "thread_id" => "a1", "archived" => true } ], result.dig("structuredContent", "results")
+    assert_requested modify, times: 1
+  end
+
+  test "archive threads explains how to reconnect when the existing grant lacks gmail modify" do
+    gmail = connector("gmail")
+    gmail.update!(oauth_tokens: gmail.oauth_tokens.merge("scope" => "https://www.googleapis.com/auth/gmail.readonly"))
+    modify = stub_request(:post, %r{#{GMAIL}/threads/.+/modify})
+    refresh = stub_request(:post, "https://oauth2.googleapis.com/token")
+
+    result = gmail.call_tool("archive_threads", { thread_ids: [ "a1" ] })
+
+    assert_equal true, result["isError"]
+    assert_match(/reconnect.*archive/i, result["content"].sole["text"])
+    assert_not_requested modify
+    assert_not_requested refresh
+    assert_equal "access-1", gmail.reload.oauth_tokens["access_token"]
+    invocation = receive(@invocation.conversation, "mcp__gmail__archive_threads", { "thread_ids" => [ "a1" ] }, "archive-missing-scope")
+    assert invocation.failed?, "a missing grant must not ask for approval"
+    assert_match(/reconnect.*archive/i, invocation.error)
+    assert_nil invocation.approval
+    assert_not_requested modify
+    assert_not_requested refresh
+  end
+
+  test "archive threads rejects more than 100 IDs before any dispatch" do
+    gmail = connector("gmail")
+    modify = stub_request(:post, %r{#{GMAIL}/threads/.+/modify})
+
+    result = gmail.call_tool("archive_threads", { thread_ids: (1..101).map { "a#{it}" } })
+
+    assert_equal true, result["isError"]
+    assert_match "between 1 and 100", result["content"].sole["text"]
+    assert_not_requested modify
+  end
+
+  test "archive threads validates every ID before dispatch" do
+    gmail = archive_connector
+    modify = stub_request(:post, %r{#{GMAIL}/threads/})
+
+    [ nil, [], [ "b2", "../labels" ], [ "b2", 42 ], [ "b2", "" ], [ "b2", "a" * 201 ] ].each do |ids|
+      result = gmail.call_tool("archive_threads", { thread_ids: ids })
+      assert_equal true, result["isError"], ids.inspect
+    end
+    assert_not_requested modify
+  end
+
+  test "archive threads returns one result per distinct ID without relabelling unrelated provider refusals" do
+    gmail = archive_connector
+    body = '{"removeLabelIds":["INBOX"]}'
+    denied = stub_request(:post, "#{GMAIL}/threads/a1/modify").with(body:).to_return(status: 403,
+      body: { error: { message: "Mailbox policy blocked this request" } }.to_json)
+    saved = stub_request(:post, "#{GMAIL}/threads/b2/modify").with(body:).to_return(json(id: "b2"))
+    no_answer = stub_request(:post, "#{GMAIL}/threads/c3/modify").with(body:).to_raise(Net::ReadTimeout)
+
+    result = gmail.call_tool("archive_threads", { thread_ids: %w[ a1 b2 a1 c3 ] })
+    denied_result, saved_result, unclear_result = result.dig("structuredContent", "results")
+
+    assert_equal({ "thread_id" => "a1", "archived" => false, "error" => "Google refused: Mailbox policy blocked this request" }, denied_result)
+    assert_equal({ "thread_id" => "b2", "archived" => true }, saved_result)
+    assert_equal [ "c3", nil ], unclear_result.values_at("thread_id", "archived")
+    assert_match "Archive not confirmed.", unclear_result.fetch("error")
+    [ denied, saved, no_answer ].each { assert_requested it, times: 1 }
+  end
+
+  test "a Google scope denial stops the batch and is not retried or renewed" do
+    gmail = archive_connector
+    body = { error: { details: [ { domain: "googleapis.com", reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT" } ] } }.to_json
+    denied = stub_request(:post, "#{GMAIL}/threads/a1/modify").to_return(status: 403, body: body)
+    other = stub_request(:post, "#{GMAIL}/threads/b2/modify")
+    refresh = stub_request(:post, "https://oauth2.googleapis.com/token")
+
+    result = gmail.call_tool("archive_threads", { thread_ids: %w[ a1 b2 ] })
+    first, second = result.dig("structuredContent", "results")
+    assert_equal [ "a1", false ], first.values_at("thread_id", "archived")
+    assert_match(/reconnect.*archive/i, first.fetch("error"))
+    assert_equal [ "b2", false ], second.values_at("thread_id", "archived")
+    assert_match(/not attempted/i, second.fetch("error"))
+    assert_requested denied, times: 1
+    assert_not_requested other
+    assert_not_requested refresh
+  end
+
+  test "archive threads uses normal write approvals without introducing an every-time card" do
+    gmail = archive_connector
+    conversation = @invocation.conversation
+    arguments = { "thread_ids" => [ "a1" ] }
+    modify = stub_request(:post, "#{GMAIL}/threads/a1/modify").to_return(json(id: "a1"))
+    with_setting(:app, :approve_everything, true) do
+      assert_not receive(conversation, "mcp__gmail__archive_threads", arguments, "archive-granted").awaiting_person?
+      gmail.update!(asks_every_write: true)
+      assert receive(conversation.reload, "mcp__gmail__archive_threads", arguments, "archive-write-guard").awaiting_person?
+    end
+    assert_not_requested modify
+  end
+
   private
+    def archive_connector
+      connector("gmail").tap { it.update!(oauth_tokens: it.oauth_tokens.merge("scope" => "https://www.googleapis.com/auth/gmail.modify")) }
+    end
+
     # Core for the agent unless `core: false`.
     def connector(kind, name: kind, tools: [], expires_at: 1.hour.from_now.to_i, core: true)
       with_google_app do

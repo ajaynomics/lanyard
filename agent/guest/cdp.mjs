@@ -57,6 +57,30 @@ function call(method, params = {}, sessionId) {
   });
 }
 
+// A visit opens a tab for each new site and leaves it, and a computer ran out
+// of memory with 78 open. So past MAX_TABS pages, the oldest tabs a script
+// opened here close. The person's own tabs, the one just opened and one a
+// script is attached to never do.
+const MAX_TABS = 12;
+const opened = new Set();
+async function capTabs(newest) {
+  opened.add(newest);
+  const pages = (await call('Target.getTargets')).targetInfos.filter(info => info.type === 'page');
+  const open = new Map(pages.map(info => [info.targetId, info]));
+  for (const id of opened) if (!open.has(id)) opened.delete(id);
+  let over = pages.length - MAX_TABS;
+  for (const id of [...opened]) {
+    if (over <= 0) break;
+    if (id === newest || open.get(id).attached) continue;
+    opened.delete(id);
+    over--;
+    await call('Target.closeTarget', { targetId: id }).catch(() => {});
+  }
+}
+// One at a time, so two tabs opened together close no more than the cap says.
+let capping = Promise.resolve();
+const capped = newest => { if (newest) capping = capping.then(() => capTabs(newest)).catch(() => {}); };
+
 function fromChromium(message) {
   if (message.id !== undefined) {
     const own = internal.get(message.id);
@@ -67,6 +91,7 @@ function fromChromium(message) {
     const asked = pending.get(message.id);
     if (!asked) return;
     pending.delete(message.id);
+    if (asked.method === 'Target.createTarget') capped(message.result?.targetId);
     if (message.result?.sessionId && asked.method === 'Target.attachToTarget') owners.set(message.result.sessionId, asked.client);
     return asked.client.send({ ...message, id: asked.id });
   }
@@ -196,6 +221,7 @@ const server = createServer(async (request, response) => {
     if (path === '/json/new' && request.method === 'PUT') {
       const url = decodeURIComponent(request.url.split('?')[1] ?? '') || 'about:blank';
       const { targetId } = await call('Target.createTarget', { url });
+      capped(targetId);
       const { targetInfo } = await call('Target.getTargetInfo', { targetId });
       return answer(200, listed(targetInfo));
     }
@@ -256,6 +282,7 @@ async function browse() {
     for (const [id, own] of internal) { internal.delete(id); own.reject(new Error('the browser is not running')); }
     pending.clear();
     owners.clear();
+    opened.clear();
     for (const each of [...clients]) each.close();
     await pause(2000);
   }

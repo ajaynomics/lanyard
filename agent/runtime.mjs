@@ -16,9 +16,10 @@ import { claudeRouter, claudeRouteList, validRouteName } from './claude-routes.m
 import { chatgptProvider, chatgptCustody, CHATGPT_PROVIDER } from './chatgpt-subscription.mjs';
 import { borrowedChatgptProvider, borrowedChatgptCustody, BORROWED_CHATGPT_PROVIDER } from './chatgpt-lending.mjs';
 import { apiKeyProvider, apiKeyCustody, API_KEY_PROVIDER } from './claude-api-key.mjs';
+import { gatewayProvider, gatewaySettings, GATEWAY_PROVIDER } from './ai-gateway.mjs';
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { Harness, createRegistry, ProviderDoc, LiveDoc, UsageDoc, InboxDoc, DEFAULT_COMPACTION_POLICY,
-  defineExtension, hook, ToolTask, GenerationTask, CompactionTask, UserEntry, ConversationBusy } from '@earendil-works/pi-durable';
+  defineExtension, hook, ToolTask, CompactionTask, UserEntry, ConversationBusy } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { createCodingTools } from '@earendil-works/pi-durable/tools';
 import { createNodePhotonImages } from '@earendil-works/pi-durable/images/node';
@@ -30,17 +31,22 @@ import { wholeResults } from './whole-results.mjs';
 import { secretMask } from './secret-mask.mjs';
 import { batchesExtension } from './batches.mjs';
 import { waitingNote } from './waiting.mjs';
-import { phoneInput, phoneInRun, phoneMessages, phoneRead, phoneScope } from './phone-scope.mjs';
+import { phoneInput, legacyPhoneInput, legacyPhoneInRun, voicePrincipal, voiceRequest, voiceSpeakerLabel, voiceTranscript, VOICE_VERIFICATION_LOST } from './phone-scope.mjs';
+import { claudeSpeakerState, VoiceDiagnostics } from './voice-diagnostics.mjs';
+import { legacyCallTranscript } from './legacy-call-transcript.mjs';
+import { codexVoiceGuardInstalled, userEntryProjectionInstalled } from './patches.mjs';
+import { unanswered, isNudge } from './unanswered.mjs';
 import { saveHeld } from './files.mjs';
 import { forgeFileRequest, transferForgeFile } from './forge-files.mjs';
 import { liveInvocations } from './live-invocations.mjs';
 import { ownStore } from './ownership.mjs';
-import { validComputer, offeredComputers, localEnv, spritesComputers, spriteName, screenScript, readNotes, NOTES_FILE, NOTES_LIMIT } from './computers.mjs';
-import { isConfiguredSsh, sshComputers, sshCommand } from './ssh-computers.mjs';
+import { validComputer, offeredComputers, localEnv, spritesComputers, spriteName, readNotes, NOTES_FILE, NOTES_LIMIT } from './computers.mjs';
+import { isConfiguredSsh, sshComputers, sshCommand, validAgentSsh, validSshScreen, SSH_BROWSER_UNAVAILABLE } from './ssh-computers.mjs';
 import { FILE_TOOLS, chooseComputer, validNamedComputers, namedCodingTools } from './named-computers.mjs';
 import { boxdComputer } from './boxd-computer.mjs';
 import { browserExtension, retainedVisit } from './browser.mjs';
 import { sandboxBrowser } from './sandbox-browser.mjs';
+import { browserRelay, relayRunner, CONTRACT as RELAY_CONTRACT } from './browser-relay.mjs';
 import { desktopExtension, retainedDesktop } from './desktop.mjs';
 import { bashLimit, BASH_DEFAULT_TIMEOUT_SECONDS, BASH_TIMEOUT_CAP_SECONDS } from './bash-limit.mjs';
 import { subagentExtension, callsMade, steerHelper, startNamedHelper, usageRows, HELPER_TASK } from './subagent.mjs';
@@ -48,6 +54,7 @@ import { webSearchExtension } from './web-search.mjs';
 import { sessionFile } from './session-file.mjs';
 import { commandConnectors, localCommand, validSpec, CONNECTOR_NAME } from './command-connectors.mjs';
 import { carrier, CARRIED } from './carry.mjs';
+import { phoneReports } from './phone-reports.mjs';
 
 // Re-exported so fixtures outside this package need no private dependency path.
 export { context as BACKGROUND_CONTEXT };
@@ -128,11 +135,11 @@ export const HELPER_TASK_LIMIT = 10000;
 // Readiness fails closed when the kernel refuses user namespaces.
 export const SHELL_NETWORK_MODES = Object.freeze(['host', 'isolated']);
 // Readiness reasons. Each is actionable and carries no path, token or raw error.
-export const READINESS_REASONS = Object.freeze(['store_already_owned', 'storage_unavailable', 'store_recovery_failed',
-  'approved_model_unavailable', 'incompatible_definitions', 'absolute_store_required', 'invalid_execution_mode',
+export const READINESS_REASONS = Object.freeze(['store_already_owned', 'storage_unavailable', 'store_recovery_failed', 'legacy_phone_work_pending',
+  'approved_model_unavailable', 'incompatible_definitions', 'absolute_store_required', 'invalid_execution_mode', 'durable_context_patch_required',
   'shell_isolation_unavailable', 'provider_credential_missing', 'anthropic_credential_ambiguous',
   'claude_subscription_invalid', 'chatgpt_subscription_invalid', 'claude_lending_invalid', 'chatgpt_lending_invalid',
-  'chatgpt_credential_ambiguous', 'claude_routes_invalid', 'claude_routes_ambiguous']);
+  'chatgpt_credential_ambiguous', 'claude_routes_invalid', 'claude_routes_ambiguous', 'gateway_settings_incomplete']);
 // pi's default: a round of tool calls runs at once, unless one of its tools
 // declares `executionMode: 'sequential'` (it shares state, as the screen's
 // browser does). Results reach the model in the order it made the calls.
@@ -183,6 +190,14 @@ async function crashLoopAfter(conversation, stop) {
 const CRASH_LOOP = 'restart_limit';
 // A paused agent's refusal (Sidecar::AccessesController answers {allowed: false, paused: true}).
 const PAUSED = 'paused_by_owner';
+// Rails refuses a model request across the AI gateway's line (AiGateway): a
+// gateway model in a workspace not listed for it, or another provider's model
+// in a client workspace, which reaches only the gateway. Refused at the next
+// request, said so, never sent.
+const GATEWAY_REFUSALS = Object.freeze(['gateway_not_allowed', 'gateway_only']);
+// Rails handed the agent's own sign-in or key, and it can't run this model:
+// the request stops, said so, and never goes out on the install's instead.
+const OWN_CREDENTIAL_UNUSABLE = 'own_credential_unusable';
 // The fixed reason a run ended without an answer, the only part of
 // pi.live.runFailure that leaves the sidecar. A provider's refusal for usage
 // limits (HTTP 429, a subscription's limit) is told apart from other model
@@ -199,13 +214,17 @@ export function failureReason(runFailure) {
   if (runFailure.reason === 'model_error' && /\b429\b|rate[_ ]limit/i.test(runFailure.detail ?? '')) return 'rate_limited';
   if (runFailure.reason === 'model_error' && /^Provider is not configured:/.test(runFailure.detail ?? '')) return 'credential_missing';
   // The conversation's computer could not wake: the platform's awake cap is reached,
-  // or an operator holds it while rebuilding it (Computer#hold!).
+  // an operator holds it while rebuilding it (Computer#hold!), or the platform
+  // refused or failed to make or start it.
   if (runFailure.reason === 'model_error' && /\bcomputers_busy\b/.test(runFailure.detail ?? '')) return 'computers_busy';
   if (runFailure.reason === 'model_error' && /\bcomputer_held\b/.test(runFailure.detail ?? '')) return 'computer_held';
+  if (runFailure.reason === 'model_error' && /\bcomputer_unavailable\b/.test(runFailure.detail ?? '')) return 'computer_unavailable';
   // A guard of this sidecar's stopped it: the safety stop on requests, or a model that went quiet.
   if (runFailure.reason === 'model_error' && ['request_limit', 'request_timeout'].includes(runFailure.detail)) return runFailure.detail;
   // Its owner paused the agent: the run was refused its next step.
   if (runFailure.reason === 'model_error' && runFailure.detail === PAUSED) return PAUSED;
+  if (runFailure.reason === 'model_error' && GATEWAY_REFUSALS.includes(runFailure.detail)) return runFailure.detail;
+  if (runFailure.reason === 'model_error' && runFailure.detail === OWN_CREDENTIAL_UNUSABLE) return OWN_CREDENTIAL_UNUSABLE;
   return runFailure.reason;
 }
 
@@ -223,9 +242,12 @@ export const SUMMARY_REFUSED = 'summary_refused';
 // else by rule. Another offered route whose window holds at least as much,
 // the same provider's first (its sign-in already works), the cheapest of
 // those (a lighter model, its own safety judgement), in catalogue order on a tie.
+// Never across the AI gateway's line (ai-gateway.mjs): a gateway model's
+// summary stays on the gateway, and no other's goes to it.
 export function summaryFallback(primary, routes, modelOf, chosen) {
   if (chosen === false) return undefined;
-  const others = routes.filter(route => routeName(route) !== routeName(primary));
+  const gateway = route => route.provider === GATEWAY_PROVIDER;
+  const others = routes.filter(route => routeName(route) !== routeName(primary) && gateway(route) === gateway(primary));
   if (typeof chosen === 'string') return others.find(route => routeName(route) === chosen);
   const window = modelOf(primary)?.contextWindow ?? 0;
   const price = route => modelOf(route)?.cost?.input ?? 0;
@@ -314,11 +336,13 @@ const validSubscription = setting => isAbsolute(setting.file ?? '') && /^[a-f0-9
 // back to the next route at a usage limit. Never with claudeBorrow. With
 // claudeSubscription too, the install's own grant stays `lendable`: how its
 // own calls are routed has no bearing on what it lends.
-export function productionModels({ openaiApiKey, anthropicApiKey, claudeSubscription, claudeBorrow, claudeRoutes, claudeLend, chatgptSubscription, chatgptBorrow, modelMode, now } = {}) {
+export function productionModels({ openaiApiKey, anthropicApiKey, gatewayUrl, gatewayKey, gatewayHeader, claudeSubscription, claudeBorrow, claudeRoutes, claudeLend, chatgptSubscription, chatgptBorrow, modelMode, now } = {}) {
   const keys = { openai: openaiApiKey, anthropic: anthropicApiKey };
   for (const [provider, key] of Object.entries(keys)) if (key !== undefined && key !== null && key !== '') requiredString(key, `${provider}_key`);
   if ((claudeSubscription || claudeBorrow || claudeRoutes) && anthropicApiKey) throw new Error('anthropic_credential_ambiguous');
   if (claudeRoutes && claudeBorrow) throw new Error('claude_routes_ambiguous');
+  // The AI gateway (ai-gateway.mjs): its address and key, both or neither.
+  const gateway = gatewaySettings(gatewayUrl, gatewayKey);
   const claudeList = claudeRoutes ? claudeRouteList(claudeRoutes.routes) : null;
   if (claudeList?.some(route => !validLending({ socketPath: route.socketPath, secret: claudeRoutes.secret }))) throw new Error('claude_lending_invalid');
   if (claudeSubscription && !validSubscription(claudeSubscription)) throw new Error('claude_subscription_invalid');
@@ -333,14 +357,16 @@ export function productionModels({ openaiApiKey, anthropicApiKey, claudeSubscrip
   if (chatgptSubscription && !validSubscription(chatgptSubscription)) throw new Error('chatgpt_subscription_invalid');
   if (chatgptBorrow && !validLending(chatgptBorrow)) throw new Error('chatgpt_lending_invalid');
   if (chatgptBorrow && chatgptSubscription) throw new Error('chatgpt_credential_ambiguous');
+  // The subscriptions' file, which also keeps the pasted API key.
+  const vault = claudeSubscription ?? chatgptSubscription;
   const credentials = Object.fromEntries(Object.entries(keys).filter(([, key]) => key).map(([id, key]) => [id, { type: 'api_key', key }]));
+  if (gateway) credentials[GATEWAY_PROVIDER] = { type: 'api_key', key: gateway.key };
   const subscriptions = {
     ...(claude ? { anthropic: claude.custody } : claudeBorrow ? { anthropic: borrowedCustody(claudeBorrow) }
       : lendable ? { anthropic: lendable } : {}),
     ...(chatgptSubscription ? { [CHATGPT_PROVIDER]: chatgptCustody(chatgptSubscription) } : {}),
     ...(chatgptBorrow ? { [BORROWED_CHATGPT_PROVIDER]: borrowedChatgptCustody(chatgptBorrow) } : {})
   };
-  const vault = claudeSubscription ?? chatgptSubscription;
   const apiKeys = vault ? { [API_KEY_PROVIDER]: apiKeyCustody(vault) } : {};
   // pi-ai's CredentialStore, read-only: a key, the pasted key, or the
   // custody's current access token (refreshed there when due). Signed out,
@@ -362,6 +388,7 @@ export function productionModels({ openaiApiKey, anthropicApiKey, claudeSubscrip
   if (subscriptions[CHATGPT_PROVIDER]) offer(chatgptProvider());
   if (subscriptions[BORROWED_CHATGPT_PROVIDER]) offer(borrowedChatgptProvider());
   if (apiKeys[API_KEY_PROVIDER]) offer(apiKeyProvider());
+  if (gateway) offer(gatewayProvider(gateway.baseUrl, { header: gatewayHeader }));
   const routes = models.getProviders().flatMap(provider => provider.getModels().map(model => ({ provider: provider.id, modelId: model.id })));
   if (modelMode === 'local') { offer(localProvider()); routes.unshift(LOCAL_ROUTE); }
   else if (modelMode !== undefined && modelMode !== null && modelMode !== '') throw new Error('invalid_model_mode');
@@ -369,6 +396,29 @@ export function productionModels({ openaiApiKey, anthropicApiKey, claudeSubscrip
   // `read` is also web search's credential (web-search.mjs): the same key or
   // custody token the provider's chat uses.
   return { models, routes, subscriptions, apiKeys, credential: read, claude, lendable };
+}
+
+// An agent's own sign-in or key (Rails' Credential), by its kind: the provider
+// that sends on it. Its models hold no credential and read no environment, so
+// a request reaches a provider only on the key handed to it, never on the
+// install's (Sidecar::AccessesController, modelCredential).
+const OWN_PROVIDERS = Object.freeze({ claude_sub: 'anthropic', anthropic_key: API_KEY_PROVIDER, chatgpt_sub: CHATGPT_PROVIDER, openai_key: 'openai' });
+export function ownCredentialModels() {
+  const none = async () => undefined, refuse = async () => { throw new Error('credential_mutation_disabled'); };
+  const models = createModels({ credentials: { read: none, modify: refuse, delete: refuse, list: async () => [] },
+    authContext: { env: none, fileExists: async () => false } });
+  for (const provider of [subscriptionProvider(), apiKeyProvider(), chatgptProvider(), openaiProvider()]) models.setProvider(currentInstructions(provider));
+  return models;
+}
+
+// The model and key a request goes out on when Rails handed one; none when it didn't.
+function ownCredential(permission, model, ownModels) {
+  const handed = permission?.modelCredential;
+  if (handed === undefined) return undefined;
+  const provider = OWN_PROVIDERS[handed?.kind];
+  const ownModel = provider && typeof handed.key === 'string' && /^[\x21-\x7e]{20,4096}$/.test(handed.key) && ownModels.getModel(provider, model.id);
+  if (!ownModel) throw new Error(OWN_CREDENTIAL_UNUSABLE);
+  return { model: ownModel, key: handed.key };
 }
 
 // What a route offers an agent's settings: pi-ai's facts about the model, and
@@ -390,7 +440,7 @@ const thinkingOf = blocks => blocks.filter(block => block.type === 'thinking' &&
 const imagesOf = blocks => blocks.filter(block => block.type === 'image' && typeof block.data === 'string')
   .map(block => ({ mimeType: block.mimeType, data: block.data }));
 export function entryView(entry) {
-  if (entry.kind === WaitingEntry.kind) return [];
+  if (entry.kind === WaitingEntry.kind || isNudge(entry)) return [];
   return (entry.model ?? []).map((message, index) => {
     const blocks = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : (message.content ?? []);
     const toolCalls = blocks.filter(block => block.type === 'toolCall').map(block => ({ id: block.id, name: block.name, arguments: block.arguments ?? {} }));
@@ -403,6 +453,8 @@ export function entryView(entry) {
       ...(message.toolName ? { toolName: message.toolName } : {}),
       ...(message.toolCallId ? { toolCallId: message.toolCallId } : {}),
       ...(message.role === 'toolResult' && message.isError ? { isError: true } : {}),
+      // A reply that failed: Rails shows it in the thread, as the status that said why is gone by the next message.
+      ...(message.role === 'assistant' && message.stopReason === 'error' ? { isError: true } : {}),
       // Who said a message, as its entry keeps it (MessageEntry), never read from its words.
       ...(MessageEntry.is(entry) && index === 0 ? messageOf(entry.data) : {}),
       // A helper's calls, settled (subagent.mjs), which Rails keeps under its line.
@@ -651,7 +703,14 @@ function railsNotifier(harness, { frame, sync, intervalMs, usage, notes, log = l
         const newest = value.entries.at(-1)?.id;
         if (newest !== lastEntry) {
           lastEntry = newest;
-          if (await sync?.(scope).then(() => false, gone)) return refused('sync');
+          // A run's last sync has none after it to heal a lost one, so like the
+          // last frame it alone is retried; otherwise its entries show late.
+          for (let attempt = 0; attempt < (busy ? 1 : 4); attempt++) {
+            if (attempt) await new Promise(resolve => setTimeout(resolve, intervalMs * 2 ** attempt));
+            const outcome = await sync?.(scope).then(() => true, error => gone(error) ? 'gone' : false);
+            if (outcome === 'gone') return refused('sync');
+            if (outcome !== false) break;
+          }
         }
         if (text !== lastText || thinking !== lastThinking || busy !== lastBusy || toolsKey !== lastTools || compactionKey !== lastCompaction || queuedKey !== lastQueued) {
           // The waiting messages go when they change, and with every whole frame.
@@ -711,7 +770,9 @@ function failure(model, category) {
 // replies are often minutes apart, and a lapsed cache reads the whole thread
 // again. Writing it costs 2x the input price instead of 1.25x; the subscription
 // honours it (docs/prompt-cache.md). A call that asks for none (compaction) keeps none.
-export const cacheRetention = (model, opts) => opts.cacheRetention ?? (model.api === 'anthropic-messages' ? 'long' : undefined);
+// The AI gateway keeps the default five minutes ('short'), as its first proof ran.
+export const cacheRetention = (model, opts) => opts.cacheRetention ??
+  (model.api === 'anthropic-messages' ? (model.provider === GATEWAY_PROVIDER ? 'short' : 'long') : undefined);
 
 // The tools in the order the conversation already has them, new and changed
 // ones last. pi-durable re-declares every tool when a change would leave them in
@@ -776,44 +837,121 @@ function addUsage(rows, key, usage) {
 // immediately before dispatch to Models, and reject before the provider sees it.
 // A request that sends nothing for idleMs is given up (`request_timeout`); one
 // that keeps streaming runs as long as its answer takes.
-function guardedModels(models, reserve, routes, idleMs) {
-  const dispatch = method => (model, transcript, opts = {}) => {
+const VOICE_HTTP_APIS = new Set(['anthropic-messages', 'openai-completions', 'openai-responses', 'openai-codex-responses']);
+
+function guardedModels(models, reserve, routes, idleMs, { claudeSubscription, codexVoiceGuard, ownModels }) {
+  const dispatch = (method, generation = false) => (model, transcript, opts = {}) => {
     const stream = new AssistantMessageEventStream();
     void (async () => {
       const idle = new AbortController();
-      let timer;
+      let timer, voiceBlocked;
       const quiet = () => { clearTimeout(timer); timer = setTimeout(() => idle.abort(new Error('request_timeout')), idleMs); };
       try {
         if (!routes.some(route => model.provider === route.provider && model.id === route.modelId)) throw new Error('model_route_denied');
-        await reserve(opts.sessionId);
+        const { voice, own } = (await reserve(opts.sessionId, generation, model)) ?? {};
+        // On the agent's own sign-in or key, through models that hold none of the install's.
+        let via = models;
+        if (own) { via = ownModels; model = own.model; opts = { ...opts, apiKey: own.key }; }
+        opts.signal?.throwIfAborted();
         quiet();
-        const signal = opts.signal ? AbortSignal.any([opts.signal, idle.signal]) : idle.signal;
-        const source = models[method](model, transcript, { ...opts, signal, maxRetries: 0, cacheRetention: cacheRetention(model, opts) });
+        const blocked = voice && new AbortController();
+        const signal = AbortSignal.any([opts.signal, idle.signal, blocked?.signal].filter(Boolean));
+        let transport;
+        if (voice) {
+          let speaker;
+          const check = async () => {
+            signal.throwIfAborted();
+            let current;
+            try {
+              current = await voice.check(signal);
+              if (speaker && (current.name !== speaker.name || current.role !== speaker.role))
+                throw new Error(VOICE_VERIFICATION_LOST);
+            } catch (error) {
+              voiceBlocked = error.message === PAUSED ? PAUSED : VOICE_VERIFICATION_LOST;
+              blocked.abort(new Error(voiceBlocked));
+              throw blocked.signal.reason;
+            }
+            signal.throwIfAborted();
+            return current;
+          };
+          if (voice.single) {
+            // The adapter must see the label before it builds the request or
+            // fingerprints a continuation. Every actual send still rechecks it.
+            speaker = await check();
+            transcript = voiceTranscript(transcript, speaker);
+          }
+          const observe = init => {
+            try {
+              const claude = model.api === 'anthropic-messages';
+              // A named section projected for this input, not matching words
+              // authored elsewhere or a later replacement of the section.
+              const projected = claude && voice.single && !transcript.messages.slice(1).some(message =>
+                message.role === 'system' && Object.hasOwn(message.sections ?? {}, 'verified_speaker'));
+              voice.observe(claude ? claudeSpeakerState(init?.body, projected) : undefined);
+            } catch { /* Diagnostics must never change a model send. */ }
+          };
+          if (VOICE_HTTP_APIS.has(model.api)) {
+            const codex = model.api === 'openai-codex-responses';
+            if (codex && !codexVoiceGuard) throw new Error(VOICE_VERIFICATION_LOST);
+            // Adapters can resend inside one invocation, including after a
+            // thread rejection. Check at the HTTP send, not payload building.
+            transport = {
+              fetch: async (input, init) => {
+                await check();
+                observe(init);
+                return (opts.fetch ?? globalThis.fetch)(input, { ...init, redirect: 'error' });
+              },
+              ...(codex ? { beforeVoiceWebSocketRequest: async () => { await check(); observe(); } } : {})
+            };
+          } else if (model.api.startsWith('faux:')) {
+            await check(); // The local stand-in has no transport.
+            observe();
+          } else {
+            throw new Error(VOICE_VERIFICATION_LOST);
+          }
+        }
+        const source = via[method](model, transcript, { ...opts, ...transport, signal, maxRetries: 0, cacheRetention: cacheRetention(model, opts) });
         // Once given up, what the request says about its own end is not passed on.
-        for await (const event of source) { if (idle.signal.aborted) break; quiet(); stream.push(event); }
+        for await (const event of source) { if (idle.signal.aborted || voiceBlocked) break; quiet(); stream.push(event); }
+        if (voiceBlocked) throw blocked.signal.reason;
         if (idle.signal.aborted) throw idle.signal.reason;
         stream.end(await source.result());
       } catch (error) {
-        const reason = idle.signal.aborted ? 'request_timeout' : error.message;
-        const message = failure(model, ['model_route_denied', 'request_limit', 'request_timeout', 'scope_missing', 'computers_busy', 'computer_held', PAUSED, CRASH_LOOP].includes(reason) ? reason : 'model_request_failed');
+        const reason = voiceBlocked ?? (idle.signal.aborted ? 'request_timeout' : error.message);
+        const message = failure(model, ['model_route_denied', 'request_limit', 'request_timeout', 'scope_missing', 'computers_busy', 'computer_held', 'computer_unavailable', PAUSED, ...GATEWAY_REFUSALS, OWN_CREDENTIAL_UNUSABLE, CRASH_LOOP, VOICE_VERIFICATION_LOST].includes(reason) ? reason : 'model_request_failed');
         stream.push({ type: 'error', reason: 'error', error: message });
         stream.end(message);
       } finally { clearTimeout(timer); }
     })();
     return stream;
   };
+  const streamSimple = dispatch('streamSimple', true);
   const overrides = {
-    stream: dispatch('stream'), streamSimple: dispatch('streamSimple'),
+    stream: dispatch('stream'),
+    streamSimple(model, transcript, opts) {
+      // Opus 5.5's subscription rejects Pi's effort marker after the last
+      // user message. Use Pi's top-level effort encoding for generation only.
+      if (claudeSubscription && model.provider === 'anthropic' && model.id === 'claude-opus-5-5' &&
+          model.api === 'anthropic-messages' && model.compat?.supportsMidConvoEffort) {
+        model = { ...model, compat: { ...model.compat, supportsMidConvoEffort: false } };
+      }
+      return streamSimple(model, transcript, opts);
+    },
     streamDeferred: () => { throw new Error('deferred_disabled'); },
     generateImages: () => { throw new Error('model_helpers_disabled'); },
     classify: () => { throw new Error('model_helpers_disabled'); }
   };
   overrides.complete = async (...args) => overrides.stream(...args).result();
-  overrides.completeSimple = async (...args) => overrides.streamSimple(...args).result();
+  // Compaction must not inherit the active generation's speaker.
+  const completeSimple = dispatch('streamSimple');
+  overrides.completeSimple = async (...args) => completeSimple(...args).result();
   return new Proxy(models, { get(target, key) { const value = overrides[key] ?? target[key]; return typeof value === 'function' ? value.bind(target) : value; } });
 }
 
 export async function createRuntime(config, dependencies = {}) {
+  await boot('durable_context_patch_required', () => {
+    if (Harness.userEntryProjection !== 1 || !userEntryProjectionInstalled()) throw new Error('projection not installed');
+  });
   const limits = { ...DEFAULT_LIMITS, ...config.limits };
   for (const [key, value] of Object.entries(limits)) if (!Number.isInteger(value) || value < (key === 'maxRetries' ? 0 : 1)) throw new Error(`invalid_bound_${key}`);
   if (limits.bashTimeoutMs > BASH_TIMEOUT_CAP_SECONDS * 1000) throw new Error('invalid_bound_bashTimeoutMs');
@@ -826,6 +964,8 @@ export async function createRuntime(config, dependencies = {}) {
   const catalogue = dependencies.models ? { models: dependencies.models, routes: dependencies.routes ?? [dependencies.model], subscriptions: {}, apiKeys: {},
     credential: dependencies.credential ?? (async () => undefined) } : await boot('provider_credential_missing', () => productionModels({ ...config, now: dependencies.now }));
   const { models, routes, subscriptions, apiKeys, credential, claude, lendable } = catalogue;
+  // Injected models (tests) send on no own credential unless own models are injected too.
+  const ownModels = dependencies.ownModels ?? (dependencies.models ? createModels() : ownCredentialModels());
   const route = routes[0];
   // A key's provider must answer for its models now; a subscription's routes,
   // and the pasted key's, are offered before the owner signs in (productionModels).
@@ -874,6 +1014,11 @@ export async function createRuntime(config, dependencies = {}) {
   // Best-effort pushes to Rails; the page heals on load if one is lost.
   const frame = dependencies.frame ?? config.frame;
   const sync = dependencies.sync ?? config.sync;
+  // The image each conversation's Sprite runs, from the platform's record, told
+  // to Rails when a wake makes or starts it (Conversation::SpriteImage).
+  const spriteImage = dependencies.spriteImage ?? config.spriteImage;
+  // The pauses before a Sprite that failed to start is tried again (computerEnv).
+  const computerRetryMs = dependencies.computerRetryMs ?? [5000, 15000];
   const execution = config.execution ?? 'none';
   if (!EXECUTION_MODES.includes(execution)) throw new Error('invalid_execution_mode');
   const shellNetwork = config.shellNetwork ?? 'host';
@@ -881,7 +1026,8 @@ export async function createRuntime(config, dependencies = {}) {
   if (shellNetwork === 'isolated' && !shellIsolationAvailable()) throw new Error('shell_isolation_unavailable');
   // Which computers this sidecar can give an agent; the agent's definition picks one.
   const offered = offeredComputers({ execution, sprites: config.sprites, ssh: config.ssh });
-  const sprites = offered.sprites ? spritesComputers({ ...config.sprites, onLog: dependencies.onComputerLog }) : undefined;
+  const sprites = offered.sprites ? spritesComputers({ ...config.sprites, onLog: dependencies.onComputerLog,
+    onImage: (name, image) => tellImage(name, image) }) : undefined;
   const ssh = offered.ssh ? sshComputers({ ...config.ssh, onLog: dependencies.onComputerLog }) : undefined;
   const boxd = boxdComputer(dependencies.boxdPilot);
   // Command connectors' processes, each on its agent's computer.
@@ -889,51 +1035,86 @@ export async function createRuntime(config, dependencies = {}) {
   const carried = carrier({ storePath: config.storePath, models, context });
   const owner = await boot('storage_unavailable', () => ownStore(config.storePath));
   let harness, storage, codemode;
+  // A Sprite is named for its conversation (spriteName), whose scope Rails reads it under.
+  // A failure is thrown, so the next wake tells it again.
+  async function tellImage(name, image) {
+    if (!spriteImage) return;
+    const conversationId = name.match(/-c([1-9][0-9]*)$/)?.[1];
+    const app = conversationId && await harness?.snapshot(App, Number(conversationId), context);
+    if (!app?.actorId || !app.workspaceId) throw new Error('scope_missing');
+    await spriteImage({ actorId: app.actorId, workspaceId: app.workspaceId, conversationId, image });
+  }
   const reports = [];
+  const voiceDiagnostics = new VoiceDiagnostics();
   try {
     const registry = createRegistry();
-    const checkPermission = async (scope, computer, conversationId, sandboxConversation) => {
+    const checkPermission = async (scope, computer, grants = {}) => {
       if (!scope?.actorId || !scope.workspaceId) throw new Error('scope_missing');
       const configured = isConfiguredSsh(computer);
+      // A model request says which side of the AI gateway's line it is on
+      // (`gateway`); every other check says it is none (`tool`), so Rails can
+      // refuse a model request that says neither (AiGateway).
       const permission = await authorize({ actorId: scope.actorId, workspaceId: scope.workspaceId,
-        ...(configured || conversationId !== undefined ? { configuredSsh: true } : {}),
-        ...(conversationId !== undefined ? { retainedBrowser: true, conversationId: String(conversationId) } : {}),
-        ...(sandboxConversation !== undefined ? { sandboxBrowser: true, conversationId: String(sandboxConversation) } : {}) });
+        ...(configured ? { configuredSsh: true } : {}), ...('gateway' in grants ? {} : { tool: true }), ...grants });
       // A paused agent says so: the model reads "Tool call blocked: paused_by_owner", and the run's end is
       // told to Rails under that reason, which it records as idle, not an error (Conversation::Activity).
       if (permission?.paused === true) throw new Error(PAUSED);
+      if ('gateway' in grants && GATEWAY_REFUSALS.includes(permission?.refused)) throw new Error(permission.refused);
       if (permission?.allowed !== true || !scopeMatches(permission, scope) || permission.cwd !== scope.cwd) throw new Error('access_denied');
       // Queued work can still carry an old definition after the agent moves or loses SSH.
       if (configured && !['host', 'user', 'folder', 'keyring'].every(key => permission.configuredSsh?.[key] === computer[key]))
         throw new Error('configured_ssh_unavailable');
       return permission;
     };
+    const checkVoicePermission = async (scope, id, voiceProof, voiceSpeaker, signal) => {
+      if (!scope?.actorId || !scope.workspaceId) throw new Error(VOICE_VERIFICATION_LOST);
+      let permission;
+      try {
+        permission = await authorize({ actorId: scope.actorId, workspaceId: scope.workspaceId,
+          conversationId: String(id), voiceProof, ...(voiceSpeaker ? { voiceSpeaker: true } : {}) }, signal);
+      } catch {
+        throw new Error(VOICE_VERIFICATION_LOST);
+      }
+      if (permission?.paused === true) throw new Error(PAUSED);
+      if (permission?.allowed !== true || permission.voiceVerified !== true || !scopeMatches(permission, scope) || permission.cwd !== scope.cwd)
+        throw new Error(VOICE_VERIFICATION_LOST);
+      if (voiceSpeaker) return voiceSpeakerLabel(permission.voiceSpeaker);
+    };
     const retainedTarget = async (scope, conversationId, computer) => {
       if (!sprites || scope?.root) throw new Error('retained_browser_unavailable');
-      const permission = await checkPermission(scope, computer, conversationId);
+      const permission = await checkPermission(scope, computer, { configuredSsh: true, retainedBrowser: true, conversationId: String(conversationId) });
       // Rails grants it afresh, only while an SSH computer of either kind keeps the Sprite (Computer#retains_browser?).
       const target = permission.retainedBrowser;
       if (target?.conversationId !== String(conversationId) || !validComputer({ provider: 'sprites', name: target.prefix }))
         throw new Error('retained_browser_unavailable');
-      return spriteName(target.prefix, conversationId);
+      // Whether its computer keeps its image, said only by a Rails that knows to (Computer#keep_image).
+      return { name: spriteName(target.prefix, conversationId), keepImage: typeof target.keepImage === 'boolean' ? target.keepImage : undefined };
     };
-    registry.install(defineExtension({ name: 'omakase.authority', hooks: [hook(GenerationTask, {
-      beforeRequest: async ({ messages }, api, ctx) => {
-        if (await phoneScope(api, ctx)) return { messages: phoneMessages(messages) };
-      }
-    }), hook(ToolTask, {
+    const guestTarget = async (scope, id, binding) => {
+      if (!ssh || scope?.root) throw new Error('ssh_screen_unavailable');
+      const { sshScreen: target } = await checkPermission(scope, undefined, { sshScreen: true, conversationId: String(id) });
+      if (target?.conversationId !== String(id) || !validAgentSsh(target.ssh) || !validSshScreen({ display: target.display, port: target.port }) ||
+          digest(target.ssh.port === undefined ? target : ['ssh-endpoint', target]) !== binding) throw new Error('ssh_screen_unavailable');
+      return target;
+    };
+    registry.install(defineExtension({ name: 'omakase.authority', hooks: [hook(ToolTask, {
       beforeTool: async (call, api, ctx) => {
-        if (await phoneScope(api, ctx) && (call.parent || !phoneRead(call.name))) return { block: 'phone_read_only' };
         const scope = await api.snapshot(App, api.conversationId, ctx);
-        await checkPermission(scope, (await definitionOf(api.conversationId, api, ctx))?.computer);
+        const computer = (await definitionOf(api.conversationId, api, ctx))?.computer;
+        const browserUse = call.name === 'visit_website' || call.name === 'sign_in_with_saved_password';
+        const permission = await checkPermission(scope, computer, browserUse ? { browserUse: true } : {});
+        // An in-flight call can still belong to the previous computer definition.
+        if (browserUse && (computer?.sshScreen || permission.sshScreenSelected === true))
+          throw new Error(SSH_BROWSER_UNAVAILABLE);
         if (FILE_TOOLS.includes(call.name) && call.arguments?.computer !== undefined) {
           await namedTarget(api, call.arguments.computer, ctx, scope);
         }
       }
     })] }));
     // Conversations whose computer could not wake because too many are
-    // awake, or because an operator holds it; their next model request ends
-    // the run as `computers_busy` or `computer_held`.
+    // awake, because an operator holds it, or because the platform refused or
+    // failed to make or start it; their next model request ends the run as
+    // `computers_busy`, `computer_held` or `computer_unavailable`.
     const busy = new Map();
     // Summaries asked for and still being made, by conversation and request.
     const compacting = new Map();
@@ -948,9 +1129,22 @@ export async function createRuntime(config, dependencies = {}) {
         return ssh.env(computer);
       }
       if (computer.provider === 'sprites') {
-        try { return await sprites.env(spriteName(computer.name, owner), computer.size); } catch (error) {
-          if (/\bcomputers_busy\b/.test(error?.message ?? '')) busy.set(conversationId, 'computers_busy');
-          throw error;
+        const name = spriteName(computer.name, owner);
+        const log = dependencies.onComputerLog ?? (text => process.stderr.write(text));
+        // A fresh Sprite may miss its boot limit, or the platform fail to start
+        // it, once: the same request tries again after each pause before the run
+        // stops. A full scope or a refusal (4xx) would only say the same again.
+        for (const [tried, pause] of [0, ...computerRetryMs].entries()) {
+          if (pause) await new Promise(resolve => setTimeout(resolve, pause));
+          try { return await sprites.env(name, computer.size, { keepImage: computer.keepImage, idleStop: computer.idleStop }); } catch (error) {
+            const said = error?.message ?? String(error), full = /\bcomputers_busy\b/.test(said);
+            const last = full || /\(4[0-9][0-9]\b/.test(said) || tried === computerRetryMs.length;
+            // The thread says only that it couldn't start; the log keeps why.
+            log(`computer ${name} ${last ? 'unavailable' : 'did not start, trying again'}: ${said}\n`);
+            if (!last) continue;
+            busy.set(conversationId, full ? 'computers_busy' : 'computer_unavailable');
+            throw error;
+          }
         }
       }
       if (!scope?.cwd || !isAbsolute(scope.cwd)) throw new Error('scope_missing');
@@ -971,47 +1165,49 @@ export async function createRuntime(config, dependencies = {}) {
       const scope = await api.snapshot(App, api.conversationId, ctx);
       return boxd.env(await namedTarget(api, alias, ctx, scope), scope);
     };
-    const phoneForConversation = async (id, ctx) => {
-      const live = await harness.snapshot(LiveDoc, id, ctx);
-      let conversation;
-      return phoneInRun(live, async (...args) => (conversation ??= await harness.conversation(id, ctx)).entries(...args, ctx));
-    };
     // Pi builds the usual computer for prompts and legacy tool calls. Only
     // the file and shell tools given an explicit name use the pilot one.
     const conversationEnv = async (conversationId, read) => {
       const computer = (await definitionOf(conversationId, read, context))?.computer;
       if (!computer || offered[computer.provider] !== true) return undefined;
-      // Durable builds an env even for a Rails read or in generation's prompt setup.
-      if (await phoneForConversation(conversationId, context)) return undefined;
       return computerEnv(conversationId, computer, await read.snapshot(App, conversationId, context));
     };
     const namedCoding = namedCodingTools(namedEnv);
-    // The existing Sprite an SSH computer keeps for its screen.
-    const retainedName = async (api, ctx) => {
+    // The existing Sprite an SSH computer keeps for its screen, where its desktop
+    // acts and its screen's scripts (a visit, a fill) run as `browser`; never made.
+    const retainedSprite = async (api, ctx) => {
       const computer = (await definitionOf(api.conversationId, api, ctx))?.computer;
       if (!computer?.retainedBrowser || computer.held) throw new Error('retained_browser_unavailable');
-      return retainedTarget(await api.snapshot(App, api.conversationId, ctx), api.conversationId, computer);
+      const { name, keepImage } = await retainedTarget(await api.snapshot(App, api.conversationId, ctx), api.conversationId, computer);
+      return sprites.retained(name, { keepImage });
     };
-    // Its screen's scripts (a visit, a fill) run there as `browser`, where its desktop acts, and never make it.
-    const retainedScreen = async (api, ctx) => {
-      const name = await retainedName(api, ctx).catch(() => undefined);
-      return name && { id: `sprites:${name}`, onScreen: (argv, options, context) => screenScript(name, argv, { ...options, existing: true }, context) };
-    };
-    const retainedExtension = retainedDesktop(retainedName, [retainedVisit(retainedScreen)]);
+    const retainedScreen = (api, ctx) => retainedSprite(api, ctx).catch(() => undefined);
+    const retainedExtension = retainedDesktop(retainedSprite, [retainedVisit(retainedScreen)]);
     const sandbox = sandboxBrowser(async (api, ctx) => {
       const computer = (await definitionOf(api.conversationId, api, ctx))?.computer;
       const scope = await api.snapshot(App, api.conversationId, ctx);
       if (!computer?.sandboxBrowser || computer.provider !== 'ssh' || computer.held || scope?.root) return null;
-      const { sandboxBrowser: target } = await checkPermission(scope, computer, undefined, api.conversationId);
+      const { sandboxBrowser: target } = await checkPermission(scope, computer, { sandboxBrowser: true, conversationId: String(api.conversationId) });
       if (target?.conversationId !== String(api.conversationId) ||
           !['host', 'user', 'folder', 'keyring'].every(key => target.ssh?.[key] === computer[key])) return null;
       return { name: target.name, env: api.env };
     }, { root: dependencies.sandboxBrowserRoot });
+    // An agent's own SSH computer whose browser is behind a relay: Rails grants
+    // the relay's address afresh for each call, never in the definition, and it
+    // is reached from the computer's own keyring.
+    const relay = browserRelay(async (api, ctx) => {
+      const computer = (await definitionOf(api.conversationId, api, ctx))?.computer;
+      const scope = await api.snapshot(App, api.conversationId, ctx);
+      if (!ssh || computer?.browserRelay !== true || !validAgentSsh(computer) || computer.held || scope?.root) return null;
+      const { browserRelay: granted } = await checkPermission(scope, computer, { browserRelay: true, conversationId: String(api.conversationId) });
+      if (granted?.conversationId !== String(api.conversationId) || granted.contract !== RELAY_CONTRACT) return null;
+      return { host: granted.host, port: granted.port, user: granted.user, keyring: computer.keyring, computerUser: computer.user };
+    }, { run: relayRunner({ dir: config.ssh?.dir, ...dependencies.browserRelayPrograms }) });
     const computerExtensions = [];
     if (offered.local || offered.sprites || offered.ssh) {
       const images = await createNodePhotonImages({ worker: false });
       computerExtensions.push(createCodingTools({ images }), bashLimit({ defaultSeconds: limits.bashTimeoutMs / 1000 }), readGuard,
-        browserExtension, desktopExtension, retainedExtension, sandbox.extension, namedCoding);
+        browserExtension, desktopExtension, retainedExtension, sandbox.extension, relay.extension, namedCoding);
       for (const extension of computerExtensions) registry.install(extension);
     }
     registry.install(infraExtension());
@@ -1022,6 +1218,8 @@ export async function createRuntime(config, dependencies = {}) {
     registry.install(secretMask({ appUrl: config.appUrl, log: dependencies.log }));
     // What piled up while the agent worked goes in together, saying so (batches.mjs).
     registry.install(batchesExtension());
+    // A reply with only its thinking is asked once for words (unanswered.mjs).
+    registry.install(unanswered());
     // After a summary every model tried refused, no summary starts on its own
     // for limits.summaryBackoffMs; a person's /compact, and one the model's
     // window forces (overflow), still do. A declined one leaves the request as
@@ -1042,7 +1240,11 @@ export async function createRuntime(config, dependencies = {}) {
     // One extension per capability; a conversation gets those its agent names.
     const capabilityExtensions = { codemode: createCodemodeExtension({ sandbox: codemode, models: false }),
       subagents: subagentExtension({ toolLine, report: helperReport, retryMs: limits.helperRetryMs, reportForMs: limits.helperReportForMs, now, modelOf: routeModel }),
-      web_search: webSearchExtension({ credential, reserve: id => reserveRequest(id), timeoutMs: limits.requestIdleMs, fetch: dependencies.fetch }) };
+      // A search goes to Claude's or ChatGPT's own search, never the AI gateway: so it says so, and a client workspace's is refused.
+      // On the install's Claude routes, a search goes by its conversation's route as its model calls do.
+      web_search: webSearchExtension({ credential, timeoutMs: limits.requestIdleMs, fetch: dependencies.fetch,
+        claudeRoutes: claude && (async (id, run, fetch) => claude.call(await claudeRouteFor(id), run, { fetch })),
+        reserve: async (id, route) => (await reserveRequest(id, undefined, { gateway: false, model: `${route.provider}/${route.modelId}` })).permission }) };
     for (const extension of Object.values(capabilityExtensions)) registry.install(extension);
     for (const extension of dependencies.extensions ?? []) registry.install(extension);
     // Everything but agent definitions, computers and capabilities: what every
@@ -1051,12 +1253,13 @@ export async function createRuntime(config, dependencies = {}) {
     const forComputer = extension => computerExtensions.some(own => own.name === extension.name);
     const isCapability = extension => Object.values(capabilityExtensions).some(own => own.name === extension.name);
     const infraFor = () => registry.snapshot().installed().filter(extension => !isAgentExtension(extension) && !forComputer(extension) && !isCapability(extension));
-    // A retained or sandbox browser replaces the SSH headless visit, never adds a second route.
+    // A retained, sandbox or relayed browser replaces the SSH headless visit, never adds a second route.
     const computerFor = ({ computer, namedComputers }) => !computer ? [] :
       computerExtensions.filter(extension => (extension !== desktopExtension || computer.provider === 'sprites') &&
         (extension !== retainedExtension || (sprites && computer.retainedBrowser)) &&
         (extension !== sandbox.extension || computer.sandboxBrowser) &&
-        (extension !== browserExtension || !(computer.retainedBrowser || computer.sandboxBrowser)) &&
+        (extension !== relay.extension || computer.browserRelay) &&
+        (extension !== browserExtension || !(computer.retainedBrowser || computer.sandboxBrowser || computer.browserRelay)) &&
         (extension !== namedCoding || (boxd.configured && namedComputers !== undefined)));
     const capabilitiesFor = definition => (definition.capabilities ?? []).map(name => capabilityExtensions[name]).filter(Boolean);
     // An agent's tool may not take the name of one of the sidecar's, installed here or not.
@@ -1065,22 +1268,27 @@ export async function createRuntime(config, dependencies = {}) {
     const installDefinition = definition => {
       const name = `bot.${definition.digest}`;
       if (!registry.snapshot().extension(name)) registry.install(agentExtension(definition, { ...limits, toolLimit: TOOL_LIMIT - ownToolNames(definition).length,
-        invoke, signIn, card, fetchFile, uploadFile, live, retainedScreen, phoneForConversation }));
+        invoke, signIn, card, fetchFile, uploadFile, live, retainedScreen, browserRelay: relay }));
       return registry.snapshot().extension(name);
     };
     // The newest tool round: the entries after the newest assistant answer.
     const crashLoopedRound = async id => crashLoopAfter(await harness.conversation(id, context), entry => entry.kind === 'pi.assistant');
     // One request of a run's bound, for a model request or a web search; the
     // time the run has left.
-    async function reserveRequest(id) {
-      await checkPermission(await harness.snapshot(App, id, context));
+    // A model request says whether it goes to the AI gateway (`gateway`), voice
+    // or not, for Rails to hold its workspace to its side of the line.
+    async function reserveRequest(id, voice, grants = {}) {
+      const scope = await harness.snapshot(App, id, context);
+      // A voice turn asks too: its call's own check (voiceRequest) is at the send, after the
+      // request's credential is chosen, and Rails names the agent's own here (modelCredential).
+      const permission = await checkPermission(scope, undefined, grants);
       const stopped = busy.get(id);
       if (stopped) { busy.delete(id); throw new Error(stopped); }
       // Since 1.5.0 a tool the restart limit cut off gets an error result and the
       // run would go on. Like the 1.4 park, stop instead: no further request
       // after crash-loop protection fired in the newest tool round.
       if (await crashLoopedRound(id)) throw new Error(CRASH_LOOP);
-      return harness.commit(async tx => {
+      await harness.commit(async tx => {
         // A helper's requests count against the run of the conversation it works
         // for; a background helper's, which outlives that run, against its own.
         const own = await tx.doc(App, id);
@@ -1089,22 +1297,36 @@ export async function createRuntime(config, dependencies = {}) {
         if (app.bounds.requests >= limits.maxRequests) throw new Error('request_limit');
         app.bounds.requests++;
       }, context);
+      return { scope, permission };
     }
     // The Claude route its agent named, if any (Agent#claude_route); a
     // helper's calls go by the conversation it works for.
-    const claudeRouteOf = async sessionId => {
-      const id = sessionId && (await harness.snapshot(Admission, context))?.sessions[sessionId];
-      if (!id) return undefined;
+    const claudeRouteFor = async id => {
       const owner = (await harness.snapshot(App, id, context))?.root?.conversationId ?? id;
       const stored = await harness.snapshot(Definitions, context);
       return stored?.byDigest[stored.conversations[owner]]?.claudeRoute;
     };
-    const safeModels = guardedModels(claude ? claude.wrap(models, claudeRouteOf) : models, async sessionId => {
+    const claudeRouteOf = async sessionId => {
+      const id = sessionId && (await harness.snapshot(Admission, context))?.sessions[sessionId];
+      return id ? claudeRouteFor(id) : undefined;
+    };
+    const safeModels = guardedModels(claude ? claude.wrap(models, claudeRouteOf) : models, async (sessionId, generation, model) => {
       if (!sessionId) throw new Error('scope_missing');
       const id = (await harness.snapshot(Admission, context))?.sessions[sessionId];
       if (!id) throw new Error('scope_missing');
-      return reserveRequest(id);
-    }, routes, limits.requestIdleMs);
+      const voice = generation ? await voiceRequest(harness, id, context) : undefined;
+      // Every model request says which side of the AI gateway's line it is on; one that can't say is not sent.
+      if (!model?.provider) throw new Error('scope_missing');
+      const { scope, permission } = await reserveRequest(id, voice, { gateway: model.provider === GATEWAY_PROVIDER, model: `${model.provider}/${model.id}` });
+      const own = ownCredential(permission, model, ownModels);
+      if (!voice) return { own };
+      return { own, voice: { single: voice.single, observe: marker => voiceDiagnostics.observe(id, voice, marker), check: async signal => {
+        if ((await harness.snapshot(LiveDoc, id, context))?.run?.taskId !== voice.taskId) throw new Error(VOICE_VERIFICATION_LOST);
+        const speaker = await checkVoicePermission(scope, id, voice.proof, voice.single, signal);
+        if ((await harness.snapshot(LiveDoc, id, context))?.run?.taskId !== voice.taskId) throw new Error(VOICE_VERIFICATION_LOST);
+        return speaker;
+      } } };
+    }, routes, limits.requestIdleMs, { claudeSubscription: Boolean(subscriptions.anthropic), codexVoiceGuard: codexVoiceGuardInstalled(), ownModels });
     // The conversation a model request is for, as reserveRequest finds it.
     const sessionConversation = async sessionId => sessionId && (await harness.snapshot(Admission, context))?.sessions[sessionId];
     const summarising = summaryModels(safeModels, { fallbackFor, modelOf,
@@ -1128,6 +1350,7 @@ export async function createRuntime(config, dependencies = {}) {
     const retained = await fileExists(owner.storePath).then(() => true, () => false);
     storage = await boot(retained ? 'store_recovery_failed' : 'storage_unavailable', () => openNodeSqliteStorage(owner.storePath));
     harness = await boot('store_recovery_failed', () => Harness.open(storage, { models: summarising, registry,
+      omitUserEntry: legacyCallTranscript,
       // Retries are Durable's generation attempts: each goes through the Models
       // seam and reserves a request slot. SDK retries inside one attempt stay off,
       // so no request bypasses that bound.
@@ -1144,11 +1367,32 @@ export async function createRuntime(config, dependencies = {}) {
       },
       onReport: report => { reports.push(report.kind); dependencies.onReport?.(report.kind); }
     }, context));
+    harness.observeCommits({ advance: publication => voiceDiagnostics.committed(publication), end: () => voiceDiagnostics.close() });
     const inspection = await boot('store_recovery_failed', () => harness.inspect(context));
     // A task no registered definition can take refuses boot. (Since 1.5.0 a task
     // the restart limit cuts off ends visibly instead of parking; see snapshot.)
     if (inspection.tasks.some(task => task.state.kind === 'blocked')) throw new Error('incompatible_definitions');
-    const records = await boot('store_recovery_failed', () => harness.commit(tx => tx.scanConversations({}, 100000), context));
+    // Never resume old read-only phone work under today's chat authority.
+    // Check all conversations before cancellation recovery can wake the scheduler.
+    const records = { items: [] };
+    let cursor;
+    do {
+      const page = await boot('store_recovery_failed', () => harness.commit(tx => tx.scanConversations({}, 1000, cursor), context));
+      records.items.push(...page.items);
+      cursor = page.next;
+    } while (cursor !== undefined);
+    for (const record of records.items) {
+      const inbox = await harness.snapshot(InboxDoc, record.id, context);
+      const live = await harness.snapshot(LiveDoc, record.id, context);
+      if (inbox?.items.some(item => legacyPhoneInput(item.entry))) throw new Error('legacy_phone_work_pending');
+      if (live?.run || live?.runFailure) {
+        const conversation = await harness.conversation(record.id, context);
+        const entries = (...args) => conversation.entries(...args, context);
+        for (const run of [live.run, live.runFailure]) {
+          if (await legacyPhoneInRun(run, entries)) throw new Error('legacy_phone_work_pending');
+        }
+      }
+    }
     for (const record of records.items) {
       const app = await harness.snapshot(App, record.id, context);
       for (const cancellation of Object.values(app?.cancellations ?? {})) {
@@ -1177,7 +1421,17 @@ export async function createRuntime(config, dependencies = {}) {
     harness.resume();
     // Only conversations Rails made stream, as when it submits: a helper's own
     // (owned by its task) has no row there, so its frames would only be refused.
-    for (const record of records.items) if (!record.owner && (await harness.snapshot(LiveDoc, record.id, context))?.run) void notifier.watch(record.id);
+    for (const record of records.items) {
+      if (record.owner) continue;
+      const id = record.id;
+      const live = await harness.snapshot(LiveDoc, id, context);
+      if (live?.run) void notifier.watch(id);
+      const scope = await harness.snapshot(App, id, context);
+      const taskId = live?.run?.taskId ?? live?.runFailure?.taskId;
+      if (!preservingStop(scope, taskId)) continue;
+      if (live?.run) await harness.waitForTask(taskId, context);
+      await continueAfterStop(await harness.conversation(id, context), scope, taskId);
+    }
     async function access(id, scope) {
       requiredString(scope.actorId, 'actor'); requiredString(scope.workspaceId, 'workspace');
       const app = await harness.snapshot(App, Number(id), context);
@@ -1234,6 +1488,42 @@ export async function createRuntime(config, dependencies = {}) {
       for (const id of record.tasks) await harness.abortTask(id, context);
       for (const id of record.tasks) await harness.waitForTask(id, context);
     }
+    function preservingStop(app, taskId) {
+      if (taskId === undefined) return false;
+      const stops = Object.values(app?.cancellations ?? {}).filter(record => record.tasks.includes(taskId));
+      return stops.length > 0 && stops.every(record => !record.conversations);
+    }
+    // Use the stored Stop and the exact run it ended, not merely an idle queue:
+    // a pause, a failed run or a bulk cancellation can also leave work parked.
+    // A steer waits too: it was to be read after the stopped step, and the person
+    // sends one by default while the agent works, so it goes in with the follow-ups.
+    async function continueAfterStop(conversation, scope, taskId) {
+      const id = conversation.id;
+      const stopped = live => !live?.run && live?.runFailure?.reason === 'aborted' && live.runFailure.taskId === taskId;
+      const waiting = items => items.some(item => ['steer', 'followUp'].includes(item.mode)) && !items.some(item => phoneInput(item.entry));
+      const live = await harness.snapshot(LiveDoc, id, context);
+      if (!stopped(live) || !waiting((await harness.snapshot(InboxDoc, id, context))?.items ?? [])) return;
+      if (await crashLoopAfter(conversation, entry => entry.id < (live.runFailure.first ?? 0))) return;
+      try { await checkPermission(scope); } catch { return; }
+      const started = await conversation.commit(async tx => {
+        const app = await tx.doc(App, id);
+        const current = await tx.doc(LiveDoc, id);
+        if ((await tx.conversation(id))?.owner || app.root || !scopeMatches(app, scope) || app.cwd !== scope.cwd ||
+          !preservingStop(app, taskId) || !stopped(current)) return false;
+        const { items } = await tx.doc(InboxDoc, id);
+        if (!waiting(items)) return false;
+        const withdrawals = new Set(Object.values(app.cancellations).flatMap(record => record.submissions.map(s => s.id ?? s)));
+        if (items.some(item => withdrawals.has(item.id))) return false;
+        for (const input of current.runFailure.inputs) {
+          const placed = await tx.submission(input);
+          if (placed?.entry !== undefined && phoneInput(await tx.entry(placed.entry))) return false;
+        }
+        await conversation.admit(tx, { type: 'continue' });
+        app.bounds = { requests: 0 };
+        return true;
+      }, context);
+      if (started) void notifier.watch(id);
+    }
     // Pending human input of a conversation and the live conversations its tasks
     // own (workflow children), so a child's question or approval reaches the
     // same Rails page as the parent's.
@@ -1256,7 +1546,9 @@ export async function createRuntime(config, dependencies = {}) {
     // shadow none of the sidecar's own. A new digest reconfigures the
     // conversation from its next request.
     async function configureAs(conversation, definition, extension = installDefinition(definition), notes = null) {
-      const [provider, modelId] = definition.model.split('/');
+      // The model's own id may hold a slash (a gateway's bedrock/…): it is all after the provider.
+      const [provider, ...rest] = definition.model.split('/');
+      const modelId = rest.join('/');
       // Rails offers each model's own levels, but an agent saved before may name
       // another; the model runs at its nearest supported level.
       const thinkingLevel = clampThinkingLevel(modelOf({ provider, modelId }), definition.thinkingLevel);
@@ -1298,7 +1590,7 @@ export async function createRuntime(config, dependencies = {}) {
       await harness.commit(async tx => {
         const { items } = await tx.doc(InboxDoc, conversation.id);
         const at = items.findIndex(item => item.id === submissionId);
-        if (at < 0 || items[at].fromPerson || phoneInput(items[at].entry)) return;
+        if (at < 0 || items[at].fromPerson) return;
         items[at].fromPerson = true;
         if (items[at].mode !== 'steer') return;
         const users = userIndexes(items).filter(index => index !== at);
@@ -1313,21 +1605,21 @@ export async function createRuntime(config, dependencies = {}) {
     // id, so the same request again announces nothing more.
     async function announceWaiting(conversation, requestId, content, author) {
       const { items } = await harness.snapshot(InboxDoc, conversation.id, context);
-      const count = items.filter(item => item.mode === 'followUp' && !item.fromPerson && !phoneInput(item.entry)).length;
+      const count = items.filter(item => item.mode === 'followUp' && !item.fromPerson).length;
       if (count === 0) return;
       await conversation.submit({ type: 'write', requestId: `${requestId}:waiting`, entry: { kind: WaitingEntry.kind,
         model: [{ role: 'user', content: waitingNote(content, author, count), timestamp: now() }] } }, context);
     }
-    async function runDefinition(conversation, input, phone) {
+    async function runDefinition(conversation, input) {
       const definition = validDefinition(input.definition, routes, reservedToolNames(), offered);
       const extension = installDefinition(definition);
       const current = await harness.snapshot(Definitions, context);
       const same = current?.conversations[conversation.id] === definition.digest;
       const starting = !(await harness.snapshot(LiveDoc, conversation.id, context))?.run;
-      if (same && (!starting || phone)) return;
+      if (same && !starting) return;
       const stored = current?.notes?.[conversation.id];
       let notes;
-      try { notes = phone ? null : await notesFor(conversation, definition); } catch {
+      try { notes = await notesFor(conversation, definition); } catch {
         // Unreadable now: run as before, and try again at the next run.
         if (same) return;
         notes = null;
@@ -1380,6 +1672,7 @@ export async function createRuntime(config, dependencies = {}) {
         }
       },
       catalogue: () => ({ models: routes.map(candidate => modelView(modelOf(candidate), compactAtFor(candidate))) }),
+      ...phoneReports({ harness, context, access, checkPermission, models, routeModel, claude }),
       // Durable's compaction policy as this harness runs it, overrides included.
       compaction: Object.freeze({ ...compaction, modelOverrides, compactAt }),
       // With `carry` ({ store, conversationId }), the thread another install
@@ -1388,7 +1681,7 @@ export async function createRuntime(config, dependencies = {}) {
       async create(scope) {
         requiredString(scope.requestId, 'request'); requiredString(scope.actorId, 'actor'); requiredString(scope.workspaceId, 'workspace');
         const carry = carried.valid(scope.carry);
-        const permission = await authorize({ actorId: scope.actorId, workspaceId: scope.workspaceId });
+        const permission = await authorize({ actorId: scope.actorId, workspaceId: scope.workspaceId, tool: true });
         if (permission?.allowed !== true || !scopeMatches(permission, scope) || !isAbsolute(permission.cwd ?? '')) throw new ApiError(403, 'access_denied');
         const key = digest([scope.actorId, scope.workspaceId, scope.requestId]);
         const payload = digest({ actorId: scope.actorId, workspaceId: scope.workspaceId, cwd: permission.cwd, ...(carry ? { carry } : {}) });
@@ -1465,39 +1758,48 @@ export async function createRuntime(config, dependencies = {}) {
         return { id: forked };
       },
       async submit(id, input, phone = false) {
-        const { conversation } = await access(id, input);
-        if (phone && (!['followUp', 'reject'].includes(input.whenBusy) || input.fromPerson === true))
+        const { app, conversation } = await access(id, input);
+        if (phone && (input.whenBusy !== 'reject' || input.fromPerson === true || app.root))
           throw new ApiError(422, 'invalid_phone_submission');
+        const principal = phone ? voicePrincipal(input.humanPrincipal) : undefined;
         requiredString(input.requestId, 'request');
+        if (input.phoneContext !== undefined) throw new ApiError(422, 'invalid_phone_context');
         const images = validContent(input.content);
         if (input.whenBusy !== undefined && !['steer', 'followUp', 'reject'].includes(input.whenBusy)) throw new ApiError(422, 'invalid_busy_mode');
-        if (input.definition !== undefined) await runDefinition(conversation, input, phone);
+        // Avoid replacing the definition of a turn already in progress. A
+        // duplicate still goes through the usual digest check and admission.
+        const busy = phone && (await harness.snapshot(LiveDoc, conversation.id, context))?.run;
+        if (busy && !await storage.submissionByRequest(conversation.id, input.requestId, context))
+          throw new ApiError(409, 'conversation_busy');
+        if (!busy && input.definition !== undefined) await runDefinition(conversation, input);
         // Refused before admission: a model without image input would fail the run, or worse, answer as if it had looked.
         if (images && !(await seesImages(conversation))) throw new ApiError(422, 'images_unsupported');
         const author = validAuthor(input.author);
-        const draft = { type: 'input', requestId: input.requestId, content: input.content, ...(input.whenBusy ? { whenBusy: input.whenBusy } : {}) };
-        // Keep old request digests; only the private phone route supplies this marker.
-        const origin = { ...(author ? { author } : {}), ...(phone ? { phone: true } : {}) };
+        // quietOk: a run Rails woke for her own alarm or routine, whose answer may be no words at all (unanswered.mjs).
+        const quiet = input.quietOk === true ? { quietOk: true } : {};
+        const draft = { type: 'input', requestId: input.requestId, content: input.content, ...(input.whenBusy ? { whenBusy: input.whenBusy } : {}), ...quiet };
+        // Trust the private route, not a body flag, a display author, or the question's words.
+        const origin = { ...(author ? { author } : {}), ...(phone ? { phone: true, phoneChat: true, humanPrincipal: principal } : {}) };
         const payload = digest({ ...draft, ...origin });
-        await conversation.commit(async tx => {
+        const submitted = { ...draft, entry: { kind: MessageEntry.kind, data: { requestId: input.requestId, ...origin, ...quiet } } };
+        const placed = await conversation.commit(async tx => {
           const app = await tx.doc(App, conversation.id);
           const key = digest(input.requestId);
           if (app.admissions[key] && app.admissions[key] !== payload) throw new ApiError(409, 'request_conflict');
+          // For voice, record the admission and refresh the budget only if the
+          // runtime could place it. An incoming call must not affect a busy turn.
+          const id = phone ? await conversation.admit(tx, submitted) : undefined;
+          if (!phone || !app.admissions[key]) app.bounds = { requests: 0 };
           app.admissions[key] = payload;
-          // The request bound counts from the newest message: a steer or a
-          // follow-up gives the turn it joins a fresh budget, so only an agent
-          // that runs on with nobody writing to it meets the bound.
-          app.bounds = { requests: 0 };
-        }, context);
-        const submission = await conversation.submit({ ...draft,
-          entry: { kind: MessageEntry.kind, data: { requestId: input.requestId, ...origin } } }, context).catch(error => {
+          return id;
+        }, context).catch(error => {
           if (phone && error instanceof ConversationBusy) throw new ApiError(409, 'conversation_busy');
           throw error;
         });
-        if (!phone && input.fromPerson === true) await placeOwn(conversation, submission.id);
+        const submission = phone ? await harness.submission(placed, context) : await conversation.submit(submitted, context);
+        if (input.fromPerson === true) await placeOwn(conversation, submission.id);
         const status = await submission.status(context);
-        // Even quoting a queued phone message would let it influence the run before the boundary.
-        if (!phone && status.status === 'queued' && input.whenBusy !== 'steer' && input.fromPerson !== true)
+        if (status.status === 'queued' && input.whenBusy !== 'steer' && input.fromPerson !== true)
           await announceWaiting(conversation, input.requestId, input.content, author);
         void notifier.watch(conversation.id);
         return { id: submission.id, ...status };
@@ -1566,6 +1868,22 @@ export async function createRuntime(config, dependencies = {}) {
           return { rung: true };
         }, context);
       },
+      // Rails' retry of a run its computer couldn't start (Conversation::ComputerRetry):
+      // a run on the context as it is, which answers the message the stopped run
+      // took in, sent nowhere again. Only while idle, its newest run stopped so.
+      async continueAfterComputer(id, scope) {
+        const { app, conversation } = await access(id, scope);
+        await checkPermission(app);
+        const started = await conversation.commit(async tx => {
+          const live = await tx.doc(LiveDoc, conversation.id);
+          if (live?.run || failureReason(live?.runFailure) !== 'computer_unavailable') return false;
+          await conversation.admit(tx, { type: 'continue' });
+          (await tx.doc(App, conversation.id)).bounds = { requests: 0 };
+          return true;
+        }, context);
+        if (started) void notifier.watch(conversation.id);
+        return { continued: started };
+      },
       async phoneReply(id, scope, submissionId) {
         const { conversation } = await access(id, scope);
         const number = Number(submissionId);
@@ -1574,11 +1892,21 @@ export async function createRuntime(config, dependencies = {}) {
         if (record?.conversationId !== conversation.id || record.type !== 'input' || !Number.isSafeInteger(record.entry))
           throw new ApiError(404, 'not_found');
         const entry = async entryId => (await conversation.entries({ minEntryId: entryId, maxEntryId: entryId }, 1, undefined, context)).items[0];
-        if (!phoneInput(await entry(record.entry))) throw new ApiError(404, 'not_found');
-        if (record.status !== 'done') return { status: record.status };
-        const final = Number.isSafeInteger(record.answer) ? await entry(record.answer) : undefined;
+        const input = await entry(record.entry);
+        if (!phoneInput(input)) throw new ApiError(404, 'not_found');
+        const final = record.status === 'done' && Number.isSafeInteger(record.answer) ? await entry(record.answer) : undefined;
         const answer = final && entryView(final).find(message => message.role === 'assistant' && !message.toolCalls);
-        return { status: record.status, answer: answer?.content.slice(0, 2_000) ?? '' };
+        const reply = { status: record.status, ...(record.status === 'done' ? { answer: answer?.content.slice(0, 2_000) ?? '' } : {}) };
+        // This is the byte limit on Rails' existing private phone poll. Only
+        // the optional counts may be dropped, never the answer or its scope.
+        try {
+          const diagnostics = voiceDiagnostics.forReply(conversation.id, record, input, final?.id === record.answer && answer);
+          if (diagnostics) {
+            const withCounts = { ...reply, diagnostics };
+            if (Buffer.byteLength(JSON.stringify(withCounts), 'utf8') <= 16 * 1024) return withCounts;
+          }
+        } catch { /* A diagnostic failure cannot suppress the reply. */ }
+        return reply;
       },
       // Committed transcript entries after `after` (an entry id), oldest first,
       // for Rails' rebuildable copy. `cursor` is the newest entry id returned.
@@ -1604,27 +1932,40 @@ export async function createRuntime(config, dependencies = {}) {
       // The conversation's screen: wakes its Sprite and answers a process whose
       // stdin and stdout are a byte pipe to the screen's websockify. Rails
       // names the agent's computer prefix, as it does in every definition, so
-      // the screen opens before the agent's first message too.
-      async screen(id, scope, prefix, size) {
+      // the screen opens before the agent's first message too. `keepImage`, as
+      // in a definition: its Sprite keeps the guest files its image made; unsaid,
+      // an ordinary Sprite's are brought and a retained one's left as they are.
+      // `idleStop`, as in a definition: one this makes sleeps when idle.
+      async screen(id, scope, prefix, size, guest, keepImage, idleStop) {
+        if (guest) {
+          const { app } = await access(id, scope);
+          try {
+            const target = await guestTarget(app, id, guest.binding);
+            return await ssh.screen(target.ssh, target.port);
+          } catch { throw new ApiError(404, 'computer_unavailable'); }
+        }
         // Rails supplies no prefix for a retained screen; it must be resolved afresh.
         if (prefix == null) {
           const { app } = await access(id, scope);
           try {
-            const name = await retainedTarget(app, Number(id));
-            return await sprites.screen(name, undefined, { existing: true });
+            const { name } = await retainedTarget(app, Number(id));
+            return await sprites.screen(name, undefined, { existing: true, keepImage });
           } catch { throw new ApiError(404, 'computer_unavailable'); }
         }
         const name = await screenSprite(id, scope, prefix);
-        try { return await sprites.screen(name, size); } catch (error) {
+        try { return await sprites.screen(name, size, { keepImage, idleStop }); } catch (error) {
           throw /\bcomputers_busy\b/.test(error?.message ?? '') ? new ApiError(429, 'computers_busy') : new ApiError(503, 'computer_unavailable');
         }
       },
       // `{waking: 'cold'}` when opening the screen would bring the conversation's
       // disk back from cold storage (up to a minute, not seconds), else
-      // `{waking: null}`, so the page can say so. A lookup: nothing wakes.
+      // `{waking: null}`, so the page can say so; and `image`, what the
+      // platform's record says its Sprite was made from, null with no Sprite,
+      // which Rails fills in from (Conversation::SpriteImage). A lookup: nothing wakes.
       async computer(id, scope, prefix) {
         const name = await screenSprite(id, scope, prefix);
-        return { waking: (await sprites.state(name)) === 'cold' ? 'cold' : null };
+        const looked = await sprites.state(name);
+        return { waking: looked?.state === 'cold' ? 'cold' : null, image: looked?.image ?? null };
       },
       // The conversation's agent was deleted: its Sprite goes too.
       async removeComputer(id, scope, prefix) {
@@ -1658,13 +1999,13 @@ export async function createRuntime(config, dependencies = {}) {
             if (!isAbsolute(app.cwd ?? '')) throw new ApiError(422, 'computer_unavailable');
             return localCommand(spec, join(app.cwd, String(id)));
           }
-          try { return await sprites.command(spriteName(computer.name, Number(id)), spec, computer.size); } catch (error) {
+          try { return await sprites.command(spriteName(computer.name, Number(id)), spec, computer.size, { keepImage: computer.keepImage, idleStop: computer.idleStop }); } catch (error) {
             throw /\bcomputers_busy\b/.test(error?.message ?? '') ? new ApiError(429, 'computers_busy') : new ApiError(503, 'computer_unavailable');
           }
         };
-        // Part of the entry's digest, so moving the agent to another machine or folder starts it afresh.
-        const where = computer.provider === 'sprites' ? computer.name
-          : computer.provider === 'ssh' ? `${computer.keyring}:${computer.user}@${computer.host}:${computer.folder}` : 'local';
+        // Moving the agent to another endpoint or folder starts its connector afresh.
+        const where = computer.provider === 'sprites' ? computer.name : computer.provider === 'ssh'
+          ? [computer.keyring, computer.user, computer.host, computer.port ?? 22, computer.folder] : 'local';
         return { message: await connectors.message(`${id}:${name}`, { ...spec, where }, message, () => start()) };
       },
       // Files Rails holds on a ledger row of its own, not a tool call's: an
@@ -1692,7 +2033,7 @@ export async function createRuntime(config, dependencies = {}) {
         const listed = files.map(({ name, type, size, held }) => ({ name, type, size, held }));
         let env;
         if (computer.provider === 'sprites' && sprites) {
-          try { env = await sprites.env(spriteName(computer.name, app.root?.conversationId ?? Number(id)), computer.size); } catch (error) {
+          try { env = await sprites.env(spriteName(computer.name, app.root?.conversationId ?? Number(id)), computer.size, { keepImage: computer.keepImage, idleStop: computer.idleStop }); } catch (error) {
             throw /\bcomputers_busy\b/.test(error?.message ?? '') ? new ApiError(429, 'computers_busy') : new ApiError(503, 'computer_unavailable');
           }
         } else if (offered[computer.provider] === true) {
@@ -1756,7 +2097,7 @@ export async function createRuntime(config, dependencies = {}) {
         return { withdrawn: result === 'aborted' };
       },
       async cancel(id, input) {
-        const { conversation } = await access(id, input);
+        const { app, conversation } = await access(id, input);
         requiredString(input.requestId, 'request');
         const key = digest(input.requestId);
         const tree = await ownedTree(conversation.id);
@@ -1785,6 +2126,10 @@ export async function createRuntime(config, dependencies = {}) {
           return record;
         }, context);
         await settleCancellation(cancellation);
+        if (preserveQueue && !cancellation.retry) {
+          const stopped = (await harness.snapshot(LiveDoc, conversation.id, context))?.runFailure?.taskId;
+          if (cancellation.tasks.includes(stopped)) await continueAfterStop(conversation, app, stopped);
+        }
         return { cancelled: true };
       },
       // A background helper Rails starts for a step of a workflow, named by a
@@ -1890,12 +2235,12 @@ export async function createRuntime(config, dependencies = {}) {
           compaction: liveCompaction(live), compactionFailed: compactionFailed(live), notesFile: await notesView(conversation.id),
           queued: queuedView(await harness.snapshot(InboxDoc, conversation.id, context)) };
       },
-      async close() { try { await harness.close(context); } finally { await carried.close(); connectors.close(); await codemode?.close(); sprites?.close(); ssh?.close(); owner.release(); } }
+      async close() { try { await harness.close(context); } finally { voiceDiagnostics.close(); await carried.close(); connectors.close(); await codemode?.close(); sprites?.close(); ssh?.close(); owner.release(); } }
     };
     return runtime;
   } catch (error) {
     try { if (harness) await harness.close(context); else await storage?.close(context);
-      await codemode?.close(); sprites?.close(); ssh?.close(); } finally { owner.release(); }
+      await codemode?.close(); sprites?.close(); ssh?.close(); } finally { voiceDiagnostics.close(); owner.release(); }
     throw error;
   }
 }

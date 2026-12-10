@@ -147,7 +147,7 @@ class SettingsTest < ApplicationSystemTestCase
 
   test "New agent shows the address it will get as the name is typed, and makes it" do
     visit new_agent_path
-    assert_text "Only its workspace's owner can change its address later."
+    assert_text "Only its workspace’s owner can change its address later."
     wait_for_settled_turbo
     name = find_field("Name") do |field|
       field.evaluate_script(<<~JS)
@@ -170,12 +170,12 @@ class SettingsTest < ApplicationSystemTestCase
     domain = DurableAssistants::Email.domain
     @agent.user.start_agent("Placeholder", email_name: "taken")
     visit new_agent_path
-    assert_text "Only its workspace's owner can change its address later."
+    assert_text "Only its workspace’s owner can change its address later."
     fill_in "Name", with: "Jordan Reyes"
     assert_field "Address", with: "jordan-reyes"
 
     fill_in "Address", with: "taken"
-    assert_selector "#agent_address_hint .field__error", text: "That address is another agent's."
+    assert_selector "#agent_address_hint .field__error", text: "That address is another agent’s."
     fill_in "Address", with: "Jordan"
     assert_selector "#agent_address_hint strong", text: "jordan@#{domain}"
     fill_in "Name", with: "Jordan Reyes, work"

@@ -47,7 +47,7 @@
           <%= button_to "Switch off for this agent", connectors_path, params: { workspace_id: Current.workspace.id, connector: { name: connector.name, enabled: false, conversation_id: conversation.id } },
                 class: "button", data: { variant: "ghost", size: "sm" }, form_class: "inline" %>
         <% elsif connector.install %>
-          <span class="muted">The install's.</span>
+          <span class="muted">The install’s.</span>
         <% else %>
           <%= button_to "Remove", connector_path(connector), method: :delete, class: "button",
                 data: { variant: "ghost", size: "sm", turbo_confirm: "Remove #{connector.name}? Its tools go from the next message." }, form_class: "inline" %>
@@ -81,9 +81,9 @@
     <% end %>
   <% end %>
   <% if connector.command? && !override %>
-    <p class="muted">Runs on the agent's own computer, with the agent's files and logins<%= ", once for each agent that uses it" unless connector.conversation %>.</p>
+    <p class="muted">Runs on the agent’s own computer, with the agent’s files and logins<%= ", once for each agent that uses it" unless connector.conversation %>.</p>
     <% if conversation && !connector.usable_by?(conversation) %>
-      <p class="flash" data-kind="alert">This agent has no computer switched on, so it gets none of these tools. Switch one on in <%= link_to "#{conversation.agent}'s settings", agent_computer_path(conversation.agent) %>.</p>
+      <p class="flash" data-kind="alert">This agent has no computer switched on, so it gets none of these tools. Switch one on in <%= link_to "#{conversation.agent}'s settings", agent_section_path(conversation.agent, :computer) %>.</p>
     <% end %>
   <% end %>
   <% if !override && connector.enabled? %>

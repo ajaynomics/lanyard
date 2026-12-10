@@ -1,7 +1,9 @@
 <% content_for :title, "#{@agent.name} · Settings" %>
+<%# A self-serve owner's page is in the approved words: no model, thinking or Advanced. -%>
+<% self_serve = @agent.workspace.self_serve? %>
 
 <header class="settings__header">
-  <%= agent_avatar @agent, size: :lg %>
+  <%= agent_face @agent, size: :lg %>
   <div class="settings__heading">
     <h1><%= @agent.name %></h1>
     <% if @agent.title %><p class="settings__title"><%= @agent.title %></p><% end %>
@@ -27,9 +29,12 @@
             <%= form.label :email_name, "Email address", class: "ui-row__label" %>
             <%# A refusal follows the field (config/initializers/field_errors.rb). -%>
             <%= form.text_field :email_name, value: params.dig(:agent, :email_name) || @agent.email_name, required: true, maxlength: 64, class: "ui-row__input", autocomplete: "off" %>
-            <span>@<%= @agent.workspace.agents_mail_domain %></span>
-            <%= form.button "Change", class: "button", data: { variant: "outline", size: "sm",
-                  turbo_confirm: "Change #{@agent.name}'s address? #{@agent.email_address} stops taking new mail. Replies in threads it started from there still reach it." } %>
+            <%# Its domain and Change stay together: on a phone, one line under the field (settings.css). -%>
+            <span class="agent-email__change">
+              <span>@<%= @agent.workspace.agents_mail_domain %></span>
+              <%= form.button "Change", class: "button", data: { variant: "outline", size: "sm",
+                    turbo_confirm: "Change #{@agent.name}'s address? #{@agent.email_address} stops taking new mail. Replies in threads it started from there still reach it." } %>
+            </span>
           <% end %>
         <% else %>
           <span class="ui-row__label">Email address</span>
@@ -38,11 +43,14 @@
       </li>
     <% end %>
   </ul>
+  <%# A rename changes her name alone (AgentsController#update): whatever her address, she keeps her conversations. -%>
   <p class="ui-group__help">
-    <%= if @agent.mail_primary? then "It uses its own mail account alone, which you change in its Channels. A new name keeps its threads."
-        elsif @agent.email_address && @agent.email_name_fixed? then "A new name keeps its threads. It keeps its address while its computer is install-managed SSH: the computer's folder is named after the address."
-        elsif @agent.email_address then "A new name keeps its threads and its address. Only its workspace's owner changes the address; mail to the old one then reaches nobody, except replies to mail it sent from there."
-        else "A new name keeps its threads."
+    <%= if self_serve && (@agent.mail_primary? || !@agent.email_address) then "A new name keeps her conversations."
+        elsif @agent.mail_primary? then "#{she.capitalize} uses #{her} own mail account alone, which you change in #{her} Channels. A new name keeps #{her} threads."
+        elsif @agent.email_address && @agent.email_name_fixed? then "A new name keeps #{her} threads. #{she.capitalize} keeps #{her} address while #{her} computer is install-managed SSH: the computer’s folder is named after the address."
+        elsif @agent.email_address && self_serve then "A new name keeps her conversations and her address."
+        elsif @agent.email_address then "A new name keeps #{her} threads and #{her} address. Only #{her} workspace’s owner changes the address; mail to the old one then reaches nobody, except replies to mail #{she} sent from there."
+        else "A new name keeps #{her} threads."
         end %>
   </p>
 </section>
@@ -64,9 +72,10 @@
     </li>
   </ul>
   <p class="ui-group__help">
-    <%= @agent.paused? ? "Paused #{time_ago_in_words(@agent.paused_at)} ago. #{@agent.name} runs no turn and spends nothing; what it is sent waits on its thread. Resuming sends it all, in order." :
-          @agent.resuming? ? "#{@agent.name} runs again, and is sent what it held, in order, then what came since." :
-          "Pausing stops #{@agent.name} at its next step, and holds what anyone sends it until you resume it. Cards waiting on you stay." %>
+    <%= @agent.paused? ? "Paused #{time_ago_in_words(@agent.paused_at)} ago. #{@agent.name} runs no turn and spends nothing; what #{she} is sent waits on #{her} thread. Resuming sends it all, in order." :
+          @agent.resuming? ? "#{@agent.name} runs again, and is sent what #{she} held, in order, then what came since." :
+          self_serve ? "Pause stops her after the step she’s on. What people send her waits until you resume her." :
+          "Pausing stops #{@agent.name} at #{her} next step, and holds what anyone sends #{paperwork_look? ? "her" : "it"} until you resume #{paperwork_look? ? "her" : "it"}. Cards waiting on you stay." %>
   </p>
 </section>
 
@@ -76,16 +85,39 @@
 <section class="ui-group" id="agent_notifications" aria-labelledby="agent_notifications_title">
   <h2 class="ui-group__title" id="agent_notifications_title">Notifications</h2>
   <ul class="ui-group__rows">
+    <% if personal_sign_in? && (membership = Current.user.memberships.find_by(workspace: @agent.workspace)) %>
+      <%= render "settings/notifications/agent_preference", workspace: @agent.workspace, agent: @agent, label: "Notify me",
+            enabled: membership.notification_preferences.where(agent: @agent).pick(:enabled) %>
+    <% end %>
     <%= render "settings/switch_row", id: "agent_priority_notifications", url: agent_priority_notifications_path(@agent),
           param: "agent[priority_notifications]", on: @agent.priority_notifications?, label: "Priority", disabled: !owner,
-          detail: [ (@agent.priority_notifications? ? "A card waiting on you makes a sound, reaches your Watch and comes through a Focus." :
-            "Its cards go quietly to Notification Centre, as its replies do, grouped by thread."),
+          detail: [ (if !@agent.priority_notifications? then "#{her.capitalize} cards go quietly to Notification Centre, as #{her} replies do, grouped by thread."
+            elsif paperwork_look? && watch? then "A card waiting on you makes a sound, reaches your watch and comes through even when your phone is set to quiet."
+            elsif paperwork_look? then "A card waiting on you makes a sound and comes through even when your phone is set to quiet."
+            else "A card waiting on you makes a sound, reaches your Watch and comes through a Focus."
+            end),
             ("Only #{@agent.workspace.owner} changes this." unless owner) ].compact.join(" ") %>
   </ul>
-  <p class="ui-group__help">Replies and errors always arrive quietly. Which kinds reach you at all is in your <%= link_to "Notifications", settings_notifications_path %>.</p>
+  <% if self_serve %>
+  <p class="ui-group__help">Her replies always arrive without a sound. Off stops her “Needs you” emails.</p>
+  <% else %>
+  <p class="ui-group__help">Replies and errors always arrive quietly. Use default follows your <%= link_to "Notifications", settings_notifications_path %> settings. Off also stops <%= paperwork_look? ? "her" : "this agent’s" %> Needs you emails; <%= her %> cards still appear in the app.</p>
+  <% end %>
 </section>
 
-<% if owner && session[:email].present? && session[:email].casecmp?(Current.user.email) && (invite_review_url = DurableAssistants::Concourse.invite_review_url) %>
+<%# What its email signature calls it (Agent#email_signature). Only the workspace's owner sees and changes it, and
+    not in a self-serve workspace. -%>
+<% if owner && !@agent.workspace.self_serve? %>
+  <section class="ui-group" id="agent_signature" aria-label="Email signature">
+    <ul class="ui-group__rows">
+      <%= render "settings/switch_row", id: "agent_ai_assistant_signature", url: agent_path(@agent),
+            param: "agent[ai_assistant_signature]", on: @agent.ai_assistant_signature?,
+            label: "Add “AI assistant” to her email signature", detail: "Off unless you turn it on." %>
+    </ul>
+  </section>
+<% end %>
+
+<% if owner && Current.session&.email.present? && Current.session&.email.casecmp?(Current.user.email) && (invite_review_url = DurableAssistants::Concourse.invite_review_url) %>
   <section class="ui-group" aria-labelledby="agent_concourse_title">
     <h2 class="ui-group__title" id="agent_concourse_title">Concourse</h2>
     <div class="ui-group__body">
@@ -107,9 +139,20 @@
         </span>
       </li>
     </ul>
-    <p class="ui-group__help" id="agent_title_help">What <%= @agent.name %> does, beside its name in your list of agents. It's told its title from the next message.</p>
+    <p class="ui-group__help" id="agent_title_help"><% if self_serve %>Her job title, shown beside her name. She uses it from her next message.<% elsif paperwork_look? %>What <%= @agent.name %> does, beside her name in your list. She’s told her title from the next message.<% else %>What <%= @agent.name %> does, beside its name in your list of agents. It’s told its title from the next message.<% end %></p>
   </section>
-  <% choices = ModelCatalog.choices(including: @agent.model) %>
+  <% if self_serve %>
+    <section class="ui-group" aria-label="Her time zone">
+      <ul class="ui-group__rows">
+        <li class="ui-row">
+          <%= form.label :time_zone, "Her time zone", class: "ui-row__label" %>
+          <span class="ui-row__value"><%= form.select :time_zone, time_zone_choices(@agent.time_zone), {}, class: "ui-row__select", aria: { describedby: "agent_time_zone_help" } %></span>
+        </li>
+      </ul>
+      <p class="ui-group__help" id="agent_time_zone_help">She keeps your hours in this time zone.</p>
+    </section>
+  <% else %>
+  <% choices = ModelCatalog.choices(including: @agent.model, workspace: @agent.workspace, agent: @agent) %>
   <% chosen = choices.find { it.id == @agent.model } || choices.first %>
   <section class="ui-group" aria-label="Model">
     <ul class="ui-group__rows">
@@ -132,17 +175,18 @@
         <li class="ui-row">
           <%= form.label :claude_route, "Claude account", class: "ui-row__label" %>
           <span class="ui-row__value">
-            <%= form.select :claude_route, claude_routes, { include_blank: "The install's order" }, class: "ui-row__select", aria: { describedby: "agent_claude_route_help" } %>
+            <%= form.select :claude_route, claude_routes, { include_blank: "The install’s order" }, class: "ui-row__select", aria: { describedby: "agent_claude_route_help" } %>
           </span>
         </li>
       <% end %>
       <li class="ui-row">
         <%= form.label :time_zone, class: "ui-row__label" %>
-        <span class="ui-row__value"><%= form.time_zone_select :time_zone, nil, {}, class: "ui-row__select" %></span>
+        <span class="ui-row__value"><%= form.select :time_zone, time_zone_choices(@agent.time_zone), {}, class: "ui-row__select" %></span>
       </li>
     </ul>
-    <p class="ui-group__help" id="agent_claude_route_help">Thinking is how much the model thinks before it answers: more is slower and costs more.<% if claude_routes.any? %> Claude's models go through the Claude account chosen here first, then the install's others in order when it reaches its usage limit.<% end %><% if @agent.claude_route_dropped? %> <strong id="agent_claude_route_dropped"><%= @agent.claude_route %> is no longer one of this server's Claude accounts, so its calls follow the install's order.</strong><% end %> Each change applies from the next message.</p>
+    <p class="ui-group__help" id="agent_claude_route_help">Thinking is how much the model thinks before it answers: more is slower and costs more.<% if claude_routes.any? %> Claude’s models go through the Claude account chosen here first, then the install’s others in order when it reaches its usage limit.<% end %><% if @agent.claude_route_dropped? %> <strong id="agent_claude_route_dropped"><%= @agent.claude_route %> is no longer one of this server’s Claude accounts, so its calls follow the install’s order.</strong><% end %> Each change applies from the next message.</p>
   </section>
+  <% end %>
 <% end %>
 
 <%# On a phone the sections are rows to tap into, as an app's page in iOS Settings; beside the sidebar they are in it. -%>
@@ -154,23 +198,36 @@
   </ul>
 </section>
 
+<%# A self-serve owner's Always answers, to see and undo (Agents::PermissionsController); not in her sidebar. -%>
+<% if self_serve && owner %>
+  <section class="ui-group" aria-label="Without asking">
+    <ul class="ui-group__rows">
+      <li><%= link_to agent_permissions_path(@agent), class: "ui-row", data: { kind: "link" } do %><span class="ui-row__label">What <%= @agent.name %> does without asking</span><% end %></li>
+    </ul>
+  </section>
+<% end %>
+
 <%# Agents endure: deleting one asks for its name, typed. -%>
 <section class="ui-group" id="delete_agent" aria-labelledby="delete_agent_title">
-  <h2 class="ui-group__title" id="delete_agent_title">Delete agent</h2>
+  <h2 class="ui-group__title" id="delete_agent_title"><%= self_serve ? "Delete #{@agent.name}" : "Delete agent" %></h2>
   <%= form_with url: agent_path(@agent), method: :delete, class: "ui-group__body form" do |form| %>
-    <p>
-      Deleting <%= @agent.name %> deletes its thread, notes, routines and documents.
-      <%= "Its address, #{@agent.email_address}, stops working. " if @agent.email_address && !@agent.mail_primary? %>
-      <%= "Its Campfire bot is removed. " if @agent.campfire_bot %>
+    <% if self_serve %>
+    <p id="delete_agent_help">Deleting <%= @agent.name %> deletes her conversations, notes, routines and documents, and everything on her computer.<%= " Her address, #{@agent.email_address}, stops working." if @agent.email_address && !@agent.mail_primary? %> This can’t be undone.</p>
+    <% else %>
+    <p id="delete_agent_help">
+      Deleting <%= @agent.name %> deletes <%= her %> thread, notes, routines and documents.
+      <%= "#{her.capitalize} address, #{@agent.email_address}, stops working. " if @agent.email_address && !@agent.mail_primary? %>
+      <%= "#{her.capitalize} Campfire bot is removed. " if @agent.campfire_bot %>
       <% if @agent.computer&.ssh? %>
-        Its folder on <%= @agent.computer.ssh_host %> is left as it is.
+        <%= her.capitalize %> folder on <%= @agent.computer.ssh_host %> is left as it is.
       <% elsif @agent.computer&.configured_ssh? %>
-        Its folder on the SSH computer is left as it is.
+        <%= her.capitalize %> folder on the SSH computer is left as it is.
       <% elsif @agent.computer %>
-        Its computer and everything on it are deleted.
+        <%= her.capitalize %> computer and everything on it are deleted.
       <% end %>
-      This can't be undone.
+      This can’t be undone.
     </p>
+    <% end %>
     <% if (promotion = @agent.reports_on_departure) %><p><%= promotion %></p><% end %>
     <div class="field">
       <%= form.label :confirm_name, "Type #{@agent.name} to confirm" %>
@@ -182,11 +239,13 @@
   <% end %>
 </section>
 
-<details class="settings__advanced">
-  <summary>Advanced</summary>
-  <dl class="details">
-    <dt>Model route</dt><dd><code><%= @agent.model %></code></dd>
-    <dt>Thinking level</dt><dd><code><%= @agent.thinking_level %></code></dd>
-    <dt>Revisions kept</dt><dd><%= @agent.revisions.count %></dd>
-  </dl>
-</details>
+<% unless self_serve %>
+  <details class="settings__advanced">
+    <summary>Advanced</summary>
+    <dl class="details">
+      <dt>Model route</dt><dd><code><%= @agent.model %></code></dd>
+      <dt>Thinking level</dt><dd><code><%= @agent.thinking_level %></code></dd>
+      <dt>Revisions kept</dt><dd><%= @agent.revisions.count %></dd>
+    </dl>
+  </details>
+<% end %>

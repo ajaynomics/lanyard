@@ -6,6 +6,7 @@ class CampfireBotJob < ApplicationJob
   discard_on(DurableAssistants::Campfire::Changed) { |_job, changed| Rails.error.report(changed) }
 
   def perform(agent)
-    CampfireBot.make_for(agent) unless agent.campfire_bot
+    # A self-serve workspace has no Campfire (CampfireBot.make_for).
+    CampfireBot.make_for(agent) unless agent.campfire_bot || agent.workspace.self_serve?
   end
 end

@@ -52,7 +52,24 @@ class Tool::MakeAgentTest < ActionDispatch::IntegrationTest
     @conversation.invocations.find_by!(call_id: "c2").approve!(by: @person)
 
     assert_no_difference -> { @person.agents.count } do
-      assert_match(/Email address is another agent's/, receive(arguments, call_id: "c2").to_s)
+      assert_match(/Email address is another agent’s/, receive(arguments, call_id: "c2").to_s)
+    end
+  end
+
+  test "an agent in a self-serve workspace at its agent limit is told so, and nothing is made" do
+    @agent.workspace.update!(self_serve: true)
+    @agent.update!(tool_names: @agent.tool_names + [ "make_agent" ])
+    arguments = { "name" => "Casey Reyes" }
+    # The test install's operator is an admin, who has no limit.
+    with_setting(:access, :admins, []) do
+      with_setting(:app, :self_serve_agent_limit, 1) do
+        receive(arguments, call_id: "c4")
+        @conversation.invocations.find_by!(call_id: "c4").approve!(by: @person)
+
+        assert_no_difference -> { @person.agents.count } do
+          assert_match(/This workspace has reached its limit of 1 agent\. Remove one to make another\./, receive(arguments, call_id: "c4").to_s)
+        end
+      end
     end
   end
 

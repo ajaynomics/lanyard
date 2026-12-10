@@ -24,15 +24,20 @@ class Workspace::Import::References
 
   def all
     words = WORDS.flat_map do |table, columns|
-      rows(table).flat_map { |id, row| columns.flat_map { |column| in_words(row[column]).map { |kind, value| entry(table, id, column, kind, value) } } }
+      rows(table, columns).flat_map { |id, row| columns.flat_map { |column| in_words(row[column]).map { |kind, value| entry(table, id, column, kind, value) } } }
     end
-    words + rows("campfire_bots").flat_map { |id, row| JSON.parse(row["rooms"].presence || "{}").keys.map { entry("campfire_bots", id, "rooms", "campfire room", it) } }
+    words + rows("campfire_bots", %w[ rooms ]).flat_map { |id, row| JSON.parse(row["rooms"].presence || "{}").keys.map { entry("campfire_bots", id, "rooms", "campfire room", it) } }
   end
 
   private
-    def rows(table)
+    # Each row's words, read as the import reads them (Table#read_source).
+    def rows(table, columns)
       found = []
-      @run.source.each(table) { |row| (id = @run.id(table, row["id"])) && found << [ id, row ] }
+      definition = Workspace::Import::Table.named(table)
+      @run.source.each(table) do |row|
+        next unless (id = @run.id(table, row["id"]))
+        found << [ id, columns.index_with { definition.read_source(it, row[it], @run.keys) } ]
+      end
       found
     end
 

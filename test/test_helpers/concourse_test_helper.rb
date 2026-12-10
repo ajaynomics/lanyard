@@ -1,6 +1,6 @@
 require_relative "fake_concourse"
 
-# Concourse and Ajent, stubbed at the HTTP boundary with WebMock. The agent's
+# Concourse and the provider, stubbed at the HTTP boundary with WebMock. The agent's
 # agent is `acme/assistant` in organization `acme`, agent number 7.
 module ConcourseTestHelper
   ORIGIN = "https://concourse.example".freeze
@@ -52,7 +52,7 @@ module ConcourseTestHelper
   end
 
   # The join's stand-in (FakeConcourse) answering for Concourse and for
-  # Ajent's token address.
+  # the provider's token address.
   def stub_fake_concourse(**options)
     FakeConcourse.new(redirect_uri: ConcourseAgent::Join.redirect_uri, token_endpoint: TOKEN_URL, **options).tap do |fake|
       stub_request(:any, %r{\A#{Regexp.escape(ORIGIN)}/}).to_rack(fake)

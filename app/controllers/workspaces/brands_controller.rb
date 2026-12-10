@@ -7,6 +7,8 @@ module Workspaces
     before_action { @workspace = Current.user.owned_workspaces.find(params[:workspace_id]) }
 
     def update
+      # A self-serve workspace keeps the install's name and colour: its owner's name is the workspace's own (Change name).
+      raise ActiveRecord::RecordNotFound if @workspace.self_serve?
       if @workspace.update(params.expect(workspace: %i[ app_name accent_hue ]))
         redirect_to @workspace, status: :see_other, notice: "#{@workspace} goes by #{@workspace.brand.name}."
       else

@@ -5,10 +5,12 @@ module NativeAppHelper
   # The page's name, then the app's, in a browser's tab; the page's own name
   # alone in the app's bar ("You", not "You · Settings · Lanyard").
   def page_title
+    # content_for's title is escaped already: joined or split as a plain
+    # string, it would be escaped again ("Assistant&#39;s screen").
     if hotwire_native_app?
-      content_for(:title).to_s.split(" · ").first.presence || app_name
+      content_for(:title).to_s.split(" · ").first.presence&.html_safe || app_name
     else
-      [ content_for(:title), app_name ].compact_blank.uniq.join(" · ")
+      safe_join([ content_for(:title), app_name ].compact_blank.uniq, " · ")
     end
   end
 end

@@ -1,5 +1,10 @@
 # Workspaces
 
+The optional account link and account memberships are storage only. An account
+has a name and a list of users with `owner` or `member` roles. It can group
+workspaces, but it grants no workspace access. Existing workspaces can remain
+accountless; sign-in, jobs, and workspace membership still govern access.
+
 Status: decided by the owner on 15 November 2026 (section 5). The first
 slice of G is built: `Workspace` and `Workspace::Membership`, each person in
 a personal workspace of their own. A workspace may now be shared: many
@@ -33,16 +38,31 @@ and is still let in, is made a member at once, with no email, and finds the work
 agents list. The owner removes a member or
 cancels an invitation, and a member leaves; nobody removes the owner. The
 owner hands the workspace to a member ("Make owner"), staying as a member,
-who may then leave too. Someone
-admitted only through workspaces is out of the install, at their next
-request, once they are in no shared workspace and invited to none; leaving
-the last one, they are warned first, then signed out and told why. In an
+who may then leave too. In an
 install that serves one person (`ACCESS__OWNER_EMAIL`) a workspace admits
 nobody: its workspace pages say inviting needs single-owner mode off, no
 invitation is made, and none is accepted at sign-in. Each sign-in there by an
 email other than the owner's is logged, naming nobody, and listed with its
 email on the owner's Settings, You. What asks a person first (`send_email`, `calendar_save_event`) still
-trusts only `ACCESS__EMAILS`, never an invitation.
+asks, whoever it mails.
+
+**Deleting an empty workspace.** Its owner can open the workspace page and
+choose **Delete empty workspace**, typing the workspace's current name before
+submitting. This is permanent and removes only the workspace and the owner's
+membership. Personal workspaces never offer it. A shared workspace must have
+just its owner, default settings, and no agents (including archived threads),
+invitations, connectors, setup history, mail, usage, billing links or other
+retained records. A workspace can still be in use as another workspace's payer
+or by a pending phone report after its agent has moved. An answer with an
+unknown outcome retains that workspace and is not replayed.
+
+The confirmation is tied to this workspace and owner membership and expires
+after 15 minutes. Only the owner's own verified sign-in can confirm it, even
+on a single-owner install. Deletion rechecks admission, ownership and emptiness
+in the same locked transaction. If the workspace is no longer empty, nothing
+is removed. If the confirmation expired or the name changed, reload and
+confirm again. The action never cleans up dependent records or calls a provider.
+
 The agents list, and a thread's sidebar, is one list of every workspace the
 person is in, their own first, each a group (`Workspace::Group`,
 `conversations/_group`, #174): the workspace's name, a link to its page, whose

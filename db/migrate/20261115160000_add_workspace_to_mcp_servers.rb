@@ -7,7 +7,7 @@
 # Adding the key makes SQLite rebuild mcp_servers, dropping the old table. Inside a
 # transaction SQLite ignores Rails' switch turning foreign keys off, so the
 # drop emptied core_connectors and connector_moves, whose keys cascade from
-# mcp_servers (OlderRebuildsMigrationTest). So the migration runs outside one:
+# mcp_servers. So the migration runs outside one:
 # the rebuild in a transaction of its own with foreign keys off, and the fill
 # in another, so the fill is still all or nothing.
 class AddWorkspaceToMcpServers < ActiveRecord::Migration[8.2]

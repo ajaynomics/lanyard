@@ -1,6 +1,6 @@
-<%# The document as it reads, with its source to copy or download. A new version replaces this part alone
-    (Document::Version#show), so a box being typed in is never touched. -%>
-<%# locals: (document:, conversation: nil) -%>
+<%# The document as it reads, with its source to copy or download. A new version replaces this part alone, fetched
+    for the thread showing it (Document::Version#show), so a box being typed in is never touched. -%>
+<%# locals: (document:, conversation:) -%>
 <% version = document.current_version %>
 <div class="canvas__view" id="<%= dom_id(document, :view) %>">
   <div class="canvas__bar">
@@ -12,11 +12,10 @@
             data-controller="clipboard" data-clipboard-text-value="<%= document.body %>" data-action="clipboard#copy">
       <span data-clipboard-target="label">Copy</span>
     </button>
-    <%# Its own id, so it works from a broadcast too, which knows no conversation. -%>
-    <%= link_to "Download", conversation_document_download_path(conversation || document.agent.conversation, document),
+    <%= link_to "Download", conversation_document_download_path(conversation, document),
           class: "button", download: document.filename, data: { variant: "ghost", size: "sm", turbo: false }, title: "Download #{document.filename}" %>
     <%# Recently deleted keeps it for 30 days (Document::Deletable), so one confirm is enough. -%>
-    <%= button_to "Delete", conversation_document_deletion_path(conversation || document.agent.conversation, document), class: "button", form_class: "inline",
+    <%= button_to "Delete", conversation_document_deletion_path(conversation, document), class: "button", form_class: "inline",
           data: { variant: "ghost", size: "sm", turbo_confirm: "Delete #{document.title}? You can restore it from Recently deleted for 30 days." },
           title: "Delete #{document.title}" %>
   </div>

@@ -29,7 +29,7 @@ class Tool::TelegramMessages < Tool
 
   def call(chat: nil, query: nil, limit: 20, **times)
     id = chat_id(chat) if chat
-    { messages: bot.posts(chat: id, query: query, since: time(times, :since), before: time(times, :until), limit: limit) }
+    bot.posts(chat: id, query: query, since: time(times, :since), before: time(times, :until), limit: limit)
   end
 
   private

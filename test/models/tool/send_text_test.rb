@@ -42,7 +42,7 @@ class Tool::SendTextTest < ActiveSupport::TestCase
   test "a number is ten North American digits, and one agent's" do
     other = @maya.personal_workspace.agents.create!(user: @maya, name: "Robin", instructions: "Help.", model: @agent.model)
     assert_not other.update(phone_number: "6475550123")
-    assert_includes other.errors[:phone_number], "is another agent's"
+    assert_includes other.errors[:phone_number], "is another agent’s"
     assert_not other.update(phone_number: "555-0123")
     assert_not other.update(phone_number: "+44 20 7946 0958")
     assert other.update(phone_number: "1-416-555-0199")
@@ -59,6 +59,17 @@ class Tool::SendTextTest < ActiveSupport::TestCase
     assert_equal [ "6475550123", "4165550199", "Your parcel is here." ], @forms.sole.values_at("did", "dst", "message")
   end
 
+  test "a number that texted her STOP is refused before anyone is asked, until it texts START" do
+    @agent.stop_texts("4165550199")
+    outcome = run_call("c1", "to" => "4165550199", "body" => "Hi")
+    assert outcome[:isError]
+    assert_match "4165550199 texted STOP", outcome[:result][:error]
+    assert_empty @forms
+
+    @agent.start_texts("4165550199")
+    assert_equal "waiting", receive({ "to" => "4165550199", "body" => "Hi" }, call_id: "c2")[:status]
+  end
+
   test "the model can't choose the number it sends from" do
     outcome = receive({ "to" => "4165550199", "body" => "Hi", "did" => "9055550100" }, call_id: "c1")
     assert outcome[:isError]
@@ -73,8 +84,64 @@ class Tool::SendTextTest < ActiveSupport::TestCase
     assert_equal "waiting", receive({ "to" => "9055550100", "body" => "Hi" }, call_id: "c2")[:status]
   end
 
+  # Texting its person back (Agent::IncomingText): their own confirmed phone
+  # gets the answer at once, so a forged text from it is answered to them.
+  test "a text to a member's own confirmed phone goes at once; to another number, or a phone not yet confirmed, it waits" do
+    phone = ApprovalPhone.create!(user: @maya, agent: @agent, number: "6045550199", confirmed_at: Time.current)
+    run_call("c1", "to" => "6045550199", "body" => "On it.")
+    assert_equal [ "6475550123", "6045550199", "On it." ], @forms.sole.values_at("did", "dst", "message")
+
+    assert_equal "waiting", receive({ "to" => "4165550199", "body" => "On it." }, call_id: "c2")[:status]
+    phone.update!(confirmed_at: nil)
+    assert_equal "waiting", receive({ "to" => "6045550199", "body" => "Still on it." }, call_id: "c3")[:status]
+    assert_equal 1, @forms.size
+  end
+
+  # Her owner texts from the cell on her membership, no confirmed approval
+  # phone: the answer to that text goes back unasked, as an email's does.
+  test "a reply to a text from her owner's own number goes at once; to a routed number or another number it waits" do
+    @agent.workspace.memberships.find_by!(user: @maya).update!(phone_number: "4165550142")
+    wrote_in("4165550142", "t1")
+    assert_equal "done", run_call("own", "to" => "4165550142", "body" => "On it.")[:status]
+    assert_equal [ "4165550142", "On it." ], @forms.sole.values_at("dst", "message")
+
+    @agent.workspace.contact_routes.create!(contact: "9055550188", agent: @agent)
+    wrote_in("9055550188", "t2")
+    assert carded?("routed", "to" => "9055550188", "body" => "On it."), "a routed contact is no member"
+    assert carded?("other", "to" => "4165550199", "body" => "On it.")
+    assert_equal 1, @forms.size
+  end
+
+
+  # "No quiet hours!!!" Nothing waits for an hour of the day.
+  test "at 05:00 where her self-serve owner is, a text she starts to him and her reply to his text both go at once" do
+    @agent.workspace.update!(self_serve: true)
+    @maya.take_time_zone("America/Toronto")
+    @agent.permissions.create!(tool_name: "send_text", recipient: "", granted_by: @maya)
+    ApprovalPhone.create!(user: @maya, agent: @agent, number: "4165550142", confirmed_at: Time.current)
+    travel_to Time.find_zone("America/Toronto").local(2026, 11, 17, 5, 0)
+
+    assert_equal "done", run_call("first", "to" => "4165550142", "body" => "Your parcel is here.")[:status]
+    @conversation.submissions.create!(request_id: "text:#{@agent.id}:t1", input_digest: "d", payload_digest: "d", definition_digest: "d",
+      answer_back: { "via" => "Text", "to" => "4165550142", "read_back" => true })
+    assert_equal "done", run_call("own", "to" => "4165550142", "body" => "On it.")[:status]
+    assert_equal [ [ "4165550142", "Your parcel is here." ], [ "4165550142", "On it." ] ], @forms.map { it.values_at("dst", "message") }
+  end
+
+  test "the confirmed phone of someone outside the workspace waits, and so does the person's own when every text asks" do
+    outsider = create_user(name: "Mallory")
+    ApprovalPhone.create!(user: outsider, agent: outsider.agents.sole, number: "6045550111", confirmed_at: Time.current)
+    assert_equal "waiting", receive({ "to" => "6045550111", "body" => "Hi" }, call_id: "c1")[:status]
+
+    ApprovalPhone.create!(user: @maya, agent: @agent, number: "6045550199", confirmed_at: Time.current)
+    @agent.update!(asks_every_text: true)
+    assert_equal "waiting", receive({ "to" => "6045550199", "body" => "Hi" }, call_id: "c2")[:status]
+    assert_empty @forms
+  end
+
   test "past twenty a day it refuses, and the person hears once" do
     install_push_settings
+    @maya.update!(email: "member@example.com")
     subscribe(@maya)
     @agent.permissions.create!(tool_name: "send_text", recipient: "", granted_by: @maya)
     20.times { run_call("c#{it}", "to" => "4165550199", "body" => "Text #{it}") }
@@ -98,6 +165,16 @@ class Tool::SendTextTest < ActiveSupport::TestCase
     remove_push_settings
   end
 
+  test "her answers texted back count among the twenty" do
+    @agent.permissions.create!(tool_name: "send_text", recipient: "", granted_by: @maya)
+    @conversation.submissions.create!(request_id: "text:1", input_digest: "d", payload_digest: "d", definition_digest: "d",
+      answer_back: { "via" => "Text", "to" => "4165550199" }, answered_back_at: 1.hour.ago)
+    19.times { run_call("c#{it}", "to" => "4165550199", "body" => "Text #{it}") }
+
+    assert_match(/You have sent 20 texts/, run_call("c19", "to" => "4165550199", "body" => "One more")[:result][:error])
+    assert_equal 19, @forms.size
+  end
+
   test "voip.ms refusing fails the call with only the known code, and nothing is sent again" do
     stub_voipms(status: "sms_apply_regulations", reason: "synthetic-api-password")
     @agent.permissions.create!(tool_name: "send_text", recipient: "", granted_by: @maya)
@@ -105,6 +182,32 @@ class Tool::SendTextTest < ActiveSupport::TestCase
     assert_equal "voip.ms refused the request (HTTP 200; sms_apply_regulations)", outcome[:result][:error]
     travel(Invocation::RUN_LIMIT + 1.minute) { run_call("c1", "to" => "4165550199", "body" => "Hi") }
     assert_requested :post, /voip\.ms/, times: 1
+  end
+
+  test "a text with a link too long for one SMS is refused to her before any part goes" do
+    @agent.permissions.create!(tool_name: "send_text", recipient: "", granted_by: @maya)
+    outcome = run_call("original", { "to" => "4165550199", "body" => "Your link: https://example.com/#{"a" * 150}" })
+
+    assert outcome[:isError]
+    assert_match "longer than one text", outcome.dig(:result, :error)
+    assert_empty texts_in(@forms)
+    assert @conversation.invocations.find_by!(call_id: "original").dispatch.not_sent?
+  end
+
+  test "an IP denial is a refused dispatch, not a retry or a delivery to check" do
+    @agent.permissions.create!(tool_name: "send_text", recipient: "", granted_by: @maya)
+    requests = stub_voipms(status: "ip_not_enabled", detail: "private_provider_payload")
+    arguments = { "to" => "4165550199", "body" => "Fixture text" }
+    outcome = run_call("original", arguments)
+
+    assert outcome[:isError]
+    assert_equal "voip.ms refused the request (HTTP 200; ip_not_enabled)", outcome.dig(:result, :error)
+    dispatch = @conversation.invocations.find_by!(call_id: "original").dispatch
+    assert dispatch.not_sent?
+    assert_not dispatch.check_before_resend?
+    assert_nil dispatch.provider_id
+    assert_equal outcome, run_call("original", arguments)
+    assert_equal [ "sendSMS" ], requests.map { |request| request.fetch("method") }
   end
 
   { 522 => "<html>private_provider_payload</html>", 500 => '{"status":"success","sms":1234}' }.each do |code, body|
@@ -203,15 +306,45 @@ class Tool::SendTextTest < ActiveSupport::TestCase
     assert_equal 172, body.length
 
     outcome = run_call("c1", "to" => "4165550199", "body" => body)
-    assert_equal({ sent: "4165550199", from: "6475550123", id: 10863123 }, outcome[:result], "sent, not failed")
+    assert_equal [ "4165550199", 10863124 ], outcome[:result].values_at(:sent, :id), "sent, not failed, with its last part's id"
+    dispatch = @conversation.invocations.find_by!(call_id: "c1").dispatch
+    assert_equal [ "sent", "10863124" ], [ dispatch.state, dispatch.provider_id ], "its last part's id"
 
     retry_outcome = run_call("c2", "to" => "4165550199", "body" => body)
     assert retry_outcome[:isError]
-    assert_match(/This same text went to 4165550199 at .* \(voip\.ms id 10863123\), so it wasn't sent again/, retry_outcome[:result][:error])
-    assert_equal 1, taken.size, "sent once"
+    assert_match(/This same text went to 4165550199 at .* \(voip\.ms id 10863124\), so it wasn't sent again/, retry_outcome[:result][:error])
+    assert_equal %w[ sms sms ], taken.map { it["kind"] }, "sent once, in two SMS parts"
+    assert taken.all? { it["message"].length <= 160 && !it["message"].match?(%r{\A\d+/\d+ }) }, taken.map { it["message"] }.inspect
 
     travel(Dispatch::REPEAT_WITHIN + 1.minute) { run_call("c3", "to" => "4165550199", "body" => body) }
-    assert_equal 2, taken.size, "the same words later are a new text"
+    assert_equal 4, taken.size, "the same words later are a new text"
+  end
+
+  test "a 172-character text goes as standalone SMS of at most 160, all from the call, each five seconds after the one before" do
+    @agent.permissions.create!(tool_name: "send_text", recipient: "", granted_by: @maya)
+    body = "Your table for four is booked for 7:30 tonight. Ask for the window seat when you arrive, and call the front desk " \
+      "if the train is late; they hold a table 15 minutes. See you"
+    parts = DurableAssistants::Voipms.parts(body, reply: true)
+    assert_equal 2, parts.size
+    assert parts.all? { it.length <= 160 && !it.match?(%r{\A\d+/\d+ }) }, parts.inspect
+
+    run_call("c1", "to" => "4165550199", "body" => body)
+    assert_equal parts, texts_in(@forms)
+    assert_equal [ DurableAssistants::Voipms::PART_GAP ], @voipms_pauses
+    assert @conversation.invocations.find_by!(call_id: "c1").dispatch.sent?
+    assert_not_includes enqueued_jobs.inspect, "4165550199", "the queue holds no number"
+  end
+
+  test "a later part that fails leaves the text unconfirmed, and no part goes after it" do
+    @agent.permissions.create!(tool_name: "send_text", recipient: "", granted_by: @maya)
+    answers = [ { status: "success", sms: 901 }, { status: "sms_failed" } ].each
+    @forms = stub_voipms { answers.next }
+    body = "Your table for four is booked for 7:30 tonight. Ask for the window seat when you arrive, and call the front desk " \
+      "if the train is late; they hold a table 15 minutes. See you"
+
+    run_call("c1", "to" => "4165550199", "body" => body)
+    assert_equal 2, @forms.count { it["method"] == "sendSMS" }, "the third never went"
+    assert_equal "checking", @conversation.invocations.find_by!(call_id: "c1").dispatch.state, "unconfirmed, never refused: its first part went"
   end
 
   test "the send is recorded, with its own key, before voip.ms is asked" do
@@ -365,6 +498,19 @@ class Tool::SendTextTest < ActiveSupport::TestCase
   end
 
   private
+
+    # Whether the call waits on a card for the person.
+    def carded?(call_id, arguments)
+      receive(arguments, call_id: call_id)
+      @conversation.invocations.find_by!(call_id: call_id).awaiting_person?
+    end
+
+    # A text that came in, as Conversation#receive keeps it, with where her answer goes back (Conversation::AnswerBack.to).
+    def wrote_in(from, id)
+      @conversation.submissions.create!(request_id: "text:#{@agent.id}:#{id}", input_digest: "d", payload_digest: "d", definition_digest: "d",
+        answer_back: { "via" => "Text", "to" => from })
+    end
+
     def tool_names = @agent.reload.conversation.definition[:tools].pluck(:name)
 
     # An agent with a number in Pilot, a shared workspace whose own voip.ms

@@ -30,13 +30,13 @@
       <% end %>
     </ul>
     <p class="ui-group__help">
-      <%= @agent.name %> sees each ready skill's name and description, and opens the rest when a task calls for it.
+      <%= @agent.name %> sees each ready skill’s name and description, and opens the rest when a task calls for it.
       Type <code>/skill:</code> and a name in a message to use one yourself.
     </p>
   </section>
 <% else %>
   <div class="settings__empty">
-    <p>A skill is instructions <%= @agent.name %> opens when a task calls for them, such as how you like trips planned. Write one, upload a skill's folder, or install one from GitHub.</p>
+    <p>A skill is instructions <%= @agent.name %> opens when a task calls for them, such as how you like trips planned. Write one, upload a skill’s folder, or install one from GitHub.</p>
     <%= link_to "Add a skill", new_agent_skill_path(@agent), class: "button" %>
   </div>
 <% end %>

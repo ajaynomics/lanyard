@@ -1,0 +1,31 @@
+<%# A self-serve owner's cell before it is confirmed, in one block: the number, filled in while its code is
+    pending, and then the code. In settings' voice: her assistant, by name, texts the code. -%>
+<%# locals: (phone:, agent:) -%>
+<ul class="ui-group__rows">
+  <li class="ui-row">
+    <%= form_with model: ApprovalPhone.new, url: settings_approval_phone_path, method: :post, class: "ui-row__form" do |form| %>
+      <%# The sign-up card's label for the cell (sign_ups/edit). -%>
+      <%= form.label :number, "Your cell (#{agent.name} texts here)", class: "ui-row__label" %>
+      <span class="ui-row__value">
+        <%= form.telephone_field :number, value: phone&.label, class: "ui-row__input", autocomplete: "tel", inputmode: "tel" %>
+        <%= form.submit "Text me a code", class: "button" %>
+      </span>
+    <% end %>
+  </li>
+  <% if phone %>
+    <li class="ui-row">
+      <%= form_with model: phone, url: settings_approval_phone_path, method: :patch, class: "ui-row__form" do |form| %>
+        <%= form.label :code, "Code", class: "ui-row__label" %>
+        <span class="ui-row__value">
+          <%= form.text_field :code, value: nil, class: "ui-row__input", inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6 %>
+          <%= form.submit "Confirm", class: "button" %>
+        </span>
+      <% end %>
+    </li>
+  <% end %>
+</ul>
+<% if phone %>
+  <p class="ui-group__help">Type the code <%= agent.name %> texted to <%= phone.label %>.</p>
+  <%= button_to "Didn’t get it? Send a new code", settings_approval_phone_path, method: :post,
+        params: { approval_phone: { number: phone.number } }, class: "button", data: { variant: "link" }, form_class: "inline" %>
+<% end %>

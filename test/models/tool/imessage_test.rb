@@ -47,6 +47,35 @@ class Tool::ImessageTest < ActiveSupport::TestCase
     assert_equal true, history[:messages].last[:delivered]
   end
 
+  test "chat pages are newest first, with stable ties and filtering before the offset" do
+    guids = 55.times.map { |i| format("iMessage;+;test-chat-%02d", i) }
+    rows = guids.each_with_index.map do |guid, index|
+      { guid: guid, displayName: index.even? ? "Matching #{index}" : "Other #{index}",
+        lastMessage: { dateCreated: 1_762_700_000_100 - (index == 50 ? 49 : index) } }
+    end
+    sends = stub_bluebubbles(chats: rows.reverse)
+
+    last = run_call("imessage_chats", "last", { "offset" => 50 })
+    assert_not last[:isError], last.dig(:result, :error)
+    assert_equal [ guids.last(5), 0 ], [ last[:result][:chats].pluck(:guid), last[:result][:more] ]
+
+    first = run_call("imessage_chats", "first", { "limit" => 50 })[:result]
+    assert_equal [ guids.first(50), 5 ], [ first[:chats].pluck(:guid), first[:more] ]
+    assert_empty first[:chats].pluck(:guid) & last[:result][:chats].pluck(:guid)
+
+    default = run_call("imessage_chats", "default", {})[:result]
+    assert_equal [ guids.first(20), 35 ], [ default[:chats].pluck(:guid), default[:more] ]
+
+    filtered = run_call("imessage_chats", "filtered", { "query" => "mAtChInG", "offset" => 20, "limit" => 5 })[:result]
+    assert_equal [ guids.values_at(40, 42, 44, 46, 48), 3 ], [ filtered[:chats].pluck(:guid), filtered[:more] ]
+
+    past = run_call("imessage_chats", "past", { "offset" => 2**64 })[:result]
+    assert_equal({ chats: [], more: 0 }, past)
+    assert_not_empty Tool::ImessageChats.errors_for("offset" => -1)
+    assert_not_empty Tool::ImessageChats.errors_for("limit" => 51)
+    assert_empty sends
+  end
+
   test "a photo is listed by its GUID, and saving it names the file in the ledger and fetches its bytes only when the sidecar asks" do
     stub_bluebubbles(messages: [ bluebubbles_message("Look", guid: "m1").merge(attachments: [ { guid: PHOTO, transferName: "IMG_0001.HEIC", mimeType: "image/heic" } ]) ])
     bytes = stub_bluebubbles_attachment("heic-bytes".b)
@@ -179,7 +208,7 @@ class Tool::ImessageTest < ActiveSupport::TestCase
   test "a send Messages refused is reported as not sent, with why" do
     stub_bluebubbles(send: send_error("1:2: execution error: Messages got an error: Can't make any into type constant. (-1700)"))
     outcome = approved_send("c1", [ "First", "Second" ])
-    assert_equal "Bubble 1, \"First\": Messages can't send to that chat's address: it was not sent. Not sent after it: 1. " \
+    assert_equal "Approved, but it failed: Bubble 1, \"First\": Messages can't send to that chat's address: it was not sent. Not sent after it: 1. " \
       "Read the chat with imessage_history and tell the person; don't send again on your own.", outcome[:result][:error]
   end
 

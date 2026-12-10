@@ -1,0 +1,4 @@
+<%# The card's refusal for one field, under it (SignUp). -%>
+<% if (error = sign_up.errors.messages_for(field).first) %>
+  <p class="field__error" id="sign_up_<%= field %>_error" role="alert"><%= error %></p>
+<% end %>

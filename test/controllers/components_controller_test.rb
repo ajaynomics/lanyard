@@ -12,7 +12,7 @@ class ComponentsControllerTest < ActionDispatch::IntegrationTest
     assert_response :ok
     %w[ button form alert card message trace list canvas ].each { assert_select "h2##{it}" }
     assert_select ".button[data-variant=destructive]"
-    assert_select "input#agent_name[aria-invalid=true] + p.field__error#agent_name_error", "Name can't be blank"
+    assert_select "input#agent_name[aria-invalid=true] + p.field__error#agent_name_error", "Name can’t be blank"
     assert_select ".toasts .flash[role=alert]"
     assert_select ".toasts .flash[role=status][data-toast-dismiss-after-value='6000']"
     assert_select ".ui-fields dt", "To"

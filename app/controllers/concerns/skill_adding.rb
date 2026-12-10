@@ -20,9 +20,9 @@ module SkillAdding
 
     def added_skill
       if @skill.needs_review?
-        redirect_to agent_skill_path(@agent, @skill), notice: "Added the #{@skill} skill. It has #{@skill.review_reason}, so #{@agent} can't use it until you review it."
+        redirect_to agent_skill_path(@agent, @skill), notice: "Added the #{@skill} skill. It has #{@skill.review_reason}, so #{@agent} can’t use it until you review it."
       else
-        redirect_to agent_skills_path(@agent), notice: "Added the #{@skill} skill. #{@agent} can use it from the next message."
+        redirect_to agent_section_path(@agent, :skills), notice: "Added the #{@skill} skill. #{@agent} can use it from the next message."
       end
     end
 
@@ -30,7 +30,7 @@ module SkillAdding
       if @skill.errors.of_kind?(:name, :taken)
         "#{@agent} already has a skill called #{@skill.name}. Remove that one first#{', or check it for an update' if @agent.skills.find_by(name: @skill.name)&.github?}."
       else
-        "Its SKILL.md isn't right: #{@skill.errors.full_messages.to_sentence}."
+        "Its SKILL.md isn’t right: #{@skill.errors.full_messages.to_sentence}."
       end
     end
 

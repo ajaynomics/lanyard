@@ -1,0 +1,6 @@
+# The install's private username word list (TenantUsername::Dictionary): a
+# JSON file only the app's own user may read, pinned by its SHA-256. Blank
+# uses none: usernames are then held only to today's rules.
+shared:
+  dictionary_path: <%= Rails.app.creds.option(:usernames, :dictionary_path).to_json %>
+  dictionary_sha256: <%= Rails.app.creds.option(:usernames, :dictionary_sha256).to_json %>

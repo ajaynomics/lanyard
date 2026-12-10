@@ -16,7 +16,7 @@ class Workspaces::InstallConnectorsController < ApplicationController
   def update
     changes = install_connector_params
     if @install_connector.update(changes[:api_key].blank? ? changes.except(:api_key) : changes)
-      redirect_to @workspace, status: :see_other, notice: "#{@workspace}'s #{@install_connector.name} now uses its own key."
+      redirect_to @workspace, status: :see_other, notice: "#{@workspace}’s #{@install_connector.name} now uses its own key."
     else
       render :edit, status: :unprocessable_entity
     end
@@ -24,7 +24,7 @@ class Workspaces::InstallConnectorsController < ApplicationController
 
   def destroy
     @install_connector.destroy! if @install_connector.persisted?
-    redirect_to @workspace, status: :see_other, notice: "#{@workspace}'s #{@install_connector.name} no longer has its own key."
+    redirect_to @workspace, status: :see_other, notice: "#{@workspace}’s #{@install_connector.name} no longer has its own key."
   end
 
   private

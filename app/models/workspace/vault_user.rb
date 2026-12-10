@@ -8,7 +8,7 @@ module Workspace::VaultUser
   extend ActiveSupport::Concern
 
   included do
-    encrypts :passbolt_private_key, :passbolt_passphrase
+    encrypts :passbolt_private_key, :passbolt_passphrase, support_unencrypted_data: false
     # A passphrase's spaces are its own; only an empty one is none.
     normalizes :passbolt_private_key, with: -> { it.strip.presence }
     normalizes :passbolt_passphrase, with: -> { it.presence }
@@ -37,7 +37,7 @@ module Workspace::VaultUser
       return errors.add(:passbolt_url, "must start with https://") unless uri.is_a?(URI::HTTPS) && uri.host.present?
       McpServer::Address.public_address(uri.host)
     rescue McpServer::Address::Refused => refused
-      errors.add(:passbolt_url, "can't be used: #{refused.message}")
+      errors.add(:passbolt_url, "can’t be used: #{refused.message}")
     rescue URI::InvalidURIError
       errors.add(:passbolt_url, "is not a web address")
     end

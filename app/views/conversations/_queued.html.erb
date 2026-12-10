@@ -76,7 +76,7 @@
   <% end %>
   <% if agent.paused? %>
     <div class="message__paused">
-      <p><strong>Paused</strong> · <%= agent %> runs no turn<%= conversation.parent_id ? " until you resume it. This old thread can't hold a message meanwhile." : ", and holds what it is sent until you resume it." %></p>
+      <p><strong>Paused</strong> · <%= agent %> runs no turn<%= conversation.parent_id ? " until you resume it. This old thread can’t hold a message meanwhile." : ", and holds what it is sent until you resume it." %></p>
       <%= button_to "Resume and send all", agent_pause_path(agent), method: :delete, class: "button", form_class: "inline",
             data: { variant: "outline", size: "sm" }, title: "#{agent} reads each held message, in order" %>
     </div>

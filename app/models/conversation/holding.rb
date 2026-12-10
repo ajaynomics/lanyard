@@ -116,7 +116,7 @@ module Conversation::Holding
 
     def refusal_words(refusal)
       case refusal
-      when DurableAssistants::PiDurable::Client::Error then Conversation::Failure::REFUSALS.fetch(refusal.category, "the agent's server refused it.")
+      when DurableAssistants::PiDurable::Client::Error then Conversation::Failure.refusal(refusal.category, agent.workspace) || "the agent's server refused it."
       when Conversation::Mismatch then "it was meant for an earlier thread."
       else refusal.message
       end

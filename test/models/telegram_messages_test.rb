@@ -108,6 +108,35 @@ class TelegramMessagesTest < ActionDispatch::IntegrationTest
     assert_equal [ "Trucks are loading." ], in_depot.pluck("text"), "a chat the send didn't go to leaves it out"
   end
 
+  test "sent history matches only numeric chats and folds ASCII case without treating search words as wildcards" do
+    text = "Fête: 10%_\\ left"
+    sends = [ [ GROUP, text ], [ GROUP.to_s, text ], [ DEPOT, text ], [ GROUP, nil ],
+      [ GROUP, "FÊTE: 10%_\\ left" ], [ GROUP, "Fête: 100_\\ left" ], [ GROUP, "Fête: 10%X\\ left" ] ]
+    dispatches = sends.map.with_index do |(chat, words), index|
+      invocation = @conversation.invocations.create!(task_id: "9", call_id: "history-#{index}", tool_name: "telegram_send",
+        arguments: { "chat" => chat, "text" => words }, digest: "d", state: "succeeded")
+      Dispatch.record(invocation, tool_name: "telegram_send", sender: "@rowan_example_bot",
+        fingerprint: Dispatch.fingerprint("telegram_send", "@rowan_example_bot", chat, words))
+    end
+
+    assert_equal [ dispatches.first ], Tool::TelegramSend.sent_to(@agent, GROUP.to_s, saying: "fêTE: 10%_\\").to_a
+  end
+
+  test "words match a post in any language's case, and a search that stops short says where to go on" do
+    deliver 1401, text: "Fête at noon"
+    perform_enqueued_jobs only: TelegramReceiveJob
+    assert_equal [ "Fête at noon" ], read(query: "FÊTE", call_id: "h20")["messages"].pluck("text")
+
+    TelegramMessage.insert_all!((1..ContentSearch::BATCH).map do
+      { telegram_bot_id: @bot.id, chat_id: GROUP, message_id: 2000 + it, sender: "Maya", text: "Routine", sent_at: 1.minute.from_now }
+    end)
+    stopped = read(query: "fête", call_id: "h21")
+    assert_empty stopped["messages"]
+    assert_match(/call again with until: \S+\z/, stopped["more"])
+    older = read(query: "fête", until: stopped["more"][/until: (\S+)\z/, 1].delete_suffix("."), call_id: "h22")
+    assert_equal [ "Fête at noon" ], older["messages"].pluck("text")
+  end
+
   test "another agent's bot's posts and sends never show, even in the same group" do
     felix = name_agent(create_user(name: "Bob").agents.sole, "Felix")
     other_bot = felix.create_telegram_bot!(vault_entry: "Felix bot", username: "felix_example_bot")

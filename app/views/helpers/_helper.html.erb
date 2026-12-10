@@ -8,7 +8,7 @@
 <% on = ran_on(helper.model, helper.thinking_level)&.then { " · #{it}" } %>
 <% title = case helper.state
      when "done" then "Helper finished: #{task}#{on}#{count}"
-     when "failed" then helper.new_record? ? "Helper didn't start: #{task}" : "Helper stopped: #{task}#{on}#{count}"
+     when "failed" then helper.new_record? ? "Helper didn’t start: #{task}" : "Helper stopped: #{task}#{on}#{count}"
      when "cancelled" then "Helper cancelled: #{task}#{on}"
      else "Helper working on: #{task}#{on}#{count}"
    end %>

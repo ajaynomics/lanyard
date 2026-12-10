@@ -3,7 +3,7 @@
 
 <section class="page components">
   <header class="page__header"><h1>Components</h1></header>
-  <p class="muted">Every shared piece, in each state (app/views/ui, components.css). Development only. Switch the system's dark mode to check the other theme.</p>
+  <p class="muted">Every shared piece, in each state (app/views/ui, components.css). Development only. Switch the system’s dark mode to check the other theme.</p>
 
   <h2 id="button">Button</h2>
   <div class="components__row">
@@ -18,7 +18,7 @@
     <button class="button" data-variant="outline" data-size="sm">Small outline</button>
     <button class="button" data-variant="ghost" data-size="icon" aria-label="Close" title="Close">×</button>
     <%= button_to "Confirms first", components_path, method: :get, class: "button", form_class: "inline",
-          data: { variant: "outline", turbo_confirm: "Remove this? It can't be undone." } %>
+          data: { variant: "outline", turbo_confirm: "Remove this? It can’t be undone." } %>
     <%= button_to "Cancel the booking", components_path, method: :get, class: "button", form_class: "inline",
           data: { variant: "outline", turbo_confirm: "Cancel the booking?", confirm_dismiss: "Keep the booking" } %>
   </div>
@@ -67,10 +67,10 @@
   <div class="chat__messages components__thread">
     <%= render "ui/time", at: Time.utc(2026, 11, 2, 9, 41) %>
     <%= render "ui/message", align: :end, role: "user" do %>
-      <%= render("ui/bubble", variant: :primary) { tag.p("A person's message.", class: "ui-bubble__text") } %>
+      <%= render("ui/bubble", variant: :primary) { tag.p("A person’s message.", class: "ui-bubble__text") } %>
     <% end %>
     <%= render "ui/message", align: :end, role: "user" do %>
-      <%= render("ui/bubble", variant: :primary) { tag.p("And another, straight after: the run's last, with the tail.", class: "ui-bubble__text") } %>
+      <%= render("ui/bubble", variant: :primary) { tag.p("And another, straight after: the run’s last, with the tail.", class: "ui-bubble__text") } %>
     <% end %>
     <%= render "ui/message", align: :start, role: "assistant", avatar: @agents.first do %>
       <%= render "ui/reasoning", text: "First, check the notes." %>
@@ -79,11 +79,11 @@
     <%= render "ui/message", align: :start, role: "assistant", avatar: @agents.first do %>
       <%= render("ui/bubble") { render "ui/markdown", text: "A second reply in the same run." } %>
     <% end %>
-    <%= render "ui/incoming", sender: "maya/ajent", channel: "Concourse" do %>
-      <%= render("ui/bubble") { tag.p("Someone else's message, through a channel: the person didn't write it.", class: "ui-bubble__text") } %>
+    <%= render "ui/incoming", sender: "maya/assistant", channel: "Concourse" do %>
+      <%= render("ui/bubble") { tag.p("Someone else’s message, through a channel: the person didn’t write it.", class: "ui-bubble__text") } %>
     <% end %>
     <%= render "ui/incoming", channel: "Routine", trusted: true do %>
-      <%= render("ui/bubble") { tag.p("A routine's prompt, which the person set up.", class: "ui-bubble__text") } %>
+      <%= render("ui/bubble") { tag.p("A routine’s prompt, which the person set up.", class: "ui-bubble__text") } %>
     <% end %>
     <%= render "ui/time", at: Time.utc(2026, 11, 2, 14, 5) %>
     <%= render("ui/message", align: :start, role: "assistant", avatar: @agents.first) { render "ui/typing" } %>
@@ -143,7 +143,7 @@
   <% end %>
   <div class="settings__empty"><p>An empty state teaches the next step.</p><a class="button" href="#settings">One primary action</a></div>
 
-  <h2 id="notifications">Notifications: on, off, blocked, not supported, the iPhone's Home Screen hint, and no keys</h2>
+  <h2 id="notifications">Notifications: on, off, blocked, not supported, the iPhone’s Home Screen hint, and no keys</h2>
   <p class="muted">Settings, Notifications. The browser decides the state, or Rails where the install has no Web Push keys; each is shown here as it reads.</p>
   <% %w[ on off blocked unsupported install unconfigured ].each do |state| %>
     <%= render "settings/notifications/notifications", subscriptions: state == "install" ? @devices : [], state: state %>

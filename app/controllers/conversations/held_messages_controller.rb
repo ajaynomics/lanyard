@@ -12,7 +12,7 @@ class Conversations::HeldMessagesController < ApplicationController
     conversation.broadcast_held
     respond_to do |format|
       format.turbo_stream { render turbo_stream: turbo_stream.update("composer_error", error.to_s) }
-      format.html { redirect_to conversation, alert: error, status: :see_other }
+      format.html { redirect_to conversation_page_path(conversation), alert: error, status: :see_other }
     end
   end
 end

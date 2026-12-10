@@ -11,4 +11,14 @@ class WorkspaceMailer < ApplicationMailer
     mail to: invitation.email, subject: "#{invitation.inviter} invited you to #{invitation.workspace}",
       **{ from: domain&.app_from, delivery_method_options: domain&.delivery_options }.compact
   end
+
+  # To its owner, the link to her export (WorkspaceExportJob), signed for her
+  # alone, for a day.
+  def export_ready(workspace)
+    @workspace = workspace
+    @url = export_url(workspace.generate_token_for(:export), **workspace.brand.url_options)
+    domain = workspace.mail_domain
+    mail to: workspace.owner.email, subject: "Your export of #{workspace} is ready",
+      **{ from: domain&.app_from, delivery_method_options: domain&.delivery_options }.compact
+  end
 end

@@ -1,0 +1,12 @@
+<li class="ui-row">
+  <%= form_with url: workspace_agent_notification_preference_path(workspace, agent), method: :patch,
+        id: dom_id(agent, :notification_preference), class: "ui-row__form",
+        data: { controller: "autosave", action: "change->autosave#save" } do |form| %>
+    <% field_id = dom_id(agent, :notification_choice) %>
+    <%= form.label :choice, label, for: field_id, class: "ui-row__label" %>
+    <span class="ui-row__value">
+      <%= form.select :choice, [ [ "Use default", "default" ], [ "On", "on" ], [ "Off", "off" ] ],
+            { selected: Agent::NotificationPreference::CHOICES.key(enabled) }, id: field_id, class: "ui-row__select" %>
+    </span>
+  <% end %>
+</li>

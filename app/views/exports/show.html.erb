@@ -1,0 +1,6 @@
+<% content_for :title, "Your export" %>
+<section class="page">
+  <header class="page__header"><h1>Your export of <%= @workspace %></h1></header>
+  <p>Each of your assistants’ threads, notes, documents and calendar items, in one zip.</p>
+  <%= button_to "Download", export_download_path(params[:id]), class: "button", data: { turbo: false } %>
+</section>

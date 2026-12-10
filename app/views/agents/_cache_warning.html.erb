@@ -3,9 +3,10 @@
     over (Message::PromptCache). -%>
 <%# locals: (agent:) -%>
 <% reply = agent.conversation&.latest_reply %>
-<% if (expires = reply&.cache_expires_at)&.future? %>
+<%# A self-serve owner is not told about pi's cache; an install admin still is. -%>
+<% if (!agent.workspace.self_serve? || Current.admin?) && (expires = reply&.cache_expires_at)&.future? %>
   <p class="settings__cache" role="note">
-    <%= agent.name %>'s prompt cache is warm for about <%= pluralize(((expires - Time.current) / 60).ceil, "more minute") %>.
+    <%= agent.name %>’s prompt cache is warm for about <%= pluralize(((expires - Time.current) / 60).ceil, "more minute") %>.
     A change here reaches its next reply and starts the cache over: that reply reads all <%= thousands(reply.usage["totalTokens"].to_i) %> tokens again.
   </p>
 <% end %>

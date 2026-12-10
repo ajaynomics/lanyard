@@ -24,12 +24,29 @@ class Agents::EmailAddressesControllerTest < ActionDispatch::IntegrationTest
       @owner.start_agent("Travel")
       patch agent_email_address_path(@agent), params: { agent: { email_name: "travel" } }
       assert_response :unprocessable_entity
-      assert_select "#agent_email_address .field__error", text: "Email address is another agent's", count: 1
+      assert_select "#agent_email_address .field__error", text: "Email address is another agent’s", count: 1
       patch agent_email_address_path(@agent), params: { agent: { email_name: "two words" } }
       assert_select "#agent_email_address input[name='agent[email_name]'][value='two words'][aria-invalid=true]"
       assert_select "#agent_email_address .field__error", /may have only lowercase letters/
       assert_select "#delete_agent", text: /avery@agents\.example/
       assert_equal "avery", @agent.reload.email_name
+    end
+  end
+
+  test "no agent takes a name the install keeps for an agent that approves everything, and the named agent keeps its own" do
+    with_mail do
+      with_setting(:app, :owner_approval_agents, [ "bea" ]) do
+        patch agent_email_address_path(@agent), params: { agent: { email_name: "Bea" } }
+        assert_response :unprocessable_entity
+        assert_select "#agent_email_address .field__error", text: "Email address is kept for an agent the install names to approve everything", count: 1
+        assert_equal "assistant", @agent.reload.email_name
+
+        named = @owner.start_agent("Kit")
+        named.update_columns(email_name: "bea") # named before the install listed it
+        assert named.update(name: "Bea", title: "Answers mail"), "the named agent stays editable"
+        patch agent_email_address_path(@agent), params: { agent: { email_name: "avery" } }
+        assert_response :see_other
+      end
     end
   end
 

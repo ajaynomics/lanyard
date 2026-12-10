@@ -1,6 +1,9 @@
 module Agents
   class PromptsController < ApplicationController
     include AgentSettings
+    # Not found for a self-serve owner (SettingsHelper#agent_sections).
+    before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
+    before_action :go_to_address, only: :index
 
     before_action :set_prompt, only: %i[ edit update destroy ]
 
@@ -14,7 +17,7 @@ module Agents
     def create
       @prompt = @agent.prompts.new(prompt_params)
       if @prompt.save
-        redirect_to agent_prompts_path(@agent), notice: "Saved #{@prompt}. Type it in a message to use it."
+        redirect_to agent_section_path(@agent, :prompts), notice: "Saved #{@prompt}. Type it in a message to use it."
       else
         render :new, status: :unprocessable_entity
       end
@@ -25,7 +28,7 @@ module Agents
 
     def update
       if @prompt.update(prompt_params)
-        redirect_to agent_prompts_path(@agent), notice: "Saved #{@prompt}."
+        redirect_to agent_section_path(@agent, :prompts), notice: "Saved #{@prompt}."
       else
         render :edit, status: :unprocessable_entity
       end
@@ -33,7 +36,7 @@ module Agents
 
     def destroy
       @prompt.destroy!
-      redirect_to agent_prompts_path(@agent), notice: "Removed #{@prompt}."
+      redirect_to agent_section_path(@agent, :prompts), notice: "Removed #{@prompt}."
     end
 
     private

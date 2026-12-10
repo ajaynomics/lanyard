@@ -22,7 +22,7 @@
   </span>
   <span class="ui-row__value">
     <%= work_status(helper) %>
-    <%= link_to conversation.parent_id ? "Open branch" : "Open thread", conversation_path(conversation), class: "button",
+    <%= link_to conversation.parent_id ? "Open branch" : "Open thread", conversation_page_path(conversation), class: "button",
           data: { variant: "ghost", size: "sm" }, aria: { label: "Open the thread for: #{helper.task.squish.truncate(200)}" } %>
   </span>
   <% if helper.running? %>

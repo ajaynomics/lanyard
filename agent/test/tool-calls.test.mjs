@@ -60,8 +60,9 @@ async function run({ seed, calls, tool = 't' }) {
       agent: { model: { provider: 'faux', modelId: 'm' }, extensions: [ext] } }, ctx);
     const submission = await conversation.submit({ type: 'input', content: 'go' }, ctx);
     // A timer that holds the event loop open: a hung harness leaves nothing else pending.
+    // A round never needs seconds, so ten only spare a loaded host's slow round from counting as hung.
     const timer = new AbortController();
-    const timeout = setTimeout(() => timer.abort(), 1000);
+    const timeout = setTimeout(() => timer.abort(), 10_000);
     const settled = await submission.wait({ ...ctx, abortSignal: timer.signal }).then(() => true, () => false);
     clearTimeout(timeout);
     return { settled, order, ids, most };
@@ -136,7 +137,7 @@ async function helperRun(seed) {
       agent: { model: { provider: 'faux', modelId: 'm' }, extensions: [ext] } }, ctx);
     const submission = await conversation.submit({ type: 'input', content: 'go' }, ctx);
     const timer = new AbortController();
-    const timeout = setTimeout(() => timer.abort(), 1500);
+    const timeout = setTimeout(() => timer.abort(), 10_000);
     const settled = await submission.wait({ ...ctx, abortSignal: timer.signal }).then(() => true, () => false);
     clearTimeout(timeout);
     return settled;

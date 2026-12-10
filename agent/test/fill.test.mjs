@@ -12,8 +12,6 @@ import { createServer as createHttpServer } from 'node:http';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { privateDir, spawnGroup } from './processes.mjs';
-import { createServer as createSocketServer, connect } from 'node:net';
-import { fillSignIn } from '../sign-in.mjs';
 
 const GUEST = join(dirname(fileURLToPath(import.meta.url)), '..', 'guest');
 const CHROMIUM = [process.env.CHROME_BIN, '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']
@@ -46,7 +44,18 @@ const PAGES = {
   // one to confirm it, beside other settings, and a hidden password box.
   '/api-password': '<form><input type="text" name="allowed_ip" value="203.0.113.7"><input type="password" id="new_password" name="new_password">' +
     '<input type="password" id="confirm_password" name="confirm_password"><input type="text" name="note">' +
-    '<input type="password" name="hidden_password" style="display:none"></form>'
+    '<input type="password" name="hidden_password" style="display:none"></form>',
+  // A login form that enables its button only on typed input: the browser's
+  // own input events, never a script's. Each box already holds something, as
+  // a box the browser or an earlier try filled does.
+  '/typed-only': '<form><input type="email" name="user" value="someone-else@example.net"><input type="password" name="pass" value="stale-password">' +
+    '<button disabled>Sign in</button></form><script>window.seen = []; const typed = new Set(); const form = document.forms[0];' +
+    'for (const type of ["input", "change"]) form.addEventListener(type, event => { seen.push(`${type} ${event.target.name} ${event.isTrusted}`);' +
+    'if (type === "input" && event.isTrusted) typed.add(event.target.name); form.querySelector("button").disabled = typed.size < 2; });</script>',
+  // Another site's page around a sign-in frame that keeps taking the focus
+  // back to its own box.
+  '/grabby': '<input type="text" name="q"><iframe id="signin" style="width:400px;height:200px"></iframe>' +
+    '<script>setInterval(() => document.querySelector("[name=q]").focus(), 0);</script>'
 };
 
 async function waitForDevTools(profile) {
@@ -82,7 +91,7 @@ async function browser(t) {
     const url = new URL(request.url, 'https://x');
     response.setHeader('content-type', 'text/html');
     let body = PAGES[url.pathname] ?? '';
-    if (url.pathname === '/outer') body = body.replace('<iframe id="signin"', `<iframe id="signin" src="${url.searchParams.get('frame')}"`);
+    if (['/outer', '/grabby'].includes(url.pathname)) body = body.replace('<iframe id="signin"', `<iframe id="signin" src="${url.searchParams.get('frame')}"`);
     response.end(`<title>${request.headers.host.split(':')[0]} ${url.pathname}</title>${body}`);
   };
   const site = createServer({ key: await readFile(join(dir, 'key.pem')), cert: await readFile(join(dir, 'cert.pem')) }, serve);
@@ -209,6 +218,43 @@ test('a sign-in in a frame from another site is filled when the frame is on the 
   assert.deepEqual(await chrome.values(chrome.url('www.example.org:PORT/outer')), { q: '' });
 });
 
+// Set by script with the page's own events, the values were there but the
+// button stayed disabled: the page counts only input the browser trusts.
+test('a form that enables its button only on typed input is enabled, the old text in each box replaced, and the focus left on the password', async t => {
+  const chrome = await browser(t);
+  const page = chrome.url('app.example.com:PORT/typed-only');
+  await chrome.open('https://app.example.com:PORT/typed-only');
+  const result = await chrome.fill({ host: 'example.com' });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.reply, { ok: true, filled: ['username', 'password'], url: page });
+  assert.deepEqual(await chrome.values(page), { user: 'maya', pass: PASSWORD });
+  const tab = (await chrome.targets()).find(each => each.url === page);
+  const read = async expression => (await chrome.call(tab, 'Runtime.evaluate', { returnByValue: true, expression })).result.value;
+  assert.equal(await read('document.querySelector("button").disabled'), false, 'the button is enabled');
+  // The focus stays on the password box, so the act helper reads and types nothing there, and its submit sends this form.
+  assert.equal(await read('document.activeElement.name'), 'pass');
+  // The username's change is the browser's, as the focus moved on; the password's is the fill's own, as before.
+  assert.deepEqual(await read('seen'), ['input user true', 'change user true', 'input pass true', 'change pass false']);
+});
+
+// The browser types into whatever has the focus, so a box is typed into only
+// while it has it. The page around another site's frame cannot take the text.
+test('a page that takes the focus back from a sign-in frame being typed into never gets the text', async t => {
+  const chrome = await browser(t);
+  const frame = chrome.url('signin.example.com:PORT/plain');
+  await chrome.open(`https://www.example.org:PORT/grabby?frame=${encodeURIComponent(frame)}`);
+  const result = await chrome.fill({ host: 'signin.example.com' });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(await chrome.values(chrome.url('www.example.org:PORT/grabby')), { q: '' });
+  // Whether the page took the focus between two boxes is a race; either way the text went only into the frame.
+  if (result.reply.ok) assert.deepEqual(await chrome.values(frame), { user: 'maya', pass: PASSWORD });
+  else {
+    assert.equal(result.reply.error, 'The page changed while filling, so filling stopped part way. Look at the page before sending it.');
+    const { user, pass } = await chrome.values(frame);
+    assert.ok(['', 'maya'].includes(user) && ['', PASSWORD].includes(pass));
+  }
+});
+
 test('nothing is filled on another site, a look-alike, or over http, and the refusal names the tab it saw', async t => {
   const chrome = await browser(t);
   for (const url of ['https://bank.example.com.evil.test:PORT/plain', 'https://evilbank.example.com:PORT/plain', 'http://plain.example.net/plain']) {
@@ -321,36 +367,4 @@ test('a named box that is not a password box a person can see, or that is not on
     boxes: { selectors: ['#new_password'], password: PASSWORD } });
   assert.equal(elsewhere.reply.ok, false);
   assert.match(elsewhere.reply.error, /not on example\.com over https/);
-});
-
-// fill-socket.mjs: a Unix socket to Chromium's DevTools port stands in for the host's socat.
-test('a sandboxed agent\'s own browser: the tab used last is filled through its fill socket, and the password is never in the reply', async t => {
-  const chrome = await browser(t);
-  const root = await privateDir('omakase-browsers-');
-  await mkdir(join(root, 'avery'));
-  const relay = createSocketServer(client => {
-    const chromium = connect(Number(new URL(chrome.cdp).port), '127.0.0.1');
-    for (const end of [client, chromium]) end.on('error', () => { client.destroy(); chromium.destroy(); });
-    client.pipe(chromium).pipe(client);
-  });
-  await new Promise(resolve => relay.listen(join(root, 'avery', 'fill.sock'), resolve));
-  t.after(() => relay.close());
-  await chrome.open('https://example.org:PORT/plain');
-  await chrome.open('https://app.example.com:PORT/plain');
-  const call = { taskId: 7, callId: 'toolu_1' }, text = result => result.output.map(part => part.text).join('');
-  const fill = (host, more = {}) => fillSignIn(async () => ({ host, username: 'avery', password: PASSWORD }), call,
-    { signIn: 'Example', browser: 'avery', ...more }, {}, {}, root);
-  const filled = await fill('example.com');
-  assert.equal(text(filled), `Filled the username and password for Example on ${chrome.url('app.example.com:PORT/plain')}. ` +
-    'Press the page\'s sign-in button with visit_website, action "submit". If the page asks for the password on a next step, ask to use the sign-in again there.');
-  assert.deepEqual(await chrome.values(chrome.url('app.example.com:PORT/plain')), { user: 'avery', pass: PASSWORD });
-  // The focus stays on the password box, so the act helper reads and types nothing there, and its submit sends this form.
-  const tab = (await chrome.targets()).find(each => each.url === chrome.url('app.example.com:PORT/plain'));
-  assert.equal((await chrome.call(tab, 'Runtime.evaluate', { returnByValue: true, expression: 'document.activeElement.name' })).result.value, 'pass');
-  assert.deepEqual(await chrome.values(chrome.url('example.org:PORT/plain')), { user: '', pass: '' });
-  const boxes = await fill('example.com', { passwordFields: ['input[name=pass]'] });
-  assert.match(text(boxes), /^Filled the password box input\[name=pass\] for Example on .*\. Press the page's own button with visit_website, action "submit"\.$/);
-  const elsewhere = await fill('example.net');
-  assert.match(text(elsewhere), /^The tab your browser used last, .* is on https:\/\/app\.example\.com, not on example\.net/);
-  for (const result of [filled, boxes, elsewhere]) assert.doesNotMatch(JSON.stringify(result), new RegExp(`desktop|screen|${PASSWORD}`));
 });

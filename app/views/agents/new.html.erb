@@ -1,5 +1,5 @@
 <% content_for :title, "New agent" %>
-<% content_for :back, link_to("Agents", conversations_path, class: "app-header__back", data: { up: true }) %>
+<% content_for :back, link_to("Your office", conversations_path, class: "app-header__back", data: { up: true }) %>
 
 <section class="page">
   <header class="page__header"><h1>New agent</h1></header>
@@ -12,7 +12,7 @@
       <%= hidden_field_tag :from, @from.id %>
       <%= hidden_field_tag :request_id, SecureRandom.uuid %>
       <p class="field__hint" id="agent_from">
-        Starts with a copy of <%= @from.conversation.agent %>'s thread up to its reply from
+        Starts with a copy of <%= @from.conversation.agent %>’s thread up to its reply from
         <%= tag.time l(@from.created_at, format: :long), datetime: @from.created_at.iso8601, data: { controller: "local-time" } %>,
         and its instructions, skills and notes.
       </p>
@@ -34,7 +34,7 @@
       <% if Current.workspace.agents_mail? %>
         <%= form.label :email_name, "Address" %>
         <div class="address-field">
-          <%= form.text_field :email_name, value: chosen || (Agent.email_name_for(form.object.name) if form.object.name.present?),
+          <%= form.text_field :email_name, value: chosen || (Agent.email_name_for(form.object.name, Current.user) if form.object.name.present?),
                 maxlength: 64, class: "input", autocomplete: "off", autocapitalize: "none", spellcheck: false, placeholder: "address",
                 aria: { describedby: "agent_address_hint" }, data: { address_preview_target: "address", action: "input->address-preview#choose" } %>
           <span class="address-field__domain">@<%= Current.workspace.agents_mail_domain %></span>
@@ -52,11 +52,17 @@
       <%= label_tag "agent_purpose", "What it is for (optional)" %>
       <%= text_area_tag "agent[purpose]", params.dig(:agent, :purpose), id: "agent_purpose", rows: 4, maxlength: 4000, class: "input",
             placeholder: "Plans our trips: flights, hotels and the calendar." %>
-      <p class="field__hint">It starts its instructions. Or tell it in your first message. Each agent has its own memory and computer.</p>
+      <p class="field__hint">This becomes the start of its instructions. You can also just tell it in your first message. Each one keeps its own notes.</p>
     </div>
+    <%# Its model is on its workspace's side of the AI gateway's line (AiGateway.counterpart). -%>
     <% if (last = Current.user.model_source) %>
-      <% model = ModelCatalog.choices(including: last.model).find { it.id == last.model } %>
-      <p class="field__hint">Uses <%= model&.label || last.model %>, like <%= last %>. Change it later in its settings, or with /model in its thread.</p>
+      <% if Current.user.workspaces.map { AiGateway.client?(it) }.uniq.many? && !@from %>
+        <p class="field__hint">Uses a model its workspace offers. Change it later in its settings, or with /model in its thread.</p>
+      <% else %>
+        <% id = AiGateway.counterpart(last.model, @workspace) %>
+        <% model = ModelCatalog.choices(including: id, workspace: @workspace).find { it.id == id } %>
+        <p class="field__hint">Uses <%= model&.label || id %><%= ", like #{last}" if id == last.model %>. Change it later in its settings, or with /model in its thread.</p>
+      <% end %>
     <% end %>
     <%# Made from a reply, it goes where that agent is (User#start_agent_from). -%>
     <% if Current.user.workspaces.many? && !@from %>

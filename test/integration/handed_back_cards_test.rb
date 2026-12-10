@@ -80,7 +80,7 @@ class HandedBackCardsTest < ActionDispatch::IntegrationTest
     invoke("forget_note", { "key" => "old" }, hand_back: true)
     card = @conversation.invocations.sole
     card.update!(expires_at: 1.minute.ago)
-    perform_enqueued_jobs { Invocation.settle_handed_back }
+    perform_enqueued_jobs { Invocation.settle_expired }
 
     assert card.reload.failed?
     assert_equal 1, @agent.notes.count
@@ -146,9 +146,14 @@ class HandedBackCardsTest < ActionDispatch::IntegrationTest
     assert_match(/Alice allowed forget_note \{"key":"sk-ant-\[masked\]"\}, and it ran once\. Its result:\n\n\{"forgotten":"sk-ant-\[masked\]"\}\n\n\[masked 2 secret-shaped values\]\z/, told)
   end
 
-  test "what a person sends is theirs, and is never masked" do
+  test "what a person types in the app, or mails, is masked by the same one rule" do
+    @conversation.submit("Use API_KEY=fakefakefake01 for the build.", request_id: "typed:1", author: @alice, typed: true)
     @conversation.receive("Use API_KEY=fakefakefake01 for the build.", from: "Sam <sam@example.com>", via: "Email", request_id: "email:1")
-    assert_match(/Use API_KEY=fakefakefake01 for the build\.\z/, words(@submissions.sole["content"]))
+
+    @submissions.last(2).each do |sent|
+      assert_match "Use API_KEY=#{SecretShapes::MASKED} for the build.", sent["content"]
+      assert_no_match "fakefakefake01", sent["content"]
+    end
   end
 
   private

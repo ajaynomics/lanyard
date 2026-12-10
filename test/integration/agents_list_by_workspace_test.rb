@@ -1,5 +1,7 @@
 require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
+require_relative "../test_helpers/email_test_helper"
+require_relative "../test_helpers/query_count_helper"
 
 # One agents list across workspaces (#174): every workspace the person is in,
 # their own first, each with its agents, how many cards wait there and a link
@@ -7,6 +9,8 @@ require_relative "../test_helpers/agent_test_helper"
 # own workspace and Acorn, which Alice owns; Cedar is Carol's alone.
 class AgentsListByWorkspaceTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
+  include EmailTestHelper
+  include QueryCountHelper
 
   APP = { "User-Agent" => "Hotwire Native iOS; Turbo Native iOS; bridge-components: [button]" }.freeze
 
@@ -24,15 +28,19 @@ class AgentsListByWorkspaceTest < ActionDispatch::IntegrationTest
     @acorn.memberships.create!(user: @bob, role: "member")
     @own = @bob.personal_workspace.agents.sole
     sign_in_via_ajent(subject: "sub-bob", email: "bob@example.com", name: "Bob")
+    choose_the_list
   end
-  teardown { remove_sidecar_settings }
+  teardown do
+    remove_sidecar_settings
+    remove_email_settings
+  end
 
   test "a person in two workspaces sees both, his own first, each with its agents and waiting cards, and no other workspace" do
     waiting(@ada, "Which day suits?")
     waiting(@ada, "Which hotel?")
     waiting(@cy, "Carol's question")
 
-    get root_path
+    get conversations_path
     assert_response :success
 
     assert_equal [ "Yours", "Acorn 2 people 2 waiting" ], css_select(".agent-group__title").map { it.text.squish }
@@ -67,7 +75,7 @@ class AgentsListByWorkspaceTest < ActionDispatch::IntegrationTest
   end
 
   test "the switcher is gone from the list and from beside a thread; the groups take its place in both" do
-    get root_path
+    get conversations_path
     assert_select ".workspace-switcher", count: 0
     assert_select ".page a.workspace-name", count: 0
     assert_select ".agent-group", count: 2
@@ -81,14 +89,14 @@ class AgentsListByWorkspaceTest < ActionDispatch::IntegrationTest
   end
 
   test "Overview and New workspace, which the switcher led to, stay one tap from the list" do
-    get root_path
+    get conversations_path
     assert_select ".agent-groups__more a[href=?]", workspaces_overview_path, text: "Overview"
     assert_select ".agent-groups__more a[href=?]", new_workspace_path, text: "New workspace"
   end
 
   test "an empty workspace says so in its group, with a new agent made there" do
     @ada.destroy!
-    get root_path
+    get conversations_path
     assert_select "#group_workspace_#{@acorn.id} .agent-group__empty", text: /No agents yet/
     assert_select "#group_workspace_#{@acorn.id} .agent-group__empty a[href=?]", new_agent_path(workspace_id: @acorn.id)
 
@@ -111,13 +119,13 @@ class AgentsListByWorkspaceTest < ActionDispatch::IntegrationTest
 
     get conversations_path(q: "zebra")
     assert_select ".agent-group", count: 0
-    assert_select ".ui-marker", text: /Nothing matches "zebra"\./
+    assert_select ".ui-marker", text: /Nothing matches “zebra”\./
   end
 
   test "a whole workspace renders without paging and a tree refresh stays scoped to membership" do
     30.times { |index| @alice.start_agent("Talk #{index}", workspace: @acorn) }
 
-    get root_path
+    get conversations_path
     assert_select "#group_workspace_#{@acorn.id} .conversation-row", count: 31
     assert_select "turbo-frame[loading=lazy]", count: 0
 
@@ -209,7 +217,67 @@ class AgentsListByWorkspaceTest < ActionDispatch::IntegrationTest
     assert_select "#group_workspace_#{@acorn.id} .agent-group__empty a[href=?]", new_agent_path(workspace_id: @acorn.id)
   end
 
+  test "the page costs the same queries for one agent waiting on him as for four, in every lens" do
+    ask(@own, "Which day suits?")
+
+    %w[ cards list chart ].each do |lens|
+      more = 3.times.map { @bob.start_agent("Helper #{lens} #{it}") }
+      get conversations_path(lens:)
+      baseline = queries_in { get conversations_path(lens:) }
+      more.each { ask(it, "Which hotel, #{lens}?") }
+
+      assert_same_queries(baseline) { get conversations_path(lens:) }
+      if lens == "cards"
+        more.each { assert_select "##{dom_id(it, :card)} .agent-card__needs", "Needs you · 1" }
+      else
+        assert_select ".conversation-row__preview", text: "Which hotel, #{lens}?", count: 3
+      end
+    end
+  end
+
+  test "a card from before the app kept what it asks is still shown, asked afresh" do
+    card = ask(@own, "Which day suits?")
+    card.update_columns(asked: nil)
+
+    assert_equal [ card ], @bob.needs_you
+    get approvals_path
+    assert_select "##{dom_id(card, :waiting)} .conversation-row__preview", text: /Which day suits\?/
+  end
+
+  test "a card whose tool has since been turned off still shows until it expires, and can no longer be allowed" do
+    install_email_settings
+    card = ask(@own, "Friday", tool: "send_email", arguments: { "to" => [ "hotel@acme.example" ], "subject" => "Friday", "body" => "Two nights." })
+    assert_equal "approval", card.asked
+    @own.update!(disabled_tools: [ "send_email" ])
+
+    assert_equal [ card ], @bob.reload.needs_you
+    post conversation_invocation_approval_path(@own.conversation, card), params: { decision: "approve" }
+    assert_redirected_to conversation_path(@own.conversation)
+    assert_equal "That request has already been answered or has expired.", flash[:alert]
+    assert card.reload.awaiting_person?
+    assert_nil card.approval
+  end
+
+  test "the badge counts the cards the page shows" do
+    ask(@own, "Which day suits?")
+    ask(@own, "Which hotel?")
+    ask(@ada, "Acorn's question")
+
+    get approvals_path
+    assert_select "#approvals .conversation-row", count: 3
+    assert_select "#app_badge[data-badge-count-value=?]", "3"
+    assert_equal 3, @bob.needs_you_count
+  end
+
   private
+    # A card as the agent's call puts it up (Invocation.receive), so it keeps what it asks.
+    def ask(agent, question, tool: "ask_person", arguments: { "question" => question }, call_id: "toolu_#{question.hash.abs}")
+      conversation = agent.conversation
+      digest = Invocation.digest_for(conversation, task_id: 7, call_id:, tool:, arguments:)
+      Invocation.receive(conversation, task_id: 7, call_id:, tool:, arguments:, digest:)
+      conversation.invocations.find_by!(call_id:)
+    end
+
     def waiting(agent, question)
       agent.conversation.invocations.create!(task_id: "7", call_id: "toolu_#{question.hash.abs}", tool_name: "ask_person",
         arguments: { "question" => question }, digest: question, state: "awaiting_person", expires_at: 1.day.from_now)

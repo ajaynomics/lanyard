@@ -1,5 +1,5 @@
 # Development only (the route exists nowhere else): sign in as a local person
-# without an Ajent client, so the app can be tried on a laptop, in a browser
+# without a sign-in provider client, so the app can be tried on a laptop, in a browser
 # or through the phone app's sign-in sheet (NativeSignIn).
 class DevelopmentSessionsController < ApplicationController
   allow_unauthenticated_access

@@ -45,10 +45,29 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
     assert_select ".screen-share", text: /open until/
   end
 
+  test "the owner's screen page says when a link closes in the agent's zone, named in words" do
+    @agent.update!(time_zone: "Eastern Time (US & Canada)")
+    share
+    get conversation_screen_path(@conversation)
+
+    assert_select ".screen-share", text: /open until \d{1,2}:\d{2} [AP]M Eastern time, not opened yet/
+    assert_select ".screen-share", text: /\bE[SD]?T\b/, count: 0
+  end
+
+  test "the visitor's screen page says when the link closes in the agent's zone, named in words" do
+    @agent.update!(time_zone: "Eastern Time (US & Canada)")
+    link = share
+    as_visitor do
+      open_link link
+      assert_select ".screen-share--visitor", text: /shared this screen with you until \d{1,2}:\d{2} [AP]M Eastern time\./
+      assert_select ".screen-share--visitor", text: /\bE[SD]?T\b/, count: 0
+    end
+  end
+
   test "opened without a sign-in it shows the screen and relays only to that conversation's computer" do
     link = share
     as_visitor do
-      get link
+      open_link link
       assert_response :success
       assert_select "[data-controller=screen] [data-screen-target=display]"
       assert_select "form[action='#{URI(link).path}'] button", text: "Done"
@@ -63,17 +82,66 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "it opens on one device only: the same phone may reload, another is refused, before and after" do
+  # A link in a text is fetched by link previews before the person taps it:
+  # a GET shows the agent's screen's name and a button, and claims nothing.
+  test "opening the link claims nothing until its button is pressed, so a link preview can't take it" do
     link = share
     as_visitor do
       get link
+      assert_response :success
+      assert_select "title", "Assistant's screen · #{DurableAssistants.config(:app, :name)}"
+      assert_select "h1", "See Assistant’s screen live"
+      assert_select "p", "It opens on this device only, for 10 minutes."
+      assert_select "form[action='#{URI(link).path}'][method=post] button", text: "Open Assistant's screen"
+      assert_select "[data-controller=screen]", count: 0
+      assert_nil @conversation.screen_passes.sole.opened_at
+      assert_empty cookies.to_hash.keys.grep(/\Ascreen_pass_/), "no device key yet"
+      get link, headers: UPGRADE
+      assert_response :not_found
+    end
+    as_visitor do
+      open_link link
+      assert_select "[data-controller=screen] [data-screen-target=display]"
+      assert @conversation.screen_passes.sole.opened_at
+      post URI(link).path
+      assert_redirected_to URI(link).path, "the device that holds it is the same device"
+    end
+    assert_empty @reached
+  end
+
+  # As production checks forgery: a browser names the site a form was sent
+  # from, and only the site's own page may press the button.
+  test "the button's claim goes through forgery protection: a POST from anywhere but the link's page claims nothing" do
+    link = share
+    as_visitor do
+      with_forgery_protection do
+        post URI(link).path, headers: { "Sec-Fetch-Site" => "cross-site", "Origin" => "https://evil.example" }
+        assert_response :unprocessable_content
+        post URI(link).path, headers: { "Origin" => "null" }
+        assert_response :unprocessable_content
+        assert_nil @conversation.screen_passes.sole.opened_at
+
+        post URI(link).path, headers: { "Sec-Fetch-Site" => "same-origin", "Origin" => "http://www.example.com" }
+        assert_redirected_to URI(link).path, "the link's own page may press it"
+        assert @conversation.screen_passes.sole.opened_at
+      end
+    end
+  end
+
+  test "it opens on one device only: the same phone may reload, another is refused, before and after" do
+    link = share
+    as_visitor do
+      open_link link
       get link
       assert_response :success
     end
     as_visitor do
+      post URI(link).path
+      assert_response :gone
+      assert_link_over
       get link
       assert_response :gone
-      assert_match "already been opened on another device", response.body
+      assert_link_over
       get link, headers: UPGRADE
       assert_response :not_found
     end
@@ -83,11 +151,11 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
   test "after ten minutes it is over: the page and its websocket are refused" do
     link = share
     as_visitor do
-      get link
+      open_link link
       travel 10.minutes + 1.second
       get link
       assert_response :gone
-      assert_match "expired", response.body
+      assert_link_over
       get link, headers: UPGRADE
       assert_response :not_found
     end
@@ -100,18 +168,18 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
 
   test "ended by its owner, or by the visitor's Done, it opens no more" do
     first = share
-    as_visitor { get first }
+    as_visitor { open_link first }
     delete conversation_screen_pass_path(@conversation, @conversation.screen_passes.sole)
     assert_redirected_to conversation_screen_path(@conversation)
     as_visitor do
       get first
       assert_response :gone
-      assert_match "ended", response.body
+      assert_link_over
     end
 
     second = share
     as_visitor do
-      get second
+      open_link second
       delete URI(second).path
       assert_response :success
       assert_match "Thanks", response.body
@@ -132,6 +200,8 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
     as_visitor do
       with_forgery_protection do
         get link
+        post URI(link).path, headers: { "Sec-Fetch-Site" => "same-origin", "Origin" => "http://www.example.com" }
+        follow_redirect!
         assert_equal "same-origin", response.headers["Referrer-Policy"]
         # What one sends under no-referrer, refused, as the browser pass found.
         delete URI(link).path, headers: { "Origin" => "null" }
@@ -151,7 +221,7 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
       assert_response :not_found, "no page opened on this device first"
     end
     as_visitor do
-      get link
+      open_link link
       get link, headers: UPGRADE.merge("Origin" => "https://evil.example")
       assert_response :forbidden
     end
@@ -184,7 +254,7 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
   test "while an operator holds the computer the visitor's websocket is refused before the sidecar is asked" do
     link = share
     as_visitor do
-      get link
+      open_link link
       @agent.computer.hold!
       get link, headers: UPGRADE
       assert_response :service_unavailable
@@ -208,6 +278,21 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
     end
 
     # Another browser: no session of the owner's, its own cookies.
+    # The visitor opens the link and presses its button, as a person does.
+    def open_link(link)
+      get link
+      post URI(link).path
+      follow_redirect!
+    end
+
+    # Every way a link is over reads the same, and offers a visitor nothing.
+    def assert_link_over
+      assert_select "title", "Link expired · #{DurableAssistants.config(:app, :name)}"
+      assert_select "h1", "This link no longer works."
+      assert_select "p", "Each link works for 10 minutes, on the first device that opens it. Ask #{@agent.name} for a new one."
+      assert_select "a", { text: /Message/, count: 0 }, "a visitor is offered nothing"
+    end
+
     def as_visitor
       saved = cookies.to_hash
       reset!

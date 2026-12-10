@@ -69,6 +69,9 @@ module ImapServerTestHelper
         when "CAPABILITY" then tls.write "* CAPABILITY #{capabilities}\r\n"
         when "LOGIN", "LOGOUT", "NOOP" then nil
         when "LIST" then @uses.each { |name, use| tls.write %(* LIST (\\HasNoChildren#{" \\#{use}" if use}) "/" "#{name}"\r\n) }
+        when "STATUS"
+          folder = folders[words.first] or return "NO no such folder"
+          tls.write %(* STATUS "#{words.first}" (MESSAGES #{folder.size})\r\n)
         when "EXAMINE", "SELECT"
           @open = folders[words.first] or return "NO no such folder"
           tls.write "* #{@open.size} EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n"

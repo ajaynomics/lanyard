@@ -27,6 +27,12 @@ normally still asks every time, and email to people outside the install
 normally asks first. The switches are checked when a call starts; they do
 not recall a send already allowed or started.
 
+In a self-serve workspace the page is a plain list instead, linked from the
+agent's own page (not the sidebar): each **Always** in words ("Email anyone",
+"Email robin@example.com", "Text (416) 555-0199", any other kind "Something
+else, always"), since when, with **Ask me first** to remove it. It has no
+switches and grants nothing; only answering a card does.
+
 ## Workspace and install tool switches
 
 Under **Tool switches** on a workspace's page, its owner can ask before every
@@ -46,6 +52,102 @@ level says so. The workspace cannot undo an install restriction, and an agent
 cannot undo either. A locked switch names the workspace or install. The
 agent's **Tools** page also switches `send_email` off for that agent alone
 when it can send mail. These switches don't change the approval policy below.
+
+### Self-serve workspace limits
+
+Anyone with an email the provider verified can sign in. Someone not invited to a
+shared workspace starts in a self-serve workspace of their own. Everyone
+else's workspace is ordinary, and a workspace keeps what it started as.
+Each starts with the install's starter agent, at the next free address
+(`assistant-2@`, say); elsewhere the starter is made once per install.
+
+Self-serve workspaces don't get voice tools, and owners cannot turn them on.
+Their agents get a computer at birth like any other, but only a Sprite, never
+a shell on a machine of the install's, and it sleeps after 15 minutes idle.
+Other workspaces keep their usual permissions.
+
+A workspace made from a self-serve workspace, with **New workspace** or an
+agent's `make_workspace`, is self-serve too. One made from an ordinary
+workspace stays ordinary, even by someone who owns a self-serve one: that
+workspace's owner let them in.
+
+No agent moves into a self-serve workspace, from its Move page or through
+`move_agent`. An agent moves out of one as from any other.
+
+`APP__SELF_SERVE_AGENT_LIMIT` caps how many agents a self-serve workspace has.
+At the limit, making another, by New agent, from a reply or by an agent, is
+refused: New agent shows a page saying how to ask for another (the
+`agents.limit` locale keys), and an agent is told the limit; removing one
+makes room. An admin has no limit. Blank (the
+default) sets no limit. It must be at least 1, since a new self-serve person
+gets a starter agent at sign-in.
+
+`APP__SELF_SERVE_DAILY_NEW_RECIPIENTS` caps the total new recipients for
+`send_email`, `send_text` and calendar invitations across all agents in a
+self-serve workspace. It resets at midnight UTC. To, Cc and Bcc count;
+repeats to known recipients don't. If a message would exceed the allowance,
+none of it is sent. An event whose invitation is over the limit is still saved, and the
+agent is told nobody was emailed.
+
+A recipient counts when the app attempts delivery, even if it can't confirm
+that the message arrived. The app remembers earlier attempts even with the
+limit off. Blank (the default) does not restrict sends; zero allows only
+known recipients. The ordinary approval checks still apply.
+
+`APP__SELF_SERVE_MONTHLY_COST_CENTS` caps a self-serve workspace's model
+spend each calendar month, in UTC, counted from the cost estimates on the
+Usage page. At or over it, no message reaches the workspace's agents: each
+one sent is refused, not held, and the thread says the monthly spending
+limit is reached. The agent's next model request or tool call is refused
+too, whatever started its run, so a run under way stops at its next step.
+The cost of a run is recorded when the run ends, so the run that crosses the
+ceiling can take spend past it. Nothing is stored: the new month frees the
+agents with nothing to undo, and a person's own Pause and Resume are
+unchanged. Blank (the default) sets no ceiling; a set value is at least 1.
+
+#### Channels and connectors
+
+Email and texts are a self-serve workspace's only ways to send to people;
+Google Calendar's events can email their guests (below). Anything else that
+sends to people is not available, even if it was set up
+before: the agent never gets its tools, and the page where a person would set
+it up says so or refuses.
+
+| Channel or connector | Self-serve | Why |
+|---|---|---|
+| Email (`send_email`), texts (`send_text`) | Available | Capped by the daily limit above. |
+| Phone number settings (`phone_number_settings`, `change_phone_number_settings`) | Not available | They would read and change every number on the install's voip.ms account. Nobody sets an agent's number by hand; only the install gives one. |
+| CalDAV calendar | Available | Invitations count against the daily limit. |
+| Gmail, Gmail inbox | Read and draft | Every tool but `send_message`, `send_draft`, `delete_draft` and `archive_threads`; signs in for `gmail.readonly` and `gmail.compose`, never `gmail.modify`. Sending would be outside the cap. |
+| iMessage | Not available | Sends texts outside the cap, from the install's own Mac. |
+| Telegram | Not available | Sends to people outside the cap. |
+| Campfire | Not available | Posts in the install's rooms; no bot is made for a new agent. |
+| Concourse | Not available | Sends to people and agents outside the cap. |
+| `call_api_with_saved_key` | Not available | A saved key can call any API, a messaging one included. |
+| Google Chat, Slack, X, Linear, Notion, GitHub | Not available | Each posts, comments or messages as the person. |
+| Google Calendar | Read, add and change events | `list_calendars`, `list_events`, `get_event`, `create_event`, `update_event`; signs in for the gallery's Calendar scope. Not `respond_to_event` or `delete_event`. Guests are emailed only when `send_updates` says so, and the person is asked first every time; those emails don't count against the daily limit. |
+| Google Drive (both entries) | Read only | `search_files`, `read_file`, `list_permissions`; signs in for `drive.readonly`. |
+| Clio Manage | Read only | Every tool but `create_calendar_entry`. |
+| IMAP (headers only) | Available | Reads only. |
+| DeepWiki | Available | Answers about public repositories; sends nothing. |
+| Any other address, a command connector or an install connector | Not available | The app can't know what its tools do. |
+
+A remote server's own read-only labels are not trusted: the list of allowed
+connectors and tools is the app's (`McpServer::SelfServe`).
+
+### One-time setup tool settings
+
+A protected operator can prepare one **Enable setup tools** card for one agent.
+The card appears in **Needs you** in the web and phone app, without a text,
+email or push notification. It lists the agent's workspace and the four switches:
+Make workspace, Make agent, Move agent and Invite to workspace.
+
+Only that workspace's current owner, signed in with their own verified email,
+can choose **Allow once**. A shared owner-account sign-in, Watch, install
+approval policy or answer to a question cannot allow it. The job rechecks the
+exact install, owner, agent, settings and restrictions, and saves all four
+switches or none. The completed card records the approver and the before and
+after lists. This does not run or approve any of the four tools.
 
 ## A workspace's approval policy
 
@@ -81,6 +183,15 @@ the install.
   other people** shows cards for its other agents but none for a named one.
   Blank, the default, changes nothing.
 
+In a self-serve workspace, under any policy, what the owner asks for herself
+runs at once with no card, sends included: words she typed in the app in her
+own signed-in session, a text from her confirmed phone, or mail from her
+address that the receiving server authenticated (`MAIL__AUTHSERV_ID`). It
+holds for that run until anything else comes in, from anyone. A stranger's
+text or mail, or anything else that starts a run, still asks as above, by
+card and by YES with a code to her confirmed phone. Payments and what asks
+every time, or even where everything is approved, still ask when she asked.
+
 Under every policy, what asks even where everything is approved still asks
 (`Tool.asks` with `even_approving_everything:`, `McpServer::Google::EVERY_TIME`,
 the send switches above, a connector set to ask before every write). Tools
@@ -89,9 +200,13 @@ switch takes priority. Questions still wait. The agent's Permissions page
 says which policy it follows and whose it is.
 
 Payments, requests for sign-ins (in the app or via an outside link) and
-saved-password sign-ins still show a card under every policy and never offer
-**Always**. Payments are answered in Link. A saved-key API call shows a card
-under every policy until the person answers **Always** for that key.
+saved-password sign-ins still ask under every policy. Payments are answered in Link.
+A saved-key API call shows a card under every policy until the person answers
+**Always** for that key. For a normal saved-password fill, only the current
+workspace owner in their own verified session can grant **Always** for one
+agent, shared vault item and exact HTTPS origin. Revoke it under **Saved sign-in
+grants** on the agent's **Permissions** page. Security questions and named
+password boxes still ask every time. See [Passwords](passwords.md#what-the-agents-can-do).
 
 An install that wants some workspaces stricter than its default sets
 `APP__APPROVE_EVERYTHING` or `APP__APPROVALS` for the rest, then has each
@@ -104,6 +219,21 @@ bin/rails runner 'Workspace.find(ID).update!(approval_policy: "others")'
 
 `ID` is the workspace's id, from its page's address. A new workspace starts
 on the install's default.
+
+## Recent approval changes
+
+In an agent's **Permissions**, the ten most recent changes show who saved them,
+what the setting was before and after, and when. The list covers **Ask before
+every email** for this agent and the approval policy for its current workspace.
+Only people who can open that agent's settings can read it. A change to another
+agent, or a change in another workspace this agent used to be in, doesn't appear.
+
+Only successful changes made through these settings pages are recorded. An
+unchanged, refused or failed save creates no entry. History starts with this
+feature; it does not recreate earlier changes or track console edits. Where
+several people sign in as one owner, the history shows the verified sign-in
+email rather than attributing the change to the owner.
+Deleting an agent or an empty workspace removes its approval history.
 
 ## The agent's note to the approver
 
@@ -123,7 +253,7 @@ tool never acts.
 
 ## Always with exact recipients
 
-Two tools can record an **Always** for exact recipients (#150,
+Three tools can record an **Always** for exact recipients (#150,
 `Tool.always_with_recipients`):
 
 - The `send_email` card offers **Always with** each address in To, Cc and Bcc
@@ -131,6 +261,7 @@ Two tools can record an **Always** for exact recipients (#150,
   switch is on, the card won't save a new grant or honour an existing one.
 - The `telegram_send` card offers **Always for this chat** and says which chat
   it covers ("Telegram chat -100…"). Its approval rules are unchanged.
+  The `telegram_pin` card asks exactly as the send's does, with its own grant.
 
 The person grants it from the card; nothing else makes one. An applicable grant
 covers a call only if every recipient matches: an extra To, Cc or Bcc address,

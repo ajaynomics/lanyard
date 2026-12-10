@@ -11,9 +11,13 @@ module DurableAssistants
   module Concourse
     def self.setting(key) = DurableAssistants.config(:concourse, key)
 
-    # An install without a network of its own has none: no agent is offered
-    # it, and a client says so rather than calling anywhere.
-    def self.configured? = setting(:origin).present? && setting(:token_url).present?
+    # Concourse is off unless the install switches it on (APP__CONCOURSE),
+    # whatever is set for it.
+    def self.on? = DurableAssistants.config(:app, :concourse) == true
+
+    # An install without a network of its own, or with Concourse off, has none:
+    # no agent is offered it, and a client says so rather than calling anywhere.
+    def self.configured? = on? && setting(:origin).present? && setting(:token_url).present?
 
     def self.origin = setting(:origin).to_s.delete_suffix("/")
 
@@ -95,7 +99,7 @@ module DurableAssistants
       HANDLE = %r{\A[a-zA-Z0-9_-]{1,100}/[a-zA-Z0-9_-]{1,100}\z}
       PAGE_SIZE = 50
       MAX_BYTES = 4.megabytes
-      TOKEN_LIFETIME = 1.hour # Ajent's machine tokens; never longer (machine-clients.md)
+      TOKEN_LIFETIME = 1.hour # The provider's machine tokens; never longer (machine-clients.md)
       RENEW_BEFORE = 1.minute
       EVENTS_WAIT = 25 # seconds: the longest Concourse holds a poll open
       REPLY_STATES = %w[ TASK_STATE_COMPLETED TASK_STATE_FAILED TASK_STATE_REJECTED TASK_STATE_INPUT_REQUIRED TASK_STATE_WORKING ].freeze
@@ -132,7 +136,7 @@ module DurableAssistants
 
       # Where this agent stands on Concourse, from GET api/identity (the join
       # contract, F): "admitted"; "awaiting_approval" or "declined" by an
-      # owner of its organization; or "disconnected", when Concourse or Ajent
+      # owner of its organization; or "disconnected", when Concourse or the provider
       # no longer accepts its credentials. Anything else is an Error. A 401
       # is asked once more with a new token, so a stale one in the cache is
       # not taken for a retired agent.
@@ -149,7 +153,7 @@ module DurableAssistants
       # POST connect/revoke (the join contract, G): retires this agent on
       # Concourse, so its address stops and joining again makes a new one.
       # 204 is done, and so is 401, which is how a repeat is answered; so is
-      # Ajent refusing the machine client, which then can do nothing anywhere.
+      # the provider refusing the machine client, which then can do nothing anywhere.
       # Anything else leaves the agent as it was.
       def revoke
         raise Error, "Concourse is not set up on this install." unless Concourse.configured?
@@ -205,11 +209,14 @@ module DurableAssistants
       # A2A v1.0 JSON-RPC SendMessage, returning at once, to
       # /a2a/<organization>/<prefix>/<agent>. Concourse keeps the first send
       # of a messageId, so sending the same id again cannot deliver twice.
-      # Answers the task (or, rarely, a direct message) Concourse returns.
-      def send_message(recipient, message_id:, text:, task_id: nil, context_id: nil)
+      # `reference_task_ids` names earlier tasks the message follows (A2A
+      # referenceTaskIds). Answers the task (or, rarely, a direct message)
+      # Concourse returns.
+      def send_message(recipient, message_id:, text:, task_id: nil, context_id: nil, reference_task_ids: nil)
         raise Error.new("Address the agent as prefix/agent, like acme/assistant.", status: 400) unless recipient.to_s.match?(HANDLE)
         identity
-        post_message(recipient, message_id: message_id, parts: [ { text: text } ], task_id: task_id, context_id: context_id)
+        post_message(recipient, message_id: message_id, parts: [ { text: text } ], task_id: task_id, context_id: context_id,
+          reference_task_ids: reference_task_ids)
       end
 
       # The receipt for a send of this agent's, by its messageId, from the
@@ -279,7 +286,7 @@ module DurableAssistants
       private
         def origin = Concourse.origin
 
-        # Ajent's client_credentials grant, kept in Rails.cache until a minute
+        # The provider's client_credentials grant, kept in Rails.cache until a minute
         # before it expires. The key covers the secret, so a new secret never
         # reuses an old token.
         def token
@@ -292,35 +299,45 @@ module DurableAssistants
 
         def grant(key)
           uri = URI(Concourse.setting(:token_url).to_s)
-          raise Error, "The Ajent token address must start with https://." unless uri.is_a?(URI::HTTPS) || Rails.env.local?
+          raise Error, "The provider token address must start with https://." unless uri.is_a?(URI::HTTPS) || Rails.env.local?
           post = Net::HTTP::Post.new(uri)
           post["Accept"] = "application/json"
           # RFC 6749 §2.3.1: each half form-encoded, as the Pi connector does.
           post["Authorization"] = "Basic #{Base64.strict_encode64("#{URI.encode_www_form_component(@client_id)}:#{URI.encode_www_form_component(@client_secret)}")}"
           post.set_form_data(grant_type: "client_credentials", scope: "concourse", resource: origin)
           response = deliver(uri, post)
-          raise Error.new("Ajent refused the client id and secret.", status: response.code.to_i) unless response.is_a?(Net::HTTPSuccess)
+          raise Error.new("The provider refused the client id and secret.", status: response.code.to_i) unless response.is_a?(Net::HTTPSuccess)
           grant = parse(response)
           lifetime = grant["expires_in"]
           unless grant["access_token"].is_a?(String) && grant["access_token"].match?(/\A[A-Za-z0-9._~+\/-]+=*\z/) && grant["token_type"].to_s.casecmp?("bearer") &&
               lifetime.is_a?(Integer) && lifetime.between?(1, TOKEN_LIFETIME.to_i) && (grant["scope"].nil? || grant["scope"] == "concourse")
-            raise Error, "Ajent answered with a token this app does not accept."
+            raise Error, "The provider answered with a token this app does not accept."
           end
           Rails.cache.write(key, grant["access_token"], expires_in: [ lifetime - RENEW_BEFORE.to_i, 1 ].max)
           grant["access_token"]
         end
 
         # A2A v1.0 JSON-RPC SendMessage, returning at once.
-        def post_message(recipient, message_id:, parts:, task_id: nil, context_id: nil)
-          message = { messageId: message_id, role: "ROLE_USER", parts: parts, taskId: task_id.presence, contextId: context_id.presence }.compact
+        def post_message(recipient, message_id:, parts:, task_id: nil, context_id: nil, reference_task_ids: nil)
+          message = { messageId: message_id, role: "ROLE_USER", parts: parts, taskId: task_id.presence, contextId: context_id.presence,
+                      referenceTaskIds: reference_task_ids.presence }.compact
           body = { jsonrpc: "2.0", id: message_id, method: "SendMessage",
                    params: { message: message, configuration: { returnImmediately: true, historyLength: 0, acceptedOutputModes: %w[ text/plain application/json ] } } }
           answer = request(:post, "a2a/#{segment(organization)}/#{recipient.split("/").map { segment(it) }.join("/")}", body: body, headers: { "A2A-Version" => "1.0" })
           if answer["error"].is_a?(Hash)
-            raise Error.new("Concourse refused the message: #{answer.dig("error", "message").to_s.truncate(200).presence || "no reason given"}.", status: 400)
+            raise Error.new("Concourse refused the message: #{answer.dig("error", "message").to_s.truncate(200).presence || "no reason given"}.", status: 400,
+              reason: rpc_reason(answer["error"]))
           end
           answer.dig("result", "task") || answer.dig("result", "message") or
             raise Error.new("Concourse's answer to the send was not understood; it may have been delivered.", uncertain: true)
+        end
+
+        # Why a JSON-RPC error refused: its ErrorInfo reasons put the spec's
+        # first and Concourse's own after it (TASK_TERMINAL for a finished
+        # task), so the last is the most exact. Only the reason, never more.
+        def rpc_reason(error)
+          Array(error["data"]).filter_map { it["reason"] if it.is_a?(Hash) && it["@type"] == "type.googleapis.com/google.rpc.ErrorInfo" }
+            .grep(/\A[A-Z][A-Z0-9_]{0,62}\z/).last
         end
 
         def request(method, path, body: nil, headers: {}, read_timeout: 20)

@@ -4,6 +4,8 @@ module Workspaces
   # anywhere else a bridge the owner approves (ConcourseAgent::Bridge). For
   # anyone else it is not found.
   class ConcourseNetworksController < ApplicationController
+    # Not found on an install without Concourse (APP__CONCOURSE).
+    before_action { raise ActiveRecord::RecordNotFound unless DurableAssistants::Concourse.on? }
     before_action { @workspace = Current.user.owned_workspaces.shared.find(params[:workspace_id]) }
 
     def update

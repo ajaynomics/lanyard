@@ -7,13 +7,18 @@
 # The link lets a stranger write into the vault, so the person approves every
 # one, never "Always", even where the install approves everything. Only an
 # entry shared with the agent and still empty gets one: a saved password is
-# never overwritten.
+# never overwritten. With no entry by that name and its site given, the link
+# makes a new one, as ask_for_sign_in's form does (Ask #5, secure forms).
 class Tool::AskOutsideForSignIn < Tool
-  description "Get a one-time link for someone outside (a client, their lawyer) to type a sign-in straight into the password " \
-    "manager, so it never passes through you or a chat. Name an entry shared with you that has no password yet; someone " \
-    "must make it in the password manager first. Send them the link yourself. It works once and lasts 30 minutes. " \
-    "You are told later whether it was filled, never what was typed. The person approves it first, every time."
-  argument :name, :string, min_length: 1, max_length: 200, description: "The empty entry's name, as list_saved_sign_ins gives it."
+  description "Get a one-time link for someone outside (a client, their lawyer), or the person by text or email, to type a sign-in " \
+    "straight into the password manager, so it never passes through you or a chat. The form also takes security questions " \
+    "with their answers, and files (a requisition, a card's photo). Name an entry shared with you that has no password yet, " \
+    "or give site to make a new one. Send them the link yourself. It works once and lasts 30 minutes. " \
+    "You are told later whether it was filled and the names of any files, never what was typed; save a file on your " \
+    "computer with save_sign_in_file. The person approves it first, every time."
+  argument :name, :string, min_length: 1, max_length: 200, description: "The entry's name, as list_saved_sign_ins gives it, or what to call a new one."
+  argument :site, :string, required: false, max_length: 500, pattern: "^https://[^\\s/@]+(/\\S*)?$",
+    description: "For a new entry only: the sign-in page's https address."
   argument :to, :string, required: false, max_length: 200, description: "Who you will send the link to, for the person approving."
   asks :approval, even_approving_everything: true
   reaches_others
@@ -33,16 +38,20 @@ class Tool::AskOutsideForSignIn < Tool
     "Let #{arguments["to"].presence || "someone outside"} fill the sign-in #{arguments["name"]}?"
   end
 
-  def approval_note(_arguments)
-    "A link anyone holding it can use once, within #{SignInLink::LASTS.inspect}, to save a username and password into this " \
-      "empty entry. #{agent} sends it on, and never sees what is typed. You can revoke it from this thread."
+  def approval_note(arguments)
+    into = arguments["site"].present? ? "this entry, or a new one for #{arguments["site"]}," : "this empty entry,"
+    "A link anyone holding it can use once, within #{SignInLink::LASTS.inspect}, to save a username, password and security " \
+      "answers into #{into} and attach files. #{agent} sends it on, never sees what is typed, and can save the files on its " \
+      "computer. You can revoke it from this thread."
   end
 
-  def call(name:, **)
+  def call(name:, site: nil, **)
     raise Refusal, refusal if refusal
-    found = DurableAssistants::Passbolt.find_by_name(agent, name)
-    raise Refusal, "#{found.name} #{NOT_EMPTY}" if DurableAssistants::Passbolt.sign_in(agent, found.id).password.present?
-    link, token = SignInLink.issue!(invocation, entry_id: found.id, name: found.name)
+    vault = DurableAssistants::Passbolt
+    found = vault.sign_ins(agent).find { it.name.casecmp?(name) }
+    raise Refusal, "Nothing called #{name} is shared with the agents. To make a new one, give its site." unless found || site
+    raise Refusal, "#{found.name} #{NOT_EMPTY}" if found && vault.sign_in(agent, found.id).password.present?
+    link, token = SignInLink.issue!(invocation, entry_id: found&.id, name: found&.name || name, address: (site unless found))
     { link: URI.join(DurableAssistants.config(:app, :url).to_s, Rails.application.routes.url_helpers.sign_in_link_path(token)).to_s,
       expiresAt: link.expires_at.iso8601 }
   rescue DurableAssistants::Passbolt::Error => error

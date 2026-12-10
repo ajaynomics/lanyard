@@ -9,21 +9,30 @@ class AgentMailer < ApplicationMailer
   # Only after the server answered: a delivery that raised skips this.
   after_deliver { @sent_through&.file_in_sent(message.encoded) }
 
-  # To its own person, when it waits on them and they have no device to
-  # notify (Conversation::Notifiable): what a notice would say, and the way back.
+  # To its own person, when a card waits on them and they have no device to
+  # notify (Conversation::Notifiable): what the card asks, in its own words
+  # (Invocation#card_title), and a link to the card itself.
   # The app's notice rather than the agent's words, so it goes the install's
   # way even where the agent has its own account: it must arrive while the
-  # vault is down, and its link into the thread is for the workspace's people,
+  # vault is down, and its link to the card is for the workspace's people,
   # not the forced Bcc. Where its workspace has its own mail domain, it goes
   # from there, through that domain's server (Workspace::MailDomain); a vault
   # that can't be read then is tried again (MailDeliveryJob).
-  def needs_you(conversation, to:, title:, body:)
-    @body = body
-    @url = conversation_url(conversation, **conversation.agent.workspace.brand.url_options)
-    agent = conversation.agent
-    mail from: email_address_with_name(agent.email_address, agent.name), to: to, subject: title,
+  def needs_you(card, to:)
+    agent = card.conversation.agent
+    if (scope = params[:notice_scope])
+      audience = Push::Audience.find(agent.workspace.memberships, scope)
+      return unless audience&.agent == agent && audience.user.email == to && audience.fallback_mail?
+    end
+
+    title = card.card_title.presence
+    # A question asked without waiting has let her go on; anything else waits on the answer.
+    waits = card.asked_later? ? "Answer when you can." : "I’ll hold this until you answer."
+    url = approval_url(card, **agent.workspace.brand.url_options)
+    mail from: email_address_with_name(agent.email_address, agent.name), to: to,
+      subject: "#{agent.name}: #{title || "one thing needs your answer"}",
       delivery_method_options: agent.workspace.mail_domain&.delivery_options do |format|
-      format.text { render plain: "#{@body}\n\nAnswer it here: #{@url}\n" }
+      format.text { render plain: [ title, waits, "Answer here: #{url}", agent.name ].compact.join("\n") + "\n" }
     end
   end
 
@@ -48,7 +57,10 @@ class AgentMailer < ApplicationMailer
   #
   # message_id: the Message-ID the call chose and recorded before sending
   # (Dispatch), by which its Sent folder is asked whether it went.
-  def message_from(agent, to:, subject:, body:, cc: [], bcc: [], in_reply_to: nil, files: [], message_id: nil, from: nil)
+  #
+  # auto_replied: sent unasked (Conversation::AnswerBack), so marked
+  # Auto-Submitted (RFC 3834) and never answered by another agent's own.
+  def message_from(agent, to:, subject:, body:, cc: [], bcc: [], in_reply_to: nil, files: [], message_id: nil, from: nil, body_format: nil, auto_replied: false)
     account = agent.named_mail_accounts.find { it.address == from } || agent.mail_account
     account&.refuse_sending!
     account&.refuse_unusable!
@@ -56,11 +68,12 @@ class AgentMailer < ApplicationMailer
     own = @sent_through = account if account&.usable? && from.in?([ nil, account.address ])
     headers["In-Reply-To"] = headers["References"] = "<#{in_reply_to}>" if in_reply_to
     headers["Message-ID"] = "<#{message_id}>" if message_id
+    headers["Auto-Submitted"] = "auto-replied" if auto_replied
     files.each_with_index { |(name, bytes), index| attachments[attachments[name] ? "#{index + 1}-#{name}" : name] = bytes }
     mail from: own&.from || email_address_with_name(agent.email_address, agent.name), to: to, cc: cc.presence,
       bcc: [ *bcc, account&.forced_bcc, agent.mail_account&.forced_bcc ].compact.uniq.presence, subject: subject,
       delivery_method_options: own&.delivery_options || agent.workspace.mail_domain&.delivery_options do |format|
-      written(format, body)
+      written(format, body, markdown: body_format == "markdown")
     end
   end
 
@@ -95,10 +108,10 @@ class AgentMailer < ApplicationMailer
   end
 
   private
-    def written(format, body)
+    def written(format, body, markdown: false)
       email_body = DurableAssistants::EmailBody.new(body)
       format.text(content_transfer_encoding: DurableAssistants::EmailBody::TEXT_ENCODING) { render plain: email_body.encoded_text }
-      format.html { render html: email_body.html }
+      format.html { render html: (markdown ? MarkdownBody.render(body) : email_body.html) }
     end
 
     # Mail's own Content-Type for the part says text/calendar and no more; the

@@ -18,6 +18,12 @@ class ChromeSharedMemoryTest < ActiveSupport::TestCase
     assert ChromeSharedMemory.room?(512 * MB)
   end
 
+  test "with several workers, /dev/shm needs room for each of their Chromes" do
+    assert_not ChromeSharedMemory.room?(2048 * MB - 1, workers: 4)
+    assert ChromeSharedMemory.room?(2048 * MB, workers: 4)
+    assert_equal [ "--disable-dev-shm-usage" ], ChromeSharedMemory.arguments(1024 * MB, workers: 4)
+  end
+
   test "a /dev/shm whose size can't be read counts as too small, as before" do
     assert_equal 0, ChromeSharedMemory.size("/nonexistent/shm")
     assert_equal [ "--disable-dev-shm-usage" ], ChromeSharedMemory.arguments(ChromeSharedMemory.size("/nonexistent/shm"))

@@ -67,7 +67,7 @@ class HelperMessagesTest < ApplicationSystemTestCase
       visit conversation_path(conversation)
       fill_in "Message for the helper working on: Book a table.", with: "For four."
       within("##{Invocation.dom_target('toolu_g')}_helper") { click_on "Message" }
-      assert_text "That helper had already finished, so it didn't get your message."
+      assert_text "That helper had already finished, so it didn’t get your message."
       assert_no_selector "##{Invocation.dom_target('toolu_g')}_helper .helper__messages"
     end
   end

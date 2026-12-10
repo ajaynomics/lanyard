@@ -1,0 +1,7 @@
+# Who is emailed when something on the install needs a person (today: the cap
+# on awake computers is reached, Conversation::Notifiable#tell_computers_full).
+# Only an address list: it grants no powers, unlike ACCESS__ADMINS.
+# Comma-separated; empty emails nobody.
+<% list = ->(value) { (value || "").split(",").map { it.strip.downcase }.compact_blank } %>
+shared:
+  emails: <%= list.(Rails.app.creds.option(:alerts, :emails)).to_json %>

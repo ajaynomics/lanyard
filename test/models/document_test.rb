@@ -18,6 +18,17 @@ class DocumentTest < ActiveSupport::TestCase
     assert_equal 2, @document.number
   end
 
+  test "a list reads a document's length from beside its body, and a version's from before from its words" do
+    version = @document.versions.sole
+    length = version.body.length
+    # As words SQL cannot measure, once they are encrypted.
+    version.update_column(:body, "made-up-ciphertext")
+    assert_equal length, @agent.documents.with_size.find(@document.id).size
+
+    version.update_columns(body: "Day 1: Lisbon\n", body_characters: nil)
+    assert_equal 14, @agent.documents.with_size.find(@document.id).size
+  end
+
   test "the same words again make no new version" do
     assert_no_difference -> { @document.versions.count } do
       @document.revise(@document.body, by: "person")
@@ -63,6 +74,16 @@ class DocumentTest < ActiveSupport::TestCase
     DIFF
 
     @document.seen!
+    assert_empty @agent.documents.changed_since_seen
+  end
+
+  test "the first version waits to be seen, but a document with no version does not" do
+    draft = @agent.documents.create!(title: "Draft")
+    @agent.documents.create!(title: "Empty")
+    draft.revise("First words", by: "person")
+
+    assert_equal [ draft ], @agent.documents.changed_since_seen.to_a
+    draft.seen!
     assert_empty @agent.documents.changed_since_seen
   end
 
@@ -124,4 +145,28 @@ class DocumentTest < ActiveSupport::TestCase
     assert_not @agent.documents.new(title: "  Trip   plan ").valid?
     assert create_user(name: "Robin").agents.sole.documents.new(title: "Trip plan").valid?
   end
+
+  # The cable database keeps every broadcast whether or not a page listens: a document's whole view, sent to each of
+  # its agent's threads, was its largest share. A page showing it fetches the view instead.
+  test "a new version tells each of its agent's threads to fetch the view, and sends none of it" do
+    thread = @agent.conversation
+    branch = @agent.conversations.create!(parent: thread, root: thread, request_id: "branch")
+    body = "Day 4: Évora, by the Roman temple. " * 600
+
+    on_branch = nil
+    on_thread = capture_turbo_stream_broadcasts(thread) do
+      on_branch = capture_turbo_stream_broadcasts(branch) { @document.revise(body, by: "agent") }
+    end
+
+    { thread => on_thread, branch => on_branch }.each do |conversation, streams|
+      stream = streams.sole
+      assert_equal [ "refetch", ActionView::RecordIdentifier.dom_id(@document, :view), routes.conversation_document_view_path(conversation, @document) ],
+        [ stream["action"], stream["target"], stream["src"] ]
+      assert_not_includes stream.to_html, "Évora"
+      assert_operator stream.to_html.bytesize, :<, 1.kilobyte
+    end
+  end
+
+  private
+    def routes = Rails.application.routes.url_helpers
 end

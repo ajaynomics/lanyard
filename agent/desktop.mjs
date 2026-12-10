@@ -40,7 +40,9 @@ export const desktop = defineTool({
   async execute(args, api, context) {
     const env = api.env;
     if (!env?.id?.startsWith('sprites:')) throw new Error('This agent\'s computer has no screen.');
-    let answer = await deskAction(env.id.slice('sprites:'.length), args, { maxBytes: MAX_ANSWER });
+    // The env's own, which wakes its Sprite first (computers.mjs), when it has one.
+    const desk = env.onDesk ?? ((action, options) => deskAction(env.id.slice('sprites:'.length), action, options));
+    let answer = await desk(args, { maxBytes: MAX_ANSWER });
     // No answer, or a failed bridge: an old relay resets the connection about
     // half the time, so both mean "try the old way".
     if (!answer) answer = await oldDesk(env, args, context);
@@ -70,11 +72,13 @@ export const desktopExtension = defineExtension({ name: DESKTOP_EXTENSION, tools
 
 export const RETAINED_DESKTOP_EXTENSION = 'omakase.retained-desktop';
 // With the other tools that act on that screen (browser.mjs retainedVisit).
+// `targetFor` answers the kept Sprite (computers.mjs, spritesComputers' `retained`),
+// whose `onDesk` wakes it first, as the conversation's own Sprite's does.
 export const retainedDesktop = (targetFor, others = []) => defineExtension({ name: RETAINED_DESKTOP_EXTENSION, tools: [defineTool({
   ...desktop,
   async execute(args, api, context) {
-    const name = await targetFor(api, context);
-    const answer = await deskAction(name, args, { maxBytes: MAX_ANSWER, existing: true });
+    const sprite = await targetFor(api, context);
+    const answer = await sprite.onDesk(args, { maxBytes: MAX_ANSWER });
     if (!answer) throw new Error('The retained screen is unavailable.');
     return picture(answer);
   }

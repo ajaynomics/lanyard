@@ -31,7 +31,7 @@ class InstallConnectorsOptInTest < ActionDispatch::IntegrationTest
 
     refused = McpServer.turn_on(personal, "wiki")
     assert_not refused.persisted?
-    assert_match "needs this workspace's own key", refused.errors.full_messages.to_sentence
+    assert_match "needs this workspace’s own key", refused.errors.full_messages.to_sentence
     assert_empty personal.mcp_servers.reload.where.not(install: nil)
 
     personal.install_connectors.create!(name: "wiki", url: ACORN_WIKI, api_key: "member-wiki-key")
@@ -133,7 +133,7 @@ class InstallConnectorsOptInTest < ActionDispatch::IntegrationTest
     assert_not wiki.reload.enabled?
     patch connector_path(wiki), params: { connector: { enabled: true } }
     assert_not wiki.reload.enabled?
-    assert_equal "Only Member or the install's owner turns wiki on.", flash[:alert]
+    assert_equal "Only Member or the install’s owner turns wiki on.", flash[:alert]
 
     sign_in_via_ajent(subject: "sub-member", email: "member@example.com", name: "Member")
     get workspace_path(household)
@@ -153,7 +153,7 @@ class InstallConnectorsOptInTest < ActionDispatch::IntegrationTest
     assert_empty stale.request_headers, "never the install's key"
     refused = McpServer.turn_on(Workspace.make(name: "Desk", owner: @operator), "wiki")
     assert_not refused.persisted?
-    assert_match "needs this workspace's own key", refused.errors.full_messages.to_sentence
+    assert_match "needs this workspace’s own key", refused.errors.full_messages.to_sentence
 
     household = Workspace.make(name: "Household", owner: @member)
     household.memberships.create!(user: @operator, role: "member")

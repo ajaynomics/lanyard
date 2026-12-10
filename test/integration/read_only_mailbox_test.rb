@@ -198,11 +198,12 @@ class ReadOnlyMailboxTest < ActionDispatch::IntegrationTest
     # three, helpers' three, read_skill, send_email and the five calendar tools;
     # since #84 withdraw_question and #85 waiting_messages too, looked up
     # beside ask_person, #251's withdraw_card, which every agent has, and the
-    # canvas's list_documents and delete_document looked up as well, so 30 own
+    # canvas's list_documents and delete_document looked up as well, and ask 15's
+    # link_to_connect and disconnect_connector, so 32 own
     # and none more declared.
     agent.skills.create!(name: "handover", description: "What the colleague left.", body: "Read their Sent first.")
     before = agent.reload.own_tools.map(&:tool_name)
-    assert_equal 30, before.size, before.inspect
+    assert_equal 32, before.size, before.inspect
     declared = agent.tool_count
     assert_equal 15 + agent.sidecar_tool_names.size + agent.lookup_sidecar_tool_names.size, declared,
       "those in Tool::Catalog::CORE, the five calendar tools among them, and the sidecar's own, tool_search among them"
@@ -233,11 +234,11 @@ class ReadOnlyMailboxTest < ActionDispatch::IntegrationTest
 
     def run_call(arguments, call_id: "c1")
       payload = -> { post "/agent/invocations", params: invocation_payload(@conversation, tool: "send_email", arguments:, call_id:), headers: rails_bearer, as: :json }
-      with_setting(:access, :emails, [ "alice@example.com" ]) do
-        payload.call
-        perform_enqueued_jobs(only: InvocationCallJob)
-        payload.call
-      end
+      payload.call
+      approve_if_waiting(@conversation, call_id)
+      payload.call
+      perform_enqueued_jobs(only: InvocationCallJob)
+      payload.call
     end
 
     def raw(from: "client@example.net", to: "old@example.com", id:, subject: "Hello", body: "Hi.")

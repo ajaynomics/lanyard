@@ -41,6 +41,8 @@ class McpClientSecretSetup < ApplicationRecord
     end
 
     def eligible?(connector)
+      return false if connector.unavailable_in_self_serve?
+
       connector.conversation&.workspace == connector.workspace && connector.conversation_id.present? &&
         connector.enabled? && connector.url.present? && !connector.command? && !connector.own_listing? &&
         connector.install.nil? && connector.oauth_app.nil? && !connector.authorized_by_header? &&

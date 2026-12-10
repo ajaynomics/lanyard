@@ -1,8 +1,8 @@
-# The person approves each use. The password goes from the password manager to
+# Absent an exact standing grant, the person approves each use. The password goes from the password manager to
 # the browser on the agent's computer, never to the model: this records only
 # which sign-in was used, and the sidecar, seeing `fills`, asks for the
 # password once (Sidecar::SignInsController) and types it into the tab
-# visit_website last opened, only in a page or frame on the sign-in's own site.
+# visit_website last opened, only in a page or frame on the saved origin.
 # Its security_question step does the same with the answers saved with it,
 # answering the question that page asks, and nothing when none is the same.
 # Given password_fields, only those password boxes get the password, so a site
@@ -10,8 +10,8 @@
 # the selectors are the agent's own words, so they are kept, never the password.
 class Tool::SignInWithSavedPassword < Tool
   description "Fill in a saved sign-in (see list_saved_sign_ins) on the page you last opened with visit_website " \
-    "(its own tab in the screen's browser; open a sign-in page another link opened with visit_website first), in that page or a frame in it that is on that sign-in's site, with its account number too where the page has a box for one. You never see the password. Then press the page's sign-in button with the desktop tool. " \
-    "The person approves it first. When the site then asks a security question, use it again with step security_question: " \
+    "(its own tab in the screen's browser; open a sign-in page another link opened with visit_website first), in that page or a frame on the exact HTTPS origin saved in the password manager. You never see the password. Then press the page's sign-in button with the desktop tool. " \
+    "The person approves it first unless the workspace owner has allowed this exact saved sign-in for this agent and HTTPS origin. When the site then asks a security question, use it again with step security_question: " \
     "the saved answer to that exact question is filled and sent, and you never see it. " \
     "To set a password from a saved sign-in on a page that asks for it twice (a new password and a box to confirm it), " \
     "name each password box with password_fields: only those boxes are filled, with the password and nothing else."
@@ -21,7 +21,8 @@ class Tool::SignInWithSavedPassword < Tool
   argument :password_fields, :array, required: false, min_items: 1, max_items: 4, items: { type: "string", minLength: 1, maxLength: 200 },
     description: "For the sign_in step only: a CSS selector for each password box to fill, such as the new password box and its confirm box. " \
       "Each must be a password box on the page; nothing else is filled."
-  # Each fill needs its own approval: the password goes only soon after one.
+  # A general approval policy cannot skip this card; the exact screen check
+  # can apply only a separate, scoped grant (Invocation::SavedSignIn).
   asks :approval, always: false, even_approving_everything: true
   reaches_others
   effect :external
@@ -38,18 +39,44 @@ class Tool::SignInWithSavedPassword < Tool
 
   def self.fills? = true
 
+  SCREEN_CHECK = "exact-origin-v1".freeze
+
+  # Keep the ID in Rails. The sidecar checks a canonical origin from these
+  # exact vault addresses, and redemption requires the same metadata again.
+  def self.binding(server, metadata)
+    Digest::SHA256.hexdigest([ server, metadata.values_at("id", "name", "uris") ].to_json)
+  end
+
   FIELDS_ON_QUESTION = "password_fields are for the sign_in step only, not security_question.".freeze
   RESERVED = "That sign-in belongs to your own mail or calendar account, so it can't be filled in a browser.".freeze
+  GUEST_LAUNCHER_UNAVAILABLE = "This machine's browser-user launcher isn't set up.".freeze
 
   # Refused before anyone is asked, and again when the password is collected
   # (Invocation#redeem_sign_in), in case the account took it meanwhile.
-  def refusal = (RESERVED if agent.reserved_sign_in?(arguments["name"]))
+  def refusal
+    return GUEST_LAUNCHER_UNAVAILABLE if agent.computer&.guest_screen_selected?
+
+    RESERVED if agent.reserved_sign_in?(arguments["name"])
+  end
 
   def call(name:, step: "sign_in", password_fields: nil)
+    raise Refusal, GUEST_LAUNCHER_UNAVAILABLE if agent.computer&.guest_screen_selected?
     raise Refusal, RESERVED if agent.reserved_sign_in?(name)
     raise Refusal, FIELDS_ON_QUESTION if password_fields && step != "sign_in"
-    sign_in = DurableAssistants::Passbolt.find_by_name(agent, name)
-    { signIn: sign_in.name, site: sign_in.address, step:, passwordFields: password_fields, browser: agent.browser_without_desktop }.compact
+    vault = DurableAssistants::Passbolt
+    if step == "security_question"
+      sign_in = vault.find_by_name(agent, name)
+      return { signIn: sign_in.name, site: sign_in.address, step:, browser: agent.browser_without_desktop }.compact
+    end
+
+    sign_in, server = vault.screen_sign_in_choice(agent, name)
+    sites = sign_in.addresses
+    unless sign_in.id.present? && sites.is_a?(Array) && sites.present? && sites.all?(String)
+      raise Refusal, "The saved sign-in has no usable HTTPS site in the password manager."
+    end
+    metadata = { "id" => sign_in.id, "name" => sign_in.name, "uris" => sites }
+    { signIn: sign_in.name, site: sign_in.address, sites:, step:, passwordFields: password_fields, screenCheck: SCREEN_CHECK,
+      signInBinding: { id: sign_in.id, digest: self.class.binding(server, metadata) } }.compact
   rescue DurableAssistants::Passbolt::Error => error
     raise Refusal, error.message
   end

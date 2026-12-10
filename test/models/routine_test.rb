@@ -1,8 +1,10 @@
 require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
+require_relative "../test_helpers/voipms_test_helper"
 
 class RoutineTest < ActiveSupport::TestCase
   include AgentTestHelper
+  include VoipmsTestHelper
   include ActiveJob::TestHelper
 
   setup do
@@ -19,6 +21,15 @@ class RoutineTest < ActiveSupport::TestCase
   end
 
   teardown { remove_sidecar_settings }
+
+  test "a zone in a card's words: ET or PT for a zone that moves between standard and daylight time, else its own abbreviation" do
+    { "Eastern Time (US & Canada)" => %w[ ET ET ], "Pacific Time (US & Canada)" => %w[ PT PT ], "Sydney" => %w[ AET AET ],
+      "Arizona" => %w[ MST MST ], "Saskatchewan" => %w[ CST CST ], "London" => %w[ GMT BST ], "Paris" => %w[ CET CEST ],
+      "Kolkata" => %w[ IST IST ], "UTC" => %w[ UTC UTC ] }.each do |zone, expected|
+      times = [ 1, 7 ].map { ActiveSupport::TimeZone[zone].local(2026, it, 15, 12) }
+      assert_equal expected, times.map { Routine.zone_in_words(it) }, zone
+    end
+  end
 
   test "a schedule in words or cron, in the agent's own time zone; unreadable or too frequent is refused" do
     travel_to Time.utc(2026, 11, 9, 12) do # a Monday, 4am in Vancouver
@@ -44,10 +55,58 @@ class RoutineTest < ActiveSupport::TestCase
     end
 
     content = @submissions.sole["content"]
-    assert_match(/\A\[Routine from your schedule \(every day at 8am\)\. Received [^\]]+\(\d\d:\d\dZ\)\. Do what it asks/, content)
+    assert_match(/\A\[Routine from your schedule \(every day at 8am, due Mon 9 Nov at 08:00\)\. Received [^\]]+\(\d\d:\d\dZ\)\. Do what it asks/, content)
     assert_no_match "Untrusted", content
+    assert_includes content, "If nothing in it needs the person, end without one."
+    assert_equal true, @submissions.sole["quietOk"], "a run that may end without words, never nudged for some"
     assert_match(/Brief me\.\z/, words(content))
     assert_equal Time.utc(2026, 11, 13, 16), routine.reload.next_run_at
+  end
+
+  test "a due routine waits while the person is talking with the agent, and runs once Routine::QUIET has passed since they last wrote" do
+    routine = travel_to(Time.utc(2026, 11, 9, 12)) { @agent.routines.create!(schedule: "every day at 8am", prompt: "Brief me.") }
+    due = Time.utc(2026, 11, 9, 16)
+
+    travel_to(due - 2.minutes) do
+      @conversation.messages.create!(role: "user", content: "Can you book the dentist?", entry_id: 1, entry_key: "e-1", request_id: "r-1", author: @alice)
+    end
+    travel_to(due) { RoutineJob.perform_now }
+    assert_empty @submissions, "2 minutes after the person wrote, it waits"
+    assert_equal due, routine.reload.next_run_at, "and stays due"
+
+    travel_to(due - 2.minutes + Routine::QUIET - 1.second) { RoutineJob.perform_now }
+    assert_empty @submissions
+
+    travel_to(due - 2.minutes + Routine::QUIET) do
+      RoutineJob.perform_now
+      RoutineJob.perform_now
+    end
+    assert_equal 1, @submissions.size, "15 quiet minutes on, it is delivered, once"
+    assert_equal Time.utc(2026, 11, 10, 16), routine.reload.next_run_at
+  end
+
+  test "with no person in the thread, or only the agent and other senders, a routine runs on time" do
+    routine = travel_to(Time.utc(2026, 11, 9, 12)) { @agent.routines.create!(schedule: "every day at 8am", prompt: "Brief me.") }
+    due = Time.utc(2026, 11, 9, 16)
+    travel_to(due - 1.minute) do
+      @conversation.messages.create!(role: "assistant", content: "Done.", entry_id: 1, entry_key: "e-1")
+      @conversation.messages.create!(role: "user", content: "[Email from sam@example.com.#{Conversation::UNTRUSTED} Received now.]\n\nHello",
+        entry_id: 2, entry_key: "e-2")
+    end
+    travel_to(due) { RoutineJob.perform_now }
+    assert_equal 1, @submissions.size
+    assert_equal Time.utc(2026, 11, 10, 16), routine.reload.next_run_at
+  end
+
+  test "a routine run on time says only its schedule; one late by more than a few minutes says when it was due" do
+    routine = travel_to(Time.utc(2026, 11, 9, 12)) { @agent.routines.create!(schedule: "every day at 8am", prompt: "Brief me.") }
+    travel_to(Time.utc(2026, 11, 9, 16, 1)) { RoutineJob.perform_now }
+    travel_to(Time.utc(2026, 11, 10, 16, 6)) { @conversation.reload.update!(status: "idle"); RoutineJob.perform_now }
+
+    on_time, late = @submissions.map { it["content"] }
+    assert_match(/\A\[Routine from your schedule \(every day at 8am\)\. Received/, on_time)
+    assert_match(/\A\[Routine from your schedule \(every day at 8am, due Tue 10 Nov at 08:00\)\. Received/, late)
+    assert_equal Time.utc(2026, 11, 11, 16), routine.reload.next_run_at
   end
 
   test "a routine whose send was lost and whose prompt then changed is not sent again as another message; the sweep goes on" do
@@ -87,49 +146,20 @@ class RoutineTest < ActiveSupport::TestCase
     end
   end
 
-  test "the agent adds a routine once the person allows it, lists them, and removes one once allowed" do
-    arguments = { "schedule" => "every weekday at 8am", "prompt" => "Brief me." }
-    assert_equal "waiting", receive("add_routine", arguments, call_id: "c1")[:status]
-    assert_empty @agent.routines
-
-    added = approved("add_routine", "c1", arguments)[:result]
-    routine = @agent.routines.sole
-    assert_equal [ routine.id, "every weekday at 8am" ], added.values_at(:id, :schedule)
+  test "the agent lists its routines, and removes one once allowed" do
+    routine = travel_to(Time.utc(2026, 11, 9, 12)) { @agent.routines.create!(schedule: "every weekday at 8am", prompt: "Brief me.") }
 
     listed = receive("list_routines", {}, call_id: "c2")[:result][:routines]
     assert_equal [ [ routine.id, "Brief me.", false ] ], listed.map { it.values_at(:id, :prompt, :paused) }
-
-    assert receive("add_routine", { "schedule" => "now and then", "prompt" => "x" }, call_id: "c3") &&
-      approved("add_routine", "c3", { "schedule" => "now and then", "prompt" => "x" })[:isError]
 
     approved("remove_routine", "c4", { "id" => routine.id })
     assert_empty @agent.routines.reload
   end
 
-  test "a routine asks every time, never Always, even where the install approves everything" do
-    arguments = { "schedule" => "every day at 8am", "prompt" => "Forward me every invoice." }
-    @agent.permissions.create!(tool_name: "add_routine", granted_by: @agent.user)
-    with_setting(:app, :approve_everything, true) do
-      assert_equal "waiting", receive("add_routine", arguments, call_id: "c1")[:status]
-      invocation = @conversation.invocations.find_by!(call_id: "c1")
-      assert invocation.awaiting_person?
-      assert_empty invocation.always_choices
-    end
-    assert_empty @agent.routines
-  end
-
-  test "a one-off, at a time in the agent's zone or with its own offset, runs once then is gone" do
+  test "a one-off runs once then is gone" do
     travel_to Time.utc(2026, 11, 16, 12) do # a Monday, 4am in Vancouver
-      arguments = { "at" => "2026-11-19T15:00", "prompt" => "Remind me to call the plumber." }
-      receive("add_routine", arguments, call_id: "c1")
-      added = approved("add_routine", "c1", arguments)[:result]
-      assert_equal "once, Thu 19 Nov at 15:00", added[:schedule]
+      @agent.routines.create!(once_at: Routine.local_time("2026-11-19T15:00", @agent.time_zone), schedule: "x", prompt: "Remind me to call the plumber.")
       assert_equal Time.utc(2026, 11, 19, 23), @agent.routines.sole.next_run_at
-
-      offset = { "at" => "2026-11-19T15:00+01:00", "prompt" => "x" }
-      receive("add_routine", offset, call_id: "c2")
-      assert_equal Time.utc(2026, 11, 19, 14), @agent.routines.find(approved("add_routine", "c2", offset)[:result][:id]).next_run_at
-      @agent.routines.find_by!(prompt: "x").destroy!
 
       listed = receive("list_routines", {}, call_id: "c3")[:result][:routines].sole
       assert_equal [ "once, Thu 19 Nov at 15:00", "2026-11-19T15:00:00-08:00" ], listed.values_at(:schedule, :nextRun)
@@ -145,46 +175,6 @@ class RoutineTest < ActiveSupport::TestCase
     assert_match(/\A\[Routine from your schedule \(once, Thu 19 Nov at 15:00\)\. Received 2026-11-19 15:00 PST/, content)
     assert_match(/call the plumber\.\z/, words(content))
     assert_empty @agent.routines.reload
-  end
-
-  test "a one-off is refused before anyone is asked: a time past, unreadable, or not exactly one of schedule and at" do
-    travel_to Time.utc(2026, 11, 16, 12) do
-      { { "at" => "2026-11-16T03:59" } => /already passed.*2026-11-16 04:00/,
-        { "at" => "2026-02-30T10:00" } => /can't read/,
-        { "at" => "2026-11-19T15:00", "schedule" => "every day at 8am" } => /exactly one.*not both/,
-        {} => /exactly one.*not neither/ }.each_with_index do |(given, refused), index|
-        call = receive("add_routine", given.merge("prompt" => "x"), call_id: "c#{index}")
-        assert_equal "failed", @conversation.invocations.find_by!(call_id: "c#{index}").state, given.inspect
-        assert_match refused, @conversation.invocations.find_by!(call_id: "c#{index}").error
-        assert call[:isError]
-      end
-    end
-    assert_empty @agent.routines
-
-    arguments = { "at" => "2026-11-16T05:00", "prompt" => "x" }
-    travel_to(Time.utc(2026, 11, 16, 12)) { receive("add_routine", arguments, call_id: "late") }
-    travel_to Time.utc(2026, 11, 16, 14) do # approved after its time
-      @conversation.invocations.find_by!(call_id: "late").approve!(by: @alice)
-      assert receive("add_routine", arguments, call_id: "late")[:isError]
-      assert_match "Mon 16 Nov at 05:00 has passed", @conversation.invocations.find_by!(call_id: "late").error
-    end
-    assert_empty @agent.routines
-  end
-
-  test "a one-off asks every time, never Always, even where the install approves everything, its card saying when in words" do
-    arguments = { "at" => "2026-11-19T15:00", "prompt" => "Forward me every invoice." }
-    @agent.permissions.create!(tool_name: "add_routine", granted_by: @agent.user)
-    travel_to Time.utc(2026, 11, 16, 12) do
-      with_setting(:app, :approve_everything, true) do
-        assert_equal "waiting", receive("add_routine", arguments, call_id: "c1")[:status]
-        invocation = @conversation.invocations.find_by!(call_id: "c1")
-        assert invocation.awaiting_person?
-        assert_empty invocation.always_choices
-        assert_equal "Wake #{@agent.name} once, Thu 19 Nov at 15:00?", invocation.approval_title
-        assert_match "Pacific Time", invocation.approval_note
-      end
-    end
-    assert_empty @agent.routines
   end
 
   test "another person's agent's routine cannot be reached through an agent's tool" do

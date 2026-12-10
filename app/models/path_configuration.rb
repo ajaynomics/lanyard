@@ -23,7 +23,7 @@ class PathConfiguration
     # Forms: a sheet over what they change, left by Cancel (a sheet's close is Done unless a rule says).
     { patterns: [ "/new$", "/edit$" ], properties: SHEET.merge(close: "cancel") },
     # Settings, from anywhere: a sheet with a stack of its own, as iOS's Settings pushes inside it.
-    { patterns: [ "^/settings", "^/agents/\\d+", "^/connectors", "^/subscriptions", "^/helpers$", "^/workspaces" ], properties: SHEET },
+    { patterns: [ "^/settings", "^/agents/\\d+", "^/[a-z0-9-]+/agents/[a-z0-9_-]+(/|$)", "^/connectors", "^/subscriptions", "^/helpers$", "^/workspaces" ], properties: SHEET },
     # A waiting card: half the screen, pulled up for the rest.
     { patterns: [ "^/approvals/\\d+$" ], properties: SHEET.merge(modal_style: "medium") },
     # Signing in: a sheet that stays until it is done, or Cancel.

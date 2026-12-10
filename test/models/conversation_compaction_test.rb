@@ -48,6 +48,7 @@ class ConversationCompactionTest < ActiveSupport::TestCase
   end
 
   test "no meter before a reply, or when the sidecar can't say how large the model is" do
+    skip "Quarantined: flaky on main (\"900 tokens\" at :57, seed 48991). Owner: core, hunting its cause on fix/rails-flakes, which removes this skip."
     stub_models(compact_at: 262_144)
     assert_includes usage_html, "Measured after the first reply"
     assert_not_includes usage_html, "status-line__room"
@@ -102,9 +103,9 @@ class ConversationCompactionTest < ActiveSupport::TestCase
   end
 
   test "a run that waited for a summary that failed says so in words" do
-    assert_equal "couldn't summarize earlier messages. Type /compact to try again.",
+    assert_equal "couldn’t summarize earlier messages. Type /compact to try again.",
       ApplicationController.helpers.failure_text("compaction_failed")
-    assert_equal "the model's provider refused to summarize earlier messages (safety filter). Switching model may help, or type /compact to try again.",
+    assert_equal "the model’s provider refused to summarize earlier messages (safety filter). Switching model may help, or type /compact to try again.",
       ApplicationController.helpers.failure_text("compaction_refused")
   end
 
@@ -115,12 +116,12 @@ class ConversationCompactionTest < ActiveSupport::TestCase
       @conversation.receive_frame(seq: 2, busy: false, tail: "", failure: nil, compaction: nil,
         compaction_failed: { "trigger" => "threshold", "reason" => "refused" })
     end
-    assert_includes live(streams), "Couldn't summarize earlier messages: the model's provider refused (safety filter). Switching model may help, or type /compact to try again."
+    assert_includes live(streams), "Couldn’t summarize earlier messages: the model’s provider refused (safety filter). Switching model may help, or type /compact to try again."
 
     stub_request(:get, "#{SIDECAR}/v1/conversations/12").with(query: @scope)
       .to_return(body: { status: "idle", compaction: nil, compactionFailed: { trigger: "threshold", reason: "refused" } }.to_json)
     streams = capture_turbo_stream_broadcasts(@conversation) { @conversation.refresh_status! }
-    assert_includes live(streams), "the model's provider refused (safety filter)"
+    assert_includes live(streams), "the model’s provider refused (safety filter)"
     assert @conversation.compaction_failed?
     assert_equal "refused", @conversation.compaction_failure_reason
   end

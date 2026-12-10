@@ -13,7 +13,7 @@ class IncomingMessageTest < ActionView::TestCase
   end
 
   test "a queued peer message renders exactly as the same message in the thread, its Markdown as HTML" do
-    content = Conversation.received(MARKDOWN, from: "maya/ajent, task t-1", via: "Concourse mail", answer: "Reply with concourse_reply.")
+    content = Conversation.received(MARKDOWN, from: "maya/assistant, task t-1", via: "Concourse mail", answer: "Reply with concourse_reply.")
 
     render partial: "conversations/queued", locals: { conversation: @conversation, items: [ { "id" => "31", "mode" => "followUp", "text" => content, "pictures" => 0 } ] }
     queued = body_of(rendered)
@@ -48,6 +48,19 @@ class IncomingMessageTest < ActionView::TestCase
     render partial: "messages/message", locals: { message: @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "user", content: content) }
     assert_match "* one", body_of(rendered)
     assert_nil Nokogiri::HTML5.fragment(rendered).at("li")
+  end
+
+  # An owner mailed Jane from the address she signed up with, and it showed
+  # as "Not from you". A member's own address is theirs; anyone else's is not.
+  test "mail from the owner's sign-up address, or another member's, is not marked as someone else's" do
+    @conversation.agent.workspace.memberships.create!(user: create_user(name: "Bob"), role: "member")
+    shown = [ "Alice <alice@example.com>", "BOB@example.com", "Mallory <mallory@example.com>" ].each_with_index.map do |from, index|
+      content = Conversation.received("Lunch?", from: from, via: "Email", answer: "Reply by email.")
+      render(partial: "messages/message", locals: { message: @conversation.messages.create!(entry_key: index.to_s, entry_id: index, role: "user", content: content) })
+        .include?("Not from you")
+    end
+
+    assert_equal [ false, false, true ], shown
   end
 
   private

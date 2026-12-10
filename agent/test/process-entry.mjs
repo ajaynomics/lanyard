@@ -87,7 +87,8 @@ const provider = scriptedProvider(responses);
 // call key appears in <cwd>/decisions.jsonl; every other tool answers at once.
 const members = input.members ?? { alice: ['one'] };
 const callbacks = input.railsUrl ? railsCallbacks(input) : {
-  authorize: async scope => ({ ...scope, allowed: (members[scope.actorId] ?? []).includes(scope.workspaceId), cwd: input.cwd }),
+  authorize: async scope => ({ ...scope, allowed: (members[scope.actorId] ?? []).includes(scope.workspaceId), cwd: input.cwd,
+    voiceVerified: Boolean(scope.voiceProof), ...(scope.voiceSpeaker ? { voiceSpeaker: { name: null, role: 'member' } } : {}) }),
   invoke: async (call, signal) => {
     await appendFile(`${input.cwd}/invocations.jsonl`, JSON.stringify(call) + '\n');
     if (call.tool === input.blockInvocation) await untilAborted(signal);
@@ -99,6 +100,13 @@ const callbacks = input.railsUrl ? railsCallbacks(input) : {
 };
 const app = await createServer(input, { ...provider, ...(input.model ? { model: input.model } : {}), ...callbacks,
   extensions: fixtureExtensions(input.fixtureExtensions, input.cwd) });
+if (input.crashWhenStopSettles && app.runtime) app.runtime.harness.observeCommits({
+  advance({ changes }) {
+    // Cut precisely after the stopped run is stored, before the request can drain the queue.
+    if (changes.some(({ type, value }) => type === 'task' && value.kind === 'pi.generation' &&
+      value.state.status === 'terminal' && value.state.outcome.status === 'aborted')) process.kill(process.pid, 'SIGKILL');
+  }
+});
 const address = await app.listen(0);
 process.send?.({ type: 'ready', port: address.port, readiness: app.readiness() });
 // Test-only IPC inspection of Durable internals. The HTTP API deliberately

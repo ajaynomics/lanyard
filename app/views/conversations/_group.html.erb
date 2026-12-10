@@ -4,9 +4,11 @@
 <%# locals: (group:, list: {}, current: nil) -%>
 <% workspace = group.workspace %>
 <%= tag.section class: "agent-group", id: dom_id(workspace, :group), aria: { labelledby: dom_id(workspace, :group_title) },
-      data: { controller: "reporting-tree", reporting_tree_url_value: conversations_path(list.merge(workspace_id: workspace.id)) } do %>
+      data: { controller: "reporting-tree native--context-menu", reporting_tree_url_value: conversations_path(list.merge(workspace_id: workspace.id)),
+              native__context_menu_title_value: workspace.to_s } do %>
   <%= turbo_stream_from workspace, :conversations, channel: WorkspaceStreamsChannel %>
-  <h2 class="agent-group__title" id="<%= dom_id(workspace, :group_title) %>">
+  <%# In the phone app, holding the name or tapping ⋯ opens the menu as the app's own sheet (native--context-menu). -%>
+  <h2 class="agent-group__title" id="<%= dom_id(workspace, :group_title) %>" data-action="<%= context_menu_hold %>">
     <% own_list = list.key?(:lens) && workspace.personal? %>
     <%= link_to (own_list ? "Yours" : workspace), workspace_path(workspace), class: "agent-group__name", title: "#{workspace} settings" %>
     <%# One piece that never wraps, so a long name gives way to it rather than the counts breaking across lines (#267). -%>
@@ -15,21 +17,25 @@
       <%= tag.span "#{group.waiting} waiting", class: "conversation-row__badge agent-group__waiting" if group.waiting.positive? %>
     </span>
     <%= tag.button type: "button", class: "button agent-group__more", popovertarget: dom_id(workspace, :menu), style: "anchor-name: --#{dom_id(workspace)}",
-          data: { variant: "ghost", size: "icon" }, aria: { label: "#{workspace} menu" }, title: "#{workspace}: new agent, connectors, helpers" do %>
+          data: { variant: "ghost", size: "icon", action: "native--context-menu#open" }, aria: { label: "#{workspace} menu" }, title: "#{workspace}: new agent, connectors, helpers" do %>
       <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
     <% end %>
   </h2>
   <%# Keep each link scoped to this workspace, regardless of which was used last. -%>
   <%= tag.div class: "chat__actions", id: dom_id(workspace, :menu), popover: "auto", style: "position-anchor: --#{dom_id(workspace)}",
         aria: { label: "#{workspace} menu" } do %>
+    <% item = { variant: "outline", size: "sm", native__context_menu_target: "item" } %>
     <div class="chat__actions-group">
-      <%= link_to "New agent here", new_agent_path(workspace_id: workspace.id), class: "button", data: { variant: "outline", size: "sm" } %>
-      <%= link_to "Connectors", workspace_connectors_path(workspace), class: "button", data: { variant: "outline", size: "sm" } %>
-      <%= link_to "Helpers", workspace_helpers_path(workspace), class: "button", data: { variant: "outline", size: "sm" } %>
+      <%= link_to "New agent here", new_agent_path(workspace_id: workspace.id), class: "button", data: item %>
+      <%= link_to workspace.self_serve? ? "Connections" : "Connectors", workspace_connectors_path(workspace), class: "button", data: item %>
+      <%= link_to "Helpers", workspace_helpers_path(workspace), class: "button", data: item unless workspace.self_serve? %>
       <% if workspace.invites_from?(Current.user) %>
-        <%= link_to "Invite people…", workspace_path(workspace, anchor: "invitations_title"), class: "button", data: { variant: "outline", size: "sm" } %>
+        <%= link_to "Invite people…", workspace_path(workspace, anchor: "invitations_title"), class: "button", data: item %>
       <% end %>
-      <%= link_to "Workspace settings", workspace_path(workspace), class: "button", data: { variant: "outline", size: "sm" } %>
+      <% if workspace.owner == Current.user %>
+        <%= link_to "Rename", edit_workspace_path(workspace), class: "button", data: item %>
+      <% end %>
+      <%= link_to "Workspace settings", workspace_path(workspace), class: "button", data: item %>
     </div>
     <button type="button" class="button chat__actions-cancel" popovertarget="<%= dom_id(workspace, :menu) %>" popovertargetaction="hide">Cancel</button>
   <% end %>

@@ -21,10 +21,10 @@ class SkillsTest < ApplicationSystemTestCase
       File.write(File.join(root, "trip/SKILL.md"), skill_md)
       File.write(File.join(root, "trip/scripts/plan.sh"), "#!/bin/sh\necho hi\n")
       visit new_agent_skill_path(@agent)
-      attach_file "A skill's folder", File.join(root, "trip"), make_visible: true
+      attach_file "A skill’s folder", File.join(root, "trip"), make_visible: true
       within("#upload_skill") { click_on "Add" }
 
-      assert_text "It has programs in it, so #{@agent} can't use it until you review it."
+      assert_text "It has programs in it, so #{@agent} can’t use it until you review it."
       assert_selector ".skill-file summary code", text: "scripts/plan.sh"
     end
     assert_equal %w[ scripts/plan.sh ], @agent.skills.sole.files.map(&:path)
@@ -36,7 +36,7 @@ class SkillsTest < ApplicationSystemTestCase
     fill_in "Repository and skill, or a link to its folder", with: "acme/skills@trip"
     click_on "Install"
 
-    assert_text "can't use this skill yet"
+    assert_text "can’t use this skill yet"
     assert_selector "#skill_source", text: "acme/skills/skills/trip"
     assert_selector ".skill-file[open] pre", text: "echo hi"
     click_on "Approve"

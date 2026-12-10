@@ -28,7 +28,7 @@ class InvocationForgeWriteTest < ActiveSupport::TestCase
 
   test "a receipt used on one existing write cannot settle a different write" do
     receipt = { "status" => "pushed", "receipt_id" => "11111111-1111-4111-8111-111111111111" }
-    first = Invocation::ForgeWrite.new(make_write("first"))
+    first = Invocation::ForgeWrite.new(make_write("first", wrapped: true))
     first.reserve!
     assert_equal receipt, first.confirm!(receipt)
     second = make_write("second")
@@ -36,6 +36,18 @@ class InvocationForgeWriteTest < ActiveSupport::TestCase
     attempt.reserve!
     assert_raises(Tool::Refusal) { attempt.confirm!(receipt) }
     assert_equal Invocation::ForgeWrite::UNRESOLVED, second.reload.result
+  end
+
+  test "a reservation and a receipt still block, read from the result in Ruby" do
+    original = make_write("uncertain")
+    original.update!(state: :failed, result: Invocation::ForgeWrite::UNRESOLVED)
+    assert_raises(Tool::Refusal, match: Invocation::ForgeWrite::HELD) { Invocation::ForgeWrite.new(make_write("next")).reserve! }
+
+    receipt = { "status" => "pushed", "receipt_id" => "33333333-3333-4333-8333-333333333333" }
+    original.update!(state: :succeeded, result: receipt)
+    attempt = Invocation::ForgeWrite.new(make_write("new-attempt"))
+    attempt.reserve!
+    assert_raises(Tool::Refusal) { attempt.confirm!(receipt) }
   end
 
   private

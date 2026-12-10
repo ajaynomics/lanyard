@@ -155,9 +155,12 @@ async function onScreen(t, script, shots) {
   const root = await privateDir('omakase-codemode-screen-');
   const bearer = 'd'.repeat(64);
   const desk = await fakeDesk(bearer, shots);
+  // The screen's browser, up: a desktop action on the Sprite its wake just made waits for it.
+  const devtools = createServer((_request, response) => response.writeHead(404).end('Not found'));
+  await new Promise(resolve => devtools.listen(0, '127.0.0.1', resolve));
   const api = await spritesStandIn(root, { guestEnv: { SPRITE_DESK_PORT: String(desk.port), PI_DESKTOP_TOKEN: bearer } });
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
-  t.after(async () => { await api.close(); await desk.close(); });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_CDP_PORT: String(devtools.address().port) });
+  t.after(async () => { await api.close(); await desk.close(); await new Promise(resolve => { devtools.close(resolve); devtools.closeAllConnections?.(); }); });
   return runScript(t, script, { computer: { provider: 'sprites', name: 'ss-b7' }, spritesConfig: { sprites: { token: api.token, image: api.image } } });
 }
 
@@ -190,7 +193,7 @@ test('of many screenshots in one script the model sees the last few, and is told
   assert.match(textOf(result), /3 earlier images from the script's tool calls are left out/);
 });
 
-test('a PDF attachment whose words fill 60 KB comes back under the limit, the rest in full_text', async () => {
+test('an explicit PDF read whose words fill 60 KB comes back under the limit, the rest in full_text', async () => {
   const words = Array.from({ length: 1200 }, (_, i) => `Line ${i} of the made-up report, with words to read.`).join('\n');
   const text = words.slice(0, 60_000);
   const { env } = sprite();
@@ -199,8 +202,8 @@ test('a PDF attachment whose words fill 60 KB comes back under the limit, the re
     if (argv[0] === 'node') options.onOutput(JSON.stringify({ ok: true, pages: 12, shown: 12, ocr: [], text, truncated: false, full: '/home/agent/files/x/report.pdf.txt' }), {}, { stream: 'stdout' });
     return exec(argv, options);
   };
-  const result = await saveFile(async () => new Uint8Array(60 * 1024), { actorId: '1', workspaceId: '2', conversationId: '3', taskId: 7, callId: 'toolu_1', tool: 'get_attachment', arguments: {} },
-    { message_id: 'm1', file: { name: 'report.pdf', type: 'application/pdf', size: 60 * 1024 } }, { env }, {});
+  const result = await saveFile(async () => new Uint8Array(60 * 1024), { actorId: '1', workspaceId: '2', conversationId: '3', taskId: 7, callId: 'toolu_1', tool: 'mcp__drive__read_file', arguments: {} },
+    { file: { name: 'report.pdf', type: 'application/pdf', size: 60 * 1024 } }, { env }, {});
   const bytes = Buffer.byteLength(result.output[0].text);
   assert.ok(bytes <= RESULT_MAX_BYTES, `${bytes} bytes`);
   const reply = JSON.parse(result.output[0].text);

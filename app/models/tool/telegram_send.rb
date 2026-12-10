@@ -74,9 +74,18 @@ class Tool::TelegramSend < Tool
   # Telegram refused: nothing went.
   def self.sent_to(agent, chat = nil, saying: nil, between: nil)
     found = agent.dispatches.where(tool_name: tool_name).where.not(state: "not_sent")
-    found = found.where("json_extract(invocations.arguments, '$.chat') = ?", Integer(chat)) if chat
-    found = found.where("json_extract(invocations.arguments, '$.text') LIKE ? ESCAPE '\\'",
-      "%#{Dispatch.sanitize_sql_like(saying)}%") if saying.present?
+    pattern = "%#{Dispatch.sanitize_sql_like(saying)}%" if saying.present?
+    if Dispatch.connection_pool.db_config.adapter == "postgresql"
+      found = found.where("CAST(invocations.arguments AS jsonb) @> CAST(? AS jsonb)", { chat: Integer(chat) }.to_json) if chat
+      # Match SQLite's ASCII-only folding without turning search words into patterns.
+      found = found.where(<<~SQL.squish, pattern) if pattern
+        translate(invocations.arguments->>'text', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
+          LIKE translate(?, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" ESCAPE chr(92)
+      SQL
+    else
+      found = found.where("json_extract(invocations.arguments, '$.chat') = ?", Integer(chat)) if chat
+      found = found.where("json_extract(invocations.arguments, '$.text') LIKE ? ESCAPE '\\'", pattern) if pattern
+    end
     found = found.where(created_at: between) if between
     found.order(:created_at)
   end

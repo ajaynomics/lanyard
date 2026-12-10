@@ -14,9 +14,18 @@ class Push::Subscriptions::TestsController < ApplicationController
   private
     def message(delivery)
       case delivery.outcome
-      when :sent then "Sent. It should appear in a moment; if it doesn't, check this device's notification settings."
-      when :expired then "This device's subscription had expired (#{delivery.reason}) and was removed. Turn notifications on again."
-      else "Sending failed (#{delivery.reason}). Try again later; if it keeps failing, tell whoever runs this app."
+      when :sent then "Sent. It should appear in a moment; if it doesn’t, check this device’s notification settings."
+      when :expired then "This device’s subscription had expired (#{delivery.reason}) and was removed. Turn notifications on again."
+      else "Sending failed (#{delivery.reason}). #{help}"
+      end
+    end
+
+    # A self-serve person's one help line is the install's support address, as Settings gives it.
+    def help
+      if Current.workspace.self_serve?
+        "Try again later. Write to #{DurableAssistants.config(:app, :support_address)} and we’ll sort it out."
+      else
+        "Try again later; if it keeps failing, tell whoever runs this app."
       end
     end
 end

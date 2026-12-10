@@ -22,7 +22,7 @@ class AlarmMailerJobTest < ActiveJob::TestCase
 
   setup do
     install_caldav
-    @agent = create_user(name: "Alice").agents.sole
+    @agent = create_user(name: "Alice", email: "operator@example.com").agents.sole
     @agent.update!(time_zone: "Eastern Time (US & Canada)", caldav_username: "agent-1", caldav_password: "app-password",
       alarms_read_until: ALARM - 1.day)
     @conversation = create_conversation(@agent)
@@ -43,10 +43,42 @@ class AlarmMailerJobTest < ActiveJob::TestCase
     mail = mails.sole
     assert_equal [ "no-reply@agents.example" ], mail.from
     assert_equal [ "#{@agent.email_name}@agents.example" ], mail.to
-    assert_equal "Call the plumber", mail.subject
+    assert_equal "Reminder: Call the plumber", mail.subject
     assert_match "Ask about the tap", mail.body.to_s
     assert_match "Due 2026-11-19 14:30 EST (19:30Z). It is task plumber on your tasks list.", mail.body.to_s
     assert_match(/\A<alarm\.#{@agent.id}\.\h{32}@agents\.example>\z/, "<#{mail.message_id}>")
+  end
+
+  test "a task due with no alarm of its own is mailed at its due time, once, from the do-not-reply address" do
+    caldav_put("tasks", "rent", task_ics(summary: "Pay the rent", notes: "Landlord's account", trigger: nil))
+
+    travel_to(Time.utc(2026, 11, 19, 19, 30, 30)) { sweep }
+    travel_to(Time.utc(2026, 11, 19, 19, 31, 30)) { sweep }
+
+    mail = mails.sole
+    assert_equal [ "no-reply@agents.example" ], mail.from
+    assert_equal [ "#{@agent.email_name}@agents.example" ], mail.to
+    assert_equal "Reminder: Pay the rent", mail.subject
+    assert_match "Due 2026-11-19 14:30 EST (19:30Z)", mail.body.to_s
+    assert_match "Landlord's account", mail.body.to_s
+  end
+
+  test "a task a phone saved with no alarm (ACTION:NONE) is not mailed, at its due time or by the alarm's own trigger" do
+    caldav_put("tasks", "rent", task_ics(summary: "Pay the rent", trigger: nil, extra: never_alarm("TRIGGER;VALUE=DATE-TIME:19760401T005545Z")))
+    caldav_put("tasks", "bins", task_ics(summary: "Put the bins out", trigger: nil, extra: never_alarm("TRIGGER;RELATED=END:-PT15M")))
+
+    travel_to(ALARM + 30.seconds) { sweep }
+    travel_to(Time.utc(2026, 11, 19, 19, 30, 30)) { sweep }
+
+    assert_empty mails
+  end
+
+  test "a task not yet due, with no alarm of its own, is not mailed" do
+    caldav_put("tasks", "rent", task_ics(summary: "Pay the rent", trigger: nil))
+
+    travel_to(Time.utc(2026, 11, 19, 19, 29, 30)) { sweep }
+
+    assert_empty mails
   end
 
   test "an alarm while the agent is busy is mailed all the same" do
@@ -55,7 +87,7 @@ class AlarmMailerJobTest < ActiveJob::TestCase
 
     travel_to(ALARM + 30.seconds) { sweep }
 
-    assert_equal [ "Call the plumber" ], mails.map(&:subject)
+    assert_equal [ "Reminder: Call the plumber" ], mails.map(&:subject)
   end
 
   test "after a restart across the due time, what it missed in the last day comes in one message" do
@@ -80,7 +112,7 @@ class AlarmMailerJobTest < ActiveJob::TestCase
     travel_to(ALARM + 90.seconds) { sweep }
     travel_to(ALARM + 150.seconds) { sweep }
 
-    assert_equal [ "Call the plumber" ], mails.map(&:subject)
+    assert_equal [ "Reminder: Call the plumber" ], mails.map(&:subject)
   end
 
   test "one alarm on two occurrences is mailed for each; a retry after a failed send mails neither again" do
@@ -103,7 +135,7 @@ class AlarmMailerJobTest < ActiveJob::TestCase
 
     travel_to(Time.utc(2026, 10, 31, 13, 0, 30)) { sweep } # 9:00 EDT, a day before 9:00 EST
 
-    assert_equal [ "Standup" ], mails.map(&:subject)
+    assert_equal [ "Reminder: Standup" ], mails.map(&:subject)
     assert_match "Starts 2026-11-01 09:00 EST (14:00Z)", mails.sole.body.to_s
   end
 
@@ -159,7 +191,7 @@ class AlarmMailerJobTest < ActiveJob::TestCase
 
     travel_to(ALARM + 30.seconds) { sweep }
 
-    assert_equal [ "Review the draft" ], mails.map(&:subject)
+    assert_equal [ "Reminder: Review the draft" ], mails.map(&:subject)
   end
 
   test "an agent whose calendar server refuses it does not hold up the others" do
@@ -182,7 +214,7 @@ class AlarmMailerJobTest < ActiveJob::TestCase
 
     travel_to(ALARM + 30.seconds) { sweep }
 
-    assert_equal [ "Absolute", "From the start" ], mails.map(&:subject).sort
+    assert_equal [ "Reminder: Absolute", "Reminder: From the start" ], mails.map(&:subject).sort
   end
 
   test "its own calendar server's tasks are mailed; a server it only reads is not" do
@@ -193,7 +225,7 @@ class AlarmMailerJobTest < ActiveJob::TestCase
 
     travel_to(ALARM + 30.seconds) { sweep }
 
-    assert_equal [ "Order the paper" ], mails.map(&:subject)
+    assert_equal [ "Reminder: Order the paper" ], mails.map(&:subject)
   end
 
   test "an agent's first read mails nothing and starts from then" do
@@ -206,6 +238,66 @@ class AlarmMailerJobTest < ActiveJob::TestCase
     assert_equal ALARM + 30.seconds, @agent.reload.alarms_read_until
   end
 
+  { "first read" => nil, "read with no due alarms" => ALARM - 1.day }.each do |read, watermark|
+    test "a #{read} advances the watermark without expiring the pending setup approval" do
+      card = travel_to(ALARM - 1.minute) do
+        @agent.update!(alarms_read_until: watermark)
+        open_setup_card
+      end
+      version = card.approval_version
+      travel_to(ALARM + 30.seconds) do
+        sweep
+        assert_equal Time.current, @agent.reload.alarms_read_until
+        assert_empty mails
+        assert_no_difference -> { @agent.revisions.count } do
+          card.reload.approve!(by: @agent.workspace.owner, version: version)
+        end
+        perform_enqueued_jobs(only: ToolEnableJob)
+        assert card.reload.succeeded?
+        assert_empty Approval::ToolEnable::TOOLS - @agent.reload.tool_names
+      end
+    end
+  end
+
+  test "mail advances the watermark through the last successful send without expiring an instruction approval" do
+    caldav_put("tasks", "stretch", task_ics(summary: "Stretch", extra: "RRULE:FREQ=MINUTELY;INTERVAL=5;COUNT=3"))
+    card = travel_to(ALARM - 1.minute) { open_instruction_card }
+    version = card.approval_version
+
+    travel_to(ALARM + 5.minutes + 30.seconds) do
+      with_mail_server_taking(1) { sweep }
+      assert_equal "Reminder: Stretch", mails.sole.subject
+      assert_equal ALARM, @agent.reload.alarms_read_until, "a failed later send must skip the final write"
+      card.reload.approve!(by: @agent.user, version: version)
+      assert_equal "saved", receive_instruction_change.fetch(:result).fetch("instructions")
+      assert_equal "Keep the notes brief.", @agent.reload.instructions
+    end
+  end
+
+  test "an actual edit still invalidates both kinds of pending approval" do
+    setup_card, instruction_card = travel_to(ALARM - 1.minute) { [ open_setup_card, open_instruction_card ] }
+    versions = [ setup_card, instruction_card ].map(&:approval_version)
+    agent_version = @agent.reload.updated_at
+
+    travel_to(ALARM + 30.seconds) do
+      sweep
+      assert_equal agent_version, @agent.reload.updated_at
+      @agent.update!(instructions: "Write a full account.")
+      assert_raises(Invocation::StaleApproval) { setup_card.reload.approve!(by: @agent.workspace.owner, version: versions.first) }
+      assert_raises(Invocation::StaleApproval) { instruction_card.reload.approve!(by: @agent.user, version: versions.last) }
+      assert_nil setup_card.reload.approval
+      assert_nil instruction_card.reload.approval
+    end
+  end
+
+  test "a missing agent at the watermark write fails visibly" do
+    @agent.update!(alarms_read_until: nil)
+    stale = Agent.find(@agent.id)
+    @agent.destroy!
+
+    assert_raises(ActiveRecord::RecordNotSaved) { AlarmMailerJob.perform_now(stale) }
+  end
+
   private
     OWN_SERVER = "https://dav.mail.example.com".freeze
     OWN_HOME = "/dav/calendars/desk/".freeze
@@ -214,6 +306,21 @@ class AlarmMailerJobTest < ActiveJob::TestCase
     def sweep = with_mail { perform_enqueued_jobs(only: AlarmMailerJob) { AlarmSweepJob.perform_now } }
 
     def mails = ActionMailer::Base.deliveries
+
+    def open_setup_card
+      Approval::ToolEnable.open!(workspace: @agent.workspace, agent_id: @agent.id, owner: @agent.workspace.owner, request_id: SecureRandom.uuid)
+    end
+
+    def open_instruction_card
+      assert_equal "waiting", receive_instruction_change.fetch(:status)
+      @conversation.invocations.find_by!(tool_name: "change_yourself")
+    end
+
+    def receive_instruction_change
+      conversation = @conversation.reload
+      input = { task_id: "instructions", call_id: "change", tool: "change_yourself", arguments: { "instructions" => "Keep the notes brief." } }
+      Invocation.receive(conversation, **input, digest: Invocation.digest_for(conversation, **input))
+    end
 
     # A mail server that takes `count` messages, then refuses the rest, as one
     # going down in the middle of a run.
@@ -252,7 +359,7 @@ class AlarmMailerJobTest < ActiveJob::TestCase
         SUMMARY:#{summary}
         #{"DESCRIPTION:#{notes}\n" if notes}DUE:#{due}
         #{"DTSTART:#{start}\n" if start}#{"#{attendees.join("\n")}\n" if attendees.any?}#{"#{extra}\n" if extra}STATUS:#{status}
-        #{alarm(summary, trigger)}
+        #{alarm(summary, trigger) if trigger}
         END:VTODO
       ICS
     end
@@ -276,6 +383,9 @@ class AlarmMailerJobTest < ActiveJob::TestCase
     end
 
     def alarm(summary, trigger) = "BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:#{summary}\n#{trigger}\nEND:VALARM"
+
+    # "No alarm", as a phone keeps it (RFC 9074).
+    def never_alarm(trigger) = "BEGIN:VALARM\nACTION:NONE\n#{trigger}\nEND:VALARM"
 
     def calendar(components) = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//durable-assistants//EN\n#{components.gsub(/^\n/, "")}END:VCALENDAR\n"
 

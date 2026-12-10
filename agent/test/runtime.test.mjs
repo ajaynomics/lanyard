@@ -737,6 +737,8 @@ test('a saved sign-in Rails answers after the callback limit still reaches the s
     const callbacks = config => railsCallbacks({ railsUrl: `http://127.0.0.1:${server.address().port}`, railsToken: 'rails-token', callbackMs: 50, ...config });
     await assert.rejects(callbacks().frame({ conversationId: '1' }), { name: 'TimeoutError' }, 'the other callbacks keep the limit');
     assert.deepEqual(await callbacks().signIn({ callId: 'toolu_1' }), { host: 'example.com', password: 'made-up' });
+    await assert.rejects(callbacks().invoke({ callId: 'ordinary' }), { name: 'TimeoutError' });
+    assert.deepEqual(await callbacks().invoke({ callId: 'exact', screenSignIn: true }), { host: 'example.com', password: 'made-up' });
     await assert.rejects(callbacks({ signInWaitMs: 50 }).signIn({ callId: 'toolu_1' }), { name: 'TimeoutError' });
     await assert.rejects(callbacks().signIn({ callId: 'toolu_1' }, AbortSignal.timeout(20)), { name: 'TimeoutError' }, 'a stopped call stops waiting');
     assert.ok(SIGN_IN_WAIT_MS >= 2 * 25000 && SIGN_IN_WAIT_MS < 5 * 60000, 'over twice the slowest seen, inside the approval\'s five minutes');
@@ -798,6 +800,18 @@ test('a last frame Rails fails with a 5xx is still retried', async t => {
   await until(async () => attempts.length === 4);
   await new Promise(resolve => setTimeout(resolve, 300));
   assert.equal(attempts.length, 4);
+});
+
+// A run's entries commit as it ends, so its one sync ping is also its last;
+// if that is lost, the page shows them only at the next commit or load.
+test('a last sync Rails fails with a 5xx is retried, so the run\'s entries still reach the page', async t => {
+  const syncs = [];
+  const f = await fixture(t, [message('done soon')], { limits: { frameIntervalMs: 10 },
+    deps: { sync: async () => { syncs.push(syncs.length ? 'ok' : 'failed'); if (syncs.length === 1) throw refused(500); } } });
+  await wait(f.runtime, await f.runtime.submit(f.id, { ...f.scope, requestId: 'sync-five', content: 'go', definition: definition() }));
+  await until(async () => syncs.includes('ok'));
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.deepEqual(syncs, ['failed', 'ok']);
 });
 
 test('a message that lands while the last frame of a run is being sent still gets its own frames', async t => {

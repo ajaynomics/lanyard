@@ -74,14 +74,14 @@ final class PhoneRequestsTests: XCTestCase {
 
     func testTheErrorScreenSaysWhatWentWrongInPlainWords() {
         XCTAssertEqual(ErrorCopy(statusCode: nil, urlError: .notConnectedToInternet).title, "You're offline")
-        XCTAssertEqual(ErrorCopy(statusCode: nil, urlError: .cannotConnectToHost).title, "Can't reach Ajent")
+        XCTAssertEqual(ErrorCopy(statusCode: nil, urlError: .cannotConnectToHost).title, "Can't reach Lanyard")
         XCTAssertEqual(ErrorCopy(statusCode: 401, urlError: nil).action, "Sign in")
         XCTAssertEqual(ErrorCopy(statusCode: 404, urlError: nil).title, "Not found")
         XCTAssertEqual(ErrorCopy(statusCode: 502, urlError: nil).title, "Something went wrong")
-        XCTAssertEqual(ErrorCopy(statusCode: 502, urlError: nil).message, "Ajent couldn't load this page. Try again in a moment.")
+        XCTAssertEqual(ErrorCopy(statusCode: 502, urlError: nil).message, "Lanyard couldn't load this page. Try again in a moment.")
         XCTAssertEqual(ErrorCopy(statusCode: nil, urlError: nil).action, "Try again")
-        XCTAssertEqual(ErrorCopy(statusCode: nil, urlError: nil).message, "Ajent couldn't load this page.")
-        XCTAssertEqual(ErrorCopy(statusCode: nil, urlError: nil, network: true).title, "Can't reach Ajent",
+        XCTAssertEqual(ErrorCopy(statusCode: nil, urlError: nil).message, "Lanyard couldn't load this page.")
+        XCTAssertEqual(ErrorCopy(statusCode: nil, urlError: nil, network: true).title, "Can't reach Lanyard",
                        "a connection error Turbo.js reported, with no iOS code")
     }
 }

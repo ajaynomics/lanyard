@@ -1,10 +1,10 @@
 <% content_for :title, "Save a sign-in" %>
 <% zone = @link.agent.time_zone %>
 <h1>Save a sign-in for <%= @link.name %></h1>
-<p>What you type here goes straight into <%= app_name %>'s password manager. The assistant who sent you this link never sees it.</p>
-<p class="muted">This link works once, until <%= @link.expires_at.in_time_zone(zone).strftime("%-l:%M %p %Z on %-d %b") %>.</p>
+<p>What you type here goes straight into <%= app_name %>’s password manager. The assistant who sent you this link never sees it.</p>
+<p class="muted">This link works once, until <%= time_in_zone(@link.expires_at, zone, "%-l:%M %p") %> on <%= @link.expires_at.in_time_zone(zone).strftime("%-d %b") %>.</p>
 <% if @alert %><p class="outside__alert" role="alert"><%= @alert %></p><% end %>
-<%= form_with url: sign_in_link_fill_path(@token), scope: :sign_in, method: :post, class: "outside__form", html: { autocomplete: "off" } do |form| %>
+<%= form_with url: sign_in_link_fill_path(@token), scope: :sign_in, method: :post, multipart: true, class: "outside__form", html: { autocomplete: "off" } do |form| %>
   <div class="field">
     <%= form.label :username, "Username or email" %>
     <%= form.text_field :username, class: "input", required: true, autocomplete: "off", autocapitalize: "none", spellcheck: false %>
@@ -17,6 +17,25 @@
     <%= form.label :account, "Account number (optional)" %>
     <%= form.text_field :account, class: "input", autocomplete: "off", autocapitalize: "none", spellcheck: false %>
     <p class="field__hint">Only if the site asks for one besides the username, as some banks do.</p>
+  </div>
+  <% SignInLink::MOST_ANSWERS.times do |row| %>
+    <%= form.fields :answers, index: row do |answer| %>
+      <div class="field">
+        <%= answer.label :question, row.zero? ? "Security question (optional)" : "Another security question (optional)" %>
+        <%= answer.text_field :question, class: "input", autocomplete: "off", spellcheck: false %>
+        <% if row.zero? %><p class="field__hint">Word it exactly as the site does, then type its answer below.</p><% end %>
+      </div>
+      <div class="field">
+        <%= answer.label :answer, "Its answer" %>
+        <%= answer.password_field :answer, class: "input", autocomplete: "off" %>
+      </div>
+    <% end %>
+  <% end %>
+  <div class="field">
+    <%= form.label :files, "Files (optional)" %>
+    <%= form.file_field :files, multiple: true, class: "input" %>
+    <p class="field__hint">Up to <%= SignInLink::MOST_FILES %> files, <%= SignInLink::MOST_BYTES / 1.megabyte %> MB in all, such as a requisition or a card’s photo.
+      They’re kept sealed for the assistant and never shown here again.</p>
   </div>
   <%= form.submit "Save", class: "button" %>
 <% end %>

@@ -19,6 +19,8 @@ require "net/imap"
 # agent, the provider's catch-all may be that agent's own mailbox, which its
 # own inbox reads (Agent::MailAccount::Inbox).
 class Workspace::MailDomain < ApplicationRecord
+  encrypts_content :inbox_error
+
   # The vault entry is missing, empty or saved for another server. One of the
   # agent's own account's kind, so what refuses or reports that refuses or
   # reports this alike (Tool::SendEmail).
@@ -40,7 +42,7 @@ class Workspace::MailDomain < ApplicationRecord
 
   validates :domain, :smtp_host, :vault_entry, presence: true
   validates :domain, format: { with: HOST, message: "must be a plain domain, such as example.com" }, uniqueness: true, allow_nil: true
-  validates :domain, exclusion: { in: ->(_) { [ DurableAssistants::Email.domain ] }, message: "is the install's own" }
+  validates :domain, exclusion: { in: ->(_) { [ DurableAssistants::Email.domain ] }, message: "is the install’s own" }
   validates :smtp_host, format: { with: HOST, message: "must be a plain server name, such as smtp.example.com" }, allow_nil: true
   validates :imap_host, format: { with: HOST, message: "must be a plain server name, such as imap.example.com" }, allow_nil: true
   validates :smtp_port, :imap_port, numericality: { only_integer: true, in: 1..65_535 }

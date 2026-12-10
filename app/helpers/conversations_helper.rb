@@ -41,16 +41,20 @@ module ConversationsHelper
 
   # A list row's line of the newest words (Conversation.with_preview): a
   # skill as its name, an outside message with its sender, a reply without
-  # its tool markers, on one line.
+  # its tool markers, on one line. A self-serve thread with none yet opens with
+  # her greeting (conversations/_empty), so its row says that, not that it is empty.
   def message_preview(conversation)
-    preview_of(conversation.has_attribute?(:preview) ? conversation[:preview].to_s : "")
+    agent = conversation.agent
+    preview_of(conversation.preview.to_s, empty: (Conversation::Opening.new(agent).greeting if agent.workspace.self_serve?))
   end
 
   # The row's line: what needs the person, why it stopped, what it is doing, else the newest words.
-  def standing_line(conversation, standing)
+  def standing_line(conversation, standing, waiting_for = nil)
     case standing
-    when "needs_you" then conversation.waiting_for || message_preview(conversation)
-    when "error" then "Couldn't finish: #{failure_text(conversation.failure)}"
+    when "needs_you" then waiting_for || message_preview(conversation)
+    when "error"
+      words = failure_text(conversation.failure, conversation)
+      Conversation::Failure.computer_stopped?(conversation.failure, conversation) ? words : "Couldn’t finish: #{words}"
     when "working" then conversation.current_tool ? "Using #{tool_label(conversation.current_tool)}…" : "Working…"
     when "unknown" then "Checking run status"
     when "stopped" then "Its computer is off"
@@ -59,10 +63,12 @@ module ConversationsHelper
   end
 
   # The marker's words, for a pointer's tooltip and a screen reader.
-  def standing_title(conversation, standing)
+  def standing_title(conversation, standing, waiting_for = nil)
     case standing
-    when "needs_you" then "Needs you: #{conversation.waiting_for || "waiting for your answer"}"
-    when "error" then "Stopped by an error: #{failure_text(conversation.failure)}"
+    when "needs_you" then "Needs you: #{waiting_for || "waiting for your answer"}"
+    when "error"
+      words = failure_text(conversation.failure, conversation)
+      Conversation::Failure.whole?(conversation.failure, conversation) ? words : "Stopped by an error: #{words}"
     when "unread" then "New reply"
     when "working" then conversation.current_tool ? "Working: using #{tool_label(conversation.current_tool)}" : "Working"
     when "unknown" then "Checking run status"
@@ -70,7 +76,7 @@ module ConversationsHelper
     end
   end
 
-  def preview_of(text)
+  def preview_of(text, empty: nil)
     text = text.to_s.sub(Message::DOCUMENT_CHANGES, "")
     if (incoming = Message.new(role: "user", content: text).incoming)
       text = incoming.trusted ? incoming.body : [ incoming.sender, incoming.body ].compact.join(": ")
@@ -80,7 +86,7 @@ module ConversationsHelper
     # Undo the extra escaping of entities without turning them into Markdown syntax.
     text = text.gsub(Message::TOOL_MARKER, "").gsub(/&amp;(?=(?:[a-z][a-z0-9]*|#\d+|#x[0-9a-f]+);)/i, "&")
     plain = Message.plain_text(text.encode(Encoding::UTF_8)) unless text.blank?
-    plain&.truncate(140).presence || "No messages yet"
+    plain&.truncate(140).presence || empty&.truncate(140) || "No messages yet"
   end
 
   # What keeps the agent list still under the person's hand (sidebar_order_controller).
@@ -91,5 +97,12 @@ module ConversationsHelper
   def sidebar_order_actions
     %w[ pointerenter->sidebar-order#hold pointerleave->sidebar-order#release focusin->sidebar-order#hold focusout->sidebar-order#release
         scroll->sidebar-order#scrolled pointerdown->sidebar-order#press click->sidebar-order#guard ].join(" ")
+  end
+
+  # Holding a row or a workspace's name opens its menu as the phone app's own sheet (native/context_menu_controller):
+  # a finger that moves or lifts first is a scroll or a tap; the hold's own click opens nothing.
+  def context_menu_hold
+    %w[ pointerdown->native--context-menu#press pointermove->native--context-menu#move pointerup->native--context-menu#release
+        pointercancel->native--context-menu#release click->native--context-menu#swallow ].join(" ")
   end
 end

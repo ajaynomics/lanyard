@@ -3,9 +3,7 @@
 # people goes at once; to anyone else the person approves the exact message
 # first, as with any tool that reaches outside. Files from the agent's
 # computer go with it: the card names each, and the approval holds to their
-# bytes, so a file changed after it is approved asks again. Mail that leaves
-# the install's people outside the agent's sending hours is held for them
-# (HeldEmail), and the call says when it goes. Mail that goes now is sent
+# bytes, so a file changed after it is approved asks again. Mail is sent
 # once (Tool::SendsMailOnce): a server that takes it and never answers is
 # asked nothing more, and its own account's Sent folder is looked in. With
 # more than one address of its own, it may name the one a message goes from
@@ -24,7 +22,10 @@ class Tool::SendEmail < Tool
   argument :cc, :array, **ADDRESSES, required: false, description: "Addresses to copy, shown to every recipient."
   argument :bcc, :array, **ADDRESSES, required: false, description: "Addresses to copy unseen by the other recipients."
   argument :subject, :string, min_length: 1, max_length: 200
-  argument :body, :string, min_length: 1, max_length: 64_000, description: DurableAssistants::EmailBody::DESCRIPTION
+  argument :body, :string, min_length: 1, max_length: 64_000,
+    description: "#{DurableAssistants::EmailBody::DESCRIPTION} When format is markdown, write Markdown instead."
+  argument :format, :string, required: false, enum: %w[ markdown ],
+    description: "Leave out for plain text. Use markdown for bold, lists, links and simple tables in the HTML alternative."
   argument :in_reply_to, :string, required: false, max_length: 998, pattern: "^[^<>\\s]+$",
     description: "The message id of the email this answers, as it was given to you."
   argument :new_thread, :boolean, required: false,
@@ -39,9 +40,6 @@ class Tool::SendEmail < Tool
   reaches_others
   effect :external
 
-  # Only mail that leaves the install's own people waits for a person.
-  def asks = leaves_install? ? super : nil
-
   # The arguments are the whole of what the model chooses: the schema refuses
   # any other (Tool.schema). Its own Cc and Bcc are recipients like To, asked
   # about and held alike; the owner's forced Bcc is added by AgentMailer, out
@@ -52,6 +50,11 @@ class Tool::SendEmail < Tool
   # never lets another ride along unseen.
   def recipients = arguments.values_at("to", "cc", "bcc").flatten.compact.map { it.strip.downcase }.uniq
 
+  # A reply to a member who mailed it, in their thread and to them alone,
+  # goes unasked (Conversation#member_reply?), as its answer back does; so
+  # does a self-serve owner's own turn's first mail to her alone (#to_self_serve_owner?).
+  def asks = to_self_serve_owner? || conversation.member_reply?("Email", recipients, in_reply_to: arguments["in_reply_to"]) ? nil : super
+
   # The card shows the message with its files' names and sizes, and the
   # approval binds their bytes (Invocation#changed_since_approved?).
   def previews? = attached_paths.any?
@@ -59,34 +62,44 @@ class Tool::SendEmail < Tool
   def preview
     found = attached_files
     return { "error" => "#{missing(found)} didn't arrive from the computer. Ask the agent to send again." } if missing(found)
-    { **arguments.slice("from", "to", "cc", "bcc"), "subject" => arguments["subject"], "attachments" => attachments_shown(found),
+    { **arguments.slice("from", "to", "cc", "bcc", "format"), "subject" => arguments["subject"], "attachments" => attachments_shown(found),
       "body" => arguments["body"], "digest" => attachments_digest(found) }
   end
+
+  # Her own alarm's or routine's turn wakes her alone (Submission#woken_by_own_schedule?): mail from it to an address of her
+  # own would only wait on her owner's card or come back to her, so it is refused before anyone is asked.
+  TO_ITSELF_IN_ITS_OWN_TURN = "Alarm turns don't email yourself; answer in one line".freeze
 
   # A reply sent as a new email, out of its thread: refused before anyone is
   # asked (Invocation#begin_work).
   def refusal
     return unknown_sender if unknown_sender
+    return TO_ITSELF_IN_ITS_OWN_TURN if to_itself_in_its_own_turn?
     return if arguments["in_reply_to"] || arguments["new_thread"]
     earlier = Tool::SendEmail::EarlierMail.new(agent, arguments).message_id or return
     "Nothing was sent: you have a thread with them on this subject. Reply in it by passing in_reply_to #{earlier}, " \
       "or, if this really starts a new conversation, send again with new_thread: true."
   end
 
-  def call(to:, subject:, body:, cc: [], bcc: [], in_reply_to: nil, new_thread: false, from: nil, attachments: [])
+  def call(to:, subject:, body:, cc: [], bcc: [], in_reply_to: nil, new_thread: false, from: nil, attachments: [], format: nil)
     refuse_unsendable
     found = attached_files
     raise Tool::Refusal, "#{missing(found)} didn't arrive from your computer, so nothing was sent. Send again." if missing(found)
-    if leaves_install? && (opening = agent.held_until)
-      invocation.create_held_email!(conversation: invocation.conversation, send_at: opening)
-      return { held: to, sendsAt: opening.iso8601,
-        why: "Outside your sending hours (#{agent.sending_hours_label}), so it goes then, unless the person cancels it. You will be told." }
-    end
-    send_once(to: to, sender: sender, domain: sender.split("@").last, tool_name: self.class.tool_name,
+    send_once(to: to, sender: sender, domain: sender.split("@").last, tool_name: self.class.tool_name, recipients: recipients,
       parts: [ to, cc, bcc, subject, body, in_reply_to, attachments_digest(found) ]) do |message_id|
       deliver(found, message_id: message_id)
       { sent: to, messageId: message_id, attached: (found.map(&:name) if found.any?) }.compact
     end
+  end
+
+  # A self-serve owner's card: who sends it, and that nothing goes before she answers (Invocation#begin_work waits on
+  # her), in place of the description; without the raw message id it answers.
+  def what_it_does
+    "#{agent.name} sends this from her own address. Nothing goes until you answer." if agent.workspace.self_serve?
+  end
+
+  def details(arguments)
+    arguments.except("in_reply_to", Tool::NOTE) if agent.workspace.self_serve? && !previews?
   end
 
   def self.dispatch_words(arguments)
@@ -94,13 +107,15 @@ class Tool::SendEmail < Tool
       provider: "the Sent folder of the account it went from", log: "the Sent folder for its Message-ID, or ask the recipient")
   end
 
-  # Mail held for the sending hours, as it was allowed (HeldEmail#send_now).
+  # Mail held before sending hours went, as it was allowed (HeldEmail#send_now).
+  # Removed in the deploy after 0 held or sending.
   def send_held
     raise Tool::Refusal, "#{agent.name} can't send email any more." unless permitted?
     raise Tool::Refusal, contact_refusal if contact_refusal
     refuse_unsendable
     found = attached_files
     raise Tool::Refusal, "#{missing(found)} is no longer with it." if missing(found)
+    Workspace::OutboundContact.reserve(agent.workspace, recipients)
     deliver(found)
   end
 
@@ -111,16 +126,30 @@ class Tool::SendEmail < Tool
     # it can send through it, else its address here, as before.
     def sender = arguments["from"]&.strip&.downcase || (agent.mail_account.address if agent.own_mail?) || agent.email_address
 
+    # The rule for mail to a self-serve owner: in a turn her own message or a reminder she set started
+    # (Conversation#owners_turn), the run's first mail, to her current sign-in address alone,
+    # the same but for case. Mail her assistant starts on its own, a second one, its own address,
+    # her+x@, a look-alike or an address she has left, asks.
+    def to_self_serve_owner?
+      return false unless agent.workspace.self_serve? && recipients == [ agent.workspace.owner&.email.to_s.downcase ]
+      turn = conversation.owners_turn(before: invocation.created_at || Time.current) or return false
+      conversation.invocations.where(tool_name: self.class.tool_name, created_at: turn.created_at..).order(:id).first == invocation
+    end
+
+    def to_itself_in_its_own_turn?
+      own = [ agent.email_address, *agent.mail_accounts.pluck(:address) ].compact.map(&:downcase)
+      recipients.intersect?(own) && conversation.submissions.where(created_at: ..invocation.created_at).order(:id).last&.woken_by_own_schedule?
+    end
+
     def unknown_sender
       return if arguments["from"].nil? || agent.sending_addresses.include?(sender)
       "Nothing was sent: #{sender} is not an address you send from. You send from #{agent.sending_addresses.to_sentence}."
     end
 
-    def leaves_install? = !recipients.all? { Admission.listed?(it) }
-
     def deliver(found, message_id: nil)
       AgentMailer.message_from(agent, to: arguments["to"], cc: arguments["cc"].to_a, bcc: arguments["bcc"].to_a, subject: arguments["subject"], body: arguments["body"],
-        in_reply_to: arguments["in_reply_to"], files: found.map { [ it.name, it.file.download ] }, message_id: message_id, from: sender).deliver_now
+        in_reply_to: arguments["in_reply_to"], files: found.map { [ it.name, it.file.download ] }, message_id: message_id, from: sender,
+        body_format: arguments["format"]).deliver_now
         .tap { invocation.uploads.destroy_all }
     rescue *Tool::SendsMailOnce::MAY_HAVE_GONE => problem
       raise Unanswered, problem.class.name

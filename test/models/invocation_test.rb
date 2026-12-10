@@ -1,11 +1,13 @@
 require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/mcp_test_helper"
+require_relative "../test_helpers/passbolt_test_helper"
 
 class InvocationTest < ActiveSupport::TestCase
   include AgentTestHelper
   include ActiveJob::TestHelper
   include McpTestHelper
+  include PassboltTestHelper
 
   setup do
     @alice = create_user(name: "Alice")
@@ -28,6 +30,9 @@ class InvocationTest < ActiveSupport::TestCase
         result: result, preview: { "digest" => id }, updated_at: 8.days.ago)
     end
     old = call.("old")
+    other_wrapped_calls = [ {}, { "name" => nil }, { "name" => "Forge" } ].each_with_index.map do |arguments, index|
+      call.("wrapped-#{index}", tool: "use_tool", arguments:)
+    end
     kept = [ call.("running", state: "running"), call.("forge", tool: "forge"), call.("use_tool", tool: "use_tool", arguments: { "name" => "forge" }),
       call.("write_document", tool: "write_document"), call.("edit_document", tool: "edit_document"),
       call.("location", tool: "request_phone_location"), call.("found", tool: "received_email", result: { "found_files" => [] }),
@@ -38,9 +43,25 @@ class InvocationTest < ActiveSupport::TestCase
     Invocation.prune_results
 
     assert_equal [ nil, nil ], old.reload.values_at(:result, :preview)
+    other_wrapped_calls.each { assert_equal [ nil, nil ], it.reload.values_at(:result, :preview), it.call_id }
     assert_equal 8.days.ago.to_date, old.updated_at.to_date
     assert_includes ApplicationController.render(partial: "invocations/invocation", locals: { invocation: old }), "Result cleared after 7 days"
     kept.each { assert_not_nil it.reload.result, it.call_id }
+  end
+
+  test "the sweep reads each result in Ruby: found-file metadata stays, its pictures and anything else go" do
+    call = ->(id, result) do
+      @conversation.invocations.create!(task_id: "t", call_id: id, tool_name: "remember_note", digest: id, state: "succeeded",
+        result: result, preview: { "digest" => id }, updated_at: 8.days.ago)
+    end
+    found = { "found_files" => [ { "name" => "scan.png" } ] }
+    pictured = call.("pictured", [ found, [ { "type" => "image", "data" => "AAAA" } ] ])
+    plain = call.("plain", { "receipt_id" => "r" })
+
+    Invocation.prune_results
+
+    assert_equal found, pictured.reload.result
+    assert_equal [ nil, nil ], plain.reload.values_at(:result, :preview)
   end
 
   test "a replayed call returns the recorded result without running again" do
@@ -77,6 +98,43 @@ class InvocationTest < ActiveSupport::TestCase
     assert_equal({ status: "done", result: { forgotten: "old" }, isError: false }, receive("forget_note", "key" => "old"))
     assert_equal 0, @agent.notes.count
     assert_raises(Invocation::Conflict) { invocation.reload.approve!(by: @alice) }
+  end
+
+  test "a card is allowed only with the kind of answer it still asks for" do
+    install_sidecar_settings
+    install_fake_passbolt
+    @agent.create_computer!(provider: "sprites", state: "on")
+    receive("ask_for_sign_in", "name" => "Library", "site" => "https://library.example/login", "why" => "To renew your books.")
+    sign_in = @conversation.invocations.sole
+    assert_equal :sign_in, sign_in.asks
+    assert_raises(Invocation::Conflict) { sign_in.approve!(by: @alice) }
+    sign_in.approve!(by: @alice, kind: :sign_in)
+    assert sign_in.reload.approved?
+  ensure
+    remove_fake_passbolt
+    remove_sidecar_settings
+  end
+
+  test "a card allowed for the version it showed is held to it, though its tool doesn't preview" do
+    @agent.notes.remember("old", "x")
+    receive("forget_note", "key" => "old")
+    card = @conversation.invocations.sole
+    assert_equal :approval, card.asks
+    refute card.exact_preview_approval?
+
+    assert_raises(Invocation::StaleApproval) { card.approve!(by: @alice, version: "an older version") }
+    assert card.reload.awaiting_person?
+    card.approve!(by: @alice, version: Invocation::Card.new(card).version)
+    assert card.reload.approved?
+  end
+
+  test "a card that asks for an approval can't be given a sign-in" do
+    @agent.notes.remember("old", "x")
+    receive("forget_note", "key" => "old")
+    approval = @conversation.invocations.sole
+    assert_equal :approval, approval.asks
+    assert_raises(Invocation::Conflict) { approval.approve!(by: @alice, kind: :sign_in) }
+    assert approval.reload.awaiting_person?
   end
 
   test "answering one of two cards leaves the thread waiting on the other, and the bar above the box names it" do

@@ -20,13 +20,15 @@ class Agents::ConfiguredSshComputersTest < ActionDispatch::IntegrationTest
       @agent.create_computer!(provider: "sprites", state: "on")
       assert_equal "sprites", @agent.reload.conversation.definition.dig(:computer, :provider)
       patch agent_computer_path(@agent), params: { computer: { provider: "configured_ssh", state: "on",
-        ssh_host: "wrong.example.test", ssh_user: "wrong", folder: "/wrong", ssh_keyring: "agent-42" } }
+        ssh_host: "wrong.example.test", ssh_port: 2222, ssh_user: "wrong", folder: "/wrong", ssh_keyring: "agent-42" } }
       assert_redirected_to agent_computer_path(@agent)
       assert_nil @agent.reload.computer.ssh_host
+      assert_nil @agent.computer.ssh_port
       assert_equal({ provider: "ssh", host: "work.example.test", user: "runner", folder: "/srv/work/#{@agent.email_name}",
                     keyring: "configured-review", notesFile: true }, @agent.conversation.definition[:computer])
       follow_redirect!
       assert_select "#computer input[name='computer[ssh_host]']", count: 0
+      assert_select "#computer input[name='computer[ssh_port]']", count: 0
       assert_select "#computer", { text: /configured-review/, count: 0 }
       get agent_computer_host_key_path(@agent)
       assert_response :not_found

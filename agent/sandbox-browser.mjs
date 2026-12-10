@@ -1,8 +1,8 @@
 // A sandboxed agent's own browser on the host, with no desktop. Its SSH
 // computer asks the host's act helper, /run/agent-browser/<name>/act.sock, for
 // one of a fixed set of actions: never a DevTools call or a script, and
-// nothing read back while a password box has focus. The sidecar alone fills a
-// saved sign-in, through fill.sock (fill-socket.mjs).
+// nothing read back while a password box has focus. Saved passwords are
+// only for the authorized tab on the screen.
 import { join } from 'node:path';
 import { defineExtension, defineTool } from '@earendil-works/pi-durable';
 import { obj, opt, str } from '@earendil-works/pi-schema';

@@ -11,7 +11,7 @@ module Agents
     def create
       @read_only_calendar = @agent.calendar_servers.new(params.expect(calendar_server: %i[ url vault_entry ]).merge(read_only: true))
       if @read_only_calendar.save
-        saved agent_channels_path(@agent)
+        saved agent_section_path(@agent, :channels)
       else
         render "agents/channels/show", status: :unprocessable_entity
       end
@@ -19,7 +19,7 @@ module Agents
 
     def destroy
       @agent.calendar_servers.where(read_only: true).find(params[:id]).destroy!
-      saved agent_channels_path(@agent)
+      saved agent_section_path(@agent, :channels)
     end
   end
 end

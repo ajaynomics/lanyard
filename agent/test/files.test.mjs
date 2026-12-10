@@ -57,9 +57,9 @@ test('a file is saved under ~/files in its own folder, and its bytes never reach
   assert.equal(result.isError, undefined);
 });
 
-test('a PDF is read where it was saved, and its words come back marked as data', async () => {
+test('an explicit Drive PDF read returns its words marked as data', async () => {
   const { runs, api } = sprite({ ok: true, pages: 40, shown: 30, ocr: [2], text: '--- page 1 ---\nPlan.', truncated: true, full: '/home/agent/files/x/plan.pdf.txt' });
-  const result = reply(await saveFile(async () => new Uint8Array([37, 80, 68, 70]), CALL,
+  const result = reply(await saveFile(async () => new Uint8Array([37, 80, 68, 70]), { ...CALL, tool: 'mcp__drive__read_file' },
     { file: { name: 'plan.pdf', type: 'application/pdf', size: 4 } }, api, {}));
 
   const read = runs.find(argv => argv[0] === 'node');

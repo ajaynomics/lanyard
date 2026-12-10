@@ -3,6 +3,8 @@
 # once and gathers what they found; a pipeline runs the steps in order, each
 # helper given what the one before found. Each time it runs is a Workflow::Run.
 class Workflow < ApplicationRecord
+  encrypts_content :name, :steps, :context
+
   KINDS = %w[ fan_out pipeline ].freeze
   STEPS = 10
   NAME_LIMIT = 100

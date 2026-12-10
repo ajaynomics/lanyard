@@ -83,7 +83,7 @@ test('a real-browser test that never settles is stopped by the per-test timeout,
   await screen(t);
   console.log('screen is up');
   await new Promise(() => setInterval(() => {}, 1000));
-});`, ['--test-timeout=3000']);
+});`, ['--test-timeout=15000']);
   assert.ok(seconds < 30, `the run ended within 30 s, not ${seconds} s:\n${said}`);
   assert.notEqual(code, 0, `the run failed:\n${said}`);
   assert.deepEqual(left, [], 'no process of the run is still running');

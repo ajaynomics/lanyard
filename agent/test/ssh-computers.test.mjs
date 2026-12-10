@@ -21,7 +21,7 @@ import { scriptedProvider, fauxAssistantMessage as message, fauxToolCall as call
 // machine's stand-in home. Once the machine has an authorized_keys file, it
 // lets in only the keys there, as sshd does. Everything else (pi-env's detection, the daemon's
 // upload and hash check, the daemon itself) is real.
-async function standIn(t) {
+async function standIn(t, initialKey) {
   const root = await privateDir('omakase-ssh-');
   const home = join(root, 'home'); await mkdir(home);
   const hostKey = () => {
@@ -39,6 +39,8 @@ for a in "\${args[@]}"; do case "$a" in
   IdentityFile=*) identity="\${a#*=}"; identity="\${identity//\\"/}" ;;
 esac; done
 echo "$host as $(for ((i=0;i<\${#args[@]};i++)); do [ "\${args[i]}" = -l ] && echo "\${args[i+1]}"; done)" >> "${root}/destinations"
+port=$(for ((i=0;i<\${#args[@]};i++)); do [ "\${args[i]}" = -p ] && echo "\${args[i+1]}"; done)
+echo "$host $port $alias $strict" >> "${root}/endpoints"
 present=$(awk -v a="$alias" '$1==a {print $2" "$3}' "$known" 2>/dev/null)
 key=$(cat "${root}/host-key")
 if [ -z "$present" ]; then
@@ -59,9 +61,79 @@ cd "${home}" && HOME="${home}" exec sh -c "$command"
     },
     destinations: async () => (await readFile(join(root, 'destinations'), 'utf8')).trim().split('\n'),
     hostKey };
-  await machine.presents(hostKey());
+  await machine.presents(initialKey ?? hostKey());
   return machine;
 }
+
+test('SSH endpoint discovery, pins and commands stay separate when only the port changes', { timeout: 15000 }, async t => {
+  // Encoded fictional public bytes; no SSH keys are generated.
+  const publicKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH';
+  const machine = await standIn(t, publicKey);
+  const keyring = 'agent-1', host = 'machine.example.test', user = 'jordan';
+  const ring = join(machine.dir, 'agents', keyring), known = join(ring, 'known_hosts');
+  await mkdir(ring, { recursive: true, mode: 0o700 });
+  await writeFile(join(ring, 'id_ed25519'), 'not an SSH key', { mode: 0o600 });
+  const legacy = `pi-env-${host} ${publicKey}\n`;
+  await writeFile(known, legacy, { mode: 0o600 });
+  const fingerprints = [machine.fingerprint(publicKey)];
+  const sidecarToken = 'synthetic-ssh-test-token';
+  const app = await createServer({ storePath: join(machine.root, 'state.sqlite'), sidecarToken,
+    ssh: { dir: machine.dir, ssh: machine.program } }, {
+    ...scriptedProvider([message(call('bash', { command: 'pwd > where.txt' }), { stopReason: 'toolUse' }), message('done')]),
+    authorize: async scope => ({ ...scope, allowed: true, cwd: machine.root }),
+    invoke: railsStandIn().invoke, onComputerLog: () => {} });
+  const { port } = await app.listen(0);
+  t.after(() => app.close());
+  const request = (path, payload) => fetch(`http://127.0.0.1:${port}/v1/computers/ssh/${path}`, {
+    headers: { authorization: `Bearer ${sidecarToken}`, 'content-type': 'application/json' },
+    ...(payload === undefined ? {} : { method: 'POST', body: JSON.stringify(payload) }) });
+  const query = new URLSearchParams({ host, user, keyring });
+  assert.deepEqual(await (await request(`host?${query}`)).json(), { trusted: true, fingerprints });
+  assert.deepEqual(await (await request(`endpoint?${query}&port=22`)).json(), { trusted: true, fingerprints });
+  for (const path of [`endpoint?${query}`, `endpoint?${query}&port=2e3`, `endpoint?${query}&port=65536`,
+    `endpoint?${query}&port=2222&port=22`, `host?${query}&port=2222`])
+    assert.equal((await request(path)).status, 422, path);
+  for (const port of [null, '2222', 0, 65536, 22.5])
+    assert.equal((await request('endpoint', { host, user, keyring, port, fingerprints })).status, 422);
+  assert.equal((await request('host', { host, user, keyring, port: 2222, fingerprints })).status, 422);
+  const trace = join(machine.root, 'endpoints');
+  await assert.rejects(stat(trace), { code: 'ENOENT' }, 'invalid ports never reach SSH');
+  assert.deepEqual(await (await request(`endpoint?${query}&port=2222`)).json(), { trusted: false, fingerprints });
+
+  const scope = { actorId: 'alice', workspaceId: 'one' };
+  const { id } = await app.runtime.create({ ...scope, requestId: 'create' });
+  const computer = { provider: 'ssh', host, user, keyring, folder: machine.home };
+  const entry = { command: process.execPath, args: [fileURLToPath(new URL('./stdio-mcp-server.mjs', import.meta.url))] };
+  const rpc = async (target, requestId) => (await app.runtime.connector(id, 'files', {
+    ...scope, computer: target, entry,
+    message: { jsonrpc: '2.0', id: requestId, method: 'tools/call', params: { name: 'where', arguments: {} } }
+  })).message;
+  const defaultAnswer = await rpc(computer, 'default-22');
+  assert.equal(defaultAnswer.error, undefined);
+  const defaultProcess = JSON.parse(defaultAnswer.result.content[0].text).pid;
+  const explicit = { ...computer, port: 2222 };
+  assert.match((await rpc(explicit, 'not-yet-trusted')).error.message, /not trusted/);
+  assert.equal(await readFile(known, 'utf8'), legacy);
+  assert.deepEqual(await (await request('endpoint', { host, user, keyring, port: 2222, fingerprints })).json(),
+    { trusted: true, fingerprints });
+  assert.deepEqual(await (await request(`endpoint?${query}&port=2222`)).json(), { trusted: true, fingerprints });
+  assert.equal(await readFile(known, 'utf8'), `${legacy}pi-env-${host}:2222 ${publicKey}\n`);
+
+  const answer = await rpc(explicit, 'trusted-2222');
+  assert.equal(answer.error, undefined);
+  assert.notEqual(JSON.parse(answer.result.content[0].text).pid, defaultProcess);
+  const submitted = await app.runtime.submit(id, { ...scope, requestId: 'shell-2222', content: 'Where do commands run?',
+    definition: definition({ computer: explicit }) });
+  assert.equal((await (await app.runtime.harness.submission(submitted.id, ctx)).wait(ctx)).status, 'done');
+  assert.equal(await readFile(join(machine.home, 'where.txt'), 'utf8'), `${machine.home}\n`);
+  const attempts = (await readFile(trace, 'utf8')).trim().split('\n');
+  assert.deepEqual(new Set(attempts), new Set([
+    `${host} 22 pi-env-${host} yes`,
+    `${host} 2222 pi-env-${host}:2222 accept-new`,
+    `${host} 2222 pi-env-${host}:2222 yes`
+  ]));
+});
+
 test('each person gets a key pair once, private to the sidecar, and sees its public half; the shared one is the original', async t => {
   const machine = await standIn(t);
   const computers = sshComputers({ dir: machine.dir, ssh: machine.program });
@@ -248,7 +320,7 @@ test('a configured SSH descriptor uses only the sealed keyring, with strict host
   assert.equal(await readFile(known, 'utf8'), `pi-env-homeserver ${hostKey}\n`);
 });
 
-test('Stop ends a configured SSH command but keeps admitted messages for the next delivery', async t => {
+test('Stop ends a configured SSH command and runs the waiting messages without another delivery', async t => {
   const machine = await standIn(t);
   const folder = join(machine.home, 'agent-slug');
   const keyring = 'configured-review';
@@ -303,20 +375,15 @@ test('Stop ends a configured SSH command but keeps admitted messages for the nex
     const status = await readFile(`/proc/${pid}/status`, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; });
     return status === undefined || /^State:\s+Z/m.test(status);
   });
-  const queued = await Promise.all([steer, follow].map(async sub => {
-    const { status, reason } = await (await get(sub)).status(ctx);
-    return reason ? `${status}:${reason}` : status;
-  }));
-  assert.deepEqual(queued, ['queued', 'queued']);
-
-  const next = await submit('next-delivery');
   assert.equal(await readMarker('next-daemon', /^\d+\n$/), `${daemon}\n`, 'same SSH tool daemon');
+  assert.deepEqual(await Promise.all([steer, follow].map(async sub => (await (await get(sub)).status(ctx)).status)),
+    ['placed', 'placed']);
   await stop(); // Same Stop request ID must not touch the newer work.
   await writeFile(join(folder, 'finish'), '');
-  for (const sub of [steer, follow, next]) assert.equal((await (await get(sub)).wait(ctx)).status, 'done');
+  for (const sub of [steer, follow]) assert.equal((await (await get(sub)).wait(ctx)).status, 'done');
   const entries = (await runtime.entries(id, scope)).entries;
   assert.deepEqual(entries.filter(entry => entry.role === 'user').map(entry => entry.content),
-    ['shell', 'waiting-steer', 'waiting-follow-up', 'next-delivery']);
+    ['shell', 'waiting-steer', 'waiting-follow-up']);
 });
 
 // A configured SSH machine whose keyring is in place, for file saves.

@@ -15,7 +15,7 @@ module DurableAssistants
     TOKEN = /\A\d{1,20}:[A-Za-z0-9_-]{30,100}\z/
     # Where getFile says a file is, as "documents/file_7.pdf".
     FILE_PATH = %r{\A[A-Za-z0-9_-]+(/[A-Za-z0-9_.-]+)*\z}
-    METHODS = %w[ getMe setWebhook deleteWebhook sendMessage getFile ].freeze
+    METHODS = %w[ getMe setWebhook deleteWebhook sendMessage pinChatMessage getFile ].freeze
     # The connection was never made, so nothing went.
     NOT_SENT = [ Net::OpenTimeout, SocketError, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, OpenSSL::SSL::SSLError ].freeze
     # The request may have reached Telegram: whether it acted is unknown.
@@ -36,6 +36,9 @@ module DurableAssistants
 
     # One message; Telegram's id for it.
     def self.send_message(token, chat:, text:) = call(token, "sendMessage", chat_id: chat, text: text)["message_id"]
+
+    # Pins a message the bot may pin; true once pinned.
+    def self.pin_message(token, chat:, message:) = call(token, "pinChatMessage", chat_id: chat, message_id: message)
 
     # Where a file a bot was sent is, and its size: Telegram keeps it an hour at least.
     def self.file(token, id) = call(token, "getFile", file_id: id)

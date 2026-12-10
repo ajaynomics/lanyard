@@ -1,26 +1,23 @@
-# Who may use the app, by the email the provider verified. Comma-separated.
-# Asked on every request (Admission), so taking someone off the list ends their
-# session. Every agent call can cost money, so nobody is admitted by default.
-# The admins are the admitted people who may also connect, replace and
-# disconnect the model accounts every agent runs on (/subscriptions), and
-# approve invitations to a workspace, which let people in
-# (/settings/invitations). Nobody by default.
+# Anyone whose email the provider verified may sign in (Admission), or, when emails
+# are listed, only those and people invited. The admins are
+# the people who may also connect, replace and disconnect the model accounts
+# every agent runs on (/subscriptions), and approve invitations to a workspace
+# (/settings/invitations). Comma-separated; nobody by default.
 <% list = ->(value) { (value || "").split(",").map { it.strip.downcase }.compact_blank } %>
-<% admitted = list.(Rails.app.creds.option(:access, :emails)) %>
+<% emails = list.(Rails.app.creds.option(:access, :emails)) %>
 <% admins = list.(Rails.app.creds.option(:access, :admins)) %>
 <% owner = list.(Rails.app.creds.option(:access, :owner_email)).first %>
 shared:
-  emails: <%= admitted.to_json %>
+  emails: <%= emails.to_json %>
   admins: <%= admins.to_json %>
-  # The one person the install serves; everyone admitted signs in as them.
+  # The one person the install serves; only they are let in.
   owner: <%= owner.to_json %>
 
 # The local-developer button (a route that exists only in development) signs in
 # as this address.
 development:
-  emails: <%= (admitted + [ "developer@localhost" ]).to_json %>
   admins: <%= (admins + [ "developer@localhost" ]).to_json %>
 
 test:
-  emails: ["operator@example.com", "member@example.com"]
+  emails: []
   admins: ["operator@example.com"]

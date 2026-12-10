@@ -8,9 +8,17 @@ require "fugit"
 # them: never while the agent is busy, and a run missed while it was busy or
 # the app was down happens once, not once per miss.
 class Routine < ApplicationRecord
+  encrypts_content :prompt
+
   # The most often a routine may run: each run costs a model turn.
   SHORTEST_GAP = 5.minutes
+  # A routine waits while the person is talking with the agent: until this
+  # long after they last wrote in its thread, it stays due (RoutineJob).
+  QUIET = 15.minutes
   PROMPT_LIMIT = 4_000
+  # How each run ends: a run with nothing for the person says nothing, and a
+  # run that says nothing notifies nobody (Conversation::Notifiable#notify_reply).
+  SILENCE = "Do what it asks; nobody is waiting for a reply. If nothing in it needs the person, end without one.".freeze
 
   belongs_to :agent
   broadcasts_refreshes_to :agent
@@ -34,7 +42,19 @@ class Routine < ApplicationRecord
     nil
   end
 
-  def self.in_words(time) = time.strftime(time.year == Time.current.in_time_zone(time.time_zone).year ? "%a %-d %b at %H:%M" : "%a %-d %b %Y at %H:%M")
+  # On a 12-hour clock ("3:00 pm") for a self-serve owner, who reads the approved words.
+  def self.in_words(time, twelve_hour: false)
+    clock = twelve_hour ? "%-l:%M %P" : "%H:%M"
+    time.strftime(time.year == Time.current.in_time_zone(time.time_zone).year ? "%a %-d %b at #{clock}" : "%a %-d %b %Y at #{clock}")
+  end
+
+  # A time's zone as people say it: ET for one that moves between EST and
+  # EDT, so it reads right all year; otherwise its own abbreviation.
+  def self.zone_in_words(time)
+    names = [ 1, 7 ].map { time.time_zone.local(time.year, it).strftime("%Z") }
+    general = names.map { it.sub(/[SD]T\z/, "T") }.uniq
+    names.uniq.size == 2 && general.one? && names.all?(/[SD]T\z/) ? general.sole : time.strftime("%Z")
+  end
 
   def paused? = paused_at.present?
   def once? = once_at.present?
@@ -53,16 +73,96 @@ class Routine < ApplicationRecord
 
   def waiting? = agent.conversation.held.exists?([ "request_id LIKE ?", "routine:#{id}:%" ])
 
+  # The person wrote in the agent's thread within QUIET: the routine would cut in.
+  def interrupts? = agent.conversation.messages.where(role: "user").where("messages.created_at > ?", QUIET.ago).any?(&:from_person?)
+
   def next_time(after = Time.current) = once? ? once_at : cron&.next_time(after)&.to_t
+
+  # Why a row stays a row rather than moving to her calendar (#move_to_calendar!).
+  class NotMoved < StandardError; end
+  # A task written that could not be read back: the row stays as it was, and the next run finds it.
+  class NotReadBack < StandardError; end
+
+  # Onto her own task list (bin/rails routines:move_to_calendar), through her
+  # own calendar login, as add_routine writes a one-off: a task due at its
+  # next run, repeating as its schedule does, with an alarm then; paused, an
+  # alarm that never fires. It carries her owner's mark, as hers. No row is
+  # deleted: once the server has the task, read back, the row is paused, so
+  # RoutineJob never fires it as well as her alarm. Until then RoutineJob goes on running it.
+  def move_to_calendar!
+    raise NotMoved, refusal if refusal
+    caldav = agent.own_caldav
+    list = caldav.lists.find { it[:own] && it[:kinds].include?("tasks") }&.dig(:list) or raise NotMoved, "no task list of her own"
+    write_task(caldav, list)
+    raise NotReadBack, "its task was written but not read back" unless written?(caldav, list)
+    update!(paused_at: Time.current) unless paused?
+  end
+
+  # Why it can't move, as far as the row and its agent's settings say, without asking her calendar; nil when it can.
+  def refusal
+    # Past its one time, the alarm clock would never read it back: RoutineJob, which runs a missed one late, keeps it.
+    if once? && once_at.past? then "its time has passed; RoutineJob runs it"
+    elsif !agent.own_caldav then "no calendar of her own"
+    end
+  end
 
   # "8am" moves with the agent's time zone; a one-off's instant does not.
   def replan = update!(next_run_at: paused? ? nil : next_time)
 
   private
+    # Named for the row, so a write that landed with no answer is found on the next run, never made twice:
+    # the server refuses a second new item at its name (If-None-Match).
+    def write_task(caldav, list)
+      caldav.put(list, "routine-#{id}", as_task)
+    rescue DurableAssistants::Caldav::Error => error
+      raise unless error.status == 412 && written?(caldav, list)
+    end
+
+    def written?(caldav, list) = caldav.item(list, "routine-#{id}").last.todos.any? { it.uid.to_s == task_uid }
+
+    def task_uid = "routine-#{id}@durable-assistants"
+
+    def as_task
+      due = (once? ? once_at : next_run_at || next_time).in_time_zone(zone)
+      Icalendar::Calendar.new.tap do |calendar|
+        calendar.prodid = "-//durable-assistants//EN"
+        calendar.add_timezone(zone.tzinfo.ical_timezone(due))
+        calendar.todo do |task|
+          task.uid = task_uid
+          task.dtstamp = Icalendar::Values::DateTime.new(Time.current.utc.strftime("%Y%m%dT%H%M%SZ"))
+          task.summary = prompt.squish.truncate(80)
+          task.description = prompt
+          task.due = Icalendar::Values::DateTime.new(due.strftime("%Y%m%dT%H%M%S"), "tzid" => zone.tzinfo.name)
+          task.rrule = [ Tool::AddRoutine.repeat_rule(cron) ] unless once?
+          task.alarm { paused? ? silent!(it) : at_due!(it, task) }
+          # Set before add_routine, it counts as one she set herself (Agent::OwnersReminder): a routine she made is hers, whenever it moves.
+          Agent::OwnersReminder.seal!(agent, task)
+        end
+      end
+    end
+
+    # As Tool::Calendar#alarm! writes them: at the due time, or never (ACTION:NONE, RFC 9074).
+    def at_due!(alarm, task)
+      alarm.action = "DISPLAY"
+      alarm.description = task.summary.to_s
+      alarm.trigger = Icalendar::Values::Duration.new("-PT0M", { "related" => "END" })
+    end
+
+    def silent!(alarm)
+      alarm.action = "NONE"
+      alarm.trigger = Icalendar::Values::DateTime.new(Tool::Calendar::NEVER)
+    end
+
     def deliver
-      agent.conversation.receive(prompt, from: "your schedule (#{in_words})", via: "Routine", trusted: true,
-        answer: "Do what it asks; nobody is waiting for a reply.", request_id: "routine:#{id}:#{next_run_at.to_i}", when_busy: "followUp")
+      agent.conversation.receive(prompt, from: "your schedule (#{in_words}#{lateness})", via: "Routine", trusted: true,
+        answer: SILENCE, request_id: "routine:#{id}:#{next_run_at.to_i}", when_busy: "followUp", quiet_ok: true)
       self.last_run_at = Time.current
+    end
+
+    # A run held up by a busy agent or a stopped app says when it was due, so
+    # a morning briefing that arrives at 3pm is read as late, not as now.
+    def lateness
+      ", due #{self.class.in_words(next_run_at.in_time_zone(zone))}" if next_run_at < SHORTEST_GAP.ago
     end
 
     def zone = ActiveSupport::TimeZone[agent.time_zone] || ActiveSupport::TimeZone["UTC"]
@@ -85,7 +185,7 @@ class Routine < ApplicationRecord
 
     def schedule_is_readable
       first = next_time
-      return errors.add(:schedule, "isn't one I can read; try \"every weekday at 8am\" or \"every monday at 9:30\"") unless first
+      return errors.add(:schedule, "isn’t one I can read; try “every weekday at 8am” or “every monday at 9:30”") unless first
       errors.add(:schedule, "runs more often than every #{SHORTEST_GAP.inspect}") if next_time(first) - first < SHORTEST_GAP
     end
 

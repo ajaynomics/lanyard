@@ -76,7 +76,7 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
 
     patch settings_wallet_path
     follow_redirect!
-    assert_select ".flash[role=alert]", text: /hasn't had the phrase yet/
+    assert_select ".flash[role=alert]", text: /hasn’t had the phrase yet/
     assert_not @alice.reload.wallet_connected?
 
     patch settings_wallet_path
@@ -267,7 +267,7 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
       "approved" => [ "Approved: $24.50 to Corner Books", "A one-time card for this amount", [ "Cancel the card" ] ],
       "paid" => [ "Paid $24.50 to Corner Books", "Charged once", [] ],
       "declined" => [ "Payment declined", "You declined it in Link", [] ],
-      "expired" => [ "Payment expired", "wasn't approved within 30 minutes", [] ],
+      "expired" => [ "Payment expired", "wasn’t approved within 30 minutes", [] ],
       "canceled" => [ "Payment cancelled", "Cancelled by Alice", [] ],
       "failed" => [ "Payment failed", "Link refused it (card_declined). The card is closed at Link.", [] ]
     }.each do |state, (title, status, buttons)|
@@ -304,6 +304,28 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
     2.times { payment.advance }
     assert payment.reload.declined?
     assert @conversation.invocations.sole.denied?
+    assert_match(/declined pay_by_card/, invoke.dig("result", "error"))
+  end
+
+  test "Link failure and action-required statuses return only the failure details" do
+    {
+      "failed" => { "code" => "approval_error" },
+      "requires_action" => { "failure_code" => "check_app", "next_action" => { "display_message" => "Check the Link app." } }
+    }.each_with_index do |(status, details), index|
+      id = "lsrq_#{index + 1}"
+      call_id = "toolu_#{index + 1}"
+      stub_link({ "status" => status, "status_details" => { status => details }, "diagnostic" => "not for the agent" }, id: id)
+      invoke(call_id: call_id)
+      payment = @conversation.invocations.find_by!(call_id: call_id).payment_request
+      2.times { payment.advance }
+
+      expected = index.zero? ? "Link refused it (approval_error)" : "Link refused it (check_app): Check the Link app."
+      assert payment.reload.failed?
+      assert_nil payment.filled_at
+      assert_equal({ "status" => "done", "isError" => true, "result" => { "error" => expected } }, invoke(call_id: call_id))
+      assert_requested :post, "#{API}/spend_requests/#{id}/cancel"
+      assert_not_requested :get, "#{API}/spend_requests/#{id}?include=card"
+    end
   end
 
   test "the person cancels before Link's answer, or an approved card before it is used, and Link closes it first" do
@@ -317,6 +339,12 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
     assert_equal "Alice", payment.decided_by
     assert @conversation.invocations.sole.denied?
     assert_requested :post, "#{API}/spend_requests/lsrq_1/cancel"
+    result = invoke
+    assert_equal({ "status" => "done", "isError" => true, "result" => { "error" => "Alice cancelled the payment request." } }, result)
+    post "/agent/cards", params: redeem, headers: rails_bearer, as: :json
+    assert_response :gone
+    assert_nil payment.reload.filled_at
+    assert_not_requested :get, "#{API}/spend_requests/lsrq_1?include=card"
 
     stub_link("approved", id: "lsrq_2")
     invoke(call_id: "toolu_2")

@@ -1,0 +1,141 @@
+@layer reset, base, components, app;
+
+/* The username form (usernames/edit): a dark panel saying what it is for, beside the light one that claims it;
+   stacked on a phone. The sign-up card (sign_ups/edit, .handle--offer) is paper instead: below. */
+@font-face { font-family: "Redaction"; src: url("redaction-bold.woff2") format("woff2"); font-weight: 700; font-display: swap; }
+@font-face { font-family: "Atkinson Hyperlegible Next"; src: url("atkinson-hyperlegible-next-var.woff2") format("woff2"); font-weight: 200 800; font-display: swap; }
+@font-face { font-family: "Nanum Pen Script"; src: url("nanum-pen-script.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@layer app {
+  /* Every self-serve card: 1rem from the screen's edges on a phone. Two columns from 48rem only when a form sits beside
+     the dark panel; with nothing beside it (setups/waiting) the panel is the whole card, narrower and centred. */
+  .handle {
+    --handle-dark: #0f1720; --handle-lime: #d9f99d;
+    display: grid; box-sizing: border-box; width: min(56rem, 100% - 2rem); margin: 4vh auto; border-radius: var(--radius-lg); overflow: hidden;
+    border: 1px solid var(--border);
+    &:not(:has(.handle__form)) { max-width: 32rem; }
+    @media (min-width: 48rem) { &:has(.handle__form) { grid-template-columns: 1fr 1fr; } }
+  }
+  .handle__intro {
+    display: grid; align-content: center; gap: 1rem; padding: 2rem;
+    background: var(--handle-dark); color: #fff;
+    & h1 { margin: 0; font-size: 1.75rem; line-height: 1.2; color: var(--handle-lime); }
+    & p { margin: 0; opacity: .8; }
+  }
+  .handle__form { display: grid; gap: .75rem; padding: 2rem; background: #fff; color: var(--handle-dark); }
+  .handle__label { font-weight: 600; }
+  /* What the account already says (the name, the email): read, not typed. */
+  .handle__given { margin: 0; overflow-wrap: anywhere; }
+  .handle__field {
+    display: flex; align-items: center; gap: .25rem; padding: .5rem .75rem;
+    border: 1px solid #0f172040; border-radius: var(--radius);
+    & span { font-weight: 600; opacity: .6; }
+    & input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font-size: max(1rem, 16px); color: inherit; }
+    &:focus-within { border-color: var(--handle-dark); }
+  }
+  .handle__hint { margin: -.25rem 0 .5rem; opacity: .7; }
+  .handle__field textarea { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font: inherit; font-size: max(1rem, 16px); color: inherit; resize: vertical; }
+  .handle__position { margin: 0; font-style: italic; }
+  /* The sign-up card's tap pills (sign_ups/edit): one kind of business, any number of first jobs. Each 44px high. */
+  .handle__pills {
+    display: flex; flex-wrap: wrap; gap: .5rem; margin: 0; padding: 0; border: 0; min-width: 0;
+    & legend { padding: 0; margin-bottom: .5rem; }
+  }
+  .handle__pill {
+    display: inline-flex; align-items: center; gap: .4rem; min-block-size: 44px; padding: 0 .9rem;
+    border: 1px solid #0f172040; border-radius: 999px; cursor: pointer;
+    &:has(:checked) { background: var(--handle-dark); color: #fff; }
+    &:has(:focus-visible) { outline: 2px solid var(--handle-dark); outline-offset: 2px; }
+  }
+  .handle__under { text-align: center; }
+  /* The sign-up card's agreements (sign_ups/edit): the box beside its words. */
+  .handle__agreement {
+    display: flex; align-items: start; gap: .5rem;
+    & input { margin-top: .2rem; inline-size: 1.1rem; block-size: 1.1rem; flex: none; }
+    & a { color: inherit; }
+  }
+  #username_check { display: grid; gap: .75rem; }
+  .handle__status { margin: 0; font-weight: 600; }
+  .handle__status--free { color: #3f6212; }
+  .handle__chips { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0; }
+  .handle__chip {
+    padding: .25rem .75rem; border-radius: 999px; background: var(--handle-lime); color: var(--handle-dark);
+    text-decoration: none; font-weight: 600;
+  }
+  .handle__preview {
+    padding: .75rem 1rem; border-radius: var(--radius); background: #f4f6f8;
+    & p { margin: 0; }
+  }
+  .handle__preview-label { font-size: .85rem; opacity: .7; }
+  .handle__claim {
+    width: 100%; padding: .75rem; border: 0; border-radius: var(--radius); cursor: pointer;
+    background: var(--handle-dark); color: var(--handle-lime); font-weight: 700; font-size: 1rem;
+  }
+
+  /* The sign-up card, form NH-1, in the paperwork design: one paper card on the site's ground, light only, one
+     column at any width, nothing wider than the screen at 320px. Fields fill the card (border-box, and min-width: 0
+     so no grid child outgrows it), pills wrap, and the button looks off until both boxes are ticked (the server
+     still checks). From 960px the new hire's photo is clipped to the card's corner. */
+  body:has(.handle--offer) { background: #faf6ee; color: #1d211e; font-family: "Atkinson Hyperlegible Next", Arial, sans-serif; }
+  .handle--offer {
+    --handle-dark: #1d211e; --green: #1f3d2f; --line: #e4ddcf; --quiet: #5d655f;
+    position: relative; display: block; box-sizing: border-box; width: min(560px, 100% - 2rem); max-width: none;
+    margin: 1.5rem auto 1rem; overflow: visible; border: 1px solid var(--line); border-radius: 6px; background: #fffdf8;
+    box-shadow: 0 1px 2px rgb(29 33 30 / 6%), 0 12px 32px rgb(29 33 30 / 8%);
+    & .handle__intro { display: grid; gap: .75rem; padding: 1.5rem 1.25rem 0; background: none; color: inherit; }
+    & .handle__intro p { opacity: 1; color: var(--quiet); text-wrap: pretty; }
+    & .handle__intro p:first-child { font-size: .8125rem; font-weight: 700; letter-spacing: .08em; color: var(--green); }
+    & h1 {
+      font-family: "Redaction", Georgia, serif; font-weight: 700; color: inherit; letter-spacing: -.01em;
+      font-size: clamp(1.875rem, 1.4rem + 2vw, 2.5rem); line-height: 1.08; text-wrap: balance;
+    }
+    & .handle__form { display: grid; gap: .5rem; min-width: 0; padding: 1.25rem; background: none; color: inherit; }
+    & .handle__form > * { min-width: 0; }
+    & .handle__position { color: var(--quiet); }
+    & .handle__label { margin-top: .75rem; }
+    & .handle__field { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; background: #fff; border-color: rgb(29 33 30 / 30%); }
+    & .handle__field :is(input, textarea) { box-sizing: border-box; width: 100%; }
+    & .handle__field:focus-within { border-color: var(--green); outline: 2px solid var(--green); outline-offset: 1px; }
+    & .handle__hint { margin: 0; opacity: 1; color: var(--quiet); font-size: .9375rem; }
+    & .field__error { margin: 0; color: #b84f1f; }
+    & .handle__pill { border-color: rgb(29 33 30 / 30%); background: #fff; }
+    & .handle__pill:has(:checked) { background: var(--green); border-color: var(--green); color: #faf6ee; }
+    & .handle__pill:has(:focus-visible) { outline-color: var(--green); }
+    & .handle__agreement {
+      display: flex; align-items: center; gap: .75rem; min-block-size: 44px; padding-block: .25rem; cursor: pointer; border-radius: 4px;
+      &:has(:focus-visible) { outline: 2px solid var(--green); outline-offset: 2px; }
+    }
+    & .handle__ack {
+      appearance: none; flex: none; inline-size: 22px; block-size: 22px; margin: 0;
+      border: 2px solid var(--handle-dark); border-radius: 4px; background: #fff; cursor: pointer;
+      &:checked { border-color: var(--green); background: var(--green) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 8.6c1.1.9 2.2 2.1 3.1 3.4C7.8 8.4 10 5.6 13.2 3.4' fill='none' stroke='%23faf6ee' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 16px no-repeat; }
+      &:focus-visible { outline: none; }
+    }
+    & .handle__signed { display: grid; margin-top: 1rem; }
+    & .handle__signature {
+      min-block-size: 2.75rem; padding: 0 .25rem; border-bottom: 1px solid var(--handle-dark); overflow-wrap: anywhere;
+      font-family: "Nanum Pen Script", "Comic Sans MS", cursive; font-size: 2.25rem; line-height: 1.2;
+    }
+    & .handle__signed-label { margin-top: .25rem; font-size: .75rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--quiet); }
+    & .handle__claim { min-block-size: 48px; margin-top: .5rem; border-radius: 999px; background: var(--green); color: #faf6ee; font-size: 1.0625rem; }
+    & .handle__form:is(:not(:has(#sign_up_emergency_notice:checked)), :not(:has(#sign_up_terms:checked))) .handle__claim { opacity: .45; }
+    & .handle__photo { display: none; }
+    @media (min-width: 960px) {
+      margin-top: 3rem;
+      & .handle__intro { padding: 2.25rem 2.25rem 0; padding-inline-end: 9rem; }
+      & .handle__form { padding: 1.5rem 2.25rem 2.25rem; }
+      & .handle__photo {
+        display: block; position: absolute; top: -22px; right: -26px; inline-size: 112px; block-size: 112px;
+        border: 6px solid #fff; border-radius: 50%; box-shadow: 0 6px 18px rgb(29 33 30 / 18%); rotate: 4deg;
+      }
+      /* The clip that holds her photo on. */
+      &::before {
+        content: ""; position: absolute; z-index: 1; top: -34px; right: 38px; inline-size: 12px; block-size: 46px;
+        border: 2px solid #8b928c; border-radius: 6px; rotate: 8deg;
+      }
+    }
+  }
+  body:has(.handle--offer) .handle__under {
+    margin: 0 auto 3rem; padding: 0 1rem; color: #5d655f;
+    & a { color: #1f3d2f; font-weight: 600; }
+  }
+}

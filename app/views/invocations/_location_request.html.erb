@@ -13,9 +13,9 @@
         <div class="ui-card__actions">
           <button type="button" class="button" hidden data-bridge--phone-location-target="share"
                   data-action="bridge--phone-location#share">Share location once</button>
-          <%= button_to "I don't have an iPhone", path, method: :delete, params: { outcome: "no_phone" },
+          <%= button_to "I don’t have an iPhone", path, method: :delete, params: { outcome: "no_phone" },
                 class: "button", form: { data: { bridge__phone_location_target: "noPhone" } } %>
-          <%= button_to "Don't share", path, method: :delete, params: { outcome: "declined" }, class: "button",
+          <%= button_to "Don’t share", path, method: :delete, params: { outcome: "declined" }, class: "button",
                 data: { variant: "outline" } %>
         </div>
         <p role="status" data-bridge--phone-location-target="status" hidden></p>

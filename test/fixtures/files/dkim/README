@@ -1,0 +1,29 @@
+DKIM test fixtures. The key is test-only: it was made inside a throwaway
+container for these files, never used anywhere else, and thrown away with the
+container. Only its public half is kept here.
+
+Made 9 Dec 2026 (07:35 UTC) on a CI host, in docker image python:3.12-slim, with
+Python 3.12.16, dkimpy 1.1.8 and cryptography 51.0.1:
+
+  docker run --rm --network host -v $PWD/generate.py:/fix.py:ro -v $OUT:/out \
+    python:3.12-slim sh -c "pip install dkimpy==1.1.8 cryptography && python /fix.py"
+
+generate.py makes a 2048-bit RSA key, writes the TXT record value, and signs one
+plain-text mail (CRLF line endings) twice: relaxed.eml with c=relaxed/relaxed and
+simple.eml with c=simple/simple. Both use d=agents.example, s=fixture,
+a=rsa-sha256, h=from:to:subject:date:message-id, with t= and no l= or x=.
+The body line has two spaces between "the" and "DKIM" and two trailing spaces,
+so relaxed and simple sign different bytes.
+
+Checked in the container with dkimpy, DNS stubbed to the TXT value:
+  relaxed: verifies; fails with one body byte changed; fails with To changed;
+           still verifies with the double space collapsed (relaxed body).
+  simple:  verifies; fails with one body byte changed; fails with To changed;
+           fails with the double space collapsed.
+
+dkimpy writes the h= list as "from : to : subject : date : message-id",
+spaces included; that is valid folding whitespace under RFC 6376.
+
+.gitattributes keeps these files byte for byte (CRLF), since a text
+conversion would break the signatures. Running generate.py again makes a new
+key and new signatures, so replace all three files together.

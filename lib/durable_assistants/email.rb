@@ -10,6 +10,18 @@ module DurableAssistants
 
     def self.domain = setting(:domain)&.downcase
 
+    # Other addresses the install gives its agents, each a full address and
+    # the email name of the agent it reaches, e.g. "help@desk.example=maya"
+    # (MAIL__ALIASES, comma-separated). Mail forwarded from one to the
+    # catch-all box still names only that address.
+    def self.aliases
+      setting(:aliases).to_s.downcase.split(",").map { it.split("=", 2).map(&:strip) }
+        .select { it.size == 2 && it.all?(&:present?) }.to_h
+    end
+
+    # Agents that go by their email name alone (MAIL__BARE_NAMES, comma-separated).
+    def self.bare_names = setting(:bare_names).to_s.downcase.split(",").map(&:strip).compact_blank
+
     # Agents have addresses and send mail only with both a domain and a way out.
     def self.configured? = domain.present? && setting(:smtp_address).present?
 

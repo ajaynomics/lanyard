@@ -9,6 +9,8 @@
 # Storage blob has no owner. A row of the person's owns them, so only that
 # person reaches them, and destroying it purges them.
 class Share < ApplicationRecord
+  encrypts_content :text
+
   KEEP = 1.day
   # Below SubmissionsController's limit on a message's words.
   TEXT_BYTES = 60_000

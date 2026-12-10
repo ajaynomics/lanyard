@@ -9,7 +9,7 @@ import { createRuntime, entryView } from '../runtime.mjs';
 import { sessionFile } from '../session-file.mjs';
 import { railsStandIn } from './rails-stand-in.mjs';
 import { scriptedProvider, fauxAssistantMessage as message } from './scripted-provider.mjs';
-import { privateDir } from './processes.mjs';
+import { eventually, privateDir } from './processes.mjs';
 
 const scope = { actorId: 'alice', workspaceId: 'one' };
 
@@ -65,7 +65,8 @@ test("the person's own steer still goes first, as the entry carrying his author"
     return message('first');
   }, ...Array.from({ length: 4 }, (_, n) => () => message(`answer ${n}`))]);
   const busy = await f.runtime.submit(f.id, { ...scope, requestId: 'start', content: 'Start', author: { userId: '7' }, fromPerson: true });
-  for (let tries = 0; !(await f.runtime.snapshot(f.id, scope)).status.match(/running/) && tries < 200; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+  // Throws when the time runs out: a steer sent before the turn runs is not a steer, and the order below would fail for the wrong reason.
+  await eventually(async () => /running/.test((await f.runtime.snapshot(f.id, scope)).status), 10_000);
   await f.runtime.submit(f.id, { ...scope, requestId: 'campfire:1:1', content: 'From the room', whenBusy: 'steer', author: { sender: 'Cara in Ops' } });
   const own = await f.runtime.submit(f.id, { ...scope, requestId: 'stop', content: 'Stop', whenBusy: 'steer', author: { userId: '7' }, fromPerson: true });
   release();

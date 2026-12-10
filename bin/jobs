@@ -1,5 +1,10 @@
 #!/usr/bin/env ruby
 
+# One process, its workers threads in it, with a connection for each thread
+# (config/job_role.rb): set before the app boots and its pool is sized.
+require_relative "../config/job_role"
+DurableAssistants::JobRole.prepare(ENV, environment: ENV.fetch("RAILS_ENV", "development"))
+
 require_relative "../config/environment"
 require "solid_queue/cli"
 

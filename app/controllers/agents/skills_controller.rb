@@ -1,6 +1,9 @@
 module Agents
   class SkillsController < ApplicationController
     include AgentSettings, SkillAdding
+    # Not found for a self-serve owner (SettingsHelper#agent_sections).
+    before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
+    before_action :go_to_address, only: :index
 
     before_action :set_skill, only: %i[ show edit update destroy ]
 
@@ -33,9 +36,9 @@ module Agents
     def update
       if @skill.update(skill_params)
         if @skill.needs_review?
-          redirect_to agent_skill_path(@agent, @skill), notice: "Saved the #{@skill} skill. It has #{@skill.review_reason}, so #{@agent} can't use it until you review it again."
+          redirect_to agent_skill_path(@agent, @skill), notice: "Saved the #{@skill} skill. It has #{@skill.review_reason}, so #{@agent} can’t use it until you review it again."
         else
-          redirect_to agent_skills_path(@agent), notice: "Saved the #{@skill} skill."
+          redirect_to agent_section_path(@agent, :skills), notice: "Saved the #{@skill} skill."
         end
       else
         render :edit, status: :unprocessable_entity
@@ -44,7 +47,7 @@ module Agents
 
     def destroy
       @skill.destroy!
-      redirect_to agent_skills_path(@agent), notice: "Removed the #{@skill} skill."
+      redirect_to agent_section_path(@agent, :skills), notice: "Removed the #{@skill} skill."
     end
 
     private

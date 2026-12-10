@@ -7,8 +7,8 @@ module DurableAssistants
       CAPACITY = 8 * 1024 * 1024
       LIBRARY = "/usr/local/lib/lanyard-release-vault.so".freeze
 
-      def self.call(origin:, key:, passphrase:, operation:, id: nil, internal_hosts: "")
-        input = JSON.generate(origin:, key:, passphrase:, operation:, id:, internal_hosts:)
+      def self.call(origin:, key:, passphrase:, operation:, id: nil, internal_hosts: "", include_vault_user: nil, expected_vault_user: nil)
+        input = JSON.generate({ origin:, key:, passphrase:, operation:, id:, internal_hosts:, include_vault_user:, expected_vault_user: }.compact)
         return exchange(input) unless Fiber.scheduler
 
         Thread.new do

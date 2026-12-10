@@ -10,15 +10,15 @@ module SubscriptionConsole
 
   REFUSALS = {
     "subscription_changed" => "The connection changed in another tab. Start again from here.",
-    "invalid_or_expired_oauth_completion" => "That doesn't match this sign-in, or the sign-in expired. Start a new one.",
-    "oauth_outcome_unconfirmed" => "The sign-in wasn't confirmed. Start a new one; the old one can't be used again.",
-    "subscription_not_configured" => "This server isn't set up for that subscription.",
-    "invalid_api_key" => "Anthropic didn't accept that key. Check you copied all of it, then paste it again.",
-    "api_key_unverified" => "Couldn't reach Anthropic to check that key, so it wasn't saved. Try again in a minute."
+    "invalid_or_expired_oauth_completion" => "That doesn’t match this sign-in, or the sign-in expired. Start a new one.",
+    "oauth_outcome_unconfirmed" => "The sign-in wasn’t confirmed. Start a new one; the old one can’t be used again.",
+    "subscription_not_configured" => "This server isn’t set up for that subscription.",
+    "invalid_api_key" => "Anthropic didn’t accept that key. Check you copied all of it, then paste it again.",
+    "api_key_unverified" => "Couldn’t reach Anthropic to check that key, so it wasn’t saved. Try again in a minute."
   }.freeze
 
   included do
-    before_action { raise ActionController::RoutingError, "Not Found" unless Current.admin? }
+    before_action :require_admin
     before_action { response.set_header("Cache-Control", "no-store") }
     before_action { response.set_header("Referrer-Policy", "same-origin") }
     rescue_from DurableAssistants::PiDurable::Client::Error do |error|
@@ -28,4 +28,9 @@ module SubscriptionConsole
       redirect_to subscriptions_path, alert: REFUSALS.fetch(error.category), status: :see_other
     end
   end
+
+  private
+    def require_admin
+      raise ActionController::RoutingError, "Not Found" unless Current.admin?
+    end
 end

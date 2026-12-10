@@ -121,6 +121,21 @@ class McpServer::Clio
     { "isError" => true, "content" => [ { "type" => "text", "text" => problem.message } ] }
   end
 
+  # Before a call whose token is expiring, and every Monday (ClioTokenRefreshJob),
+  # so a sign-in nobody uses never lapses. Clio keeps the refresh token the same;
+  # a new one is saved only if Clio sends it.
+  # Logs what Clio answered (its status and error code), never a token or the secret.
+  def renew
+    @renewed = true
+    refresh_token = @server.oauth_tokens["refresh_token"] or raise Api::GrantRefused, "Clio gave no refresh token at sign-in"
+    fresh = Api.refresh(client, refresh_token)
+    authorization.save_tokens(@server.oauth_tokens.merge(fresh.slice("access_token", "refresh_token", "token_type", "expires_in").compact_blank))
+    Rails.logger.info "Clio connector #{@server.id} renewed its token"
+  rescue Api::Error => problem
+    Rails.logger.warn "Clio connector #{@server.id} could not renew: #{problem.message}"
+    raise
+  end
+
   private
     def run(token, name, args)
       case name
@@ -182,17 +197,5 @@ class McpServer::Clio
     def expiring?
       expires_at = @server.oauth_tokens["expires_at"]
       @server.oauth_tokens["access_token"].blank? || (expires_at.present? && Time.zone.at(expires_at) < McpServer::RENEW_BEFORE.from_now)
-    end
-
-    # Logs what Clio answered (its status and error code), never a token or the secret.
-    def renew
-      @renewed = true
-      refresh_token = @server.oauth_tokens["refresh_token"] or raise Api::GrantRefused, "Clio gave no refresh token at sign-in"
-      fresh = Api.refresh(client, refresh_token)
-      authorization.save_tokens(@server.oauth_tokens.merge(fresh.slice("access_token", "refresh_token", "token_type", "expires_in").compact_blank))
-      Rails.logger.info "Clio connector #{@server.id} renewed its token"
-    rescue Api::Error => problem
-      Rails.logger.warn "Clio connector #{@server.id} could not renew: #{problem.message}"
-      raise
     end
 end

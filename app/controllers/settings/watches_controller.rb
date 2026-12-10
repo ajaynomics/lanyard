@@ -4,6 +4,8 @@ class Settings::WatchesController < ApplicationController
   layout "settings"
 
   def index
+    # A self-serve workspace's install has no iPhone app, and only that app gives a Watch its token.
+    raise ActiveRecord::RecordNotFound if Current.workspace.self_serve?
     @watches = Current.user.watches.active.order(:created_at)
   end
 end

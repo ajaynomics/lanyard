@@ -4,7 +4,8 @@
 // when its text is gone, so an upgraded package that moved the code stops the
 // build rather than shipping without the fix. test/tool-calls.test.mjs checks
 // the fix itself.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -76,7 +77,127 @@ export function apply(patch, base = root) {
   return 'applied';
 }
 
+const durable = 'node_modules/@earendil-works/pi-durable';
+const rawReturn = '                return view;\n            }),\n            now: () => {';
+const versionBound = [
+  ['harness', 'd609227fdad775947555702fa75acccdee5300978f0ecc172b9e08eb26c548b5', [
+    ['            registry: options.registry,', '            registry: options.registry,\n            omitUserEntry: options.omitUserEntry,'],
+    ['export const Harness = {', 'export const Harness = {\n    userEntryProjection: 1,']
+  ]],
+  ['scheduler', 'bb028e6d009b71d75db9de729a96dd05e4e01b896c6d3e6719a30983d106428f', [
+    ['#registry;\n    #models;', '#registry;\n    #omitUserEntry;\n    #models;'],
+    ['this.#registry = options.registry;', 'this.#registry = options.registry;\n        this.#omitUserEntry = options.omitUserEntry;'],
+    ['import { advanceRange,', 'import { projectUserEntries, advanceRange,'],
+    [rawReturn, `                const kind = phase.task().definition.name;
+                return this.#omitUserEntry !== undefined && invocation.conversationId === conversationId &&
+                    (kind === "pi.generation" || kind === "pi.compaction") ? projectUserEntries(view, this.#omitUserEntry) : view;
+            }),
+            now: () => {`]
+  ]],
+  ['context', 'cf610240426976d92453f1c7aced3351a1a0b4469a4897acb1cdeb5f43890169', [
+    ['function emptyView() {', `// Model-only projection: keep entry IDs and contribution slots for compaction checkpoints.
+export function projectUserEntries(view, omitUserEntry) {
+    const omitted = new Set();
+    const contributions = view.contributions.map((messages, index) => {
+        if (!messages.some((message) => message.role === "user") || !omitUserEntry(view.entries[index]))
+            return messages;
+        return messages.filter((message) => {
+            if (message.role !== "user")
+                return true;
+            omitted.add(message);
+            return false;
+        });
+    });
+    // Users cannot affect tool/result pairing or the order of other messages.
+    return omitted.size === 0 ? view : { ...view, contributions, messages: view.messages.filter((message) => !omitted.has(message)) };
+}
+function emptyView() {`]
+  ]],
+  // Pin the callers too: a new request, retry or summary path must not bypass this seam.
+  ['generation', 'c47cbc7bedfb6e073dfee740acc7f3caceebdbc27ef714da0db3e13bb5c8134d', []],
+  ['compaction', 'b5cc2294787fdf3513f42a6398cb1d3575ded6c0cf8dd9104e7819a9a7aafaba', []]
+ ];
+
+// Validate every source before writing any of them. An already installed patch
+// must reverse to the same pinned source. Never write through shared links.
+function pendingUserEntryProjection(base) {
+  const local = realpathSync(base);
+  const owned = file => {
+    const path = join(local, durable, file);
+    if (realpathSync(path) !== path || statSync(path).nlink !== 1) throw new Error('projection needs a private package copy');
+    return path;
+  };
+  if (JSON.parse(readFileSync(owned('package.json'), 'utf8')).version !== '1.6.1') throw new Error('projection requires pi-durable 1.6.1');
+  const writes = [];
+  for (const [name, hash, replacements] of versionBound) {
+    const path = owned(`dist/harness/${name}.js`);
+    const text = readFileSync(path, 'utf8');
+    const sha = value => createHash('sha256').update(value).digest('hex');
+    let original = text;
+    for (const [before, after] of [...replacements].reverse()) original = original.replace(after, before);
+    if (sha(original) !== hash) throw new Error(`projection source changed: ${name}.js`);
+    let patched = original;
+    for (const [before, after] of replacements) {
+      if (patched.split(before).length !== 2) throw new Error(`projection anchor changed: ${name}.js`);
+      patched = patched.replace(before, after);
+    }
+    if (text !== original && text !== patched) throw new Error(`projection partly present: ${name}.js`);
+    if (text !== patched) writes.push([path, patched]);
+  }
+  return writes;
+}
+
+export function installUserEntryProjection(base = root) {
+  const writes = pendingUserEntryProjection(base);
+  for (const [path, patched] of writes) writeFileSync(path, patched);
+  return writes.length;
+}
+
+export function userEntryProjectionInstalled(base = root) {
+  return pendingUserEntryProjection(base).length === 0;
+}
+
+// Codex can resend over a cached socket without rebuilding its payload.
+// Put the voice check at the send; ordinary requests pass no callback.
+const CODEX = 'node_modules/@earendil-works/pi-ai/dist/api/openai-codex-responses.js';
+const codexSend = '        socket.send(JSON.stringify({ type: "response.create", ...requestBody }));';
+const codexOptions = '        ...buildBaseOptions(model, context, options, apiKey),';
+const checkedCodexOptions = codexOptions + '\n        beforeVoiceWebSocketRequest: options?.beforeVoiceWebSocketRequest,';
+const checkedCodexSend = `        if (options?.beforeVoiceWebSocketRequest) {
+            await options.beforeVoiceWebSocketRequest();
+            options.signal?.throwIfAborted();
+        }
+${codexSend}`;
+
+function codexVoiceGuard(base) {
+  const path = join(realpathSync(base), CODEX);
+  const text = readFileSync(path, 'utf8');
+  const original = text.replace(checkedCodexOptions, codexOptions).replace(checkedCodexSend, codexSend);
+  if (createHash('sha256').update(original).digest('hex') !== '2ad1b8b3f345b2c913fbc7ba16d1cc81e422f1a50e0db555793d14287895dbf4')
+    throw new Error('Codex voice send has changed; review the actual send before enabling voice');
+  return { path, text, patched: original.replace(codexOptions, checkedCodexOptions).replace(codexSend, checkedCodexSend) };
+}
+
+export function codexVoiceGuardInstalled(base = root) {
+  try {
+    const { text, patched } = codexVoiceGuard(base);
+    return text === patched;
+  } catch { return false; }
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try {
+    if (installUserEntryProjection()) console.log('patches: pi-durable model-only user entry projection');
+    const { path, text, patched } = codexVoiceGuard(root);
+    if (text !== patched) {
+      if (realpathSync(path) !== path || statSync(path).nlink !== 1) throw new Error('Codex voice send needs a private package copy');
+      writeFileSync(path, patched);
+      console.log('patches: pi-ai Codex voice send check');
+    }
+  } catch (error) {
+    console.error(`patches: ${error.message}`);
+    process.exit(1);
+  }
   let failed = false;
   for (const patch of PATCHES) {
     const outcome = apply(patch);

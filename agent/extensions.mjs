@@ -1,12 +1,13 @@
 import { defineExtension, defineTool, section, InboxDoc } from '@earendil-works/pi-durable';
 import { awaitWithContext } from '@earendil-works/chord/context';
 import { App, digest } from './state.mjs';
-import { fillSignIn } from './sign-in.mjs';
+import { checkSignInScreen, fillSignIn, OLD_SCREEN_HELPERS, screenProof } from './sign-in.mjs';
 import { fillCard } from './card.mjs';
 import { saveFile } from './files.mjs';
 import { uploadFiles } from './attachments.mjs';
 import { toolSearch } from './tool-search.mjs';
-import { phoneInput, phoneRead } from './phone-scope.mjs';
+import { SSH_BROWSER_UNAVAILABLE } from './ssh-computers.mjs';
+import { RELAY_UNAVAILABLE } from './browser-relay.mjs';
 
 export const textResult = value => ({ output: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] });
 // A durable wait for a person, under the key Rails named for it (the key
@@ -38,7 +39,7 @@ export async function personWait(api, context, key, expiresAt, options, { queued
   let timer;
   try {
     return await awaitWithContext(new Promise((resolve, reject) => {
-      const waiting = doc => { if (doc?.items.some(item => item.mode !== 'write' && !phoneInput(item.entry))) resolve('queued'); };
+      const waiting = doc => { if (doc?.items.some(item => item.mode !== 'write')) resolve('queued'); };
       if (inbox) {
         waiting(inbox.value);
         inbox.start(async call => { if (call.kind === 'value' && !call.retired) waiting(call.value); });
@@ -98,6 +99,21 @@ async function screenOf(options, api, ctx) {
   return { env: screen };
 }
 
+async function exactSignInScreen(computer, options, api, ctx) {
+  // A missing retained screen must not fall through to another computer.
+  if (computer?.retainedBrowser === true) return { env: await options.retainedScreen?.(api, ctx) };
+  if (computer?.provider === 'sprites' && api.env?.id?.startsWith('sprites:')) return { env: api.env };
+  return {};
+}
+
+async function completeSignIn(computer, options, api, ctx, call, reply, pinned) {
+  const { result } = reply;
+  if (computer?.browserRelay === true) return options.browserRelay.fill(options.signIn, call, result, api, ctx);
+  if (result?.step === 'security_question')
+    return fillSignIn(options.signIn, call, result, await screenOf(options, api, ctx), ctx);
+  return fillSignIn(options.signIn, call, result, await exactSignInScreen(computer, options, api, ctx), ctx, reply.screenProof, pinned);
+}
+
 // Rails answers a call with "done", "waiting" or "handedBack"; a network failure (Rails
 // restarting) is retried briefly before it becomes the call's error.
 async function invokeRails(options, call, signal) {
@@ -124,27 +140,47 @@ async function invokeRails(options, call, signal) {
 // (docs/agent.md, "Steers and cards"). A helper's messages are its own and its
 // result is the helper's, so its call never asks. Its wait ends with the
 // call, as every call's does (endWaits).
-async function callRails(options, signed, call, api, ctx, { helper = false } = {}) {
+async function callRails(options, signed, call, api, ctx, { helper = false, computer } = {}) {
   let key, expiresAt, handBack = !helper, asking = false;
+  // The relay's fill.mjs predates --screen-tab, so it checks its page itself (browser-relay.mjs).
+  const exact = call.tool === 'sign_in_with_saved_password' && (call.arguments?.step ?? 'sign_in') === 'sign_in' &&
+    !Object.hasOwn(call.arguments ?? {}, 'password_fields') && computer?.browserRelay !== true;
+  const request = exact ? { ...signed, screenSignIn: true } : signed;
+  let proof, expectedProof, pinned, outdated;
   const wait = async () => {
     asking = await personWait(api, ctx, key, expiresAt, options, { queued: handBack }) === 'queued';
   };
   for (;;) {
     let reply;
-    try { reply = await invokeRails(options, asking ? { ...signed, handBack: true } : signed, ctx.abortSignal); } catch (error) {
+    try {
+      reply = await invokeRails(options, { ...request, ...(asking ? { handBack: true } : {}), ...proof }, ctx.abortSignal);
+      proof = undefined;
+    } catch (error) {
       if (key === undefined || ctx.abortSignal?.aborted || api.now() >= expiresAt) throw error;
       await wait();
       continue;
     }
-    if (call.phone && (reply?.status !== 'done' || reply.fill || reply.pay || reply.file))
-      throw new Error('phone_read_only');
+    if (outdated) {
+      // Close the Rails challenge with no target before returning the screen's reason.
+      if (reply?.status !== 'done' || reply.isError !== true) throw new Error('invalid_rails_reply');
+      return { ...textResult(OLD_SCREEN_HELPERS), isError: true };
+    }
+    if (reply?.status === 'screenSignIn') {
+      if (!exact || expectedProof || !screenProof(reply.challenge)) throw new Error('invalid_rails_reply');
+      const checked = await checkSignInScreen(reply, await exactSignInScreen(computer, options, api, ctx), ctx);
+      outdated = checked.outdated;
+      pinned = checked.target;
+      expectedProof = reply.challenge;
+      proof = { screenCheck: reply.screenCheck, screenProof: expectedProof, screenTarget: pinned ?? null };
+      continue;
+    }
     if (reply?.status === 'handedBack') return textResult(handedBack(reply.card));
     if (reply?.status === 'done') {
-      // An approved saved sign-in: the password goes to the browser here
-      // and the model reads only what was filled.
-      if (reply.fill === true && reply.isError !== true) return fillSignIn(options.signIn, call, reply.result, await screenOf(options, api, ctx), ctx);
-      // An approved payment: its one-time card goes to the checkout page the same way.
-      if (reply.pay === true && reply.isError !== true) return fillCard(options.card, call, reply.result, await screenOf(options, api, ctx), ctx);
+      if (reply.fill === true && reply.isError !== true) {
+        if (expectedProof && expectedProof !== reply.screenProof) throw new Error('invalid_rails_reply');
+        return completeSignIn(computer, options, api, ctx, call, reply, pinned);
+      }
+      if (reply.pay === true && reply.isError !== true) return fillCard(options.card, call, reply.result, await exactSignInScreen(computer, options, api, ctx), ctx);
       const isError = reply.isError === true;
       const result = reply.file === true && !isError ? await saveFile(options.fetchFile, call, reply.result, api, ctx)
         : { ...textResult(reply.result ?? null), isError };
@@ -175,16 +211,19 @@ export function agentExtension(definition, options) {
   const forward = (tool, only = {}) => defineTool({ name: tool.name, description: tool.description,
     parameters: tool.parameters, replay: 'safe', ...only,
     execute: async (args, api, ctx) => {
-      // Pi replays safe tools from their intent without rerunning beforeTool.
-      const phone = await options.phoneForConversation(api.conversationId, ctx);
-      if (phone && (!phoneRead(tool.name) || tool.files)) throw new Error('phone_read_only');
+      if (tool.name === 'sign_in_with_saved_password' && definition.computer?.sshScreen)
+        return { ...textResult(SSH_BROWSER_UNAVAILABLE), isError: true };
+      // A relay that isn't ready, or a page that isn't https, stops here, before Rails reads the vault.
+      if (tool.name === 'sign_in_with_saved_password' && definition.computer?.browserRelay === true) {
+        const refusal = options.browserRelay ? await options.browserRelay.precheck(args, api, ctx) : RELAY_UNAVAILABLE;
+        if (refusal) return { ...textResult(refusal), isError: true };
+      }
       const scope = await api.snapshot(App, api.conversationId, ctx);
       // A helper's call reaches Rails as the root conversation's, under the
       // helper's own call (subagent.mjs); Rails never learns the child.
       const root = scope.root;
       const call = { actorId: scope.actorId, workspaceId: scope.workspaceId, conversationId: String(root?.conversationId ?? api.conversationId),
-        taskId: api.taskId, callId: root ? `${root.callId}/${api.callId}` : api.callId, tool: tool.name, arguments: args,
-        ...(phone ? { phone: true } : {}) };
+        taskId: api.taskId, callId: root ? `${root.callId}/${api.callId}` : api.callId, tool: tool.name, arguments: args };
       const signed = { ...call, digest: digest(call) };
       // Files the call names go to Rails first, read again on a replay: a file
       // changed since a person approved voids that approval in Rails.
@@ -193,7 +232,7 @@ export function agentExtension(definition, options) {
         if (refusal) return refusal;
       }
       const done = options.live?.enter(signed, ctx.abortSignal, { helper: Boolean(root), env: () => api.env });
-      try { return await callRails(options, signed, call, api, ctx, { helper: Boolean(root) }); } finally {
+      try { return await callRails(options, signed, call, api, ctx, { helper: Boolean(root), computer: definition.computer }); } finally {
         done?.();
         await endWaits(api, ctx);
       }

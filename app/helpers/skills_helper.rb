@@ -14,7 +14,7 @@ module SkillsHelper
   # A file's contents, highlighted as its extension or shebang says, through
   # the same renderer and sanitizer as a reply (ApplicationHelper#markdown).
   def skill_file_contents(path, content)
-    return tag.p("Not text, so it isn't shown.", class: "muted") unless Skill::Folder.text?(content)
+    return tag.p("Not text, so it isn’t shown.", class: "muted") unless Skill::Folder.text?(content)
     text = content.dup.force_encoding(Encoding::UTF_8)
     fence = "`" * [ 3, text.scan(/`+/).map(&:size).max.to_i + 1 ].max
     tag.div(markdown("#{fence}#{skill_file_language(path, text)}\n#{text.chomp}\n#{fence}"), class: "ui-markdown skill-file__contents")

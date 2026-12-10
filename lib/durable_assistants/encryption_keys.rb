@@ -21,24 +21,36 @@ class DurableAssistants::EncryptionKeys
     @secret_key_base = secret_key_base
   end
 
-  # The primary key and salt, as Active Record's own configuration takes them.
   def config(digest = ENCRYPTING)
-    generator = ActiveSupport::KeyGenerator.new(@secret_key_base, iterations: 1000, hash_digest_class: digest)
-    { primary_key: generator.generate_key("active_record_encryption/primary_key", 32).unpack1("H*"),
-      key_derivation_salt: generator.generate_key("active_record_encryption/salt", 32).unpack1("H*") }
+    { primary_key: derive_password("primary_key", digest),
+      key_derivation_salt: derive_password("salt", digest),
+      deterministic_key: derive_password("deterministic_key", ENCRYPTING) }
   end
 
   # Every key decrypts; Active Record encrypts with the last.
   def provider = ActiveRecord::Encryption::KeyProvider.new(keys)
 
-  def keys = [ DECRYPTING_TOO, ENCRYPTING ].map { key(**config(it)) }
+  def keys
+    [ DECRYPTING_TOO, ENCRYPTING ].map do |digest|
+      config(digest).values_at(:primary_key, :key_derivation_salt).then { self.class.derive(*it) }
+    end
+  end
+
+  def deterministic_provider
+    ActiveRecord::Encryption::KeyProvider.new(self.class.derive(*config.values_at(:deterministic_key, :key_derivation_salt)))
+  end
 
   def inspect = "#<#{self.class.name}>"
 
+  # The second derivation uses Rails' digest, but the source install's salt.
+  def self.derive(password, salt)
+    generator = ActiveSupport::KeyGenerator.new(password, hash_digest_class: ActiveRecord::Encryption.config.hash_digest_class)
+    ActiveRecord::Encryption::Key.new(generator.generate_key(salt, ActiveRecord::Encryption.cipher.key_length))
+  end
+
   private
-    # As ActiveRecord::Encryption::KeyGenerator#derive_key_from, with this salt.
-    def key(primary_key:, key_derivation_salt:)
-      ActiveRecord::Encryption::Key.new(ActiveSupport::KeyGenerator.new(primary_key, hash_digest_class: ActiveRecord::Encryption.config.hash_digest_class)
-        .generate_key(key_derivation_salt, ActiveRecord::Encryption.cipher.key_length))
+    def derive_password(label, digest)
+      generator = ActiveSupport::KeyGenerator.new(@secret_key_base, iterations: 1000, hash_digest_class: digest)
+      generator.generate_key("active_record_encryption/#{label}", 32).unpack1("H*")
     end
 end

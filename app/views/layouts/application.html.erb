@@ -2,17 +2,36 @@
 <%# A Hotwire Native app draws its own bar, tab bar and transitions, so its pages say so: no header of the web's, no
     view transitions, and the bridge's controllers (native.js), which hand the page's actions to the app
     (docs/native-app.md). -%>
-<%= tag.html lang: "en", data: { native_app: ("" if hotwire_native_app?) } do %>
+<%= tag.html lang: "en", class: [ ("paperwork" if paperwork_look?), ("self-serve" if signed_in? && Current.workspace&.self_serve?) ], data: { native_app: ("" if hotwire_native_app?) } do %>
   <head>
     <title><%= page_title %></title>
     <meta name="robots" content="noindex, nofollow">
-    <meta name="description" content="<%= app_name %>: your agents.">
+    <%= tag.meta name: "description", content: app_description %>
+    <%# A link to the app, shared in a message or a post, shows its name, line and image: the page's own card where it
+        names one (content_for :og_image, :og_title, :og_url), else the install's (APP__DESCRIPTION, APP__SHARE_IMAGE). -%>
+    <% og_image = content_for(:og_image).presence || share_image %>
+    <%= tag.meta property: "og:type", content: "website" %>
+    <%= tag.meta property: "og:site_name", content: app_name %>
+    <%= tag.meta property: "og:title", content: content_for(:og_title).presence || share_title %>
+    <%= tag.meta property: "og:description", content: app_description %>
+    <%= tag.meta property: "og:url", content: content_for(:og_url).presence || root_url %>
+    <%= tag.meta property: "og:image", content: og_image if og_image %>
+    <%= tag.meta property: "og:image:alt", content: share_image_alt if og_image == share_image && share_image_alt %>
+    <%= tag.meta name: "twitter:card", content: og_image ? "summary_large_image" : "summary" %>
+    <%= tag.meta name: "twitter:image", content: og_image if og_image %>
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="application-name" content="<%= app_name %>">
     <meta name="mobile-web-app-capable" content="yes">
-    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-    <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)">
+    <%# The paperwork's front door and public pages, and a page that asks (the sign-up card), are paper whatever the
+        system says (tokens.css reads this meta). -%>
+    <% if content_for?(:light_only) || (paperwork_look? && !signed_in?) %>
+      <meta name="color-scheme" content="light">
+      <meta name="theme-color" content="#faf6ee">
+    <% else %>
+      <%= tag.meta name: "theme-color", content: paperwork_look? ? "#faf6ee" : "#ffffff", media: "(prefers-color-scheme: light)" %>
+      <%= tag.meta name: "theme-color", content: paperwork_look? ? "#1d211e" : "#09090b", media: "(prefers-color-scheme: dark)" %>
+    <% end %>
     <%# Turbo moves between pages with a view transition where the browser has them (layout.css times it); the
         phone app pushes and pops its own screens instead. -%>
     <%= tag.meta name: "view-transition", content: "same-origin" unless hotwire_native_app? %>
@@ -29,9 +48,9 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 
     <%# Settings' own pieces load on its pages alone (layouts/settings), the canvas's with the canvas, "Share with…"'s
-        and the list of agents' on theirs, and a workspace's pages' with them, as the screen's viewer does: a thread
+        and the list of agents' on theirs, a workspace's pages' and the site's (site.css, and each page's site/*.css) with them, as the screen's viewer does: a thread
         never needs them until one opens. -%>
-    <%= stylesheet_link_tag(*(app_stylesheets_paths - %w[ settings.css canvas.css share.css list.css native.css workspaces.css screen.css ]), "data-turbo-track": "reload") %>
+    <%= stylesheet_link_tag(*(app_stylesheets_paths - %w[ settings.css canvas.css share.css list.css native.css workspaces.css screen.css sign_in.css handle.css site.css home.css ]).grep_v(%r{\Asite/}), "data-turbo-track": "reload") %>
     <%= stylesheet_link_tag "native", "data-turbo-track": "reload" if hotwire_native_app? %>
     <%# The accent's hue (APP__ACCENT_HUE, or the workspace's own: Brand), from which tokens.css derives every shade of
         it. In the head, after tokens.css, rather than on <html>: Turbo keeps <html> from page to page, but swaps a
@@ -54,11 +73,13 @@
       <% unless hotwire_native_app? %>
         <header class="app-header">
           <%= content_for(:back) || link_to(root_path, class: "app-header__brand") { image_tag(brand_icon_path, alt: "", width: 22, height: 22) + app_name } %>
-          <%# Settings has its own way out, and You signs out. -%>
-          <% unless content_for?(:settings) %>
+          <%# Settings has its own way out, and You signs out. A page with its own way out (the sign-up card) gives it. -%>
+          <% if content_for?(:header_actions) %>
+            <%= yield :header_actions %>
+          <% elsif !content_for?(:settings) %>
             <div class="app-header__actions">
               <%= link_to "Settings", settings_path, class: "button", data: { variant: "ghost", size: "sm" }, title: "Settings (⌘,)" %>
-              <%= button_to "Sign out", sign_out_path, method: :delete, class: "button", data: { variant: "ghost", size: "sm" }, form_class: "inline",
+              <%= button_to "Sign out", sign_out_path, method: :delete, class: "button", data: { turbo: false, variant: "ghost", size: "sm" }, form_class: "inline",
                     form: { data: { controller: "drafts", action: "submit->drafts#clear" } } %>
             </div>
           <% end %>
@@ -67,9 +88,10 @@
     <% end %>
     <main class="app-main">
       <%= render "layouts/confirm" if signed_in? %>
-      <%# "Saved" is the settings' own quiet word (layouts/settings), not a toast. -%>
-      <div id="flash" class="toasts"><%= render "layouts/flash", messages: flash.to_hash.except("saved") %></div>
       <%= content_for?(:settings) ? yield(:settings) : yield %>
+      <%# "Saved" is the settings' own quiet word (layouts/settings), not a toast. After the page, so a conversation's
+          composer, which it floats above, comes first (layout.css). -%>
+      <div id="flash" class="toasts"><%= render "layouts/flash", messages: flash.to_hash.except("saved") %></div>
     </main>
     <% if content_for?(:reporting_picker) %>
       <%= turbo_frame_tag "reporting_picker" %>

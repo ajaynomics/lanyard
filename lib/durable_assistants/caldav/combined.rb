@@ -10,6 +10,11 @@ module DurableAssistants
         @own, @linked, @read_only = own, linked, read_only
       end
 
+      def strict_reads!
+        [ @own, *@read_only, *@linked ].compact.each(&:strict_reads!)
+        self
+      end
+
       # One server down leaves the others' lists, and #unreachable says why;
       # only when none answers does it fail, as a single server would.
       def lists

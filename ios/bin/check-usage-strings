@@ -1,10 +1,11 @@
 #!/bin/sh
 # Reads the exported .ipa, the file that is uploaded, and passes only when the
-# signed phone app's Info.plist has a non-empty NSCameraUsageDescription and
-# NSMicrophoneUsageDescription. Its web view's file fields offer Take Photo or
-# Video, which run in the app's own process, and iOS kills an app that uses the
-# camera or microphone without them. Each string is printed, for the upload's
-# receipt.
+# signed phone app's Info.plist has a non-empty NSCameraUsageDescription,
+# NSMicrophoneUsageDescription and NSFaceIDUsageDescription. Its web view's
+# file fields offer Take Photo or Video, which run in the app's own process,
+# Allow on a card asks for Face ID, and iOS kills an app that uses the camera,
+# the microphone or Face ID without them. Each string is printed, for the
+# upload's receipt.
 set -eu
 
 stop() {
@@ -27,10 +28,10 @@ else
 fi
 [ -f "$app/Info.plist" ] || stop "Phone app's Info.plist not found in $1. Stop before uploading."
 
-for key in NSCameraUsageDescription NSMicrophoneUsageDescription; do
+for key in NSCameraUsageDescription NSMicrophoneUsageDescription NSFaceIDUsageDescription; do
   value=$(plutil -extract "$key" raw -o - "$app/Info.plist" 2>/dev/null) || value=
   printf 'LanyardPhone.app: %s=%s\n' "$key" "$value"
   [ -n "$value" ] \
-    || stop "LanyardPhone.app has no $key; iOS kills it when Take Photo opens the camera. Stop before uploading."
+    || stop "LanyardPhone.app has no $key; iOS kills it when it uses what $key covers. Stop before uploading."
 done
 printf 'Usage strings passed for LanyardPhone.app in %s.\n' "$1"

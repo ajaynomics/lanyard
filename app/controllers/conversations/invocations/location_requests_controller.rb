@@ -19,7 +19,7 @@ class Conversations::Invocations::LocationRequestsController < ApplicationContro
 
   def destroy
     @invocation.skip_location!(by: Current.user, outcome: params[:outcome])
-    redirect_to @conversation, status: :see_other
+    redirect_to conversation_page_path(@conversation), status: :see_other
   end
 
   private

@@ -5,7 +5,7 @@ class NativeSignInTest < ActiveSupport::TestCase
 
   setup do
     @cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
-    @user = User.sign_in!(sub: "ajent-maya", email: "operator@example.com", name: "Maya")
+    @user = User.sign_in!(sub: "sub-maya", email: "operator@example.com", name: "Maya")
   end
   teardown { Rails.cache = @cache }
 

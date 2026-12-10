@@ -6,11 +6,13 @@ import UIKit
 /// the choice, and the page presses its own button, so the answer goes as the
 /// web's does; the page's form gives the haptic (Bridge Components' haptic).
 /// No library component draws a pair of choices like this, so it is the app's
-/// (web side: app/javascript/native/approval_controller.js).
+/// (web side: app/javascript/native/approval_controller.js). Allow asks for
+/// Face ID or the passcode first (AllowGate); Deny never does.
 final class ApprovalComponent: BridgeComponent {
     override nonisolated class var name: String { "approval" }
 
     private var viewController: UIViewController? { delegate?.destination as? UIViewController }
+    private let gate = AllowGate()
 
     override func onReceive(message: Message) {
         switch message.event {
@@ -59,7 +61,12 @@ final class ApprovalComponent: BridgeComponent {
     private func choose(_ choice: String) {
         // One answer: the buttons go until the next page says otherwise.
         viewController?.toolbarItems?.forEach { $0.isEnabled = false }
-        reply(to: "connect", with: Choice(choice: choice))
+        Task { [weak self] in
+            guard let self else { return }
+            let sent = await gate.choose(choice) { self.reply(to: "connect", with: Choice(choice: $0)) }
+            // Face ID refused or cancelled: nothing went, so the choice is offered again.
+            if !sent { viewController?.toolbarItems?.forEach { $0.isEnabled = true } }
+        }
     }
 
     private struct Choices: Decodable {

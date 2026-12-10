@@ -11,7 +11,7 @@ class PushTest < ActiveSupport::TestCase
 
   setup do
     install_push_settings
-    @robin = create_user(name: "Robin")
+    @robin = create_user(name: "Robin", email: "member@example.com")
     subscribe(@robin)
   end
   teardown { remove_push_settings }

@@ -2,6 +2,7 @@ require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/mcp_test_helper"
 require_relative "../test_helpers/passbolt_test_helper"
+require_relative "../test_helpers/caldav_test_helper"
 
 # #116: an agent's tools may outgrow its declaration budget. A small core is
 # declared in every message (Tool::Catalog::CORE); everything else, rare
@@ -11,6 +12,7 @@ class AgentToolDeferralTest < ActiveSupport::TestCase
   include AgentTestHelper
   include McpTestHelper
   include PassboltTestHelper
+  include CaldavTestHelper
   include ActiveJob::TestHelper
 
   setup do
@@ -74,11 +76,13 @@ class AgentToolDeferralTest < ActiveSupport::TestCase
     assert_empty names & %w[ change_yourself add_routine list_routines remove_routine ], "rare: looked up"
     assert_empty names - Tool::Catalog::CORE, "nothing else declared"
     assert_empty Tool::Catalog::CALENDAR.map(&:tool_name) - Tool::Catalog::CORE, "the agent's own calendar and tasks, used every day"
-    assert_empty %w[ change_yourself add_routine list_routines remove_routine ] - @conversation.definition[:lookup].pluck(:name),
+    assert_empty %w[ change_yourself list_routines remove_routine ] - @conversation.definition[:lookup].pluck(:name),
       "tool_search and a script's searchTools() find them"
   end
 
   test "a looked-up built-in called by its own name asks as it does declared, and runs once allowed" do
+    items = install_caldav
+    @agent.update!(caldav_username: "agent-1", caldav_password: "app-password")
     routine = { "schedule" => "every weekday at 8am", "prompt" => "Brief me on the day." }
     with_setting(:app, :approve_everything, true) do
       assert_equal "waiting", receive("add_routine", routine)[:status], "asks even where the install approves everything"
@@ -91,7 +95,9 @@ class AgentToolDeferralTest < ActiveSupport::TestCase
     receive("add_routine", routine)
     perform_enqueued_jobs only: InvocationCallJob
     assert_equal "succeeded", asked.reload.state, asked.error
-    assert_equal [ "Brief me on the day." ], @agent.routines.pluck(:prompt)
+    assert_equal [ "Brief me on the day." ], items["calendar"].keys.map { caldav_item("calendar", it).events.sole.description.to_s }
+  ensure
+    remove_caldav
   end
 
   # Nothing stands between the model and a looked-up tool any more, so nothing

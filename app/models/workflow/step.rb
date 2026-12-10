@@ -7,6 +7,8 @@
 # sidecar said it had started the helper: a running step without it is asked
 # for again, which the sidecar answers without starting a second.
 class Workflow::Step < ApplicationRecord
+  encrypts_content :task, :context, :answer, :reason
+
   STATES = %w[ pending running done failed cancelled skipped ].freeze
   ENDED = %w[ done failed cancelled skipped ].freeze
 

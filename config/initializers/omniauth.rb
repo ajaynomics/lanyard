@@ -1,10 +1,10 @@
-# An install without an Ajent client has no sign-in request to answer: the
+# An install without a sign-in provider client has no sign-in request to answer: the
 # middleware is not even there, and nobody can get in.
 if DurableAssistants::Oidc.configured?
   Rails.application.config.middleware.use OmniAuth::Builder do
     provider :openid_connect, DurableAssistants::Oidc.provider_options
   end
-  # Open to the internet, and each request starts work with Ajent.
+  # Open to the internet, and each request starts work with the provider.
   Rails.application.config.middleware.insert_before OmniAuth::Builder, DurableAssistants::SignInLimit
 end
 
@@ -12,8 +12,8 @@ end
 # a request names.
 OmniAuth.config.full_host = ->(_env) { DurableAssistants.config(:app, :url).to_s.chomp("/").presence || "http://localhost:3000" }
 
-# Sign-in needs Ajent twice (its discovery document, then the token and user
-# info), so a hung Ajent must fail in seconds and not keep a person waiting.
+# Sign-in needs the provider twice (its discovery document, then the token and user
+# info), so a hung provider must fail in seconds and not keep a person waiting.
 OpenIDConnect.http_config do |faraday|
   faraday.options.open_timeout = 5
   faraday.options.timeout = 10
@@ -29,7 +29,7 @@ OmniAuth.config.allowed_request_methods = %i[post]
 OmniAuth.config.silence_get_warning = true
 
 # Never leak provider internals to the browser. Failures land on a route that
-# renders a generic message, or, if Ajent was out of reach, says so.
+# renders a generic message, or, if the provider was out of reach, says so.
 OmniAuth.config.failure_raise_out_environments = []
 OmniAuth.config.on_failure = proc do |env|
   type = DurableAssistants::Oidc.unreachable?(env["omniauth.error"]) ? :unreachable : env["omniauth.error.type"]

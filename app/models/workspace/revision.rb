@@ -4,6 +4,8 @@
 class Workspace::Revision < ApplicationRecord
   include InstructionRevision
 
+  encrypts_content :instructions
+
   belongs_to :workspace
   belongs_to :changed_by, class_name: "User", optional: true
   belongs_to :proposed_by, class_name: "User", optional: true

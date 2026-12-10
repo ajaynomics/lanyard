@@ -36,14 +36,15 @@ class WorkspaceEntryPointsTest < ActionDispatch::IntegrationTest
 
   test "personal and shared workspace headings link to the correct workspace, alone or together" do
     sign_in_via_ajent
+    choose_the_list
     bob = signed_in
 
-    get root_path
+    get conversations_path
     assert_select ".agent-group__title a[href=?]", workspace_path(bob.personal_workspace), text: "Yours"
     assert_select ".agent-group", count: 1
 
     household = shared_with(bob, "Household")
-    get root_path
+    get conversations_path
     assert_select ".agent-group", count: 2
     assert_select ".agent-group__title a[href=?]", workspace_path(bob.personal_workspace), text: "Yours"
     assert_select ".agent-group__title a[href=?]", workspace_path(household), text: "Household"
@@ -129,9 +130,9 @@ class WorkspaceEntryPointsTest < ActionDispatch::IntegrationTest
     household.invitations.create!(email: "guest@example.com", inviter: alice).approve(by: alice)
 
     with_setting(:access, :owner, OWNER) do
-      sign_in_via_ajent(subject: "sub-guest", email: "guest@example.com", name: "Guest")
+      sign_in_via_ajent(subject: "sub-guest", email: "guest@example.com", name: "Guest", ordinary: false)
       assert_equal sign_in_path, path
-      assert_nil session[:user_id]
+      assert_nil signed_in_session
       assert_nil User.find_by(email: "guest@example.com") # tenancy-ok: proves nobody was made for the guest
     end
   end
@@ -147,24 +148,6 @@ class WorkspaceEntryPointsTest < ActionDispatch::IntegrationTest
       assert_not household.member?(owner), "the owner did not join by signing in"
       assert household.invitations.exists?(email: OWNER), "the invitation waits, unaccepted"
     end
-  end
-
-  test "someone signing in as the owner with another email is logged and shown on the owner's page, never silently" do
-    output = StringIO.new
-    previous = Rails.logger
-    Rails.logger = ActiveSupport::BroadcastLogger.new(previous, ActiveSupport::Logger.new(output))
-    with_setting(:access, :owner, OWNER) do
-      sign_in_via_ajent(subject: "sub-robin", email: "member@example.com", name: "Robin")
-      owner = User.find_by!(email: OWNER) # tenancy-ok: the install's one owner
-      assert_equal owner.id, session[:user_id]
-      assert_match "A different verified email signed in as the install's owner", output.string
-      assert_no_match "member@example.com", output.string, "the log names no email"
-
-      get settings_account_path
-      assert_select "#owner_sign_ins li", text: /member@example\.com/
-    end
-  ensure
-    Rails.logger = previous
   end
 
   test "the owner signing in as themselves is not shown as someone else" do
@@ -207,7 +190,7 @@ class WorkspaceEntryPointsTest < ActionDispatch::IntegrationTest
   end
 
   private
-    def signed_in = User.find_by!(id: session[:user_id]) # tenancy-ok: test reads the person it signed in
+    def signed_in = signed_in_session.user # tenancy-ok: test reads the person it signed in
 
     def shared_with(user, name, alone: false)
       Workspace.create!(name: name).tap do |workspace|

@@ -6,6 +6,9 @@ class Workspace::Proposal < ApplicationRecord
   belongs_to :proposed_by, class_name: "User"
 
   normalizes :instructions, with: -> { it.strip }
+
+  encrypts_content :instructions
+
   validates :instructions, length: { maximum: Workspace::SharedInstructions::LIMIT }
   validate :changes_something, on: :create
 

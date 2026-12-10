@@ -50,7 +50,6 @@ servers:
         # both need the client; its id and secret are in the secrets below.
         OIDC__ISSUER: https://id.example.com
         OIDC__CALLBACK_URI: https://assistants.example.com/auth/ajent/callback
-        ACCESS__EMAILS: someone@example.com
         PI_DURABLE__SIDECAR_URL: unix:///rails/storage/agent/sidecar.sock
         # An agent's computer is a Sprite (docs/agent.md). Each Sprite's name
         # starts with this prefix.
@@ -60,6 +59,9 @@ servers:
         - RAILS_MASTER_KEY
         - OIDC__CLIENT_ID
         - OIDC__CLIENT_SECRET
+        - ACTIVE_RECORD_ENCRYPTION__PRIMARY_KEY
+        - ACTIVE_RECORD_ENCRYPTION__DETERMINISTIC_KEY
+        - ACTIVE_RECORD_ENCRYPTION__KEY_DERIVATION_SALT
         - PI_DURABLE__SIDECAR_TOKEN
         - PI_DURABLE__RAILS_TOKEN
         # The office's keys for its agents (docs/office.md), each made in its
@@ -87,8 +89,11 @@ servers:
     proxy: false
     cmd: bin/jobs
     options:
-      memory: 512m
-      memory-swap: 512m
+      # One process (config/job_role.rb) that restarts itself between calls
+      # past JOB_MEMORY_LIMIT_MB, 1500 unless set (MemoryWatchdog): the cap
+      # leaves it room to finish a call first.
+      memory: 2g
+      memory-swap: 2g
     env:
       clear:
         # bin/jobs boots the whole application, so production_secrets.rb runs
@@ -102,7 +107,6 @@ servers:
         APP__URL: https://assistants.example.com
         OIDC__ISSUER: https://id.example.com
         OIDC__CALLBACK_URI: https://assistants.example.com/auth/ajent/callback
-        ACCESS__EMAILS: someone@example.com
         PI_DURABLE__SIDECAR_URL: unix:///rails/storage/agent/sidecar.sock
         PI_DURABLE__COMPUTERS: sprites
         PI_DURABLE__SPRITE_PREFIX: assistants
@@ -110,6 +114,9 @@ servers:
         - RAILS_MASTER_KEY
         - OIDC__CLIENT_ID
         - OIDC__CLIENT_SECRET
+        - ACTIVE_RECORD_ENCRYPTION__PRIMARY_KEY
+        - ACTIVE_RECORD_ENCRYPTION__DETERMINISTIC_KEY
+        - ACTIVE_RECORD_ENCRYPTION__KEY_DERIVATION_SALT
         - PI_DURABLE__SIDECAR_TOKEN
         - PI_DURABLE__RAILS_TOKEN
         # The office's keys for its agents (docs/office.md), each made in its

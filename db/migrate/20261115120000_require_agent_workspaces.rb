@@ -7,7 +7,7 @@
 # Making the column NOT NULL makes SQLite rebuild agents, dropping the old table. Inside a
 # transaction SQLite ignores Rails' switch turning foreign keys off, so the
 # drop emptied core_connectors and connector_moves, whose keys cascade from
-# agents (OlderRebuildsMigrationTest). So the migration runs outside one:
+# agents. So the migration runs outside one:
 # the rebuild in a transaction of its own with foreign keys off, and the fill
 # in another, so the fill is still all or nothing.
 class RequireAgentWorkspaces < ActiveRecord::Migration[8.2]

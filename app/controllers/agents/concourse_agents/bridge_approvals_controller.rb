@@ -6,6 +6,8 @@ module Agents
     class BridgeApprovalsController < ApplicationController
       include AgentSettings
 
+      # Not found on an install without Concourse (APP__CONCOURSE).
+      before_action { raise ActiveRecord::RecordNotFound unless DurableAssistants::Concourse.on? }
       before_action { head :not_found unless @agent.owned_by?(Current.user) }
 
       def create
@@ -14,7 +16,7 @@ module Agents
         concourse_agent.approve_bridge(Current.user)
         ahoy.track "Concourse bridge approved", agent_id: @agent.id, network: concourse_agent.organization
         concourse_agent.check
-        redirect_to agent_channels_path(@agent), notice: "#{@agent} may now speak on #{concourse_agent.organization}."
+        redirect_to agent_section_path(@agent, :channels), notice: "#{@agent} may now speak on #{concourse_agent.organization}."
       end
     end
   end

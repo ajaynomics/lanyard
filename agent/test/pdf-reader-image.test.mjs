@@ -1,7 +1,7 @@
 // The sidecar's half of reading a PDF (agent/files.mjs) against the real
 // computer image, through the real pi-env daemon in it: no stand-in for the
 // Sprite, node, poppler or tesseract. It needs Docker and an image, so it runs
-// only with PDF_READER_IMAGE set (bin/check-pdf-reader covers CI's image):
+// only with PDF_READER_IMAGE set:
 //
 //   docker build -f Dockerfile.agent -t local/agent .
 //   PDF_READER_IMAGE=local/agent node --test test/pdf-reader-image.test.mjs

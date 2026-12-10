@@ -1,0 +1,3 @@
+{"contract":"kali-browser/1","core":"5ecf3b0c","uid":999,"user":"browser","display":":99","profile":{"path":"/home/browser/profile","ownUid":true,"mode":"755"},"devtools":{"held":true,"browser":"Chrome/156.0.8078.114"}}
+
+{"jsonrpc":"2.0","method":"agent/exit","params":{"code":0,"stderr":""}}

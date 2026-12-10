@@ -45,12 +45,25 @@ class Agent::Alarm
     return [] if item.status.to_s.upcase.in?(SETTLED)
     return [] unless addressed_to?(item, agent)
     occurrences.flat_map do |occurrence|
-      item.alarms.filter_map do |alarm|
-        at = fires_at(alarm, item, agent.time_zone, occurrence)
+      alarms_on(item).filter_map do |alarm|
+        at = alarm ? fires_at(alarm, item, agent.time_zone, occurrence) : span(item, agent.time_zone, occurrence).last
         new(agent, list: list, id: id, item: item, alarm: alarm, occurrence: occurrence, at: at) if at
       end
     end
   end
+
+  # A task with no alarm of its own is a reminder at its due time (nil
+  # stands for that); one with alarms says when it wants reminding. An alarm
+  # marked never to fire (ACTION:NONE, RFC 9074) is how a phone, and
+  # calendar_save_task, keep "no alarm": it fires nothing and stands in the
+  # way of the reminder at the due time.
+  def self.alarms_on(item)
+    return [ nil ] if item.is_a?(Icalendar::Todo) && item.alarms.empty?
+    item.alarms.reject { silent?(it) }
+  end
+  private_class_method :alarms_on
+
+  def self.silent?(alarm) = alarm.action.to_s.casecmp?("NONE")
 
   # When each occurrence begins: the item's own time, or each repeat in reach.
   def self.occurrences(item, zone, within, moved)
@@ -126,15 +139,19 @@ class Agent::Alarm
 
   # This alarm on this occurrence: the VALARM's UID (else its place on the
   # item) and the occurrence it fires for, by its RECURRENCE-ID where it was
-  # moved, else its start, else the time it fires. Each repeat is its own;
-  # however many times one is mailed, the agent reads it once.
+  # moved, else its start, else the time it fires; a task with no alarm, its
+  # due time. Each repeat is its own; however many times one is mailed, the
+  # agent reads it once.
   def key
-    which = alarm.uid.presence || item.alarms.index(alarm)
+    which = alarm ? alarm.uid.presence || item.alarms.index(alarm) : "due"
     occurs = self.class.moment(item.recurrence_id, agent.time_zone) || occurrence || at
     "#{agent.id}.#{Digest::SHA256.hexdigest("#{list}/#{id}/#{which}@#{occurs.utc.iso8601}").first(32)}"
   end
 
   def title = item.summary.to_s.squish.presence || "(no title)"
+
+  # Set by a self-serve owner herself, and its words as she left them (Agent::OwnersReminder).
+  def owners? = Agent::OwnersReminder.sealed?(agent, item)
 
   # Its words are the item's, as whoever edited it on a phone left them.
   def text = [ title, "#{when_in_words}. It is #{kind} #{id} on your #{list} list.", notes ].compact.join("\n\n")

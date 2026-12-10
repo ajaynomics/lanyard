@@ -8,6 +8,7 @@
 // without one.
 import { obj, str } from '@earendil-works/pi-schema';
 import { defineExtension, defineTool } from '@earendil-works/pi-durable';
+import { hasOldScreenHelpers, OLD_SCREEN_HELPERS } from './sign-in.mjs';
 
 const TIMEOUT_SECONDS = 45;
 // visit.mjs on the screen: up to 10 s to choose its tab, then 40 for the page.
@@ -33,11 +34,16 @@ async function onScreen(env, url, context) {
       if (info?.stream === 'stderr') errors = (errors + text).slice(-4096);
       else if (bytes <= MAX_SCREEN_ANSWER) { bytes += text.length; answer += text; }
     } };
-  const ran = (await env.onScreen?.(['node', VISIT, url], options, context)) ?? await env.exec?.(['node', VISIT, url], options, context);
+  const screen = await env.onScreen?.(['node', VISIT, url], options, context);
+  const ran = screen ?? await env.exec?.(['node', VISIT, url], options, context);
   if (!ran) return null;
-  if (ran.ok ? [3, 127].includes(ran.value.exitCode) : ran.error?.code === 'spawn_error') return null;
+  if (ran.ok ? [3, 127].includes(ran.value.exitCode) : ran.error?.code === 'spawn_error') {
+    // The visit's exit alone can't tell a missing browser from an old helper.
+    if (screen && await hasOldScreenHelpers(env, context)) throw new Error(OLD_SCREEN_HELPERS);
+    return null;
+  }
   // The screen's own reasons (computers.mjs screenScript) are already worded for the agent.
-  if (['screen_not_ready', 'screen_too_old'].includes(ran.error?.code)) throw new Error(ran.error.message);
+  if (['screen_not_ready', 'screen_too_old', 'key_refused'].includes(ran.error?.code)) throw new Error(ran.error.message);
   if (!ran.ok || ran.value.exitCode !== 0) {
     const why = ran.ok ? `exit ${ran.value.exitCode}` : ran.error?.code === 'timeout' ? `timed out after ${SCREEN_SECONDS} s` : ran.error?.code ?? 'failed';
     // visit.mjs words its own error as this one is, so only its reason is kept.

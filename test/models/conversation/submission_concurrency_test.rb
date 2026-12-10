@@ -1,10 +1,12 @@
 require "test_helper"
-require "timeout"
 require_relative "../../test_helpers/agent_test_helper"
 
 class Conversation::SubmissionConcurrencyTest < ActiveSupport::TestCase
   include AgentTestHelper
   self.use_transactional_tests = false
+  # How long a check waits for another thread to get somewhere. Generous, because
+  # a busy CI host can take seconds to schedule a thread; a passing run never waits it out.
+  WAIT = 15
 
   setup do
     install_sidecar_settings
@@ -19,7 +21,7 @@ class Conversation::SubmissionConcurrencyTest < ActiveSupport::TestCase
 
   teardown do
     4.times { @release << true }
-    @threads.each { it.join(4) || it.kill }
+    @threads.each { it.join(WAIT) || it.kill }
     @user&.destroy!
     remove_sidecar_settings
   end
@@ -32,7 +34,8 @@ class Conversation::SubmissionConcurrencyTest < ActiveSupport::TestCase
       { status: 202, body: { id: 61 }.to_json }
     end
     send_from_another_connection
-    first = Timeout.timeout(4) { @entered.pop }
+    first = @entered.pop(timeout: WAIT)
+    assert first, "the first send did not reach the sidecar"
 
     # A third connection can write while the first response remains held.
     writer = Thread.new do
@@ -41,14 +44,17 @@ class Conversation::SubmissionConcurrencyTest < ActiveSupport::TestCase
       end
     end
     @threads << writer
-    assert writer.join(4), "an unrelated write was blocked by the sidecar response"
+    assert writer.join(WAIT), "an unrelated write was blocked by the sidecar response"
     writer.value
 
     send_from_another_connection
-    second = Timeout.timeout(4) { @entered.pop }
+    second = @entered.pop(timeout: WAIT)
+    assert second, "the second send did not reach the sidecar"
     assert_equal first, second
     2.times { @release << true }
-    responses = @threads.reject { it == writer }.map { |thread| Timeout.timeout(4) { thread.value } }
+    sends = @threads.reject { it == writer }
+    sends.each { assert it.join(WAIT), "a send did not finish once its response was released" }
+    responses = sends.map(&:value)
     assert_equal [ { "id" => 61 }, { "id" => 61 } ], responses
     assert_equal 1, @conversation.submissions.count
     record = @conversation.submissions.sole

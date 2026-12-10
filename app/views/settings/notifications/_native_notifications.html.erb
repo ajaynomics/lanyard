@@ -16,11 +16,11 @@
         Notifications on this iPhone
         <span class="ui-row__detail">
           <% if !Push.native? %>
-            This app isn't set up to send notifications yet. Whoever runs it can turn them on.
+            This app isn’t set up to send notifications yet. Whoever runs it can turn them on.
           <% elsif on %>
-            When an agent needs you, or finishes a reply while you're away. Turn them off in the iPhone's Settings.
+            When an agent needs you, or finishes a reply while you’re away. Turn them off in the iPhone’s Settings.
           <% else %>
-            When an agent needs you, or finishes a reply while you're away.
+            When an agent needs you, or finishes a reply while you’re away.
           <% end %>
         </span>
         <span class="ui-row__detail" role="status" data-native--push-device-target="result" hidden></span>

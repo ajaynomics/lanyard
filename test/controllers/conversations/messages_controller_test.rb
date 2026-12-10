@@ -1,12 +1,14 @@
 require "test_helper"
 require_relative "../../test_helpers/agent_test_helper"
 require_relative "../../test_helpers/query_count_helper"
+require_relative "../../test_helpers/email_test_helper"
 
 # An agent's thread grows for as long as the agent lives: the page shows its
 # newest turns, and earlier ones load a page at a time as the person scrolls up.
 class Conversations::MessagesControllerTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
   include QueryCountHelper
+  include EmailTestHelper
 
   setup do
     install_sidecar_settings
@@ -69,6 +71,24 @@ class Conversations::MessagesControllerTest < ActionDispatch::IntegrationTest
     assert_select "##{Invocation.dom_target(second)}_calls ##{Invocation.dom_target("#{second}/1")}"
   end
 
+  test "page looks up only the bound call root and its descendants in its own thread" do
+    root = "script'root"
+    family = [ root, "#{root}/child", "#{root}/child/grandchild" ]
+    other = create_conversation(create_user(name: "Other").agents.sole, durable_id: "99")
+    @conversation.messages.create!(entry_key: "proof", entry_id: 1, role: "assistant",
+      tool_calls: [ { "id" => root, "name" => "bash", "arguments" => {} } ])
+
+    [ [ @conversation, family + [ "unrelated/child" ] ], [ other, [ root, "#{root}/other-thread" ] ] ].each do |thread, ids|
+      ids.each do |call_id|
+        thread.invocations.create!(task_id: "proof", call_id: call_id, tool_name: "bash", arguments: {}, digest: "proof", state: "succeeded")
+      end
+    end
+
+    calls = Conversation::Page.new(@conversation).invocations
+    assert_equal family.sort, calls.keys.sort
+    assert_equal [ @conversation.id ], calls.values.map(&:conversation_id).uniq
+  end
+
   test "a longer thread costs no more queries" do
     say(@conversation, rounds: 20)
     longer = create_conversation(@agent, durable_id: "13")
@@ -80,6 +100,18 @@ class Conversations::MessagesControllerTest < ActionDispatch::IntegrationTest
     shorter_page, longer_page = [ @conversation, longer ].map { conversation_messages_path(it, before: it.messages.maximum(:entry_id)) }
     baseline = queries_in { get shorter_page }
     assert_same_queries(baseline) { get longer_page }
+  end
+
+  # A card says whether it follows someone else's text (Invocation#outside_texter);
+  # the page finds that for every card from the turns it already holds.
+  test "a page's cards waiting for her answer look up what they follow with no query of their own" do
+    @agent.update!(asks_every_email: true)
+    with_email_settings { ask_to_send(@conversation, cards: 6) }
+    page = Conversation::Page.new(@conversation.reload)
+    cards = page.invocations.values
+    assert_equal 6, cards.size
+
+    assert_equal 0, queries_in { cards.each(&:outside_texter) }
   end
 
   test "another person's thread is not found" do
@@ -101,6 +133,26 @@ class Conversations::MessagesControllerTest < ActionDispatch::IntegrationTest
           conversation.messages.create!(entry_key: "e#{entry + offset}", entry_id: entry + offset, **message)
         end
       end
+    end
+
+    # Her own requests, each answered by a reply that sends an email, which waits for her.
+    def ask_to_send(conversation, cards:)
+      cards.times do |card|
+        call_id = "send_#{conversation.id}_#{card}"
+        arguments = { "to" => [ "robin@example.com" ], "subject" => "Hello", "body" => "Attached." }
+        conversation.messages.create!(entry_key: "u#{card}", entry_id: card * 2 + 1, role: "user", content: "Email Robin #{card}.")
+        conversation.messages.create!(entry_key: "a#{card}", entry_id: card * 2 + 2, role: "assistant", content: "",
+          tool_calls: [ { "id" => call_id, "name" => "send_email", "arguments" => arguments } ])
+        payload = invocation_payload(conversation, tool: "send_email", arguments: arguments, call_id: call_id)
+        Invocation.receive(conversation.reload, task_id: payload[:taskId], call_id: call_id, tool: "send_email", arguments: arguments, digest: payload[:digest])
+      end
+    end
+
+    def with_email_settings
+      install_email_settings
+      yield
+    ensure
+      remove_email_settings
     end
 
     # The composer's template for a message being sent sorts after every entry; it is not one.

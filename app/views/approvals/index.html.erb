@@ -3,7 +3,8 @@
 <%# A card answered elsewhere, or a new one, changes the badge: this list is asked again rather than kept. -%>
 <% turbo_exempts_page_from_cache %>
 
-<section class="page">
+<%# A self-serve owner's is on the office's paper, with her assistant's face as home draws it. -%>
+<%= tag.section class: ["page", ("approvals--self-serve" if Current.workspace&.self_serve?)] do %>
   <header class="page__header"><h1>Needs you</h1></header>
 
   <div id="approvals" class="conversation-list">
@@ -13,7 +14,7 @@
           <li id="<%= dom_id(invocation, :waiting) %>" class="conversation-row" data-standing="needs_you">
             <%= link_to approval_path(invocation), class: "conversation-row__link" do %>
               <span class="conversation-row__marker" role="img" aria-label="Needs you">!</span>
-              <%= agent_avatar invocation.agent %>
+              <%= invocation.workspace.self_serve? ? agent_face(invocation.agent, size: :lg) : agent_avatar(invocation.agent) %>
               <span class="conversation-row__text">
                 <span class="conversation-row__name"><%= invocation.agent %></span>
                 <%= tag.time list_time(invocation.created_at), datetime: invocation.created_at.iso8601, class: "conversation-row__time",
@@ -30,4 +31,4 @@
       <%= render "ui/marker", variant: :separator do %>Nothing is waiting for you.<% end %>
     <% end %>
   </div>
-</section>
+<% end %>

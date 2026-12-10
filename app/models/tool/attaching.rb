@@ -18,6 +18,7 @@ module Tool::Attaching
     # The first file named that didn't arrive.
     def missing(found) = (attached_paths - found.map(&:path)).first
 
-    def attachments_shown(found) = found.map { "#{it.name} (#{ActiveSupport::NumberHelper.number_to_human_size(it.size)})" }
+    def attachment_name(upload) = upload.name
+    def attachments_shown(found) = found.map { "#{attachment_name(it)} (#{ActiveSupport::NumberHelper.number_to_human_size(it.size)})" }
     def attachments_digest(found) = Digest::SHA256.hexdigest(found.map { [ it.path, it.sha256 ] }.to_json)
 end

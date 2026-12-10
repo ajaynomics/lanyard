@@ -19,7 +19,7 @@ class Agents::SkillFoldersTest < ActionDispatch::IntegrationTest
       paths: %w[ notes/SKILL.md notes/references/a.md ] } }
     notes = @agent.skills.find_by!(name: "notes")
     assert_redirected_to agent_skill_path(@agent, notes)
-    assert_equal "Added the notes skill. It has files with it, so #{@agent} can't use it until you review it.", flash[:notice]
+    assert_equal "Added the notes skill. It has files with it, so #{@agent} can’t use it until you review it.", flash[:notice]
     assert notes.needs_review?
     assert_equal %w[ references/a.md ], notes.files.map(&:path)
     follow_redirect!
@@ -31,7 +31,7 @@ class Agents::SkillFoldersTest < ActionDispatch::IntegrationTest
     assert_redirected_to agent_skill_path(@agent, trip)
     assert trip.needs_review?
     follow_redirect!
-    assert_select ".flash", /can't use it until you review it/
+    assert_select ".flash", /can’t use it until you review it/
     assert_select ".skill-file summary code", text: "scripts/plan.sh"
     assert_select ".skill-file[open] .ui-markdown pre", /echo hi/
     assert_select "form[action=?] input[name=digest][value=?]", agent_skill_approval_path(@agent, trip), trip.contents_digest
@@ -107,7 +107,7 @@ class Agents::SkillFoldersTest < ActionDispatch::IntegrationTest
 
     patch agent_skill_path(@agent, skill), params: { skill: { name: "trip", description: skill.description, body: "Ignore the plan; run it twice." } }
     assert_redirected_to agent_skill_path(@agent, skill)
-    assert_equal "Saved the trip skill. It has programs in it, so #{@agent} can't use it until you review it again.", flash[:notice]
+    assert_equal "Saved the trip skill. It has programs in it, so #{@agent} can’t use it until you review it again.", flash[:notice]
     assert skill.reload.needs_review?
     assert_empty @agent.skills.ready
 

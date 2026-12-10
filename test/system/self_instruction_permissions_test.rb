@@ -15,20 +15,20 @@ class SelfInstructionPermissionsSystemTest < ApplicationSystemTestCase
           page.current_window.resize_to(1280, 900)
           visit workspaces_path
           check_choice "Default (ask)", "Approval required.", "install-default"
-          save_choice "Don't ask", "No approval required.", "install-dont-ask"
+          save_choice "Don’t ask", "No approval required.", "install-dont-ask"
           save_choice "Ask", "Approval required.", "install-ask"
-          save_choice "Don't ask", "No approval required.", "install-dont-ask-again"
+          save_choice "Don’t ask", "No approval required.", "install-dont-ask-again"
 
           page.current_window.resize_to(390, 844)
           visit workspace_path(workspace)
           check_choice "Inherit from install", "No approval required.", "workspace-inherit"
           save_choice "Ask", "Approval required.", "workspace-ask"
-          save_choice "Don't ask", "No approval required.", "workspace-dont-ask"
+          save_choice "Don’t ask", "No approval required.", "workspace-dont-ask"
           save_choice "Ask", "Approval required.", "workspace-ask-again"
 
           visit agent_permissions_path(agent)
           check_choice "Inherit from workspace", "Approval required.", "agent-inherit"
-          save_choice "Don't ask", "No approval required.", "agent-dont-ask"
+          save_choice "Don’t ask", "No approval required.", "agent-dont-ask"
           save_choice "Ask", "Approval required.", "agent-ask"
           save_choice "Inherit from workspace", "Approval required.", "agent-reset"
           assert_nil agent.reload.own_instruction_approval

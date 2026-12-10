@@ -511,6 +511,26 @@ class McpServerTest < ActiveSupport::TestCase
     end
   end
 
+  test "an existing Gmail gallery sign-in reconnects for read and compose, never archive access" do
+    with_google_app do
+      serve_google
+      old_scope = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose"
+      gmail = @user.mcp_servers.create!(**McpServer.gallery_attributes(:gmail), name: "gmail", oauth_scope: old_scope,
+        oauth_tokens: { "access_token" => "old-access", "scope" => old_scope })
+      gmail.refresh
+      assert_equal old_scope, gmail.reload.oauth_scope
+      assert_equal old_scope, gmail.oauth_tokens.fetch("scope")
+
+      query = Rack::Utils.parse_query(URI(gmail.sign_in_url).query)
+      assert_equal old_scope, query.fetch("scope")
+      assert_equal old_scope, gmail.reload.oauth_scope
+      assert_nil gmail.oauth_tokens, "starting consent forgets the old tokens"
+
+      custom = @user.mcp_servers.create!(**McpServer.gallery_attributes(:gmail), name: "read_only", oauth_scope: old_scope.split.first)
+      assert_equal old_scope.split.first, Rack::Utils.parse_query(URI(custom.sign_in_url).query).fetch("scope")
+    end
+  end
+
   test "the instance's app goes only to the server its gallery entry names" do
     assert_not @user.mcp_servers.new(name: "evil", url: MCP_URL, oauth_app: "google").valid?
     assert @user.mcp_servers.new(name: "gmail", **McpServer.gallery_attributes(:gmail)).valid?

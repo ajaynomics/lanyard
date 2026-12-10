@@ -59,7 +59,9 @@ class Tool::CalendarReadsTest < ActiveSupport::TestCase
       ActiveRecord::Base.connection_pool.with_connection { @person.reload.update!(name: "Edited while the calendar waits") }
     end
 
-    assert writer.join(2), "a held calendar response blocked an unrelated database write"
+    # The response is held until the end, so a write it blocks waits until then
+    # or gives up as locked; ten seconds is only room for one that is merely slow.
+    assert writer.join(10), "a held calendar response blocked an unrelated database write"
     assert reader.alive?, "the calendar response should still be waiting"
     assert_equal "Edited while the calendar waits", @person.reload.name
   ensure

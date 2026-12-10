@@ -1,10 +1,22 @@
 class User < ApplicationRecord
+  encrypts_content :name
+  # The street address given signing up (SignUp) is private: sealed on every write. Nothing looks a person up by it,
+  # so it is not deterministic. No row held one before it was sealed, so plaintext is refused.
+  encrypts :address, support_unencrypted_data: false
+  normalizes :address, with: -> { it.squish.presence }
+  validates :address, length: { maximum: SignUp::ADDRESS_LIMIT }
+
   include User::Wallet
+
+  has_many :account_memberships, class_name: "Account::Membership", dependent: :delete_all, inverse_of: :user
+  has_many :accounts, through: :account_memberships
 
   has_many :memberships, class_name: "Workspace::Membership", dependent: :destroy
   has_many :workspaces, through: :memberships
   has_many :owned_workspaces, -> { where(workspace_memberships: { role: "owner" }) }, through: :memberships, source: :workspace
+  has_many :managed_workspaces, -> { where(workspace_memberships: { role: %w[ owner admin ] }) }, through: :memberships, source: :workspace
   has_many :sent_invitations, class_name: "Workspace::Invitation", foreign_key: :inviter_id, inverse_of: :inviter, dependent: :destroy
+  has_many :credentials, as: :owner, dependent: :destroy
   has_one :personal_membership, -> { joins(:workspace).where(workspaces: { personal: true }) }, class_name: "Workspace::Membership"
   has_one :personal_workspace, through: :personal_membership, source: :workspace
   # The agents in all their workspaces, and everything of them, for what is
@@ -27,10 +39,14 @@ class User < ApplicationRecord
   # The browsers where they turned notifications on (Settings, Notifications).
   has_many :push_subscriptions, class_name: "Push::Subscription", dependent: :delete_all
   has_many :push_devices, class_name: "Push::Device", dependent: :delete_all
+  # Approvals by text: their confirmed mobile, and each card texted to it.
+  has_one :approval_phone, dependent: :delete
+  has_many :approval_texts, dependent: :delete_all
   # What became of turning on the phone app's notifications, the latest few (docs/native-app.md).
   has_many :push_attempts, class_name: "Push::Attempt", dependent: :delete_all
   # The Apple Watches they reach the app from, each with its own token (Settings, Apple Watch).
   has_many :watches, dependent: :delete_all
+  has_many :sessions, dependent: :delete_all
   # What the phone's Share sheet handed over, until it is sent or swept (Share).
   has_many :shares, dependent: :destroy
   has_many :ahoy_visits, class_name: "Ahoy::Visit", dependent: :delete_all
@@ -43,13 +59,38 @@ class User < ApplicationRecord
 
   validates :oidc_sub, presence: true
   validates :name, length: { maximum: NAME_LIMIT }
+  # A person's model limits stand in for the install's, so they may raise them
+  # for that person (ModelLimits); only an admin sets them.
+  validate(if: :will_save_change_to_model_limits?) do
+    errors.add(:model_limits, ModelLimits::INVALID) unless ModelLimits.valid?(model_limits)
+    errors.add(:model_limits, "are set only by an admin") unless Current.admin?
+  end
+
+  # The name a person goes by, claimed on the way in from sign-in (Authentication#start_session_for) and changed
+  # in Settings. None until then. Normalized to lowercase, so the unique index ignores case; it decides a race.
+  RESERVED_USERNAMES = %w[ admin root api www mail support help settings ajent lanyard c ]
+
+  normalizes :username, with: -> { it.strip.downcase }
+  validates :username, allow_nil: true, format: { with: /\A[a-z0-9](?:[a-z0-9-]{0,28}[a-z0-9])?\z/,
+    message: "uses only letters, digits and inner hyphens, up to 30" },
+    exclusion: { in: RESERVED_USERNAMES, message: ->(*) { "is kept for #{DurableAssistants.config(:app, :name)}" } }, uniqueness: { case_sensitive: false, message: "is taken" }
+  # A username may one day be a page of its own (example.com/maya), so none may be a page the app already has.
+  # Only a new or changed one is checked, so a later route never stops someone signing in.
+  validate :username_clear_of_routes, if: :will_save_change_to_username?
+  # A handle they leave still names them in their agents' old addresses (Agent.addressed_by_handle).
+  before_update :leave_username, if: -> { will_save_change_to_username? && username_in_database }
+
+  def known_as?(handle) = handle.present? && (username == handle || former_usernames.include?(handle))
+  # On an install with a private word list, anyone claiming a username is held to the stricter check:
+  # five characters at least, no spelling of a page the app has, and none the list holds (TenantUsername).
+  validate :username_held_to_word_list, if: -> { username && will_save_change_to_username? && TenantUsername.dictionary }
 
   # The one path that creates people, and so the one place a new person is
   # given the starter agent. `sub` is the subject the identity provider verified.
   def self.sign_in!(sub:, email:, name:)
     return signed_in_as_owner(email).tap(&:install_connectors) if Admission.owner && email.to_s.downcase != Admission.owner
     transaction do
-      user = find_by(oidc_sub: sub) || claim_access_user(sub, email) || claim_owner(sub, email) || create!(oidc_sub: sub) # tenancy-ok: sign-in finds the person by the subject Ajent verified
+      user = find_by(oidc_sub: sub) || claim_access_user(sub, email) || claim_owner(sub, email) || create_signed_in(sub, email) # tenancy-ok: sign-in finds the person by the subject the provider verified
       user.update!(email: email.to_s, name: user.named? ? user.name : name.to_s.presence || user.name.to_s)
       user.start_starter if user.agents.none?
       user
@@ -82,12 +123,23 @@ class User < ApplicationRecord
     find_by(oidc_sub: "owner:#{email.to_s.downcase}")&.tap { it.update!(oidc_sub: sub) } # tenancy-ok: the row held for the owner's first sign-in
   end
 
+  # Someone open sign-up alone lets in starts in a self-serve workspace of
+  # their own, made here before the starter goes into it.
+  def self.create_signed_in(sub, email)
+    create!(oidc_sub: sub).tap do |user|
+      if Admission.only_by_open_sign_up?(email)
+        user.memberships.create!(workspace: Workspace.new(personal: true, self_serve: true), role: "owner")
+      end
+    end
+  end
+  private_class_method :create_signed_in
+
   # Cloudflare Access keyed people "cloudflare-access:<verified email>". Their
-  # first sign-in under another subject (Ajent's) takes that row over, so the
+  # first sign-in under another subject (the provider's) takes that row over, so the
   # agents, conversations and connectors they made stay theirs: the id does not
   # change. Only that exact key, never a match by email alone, and a row that
   # already has the subject wins. Once everyone
-  # Access made has signed in through Ajent once, this can go.
+  # Access made has signed in through the provider once, this can go.
   def self.claim_access_user(sub, email)
     user = find_by(oidc_sub: "cloudflare-access:#{email.to_s.downcase}") # tenancy-ok: the one row Access made for this verified email
     user&.tap { it.update!(oidc_sub: sub) }
@@ -103,13 +155,16 @@ class User < ApplicationRecord
   # Another agent's instructions (`instructions`) take the starter's place.
   def start_agent(name = nil, purpose: nil, instructions: nil, email_name: nil, title: nil, workspace: personal_workspace)
     starter = Agent.starter(DurableAssistants.config(:app, :starter_agent))
-    if (last = model_source)
+    # Not one the new agent's limits rule out, say Fable once the install turns it off (ModelLimits).
+    if (last = model_source) && ModelLimits.for(workspace).offers?(last.model)
       starter = starter.merge(model: last.model, thinking_level: last.thinking_level)
     end
     # Only the starter leaves the name out; a blank one the person typed is refused.
     name ||= starter[:name]
     # The starter's instructions say {{name}} where the agent's own name goes, so a new agent is not told it is the starter.
+    # A self-serve person has one assistant and no New agent, so hers isn't told to suggest one.
     instructions ||= starter[:instructions].gsub("{{name}}", name.to_s)
+      .then { workspace.self_serve? ? Agent.without_new_agent_advice(it) : it }
     instructions = "#{instructions}\n\n## Your purpose\n\n#{purpose.strip}" if purpose.present?
     workspace.agents.create!(starter.merge(user: self, name: name, instructions: instructions, email_name: email_name, title: title))
   end
@@ -135,11 +190,43 @@ class User < ApplicationRecord
     end
   end
 
-  # The starter is one agent: once someone has it, a later person starts with
-  # none and makes their own with New agent, rather than a numbered copy
-  # (Assistant 2, at assistant-2@) that could never be renamed.
+  # Everyone the install itself lets in starts with their own starter, the
+  # second at the next free address (assistant-2@), which they may change.
+  # Someone who came in only through an invitation to a shared workspace gets
+  # none and uses its agents. Someone invited into a client workspace gets none
+  # either: their own workspace is off the AI gateway's line, where an install
+  # serving only clients runs nothing (AiGateway).
   def start_starter
-    start_agent unless Agent.taken?(Agent.starter(DurableAssistants.config(:app, :starter_agent))[:name])
+    return if AiGateway.invited?(email)
+    start_agent unless only_invited?
+  end
+
+  # The agent start_starter made them: their first.
+  def starter = made_agents.order(:id).first
+
+  # Their street address's zone (PhoneNumberOrder::Place.address_time_zone), taken as take_time_zone takes the
+  # browser's; it comes before the browser's and the cell's. The zone, or nil where the address names none and
+  # nothing changes.
+  def take_address_time_zone
+    zone = PhoneNumberOrder::Place.address_time_zone(address)
+    zone if zone && take_time_zone(zone)
+  end
+
+  # The agents they made (at first, their starter) go by the zone their
+  # browser reported (BrowserTimeZone), not the starter's, so "not before
+  # 10" means 10 where they are. One it cannot name changes nothing.
+  # It is kept as theirs too, the one zone known to be where they are
+  # (PhoneNumberOrder): an agent's own may be the starter's.
+  def take_time_zone(browser_zone)
+    return unless (name = BrowserTimeZone.rails_name(browser_zone))
+    update_column(:browser_time_zone, name)
+    made_agents.each { it.update(time_zone: name) }
+  end
+
+  # Let in only by an invitation to a shared workspace: not signed up while the
+  # install was open, not on its list, and not its one owner (Admission.invited?).
+  def only_invited?
+    !workspaces.exists?(personal: true, self_serve: true) && !Admission.listed?(email) && Admission.invited?(email)
   end
 
   # Their own workspace, which they own. A person the migrations did not see
@@ -204,8 +291,37 @@ class User < ApplicationRecord
   # Settings outlasts the provider's.
   def named? = name.present? && !name.include?("@")
 
+  # An agent of theirs that texts from its own number on the install's account, to text their approvals from (ApprovalText.offered?).
+  def texting_agent
+    Agent.where(workspace_id: memberships.select(:workspace_id)).where.not(phone_number: nil).order(:id).find { it.texts? && it.voipms_account.nil? } # tenancy-ok: their own workspaces
+  end
+
+  # What the username form offers, the first filled in and three to tap: free usernames from their name, then their email's local part.
+  def username_suggestions
+    words = name.to_s.parameterize.split("-")
+    candidates = [ words.join, words.join("-"), words.first, ("#{words.first}#{words.last.first}" if words.many?), email.to_s.split("@").first.to_s.parameterize ]
+    candidates.compact_blank.uniq.select { User.new(username: it).tap(&:validate).errors[:username].none? }.first(4) # tenancy-ok: usernames are install-wide
+  end
+
   # Whether a channel that knows people only by the name they show (Campfire,
   # Telegram) names this person. Anyone may show any name, so it decides only
   # when a message is read, as "urgent" does, never what it may do (#85).
   def goes_by?(shown) = named? && shown.to_s.squish.casecmp?(name.squish)
+
+  private
+    def leave_username
+      self.former_usernames = (former_usernames | [ username_in_database ]) - [ username ]
+    end
+
+    def username_held_to_word_list
+      return if errors.include?(:username)
+      refusal = TenantUsername.new(username, dictionary: TenantUsername.dictionary).refusal
+      errors.add(:username, :exclusion, message: refusal) if refusal
+    end
+
+    def username_clear_of_routes
+      if username && Rails.application.routes.routes.any? { it.path.spec.to_s[TenantUsername::TOP_LEVEL, 1] == username }
+        errors.add(:username, :exclusion, message: "is kept for #{DurableAssistants.config(:app, :name)}")
+      end
+    end
 end

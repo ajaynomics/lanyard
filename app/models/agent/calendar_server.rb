@@ -14,6 +14,10 @@ class Agent::CalendarServer < ApplicationRecord
   belongs_to :agent
 
   normalizes :url, with: -> { it.strip.presence }
+
+  encrypts_content :pinned_collections
+  encrypts_content :url, deterministic: true
+
   normalizes :vault_entry, with: -> { it.squish.presence }
 
   scope :read_only, -> { where(read_only: true) }

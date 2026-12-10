@@ -122,7 +122,45 @@ class Conversations::DocumentsControllerTest < ActionDispatch::IntegrationTest
     assert_response :not_found
     get conversation_document_download_path(@conversation, theirs)
     assert_response :not_found
+    [ [ robin.conversation, theirs ], [ @conversation, theirs ], [ robin.conversation, @document ] ].each do |conversation, document|
+      get conversation_document_view_path(conversation, document), headers: { "Accept" => "text/vnd.turbo-stream.html" }
+      assert_response :not_found
+    end
     assert_equal "x", theirs.reload.body
+  end
+
+  # What a page showing the canvas fetches when a new version lands (Document::Version#show): the view as it is
+  # now, for the thread it is fetched for, never the box being typed in.
+  test "the view's fetch draws it as the canvas does, for the thread asking, as a stream alone" do
+    thread = @conversation
+    branch = @agent.conversations.create!(parent: thread, root: thread, request_id: "branch")
+    @document.revise("# Porto\n\nDay 2", by: "agent")
+
+    get conversation_document_view_path(branch, @document), headers: { "Accept" => "text/vnd.turbo-stream.html" }
+
+    assert_response :ok
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_select "turbo-stream", count: 1
+    assert_select "turbo-stream[action=replace][target=?]:not([method])", dom_id(@document, :view) do
+      assert_select ".canvas__version", /Version 2/
+      assert_select ".canvas__page h1", "Porto"
+      assert_select "a[href=?]", conversation_document_download_path(branch, @document), text: "Download"
+      assert_select "form[action=?]", conversation_document_deletion_path(branch, @document)
+      assert_select "textarea", count: 0
+    end
+
+    get conversation_document_view_path(thread, @document)
+    assert_response :not_acceptable, "the document's page is the canvas, not this"
+  end
+
+  # Turbo follows a form's redirect with the form's Accept, streams first: Save's comes back to the canvas's
+  # page, which must still be the page, not the view's stream.
+  test "the canvas's page, asked for as Turbo follows Save's redirect, is still the page" do
+    get conversation_document_path(@conversation, @document), headers: { "Accept" => "text/vnd.turbo-stream.html, text/html, application/xhtml+xml" }
+
+    assert_response :success
+    assert_equal "text/html", response.media_type
+    assert_select "turbo-frame##{dom_id(@conversation, :canvas)} textarea[name='document[body]']"
   end
 
   test "saving writes the person's version, which the agent has not seen yet" do

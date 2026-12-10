@@ -99,7 +99,8 @@ module DurableAssistants::Voipms
 
       # Retain the type for diagnosis, never the exception: a socket or vault
       # failure can put provider data in its message or exception chain.
-      new(message, reason: reason, source_class: problem.class, outcome_unknown: attempted, transport_detail: detail)
+      (reason.end_with?("_timeout") ? TimedOut : self).new(message, reason: reason, source_class: problem.class, outcome_unknown: attempted,
+        transport_detail: detail)
     end
   end
 end

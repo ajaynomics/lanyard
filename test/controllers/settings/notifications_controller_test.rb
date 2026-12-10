@@ -38,6 +38,18 @@ class Settings::NotificationsControllerTest < ActionDispatch::IntegrationTest
     assert sam.reload.push_errors
   end
 
+  test "an agent preference changes neither the web device nor iPhone permissions" do
+    agent = @robin.agents.sole
+    subscription = subscribe(@robin)
+    iphone = @robin.push_devices.create!(token: "ab" * 32, environment: "sandbox", refused: true)
+    before = [ subscription.attributes, iphone.attributes ]
+
+    patch workspace_agent_notification_preference_path(agent.workspace, agent), params: { choice: "on" }
+    assert_response :see_other
+    assert_equal before, [ subscription.reload.attributes, iphone.reload.attributes ]
+    assert_equal [ true, true, true ], @robin.reload.values_at(:push_messages, :push_needs_you, :push_errors)
+  end
+
   test "without the install's keys the choices aren't offered" do
     with_setting(:web_push, :public_key, nil) { get settings_notifications_path }
     assert_select "#notify_about_title", count: 0

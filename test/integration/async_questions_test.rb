@@ -64,10 +64,21 @@ class AsyncQuestionsTest < ActionDispatch::IntegrationTest
     told = @submissions.sole
     assert_equal [ "invocation:#{question_id}", "steer" ], told.values_at("requestId", "whenBusy")
     assert_match(/\A\[Question from your question #{question_id}\. /, told["content"])
-    assert_match(/answered your question #{question_id}, "Which day suits the visit\?": \{"selections":\["Tuesday"\]\}/, words(told["content"]))
+    assert_match(/answered your question #{question_id}, "Which day suits the visit\?":\n\nTuesday$/, words(told["content"]))
     assert_match(/decide whether it still matters/i, words(told["content"]))
     assert_equal({ "status" => "done", "result" => { "question_id" => question_id, "expires_at" => question.expires_at.iso8601 }.merge(note), "isError" => false },
       invoke("ask_person", ASK, call_id: "toolu_q"), "a replay still names the question, not the answer")
+  end
+
+  test "a written answer reaches the agent and the thread as plain words, never JSON" do
+    asked = ASK.merge("question" => %(Retire the "not needed" rule?), "options" => %w[ Yes No ])
+    question_id = invoke("ask_person", asked, call_id: "toolu_w").dig("result", "question_id")
+
+    perform_enqueued_jobs { post conversation_invocation_answer_path(@conversation, question_id), params: { answer: { text: %(Review his last 10 PRs first, "carefully".) } } }
+
+    said = words(@submissions.sole["content"])
+    assert_match(/answered your question #{question_id}, "Retire the "not needed" rule\?":\n\nReview his last 10 PRs first, "carefully"\.$/, said)
+    assert_no_match(/\\"|"selections"|"text"/, said, "no escaped quotes or JSON in what the person reads back")
   end
 
   test "a withdrawn question's card disappears and can't be answered" do
@@ -103,7 +114,7 @@ class AsyncQuestionsTest < ActionDispatch::IntegrationTest
     assert_in_delta 2.hours.from_now, question.expires_at, 5.seconds
 
     travel 2.hours + 1.minute do
-      perform_enqueued_jobs { Invocation.settle_handed_back }
+      perform_enqueued_jobs { Invocation.settle_expired }
       perform_enqueued_jobs { post conversation_invocation_answer_path(@conversation, question), params: { answer: { text: "Monday" } } }
     end
 

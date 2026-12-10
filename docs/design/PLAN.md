@@ -32,8 +32,11 @@ The decisions that shape durable-assistants, in one place.
    iMessage from their phone, asks every time, unless the install approves
    everything (`APP__APPROVE_EVERYTHING=true`). Both are the default for a
    workspace whose owner chose no approval policy of its own (#226,
-   docs/permissions.md). Payments and sign-ins still show a card under
-   every policy, as does the first call with each saved API key. Every call is recorded in its thread.
+   docs/permissions.md). Payments and requests for sign-ins show a card under
+   every policy, as does the first call with each saved API key. An exact
+   saved-password fill can skip its card only by a standing grant the current
+   workspace owner gave for that agent, vault route and authenticated account,
+   item and HTTPS origin. Every call is recorded in its thread.
    An agent's own instruction changes follow the separate install, workspace
    and agent setting; proposed shared instructions always need the workspace
    owner's approval. Both kinds bind the change to the saved revision.

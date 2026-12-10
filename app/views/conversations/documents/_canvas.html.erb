@@ -23,7 +23,7 @@
     </fieldset>
     <%# The native seam: a Hotwire Native app's "canvas-done" bridge component draws its own Done in place of this.
         Before its controller loads, the link closes the canvas through the server: the thread's own canvas frame is empty. -%>
-    <%= link_to "Done", conversation_path(conversation), class: "button canvas__done", data: { variant: "outline", size: "sm",
+    <%= link_to "Done", conversation_page_path(conversation), class: "button canvas__done", data: { variant: "outline", size: "sm",
           controller: "canvas-done", action: "canvas-done#close" }, title: "Close the canvas" %>
   </header>
 

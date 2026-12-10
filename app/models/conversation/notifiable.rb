@@ -34,9 +34,11 @@ module Conversation::Notifiable
       if Push.reaches?(member)
         notify member, kind: "needs_you", title: title, body: invocation.card_title, invocation_id: invocation.id, **buttons,
           approval_url: Rails.application.routes.url_helpers.approval_path(invocation)
-      elsif workspace.agents_mail? && member.email.present? && membership.hears_from?(agent)
-        AgentMailer.needs_you(self, to: member.email, title: title, body: invocation.card_title).deliver_later
+      elsif (audience = Push::Audience.new(membership, agent)).fallback_mail?
+        AgentMailer.with(notice_scope: audience.scope).needs_you(invocation, to: member.email).deliver_later
       end
+      # And by text, where they asked for it and the card is small enough to answer there.
+      ApprovalText.offer(invocation, member)
     end
   end
 
@@ -56,7 +58,8 @@ module Conversation::Notifiable
   def notify_error
     return if error_told_at
     update!(error_told_at: Time.current)
-    members.each { notify it, kind: "error", title: to_s, body: Conversation::Failure.sentence(failure) }
+    members.each { notify it, kind: "error", title: to_s, body: Conversation::Failure.sentence(failure, self) }
+    tell_computers_full if failure == Conversation::Failure::COMPUTERS_BUSY
   end
 
   def broadcast_badge
@@ -68,8 +71,18 @@ module Conversation::Notifiable
   private
     def members = workspace.members
 
+    # At the install's cap on awake computers: her own words back on the
+    # channel the message came in on, beside the thread's, and the install's
+    # alert list (ALERTS__EMAILS) told by email, at most once an hour.
+    def tell_computers_full
+      submission = submissions.order(:id).last
+      Conversation::AnswerBack.new(submission).say(**Conversation::Failure.computers_full, subject: nil) if submission&.answer_back
+      return unless Rails.cache.write("computers_full_told", true, unless_exist: true, expires_in: 1.hour)
+      DurableAssistants.config(:alerts, :emails, default: []).each { AlertMailer.computers_full(self, to: it).deliver_later }
+    end
+
     def notify(member, kind:, title:, body:, **extra)
       Push.deliver member, kind: kind, agent: agent, title: title, body: body.to_s.squish.truncate(NOTICE_WORDS),
-        url: Rails.application.routes.url_helpers.conversation_path(self), tag: "conversation-#{id}", conversation_id: id, **extra
+        url: Rails.application.routes.url_helpers.conversation_page_path(self, only_path: true), tag: "conversation-#{id}", conversation_id: id, **extra
     end
 end

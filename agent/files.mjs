@@ -1,11 +1,9 @@
 // A file a tool found (Invocation#file? in Rails: a Gmail attachment, a Drive
 // file, a connector's file, an answer too long to read whole), or one mailed
 // to the agent (saveHeld), saved on the agent's computer where its shell can
-// use it. Rails answers the call with what the file is; its bytes come from Rails once (POST /agent/files), are written
-// under ~/files, and never reach the model or the ledger. A PDF's words are
-// read there too (agent/guest/pdf-text.mjs). No file is refused for its size:
-// it streams onto the computer a chunk at a time, and only a computer with no
-// room for it says no.
+// use it. Rails describes the file; its bytes stream under ~/files without
+// reaching the model or the ledger. Found and held files and Gmail attachments
+// are saved without reading; Drive's read_file can also use the PDF reader.
 import { createHash, randomBytes } from 'node:crypto';
 import { RESULT_MAX_BYTES } from './whole-results.mjs';
 import { OCR_PAGES, marked, pagesOf } from './guest/pdf-text.mjs';
@@ -232,22 +230,15 @@ function freeName(name, taken) {
 
 // Every file a connector's answer carried, and its whole answer when long
 // (Rails' Tool::Mcp::FoundFile and LongAnswer), or a message brought (Rails'
-// ReceivedMail::Files): each fetched by its place, saved under its own name
-// in the call's folder, and each PDF's words saved beside it in full_text.
-// One that fails says why; the others are kept.
+// ReceivedMail::Files): each fetched by its place and saved under its own
+// name. One that fails says why; the others are kept.
 async function saveEach(fetchFile, call, found, env, context) {
   const folder = callFolder(call, env), taken = new Set(), files = [];
   for (const [index, file] of found.entries()) {
     const path = `${folder}/${freeName(safeName(file?.name), taken)}`;
     const wrote = await fetchAndWrite(fetchFile, call, index, folder, path, env, context);
     if (!wrote.ok) files.push({ ...file, saved: null, note: wrote.note });
-    else if (!isPdf(file)) files.push({ ...file, saved: path });
-    else {
-      const read = await readPdf(env, path, context);
-      files.push(read.ok ? { ...file, saved: path, pages: read.reply.pages, read_by_ocr: read.reply.ocr.length ? read.reply.ocr : undefined,
-        full_text: read.reply.full, note: `Its words are in full_text. ${DATA}` }
-        : { ...file, saved: path, note: `Saved, but its words could not be read: ${read.failure}` });
-    }
+    else files.push({ ...file, saved: path });
   }
   return files;
 }
@@ -285,7 +276,9 @@ export async function saveFile(fetchFile, call, result, api, context) {
     skill ? 'The computer would not take the skill\'s files.' : 'The computer would not take the file.');
   if (!wrote.ok) return { ...textResult(skill ? { ...result, file: undefined, folder: null, note: wrote.note } : { ...result, saved: null, note: wrote.note }), isError: true };
   if (skill) return unpackSkill(path, result, env, context);
-  if (!isPdf(result?.file)) return textResult({ ...result, saved: path });
+  // Gmail's get_attachment is a download, even when its connector has another name.
+  const attachment = call.tool?.startsWith('mcp__') && call.tool.endsWith('__get_attachment');
+  if (attachment || !isPdf(result?.file)) return textResult({ ...result, saved: path });
 
   const read = await readPdf(env, path, context);
   if (!read.ok) return textResult({ ...result, saved: path, note: `Saved, but its words could not be read: ${read.failure}` });
@@ -297,9 +290,8 @@ export async function saveFile(fetchFile, call, result, api, context) {
 }
 
 // A PDF's words as far as they fit in one result, counted as the JSON the
-// result is. The reader shows up to CHARACTERS_SHOWN characters, which can be
-// over the limit (whole-results.mjs), so a script's get_attachment of a long
-// PDF failed at about 51 KB; the whole text is in full_text either way.
+// result is. The reader shows up to CHARACTERS_SHOWN characters, which can
+// exceed the limit (whole-results.mjs); the whole text is in full_text either way.
 function fitted(answer) {
   const over = shown => Buffer.byteLength(JSON.stringify(shown)) - RESULT_MAX_BYTES;
   if (over(answer) <= 0) return answer;

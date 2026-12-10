@@ -9,6 +9,18 @@ class Tool::ChangeYourself
     WARN_AT = 12_000
     WARNING = "These instructions exceed 12,000 characters. Try deleting one line for each line you add."
 
+    def self.apply!(invocation, approval:)
+      agent = invocation.agent
+      workspace = agent.workspace
+      # Match the move lock order and re-read the proposal only after both rows are locked.
+      workspace.with_lock("FOR NO KEY UPDATE") do
+        agent.with_lock("FOR NO KEY UPDATE") do
+          raise Tool::Refusal, STALE unless agent.workspace_id == workspace.id
+          new(invocation).apply!(approval: approval)
+        end
+      end
+    end
+
     def initialize(invocation)
       @invocation = invocation
       @agent = invocation.agent

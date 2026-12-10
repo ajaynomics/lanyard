@@ -1,87 +1,103 @@
-// A saved sign-in, after the person approved it (Rails'
-// Tool::SignInWithSavedPassword): the password comes from Rails once
-// (POST /agent/sign_ins) and goes straight to agent/guest/fill.mjs on the
-// agent's Sprite, in that one command's environment, with the entry's account
-// number when it has one. Neither is ever part of the tool's output, an error
-// or a log line: the model reads which fields were filled on which page, and
-// nothing else. A security question's step works the same way with the
-// answers saved with the sign-in (agent/guest/answer.mjs): the model reads
-// whether it was answered, or the page's question when no saved one is the
-// same. Given password boxes the agent named (Rails' passwordFields), only
-// those get the password: a new password and the box that confirms it.
-// A sandboxed agent with no desktop has its sign-in go to its own browser on
-// the host instead, the one Rails names in the result (fill-socket.mjs), and
-// sends the form with sandbox-browser.mjs's visit_website. With
-// a desktop, the desktop's visit tab is the one browser every tool acts on.
-
+// Rails authorizes and spends a saved sign-in once. The password route
+// checks the screen before redeeming, then sends the credential only to the
+// checked browser user's script. A security answer keeps its own route.
 import { readFileSync } from 'node:fs';
-import { BROWSERS, fillInBrowser } from './fill-socket.mjs';
 
 const FILL = '/opt/agent/fill.mjs';
+const SCREEN_CHECK = 'exact-origin-v1';
+const OLD_FILL = Symbol('old fill contract');
+export const OLD_SCREEN_HELPERS = "This computer's screen helpers are older than this app: have them updated.";
 // In the image since #60; sent with the call to a computer made before it.
 const ANSWER_SCRIPT = '/opt/agent/answer.mjs';
 const ANSWER = readFileSync(new URL('./guest/answer.mjs', import.meta.url), 'utf8');
 const MAX_ANSWER = 64 * 1024;
 const textResult = text => ({ output: [{ type: 'text', text }] });
 const refused = text => ({ ...textResult(text), isError: true });
-const NOT_RUNNING = 'Your browser is not running, so nothing was filled.';
+const NO_SITE = 'The saved sign-in has no usable HTTPS site in the password manager.';
+const NO_SCREEN = 'The screen\'s sign-in tab could not be checked, so nothing was filled. ' +
+  'Open the sign-in page with visit_website and ask again. If the screen\'s image is older, ask an operator to update it.';
+const NOT_RUNNING = 'The screen\'s browser did not answer. Open the sign-in page with visit_website, then ask again.';
+const NOT_FETCHED = 'The saved sign-in could not be fetched, or was already used. Ask to use it again.';
 
-export async function fillSignIn(signIn, call, result, api, context, browsers = BROWSERS) {
-  const env = api.env;
-  // A desktop wins: visit_website and the desktop tool act there, so a fill
-  // anywhere else would type into a browser nobody is looking at.
-  const browser = typeof result?.browser === 'string' && !env?.id?.startsWith('sprites:') ? result.browser : undefined;
-  if (!browser && !env?.id?.startsWith('sprites:')) return refused('This agent\'s computer has no screen to sign in on.');
-  if (typeof signIn !== 'function') return refused('Saved sign-ins are not set up here.');
-  if (browser && result?.step === 'security_question') return refused('Security questions are not answered in this browser yet: ask the person for the answer.');
-  let secret;
+function httpsOrigin(address) {
+  if (typeof address !== 'string') return null;
+  const site = address.trim();
+  if (!site || /^[/?#]/.test(site) || /[\\\t\r\n]/.test(site)) return null;
   try {
-    secret = await signIn({ actorId: call.actorId, workspaceId: call.workspaceId, conversationId: call.conversationId,
-      taskId: call.taskId, callId: call.callId }, context.abortSignal);
-  } catch {
-    return refused('The saved sign-in could not be fetched, or was already used. Ask to use it again.');
-  }
-  if (typeof secret?.host !== 'string' || !secret.host) return refused('The saved sign-in has no site: its web address in the password manager is missing or unreadable.');
-  const name = result?.signIn ?? 'the saved sign-in';
-  if (result?.step === 'security_question') return answerQuestion(env, secret, context);
-  if (typeof secret.password !== 'string' || !secret.password) return refused('The saved sign-in has no password in the password manager.');
-  const fill = browser ? sent => fillInBrowser(browser, sent, { root: browsers }) : sent => run(env, ['node', FILL], sent, context);
-  const press = browser ? 'with visit_website, action "submit"' : 'with the desktop tool';
-  if (Array.isArray(result?.passwordFields)) return fillBoxes(fill, secret, result.passwordFields, name, browser, press);
-  // A site's separate account box (an account or customer number) is filled
-  // from the entry too, when it has one, and goes the same way as the password.
-  const account = typeof secret.account === 'string' && secret.account ? { account: secret.account } : {};
-  const reply = await fill({ host: secret.host, username: secret.username ?? '', password: secret.password, ...account });
-  secret = undefined;
-  if (!reply) return refused(browser ? NOT_RUNNING : 'The screen\'s browser is not running; open the sign-in page with visit_website, then ask again.');
-  if (!reply.ok) return refused(String(reply.error ?? 'The page could not be filled.'));
-  // A fill.mjs from an image before the account says neither that it filled
-  // one nor that none was needed: the computer must be made again for it.
-  const older = !browser && account.account && !reply.filled?.includes('account') && !reply.accountUnused;
-  const unused = reply.accountUnused ? ' The page has no box for the saved account number, so it was not needed.' :
-    older ? ' This computer was made before saved account numbers could be filled, so any account box on the page is still empty: ' +
-      'type it with the desktop tool, or have the computer made again.' : '';
-  return textResult(`Filled the ${listed(reply.filled)} for ${name} on ${reply.url}.${unused} ` +
-    `Press the page's sign-in button ${press}. If the page asks for the password on a next step, ask to use the sign-in again there.`);
+    const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(site) ? site : `https://${site}`);
+    return url.protocol === 'https:' && !url.username && !url.password ? url.origin : null;
+  } catch { return null; }
 }
 
-async function fillBoxes(fill, secret, selectors, name, browser, press) {
-  const reply = await fill({ host: secret.host, boxes: { selectors, password: secret.password } });
-  secret = undefined;
-  if (!reply) return refused(browser ? NOT_RUNNING : 'The screen\'s browser is not running; open the page with visit_website, then ask again.');
-  // A fill.mjs from before named boxes reads no password from them and stops.
-  if (!browser && !reply.ok && reply.error === 'No sign-in was given.') return refused('This computer was made before password boxes could be named, ' +
-    'so nothing was filled: have the computer made again.');
+export async function hasOldScreenHelpers(env, context) {
+  // No origin or secret: a current helper exits before reading the tab or its markers.
+  return await run(env, [FILL, '--screen-tab'], {}, context) === OLD_FILL;
+}
+
+export async function checkSignInScreen(result, { env }, context) {
+  if (typeof env?.onScreen !== 'function') return { error: NO_SCREEN };
+  // An older Rails result has no binding to the approved item.
+  if (result?.screenCheck !== SCREEN_CHECK) return { error: NOT_FETCHED };
+  const origins = Array.isArray(result.sites) ? [...new Set(result.sites.map(httpsOrigin).filter(Boolean))] : [];
+  if (!origins.length) return { error: NO_SITE };
+  const checked = await run(env, [FILL, '--screen-tab'], { AGENT_SCREEN_ORIGINS: JSON.stringify(origins) }, context);
+  if (checked === OLD_FILL) return { error: OLD_SCREEN_HELPERS, outdated: true };
+  if (checked?.ok === false) return { error: String(checked.error ?? NO_SCREEN) };
+  const target = checked?.target;
+  const frameKey = /^[\w-]+\/[\w-]+$/;
+  if (checked?.ok !== true || checked.check !== SCREEN_CHECK || !origins.includes(target?.origin) ||
+      typeof target.tab !== 'string' || !/^[\w-]+$/.test(target.tab) || typeof target.root !== 'string' || !frameKey.test(target.root) ||
+      !Array.isArray(target.frames) || !target.frames.length || !target.frames.every(key => typeof key === 'string' && frameKey.test(key))) return { error: NO_SCREEN };
+  return { target: { origin: target.origin, tab: target.tab, root: target.root, frames: target.frames } };
+}
+
+export const screenProof = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+export async function fillSignIn(signIn, call, result, { env }, context, proof, pinned) {
+  if (typeof signIn !== 'function') return refused('Saved sign-ins are not set up here.');
+  if (result?.step === 'security_question') return fillQuestion(signIn, call, result, env, context);
+  if (proof !== undefined && !screenProof(proof)) return refused(NOT_FETCHED);
+  const { target, error } = await checkSignInScreen(result, { env }, context);
+  if (error) return refused(error);
+  if (pinned && JSON.stringify(target) !== JSON.stringify(pinned)) return refused(NO_SCREEN);
+
+  const extra = proof === undefined ? {} : { screenProof: proof, screenTarget: target };
+  let secret;
+  try { secret = await redeem(signIn, call, context, { screenCheck: SCREEN_CHECK, ...extra }); } catch { return refused(NOT_FETCHED); }
+  if (!Array.isArray(secret?.sites) || secret.sites.length !== result.sites.length || secret.sites.some((site, index) => site !== result.sites[index]))
+    return refused('The saved sign-in\'s origin changed, so nothing was filled. Ask to use it again.');
+  if (typeof secret?.password !== 'string' || !secret.password) return refused('The saved sign-in has no password in the password manager.');
+
+  const named = Array.isArray(result.passwordFields);
+  const fill = named ? { boxes: { selectors: result.passwordFields, password: secret.password } } :
+    { username: secret.username ?? '', password: secret.password, ...(secret.account ? { account: secret.account } : {}) };
+  // An older script that ignores argv reads only AGENT_SIGN_IN, never this key.
+  const reply = await run(env, [FILL, '--screen-fill'], { AGENT_SCREEN_SIGN_IN: JSON.stringify({ target, signIn: fill }) }, context);
+  if (!reply) return refused(NOT_RUNNING);
   if (!reply.ok) return refused(String(reply.error ?? 'The page could not be filled.'));
-  return textResult(`Filled the ${listed(reply.filled)} for ${name} on ${reply.url}. Press the page's own button ${press}.`);
+  const name = result.signIn ?? 'the saved sign-in';
+  const filled = `Filled the ${listed(reply.filled)} for ${name} on ${reply.url}.`;
+  if (named) return textResult(`${filled} Press the page's own button with the desktop tool.`);
+  const unused = reply.accountUnused ? ' The page has no box for the saved account number, so it was not needed.' : '';
+  return textResult(`${filled}${unused} Press the page's sign-in button with the desktop tool. If the page asks for the password on a next step, ask to use the sign-in again there.`);
+}
+
+function redeem(signIn, call, context, extra) {
+  return signIn({ actorId: call.actorId, workspaceId: call.workspaceId, conversationId: call.conversationId,
+    taskId: call.taskId, callId: call.callId, ...extra }, context.abortSignal);
 }
 
 const listed = names => names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names.join('');
 
-async function answerQuestion(env, secret, context) {
+async function fillQuestion(signIn, call, result, env, context) {
+  if (!env?.id?.startsWith('sprites:')) return refused(typeof result.browser === 'string' ?
+    'Security questions are not answered in this browser yet: ask the person for the answer.' : 'This agent\'s computer has no screen to sign in on.');
+  let secret;
+  try { secret = await redeem(signIn, call, context); } catch { return refused(NOT_FETCHED); }
+  if (typeof secret?.host !== 'string' || !secret.host) return refused('The saved sign-in has no site: its web address in the password manager is missing or unreadable.');
   const answers = Array.isArray(secret.answers) ? secret.answers : [];
-  const reply = await run(env, ['node', ANSWER_SCRIPT], { host: secret.host, answers }, context, ['node', '--input-type=module', '-e', ANSWER]);
-  secret = undefined;
+  const reply = await run(env, [ANSWER_SCRIPT], { AGENT_SIGN_IN: JSON.stringify({ host: secret.host, answers }) }, context,
+    ['node', '--input-type=module', '-e', ANSWER]);
   if (!reply) return refused('The screen\'s browser is not running; open the page with visit_website, then ask again.');
   if (reply.ok) return textResult(reply.sent ? 'Answered, and sent.' : 'Answered. Press the page\'s button with the desktop tool.');
   if ('question' in reply) {
@@ -91,15 +107,24 @@ async function answerQuestion(env, secret, context) {
   return refused(String(reply.error ?? 'The page could not be filled.'));
 }
 
-// One command on the Sprite with the sign-in in its environment alone; its
-// one line of JSON, or null when it did not run. It runs as `browser`
-// (env.onScreen, #60), so the sign-in passes through no process of the
-// agent's; on a Sprite made before that, through the agent's exec, as `oldArgv`.
-async function run(env, argv, signIn, context, oldArgv = argv) {
+async function run(env, argv, values, context, legacyQuestionArgv) {
   let answer = '';
-  const options = { timeout: 45, env: { AGENT_SIGN_IN: JSON.stringify(signIn) },
+  const options = { timeout: 45, env: values,
     onOutput: (text, _ctx, info) => { if (info?.stream !== 'stderr' && answer.length < MAX_ANSWER) answer += text; } };
-  // A retained browser's Sprite has no old way: it is not the agent's computer.
-  const ran = (await env.onScreen?.(argv, options, context)) ?? await env.exec?.(oldArgv, options, context);
-  try { return ran?.ok ? JSON.parse(answer) : null; } catch { return null; }
+  const execute = () => env.onScreen?.(['node', ...argv], options, context);
+  if (legacyQuestionArgv) {
+    const ran = (await execute()) ?? await env.exec?.(legacyQuestionArgv, options, context);
+    try { return ran?.ok ? JSON.parse(answer) : null; } catch { return null; }
+  }
+  try {
+    const ran = await execute();
+    if (!ran?.ok) return null;
+    if (ran.value?.exitCode === 0) return JSON.parse(answer);
+    if (argv[1] === '--screen-tab' && ran.value?.exitCode === 1) {
+      // Before #775 fill.mjs ignored --screen-tab and required AGENT_SIGN_IN.
+      const reply = JSON.parse(answer);
+      if (reply?.ok === false && reply.error === 'No sign-in was given.' && Object.keys(reply).length === 2) return OLD_FILL;
+    }
+    return null;
+  } catch { return null; }
 }

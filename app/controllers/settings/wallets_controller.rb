@@ -30,7 +30,7 @@ class Settings::WalletsController < ApplicationController
     if Current.user.finish_wallet_sign_in!
       redirect_to settings_wallet_path, notice: "Connected. Agents you switch Pay by card on for can ask to pay.", status: :see_other
     else
-      redirect_to settings_wallet_path, alert: "Link hasn't had the phrase yet. Enter it on Link's page, then press Done again.", status: :see_other
+      redirect_to settings_wallet_path, alert: "Link hasn’t had the phrase yet. Enter it on Link’s page, then press Done again.", status: :see_other
     end
   end
 

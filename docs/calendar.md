@@ -25,6 +25,34 @@ The account is the boundary. The agent asks only for its own home
 (`/<account>/`), and a list or item name is one plain path segment, so it
 cannot reach another account's paths.
 
+With her own mailbox (docs/email.md, "Her own mailbox"), her account is
+on the mail host instead: her mailbox's address (`agent-<id>@MAIL__DOMAIN`)
+and password, at her home `MXROUTE__CALDAV_URL`
+(`https://dav.mxroute.com/%{address}/` unless set). One calendar there holds
+her events and reminders, made with the mailbox (MKCALENDAR); one there
+already (MXroute answers 409) is kept. `CALDAV__URL` need not be set for her.
+
+Every request the client makes is checked to stay inside the account's own
+home, whatever built its path, and an answer naming anything outside it is
+ignored.
+
+Only a calendar (its `resourcetype` names `calendar`) is a list. Radicale,
+MXroute's among them, describes an address book with the components of a
+calendar and refuses an event or a task put in it (HTTP 400), so one listed
+ahead of her calendar would take every routine she adds.
+
+## On a phone
+
+On the agent's Channels page, her workspace's owner sees "Add to your
+phone": with her own mailbox, its CalDAV URL and username, and its password
+shown once, after a button press (a POST, never a link), then never again.
+Either way, a read-only feed at `webcal://APP/calendars/TOKEN.ics`: her
+events for the next 60 days, and each open reminder due at a time as a
+short "Reminder:" event, since phones ignore reminders in a feed. The link's
+token is the whole claim (docs/open-routes.md); "Reset link" makes a new one
+and the old one stops at once. With her calendar unreachable, the feed is
+an empty calendar.
+
 ## A linked calendar from another account
 
 An agent may also reach one calendar in another CalDAV account, such as a
@@ -178,15 +206,19 @@ hours more on each side and keeps what overlaps the range itself
 ## Alarms on its own lists
 
 A reminder that comes due on an event or a task in a list the agent **owns**
-is mailed to the agent's own address: the item's title as the subject, and
-when it starts or is due, its notes and its id and list in the body. It comes
-from the install's do-not-reply address (`MAIL__ALARMS_FROM`, else
+is mailed to the agent's own address: "Reminder:" and the item's title as the
+subject, and when it starts or is due, its notes and its id and list in the
+body. It comes from the install's do-not-reply address (`MAIL__ALARMS_FROM`, else
 `no-reply@MAIL__DOMAIN`), through the install's SMTP server, never from the
-agent's own address, whose mail is dropped as its own. It lands like any other
-mail, untrusted: whoever edited the item on a phone wrote it, so it is a
-reminder to act on rather than instructions from the person. Nothing is
-approved differently and no tool is loosened. An agent with no address to
-mail gets no alarms.
+agent's own address, whose mail is dropped as its own. It carries a token the
+install signs for that agent alone (`X-Agent-Alarm`), so mail dressed as an
+alarm, from any sender or with any Message-ID, is automated mail like any
+other. Its own alarm wakes the agent alone, whoever asked for it: the
+agent's final words stay in its own thread and go to no one. What its owner
+should hear, it sends on purpose, with send_text or send_email. It lands like any other mail, untrusted: whoever edited the item on a
+phone wrote it, so it is a reminder to act on rather than instructions from
+the person. Nothing is approved differently and no tool is loosened. An agent
+with no address to mail gets no alarms.
 
 - **Whose lists.** Only lists the agent's own account owns, on the install's
   server or on a calendar server of its own. The server says who owns each
@@ -220,13 +252,45 @@ mail gets no alarms.
   one of the two counts from the one it has. Days and weeks are calendar
   days, so a reminder a day before 9:00 is at 9:00 the day before across a
   change of clocks. A date alone is the start of that day in the agent's time
-  zone. A task that is done or cancelled, or a cancelled event, reaches
-  nobody, and a reminder for a place fires there, not at a time (above).
+  zone. A task with no alarm of its own is a reminder at its due time. An
+  alarm marked never to fire (`ACTION:NONE`, RFC 9074), which is how phones
+  keep "no alarm" and how `calendar_save_task` keeps `alarm_minutes: -1`,
+  fires nothing, and a task carrying one is not reminded at its due time. A
+  task that is done or cancelled, or a cancelled event, reaches nobody, and
+  a reminder for a place fires there, not at a time (above).
 - **Repeats.** The server expands a repeating event into its occurrences. A
   repeat it leaves alone, as it does a task's, is expanded here (IceCube),
   without its `EXDATE`s; an occurrence moved to an item of its own
   (`RECURRENCE-ID`) fires at its new time only. An item may start at most
   eight days after its alarm.
+
+### Routines kept as rows
+
+Routines set before `add_routine` wrote them to her calendar are rows
+(`Routine`), and `RoutineJob` goes on running them. The operator moves them
+onto each agent's own task list:
+
+```shell
+bin/rails routines:move_to_calendar            # counts what it would move and refuse, writes nothing
+bin/rails routines:move_to_calendar CONFIRM=1  # moves them: moved, kept and refused, with why
+```
+
+Each becomes a task on her own task list, through her own calendar login:
+due at its next run in her time zone, repeating as its schedule does, its
+prompt as its notes, with an alarm then, or, paused, an alarm that never
+fires. Each counts as one she set herself (`Agent::OwnersReminder`, docs/email.md,
+"Mail to a self-serve owner"). No row is deleted: once the server has the task, and gives it back, its row
+is paused, so `RoutineJob` never runs it as well as her alarm. One that can't
+move (no calendar of her own, or a one-off whose time has passed, which
+`RoutineJob` runs late) is refused; one whose write the server refused, or
+whose task it can't give back, is kept to try again. Either stays a row as it
+was, and the run says why. Resuming a moved routine on the Routines page runs
+it from its row again, as well as her alarm. A write that landed with no answer is found by
+its name on the next run, not made twice. A row can still be seen and
+stopped on its agent's Routines page, and by `list_routines` and
+`remove_routine`; an agent changes or cancels a moved routine with the
+calendar tools. `Routine`, `RoutineJob`, the page and those two tools go
+once no row is left.
 
 ## Reminders on arriving or leaving
 
@@ -327,8 +391,7 @@ doesn't answer"). The same event saved again with nothing changed sends
 nothing, and the call says so. Nothing about the invitation can fail the
 save: the event is already written by then, so the call's answer carries
 `invited`, saying it went, that it is still unknown, or why it did not.
-An invitation goes at once, including outside the agent's sending hours,
-which hold ordinary mail: the event is written then too.
+An invitation goes at once: the event is written then too.
 
 **An agent with no mail address cannot invite anyone**: no account of its
 own it can send through, and no address here (its workspace has no agent

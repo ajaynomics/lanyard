@@ -18,12 +18,8 @@ class ConnectorsTest < ApplicationSystemTestCase
     @conversation = create_conversation(@user.agents.sole, durable_id: "1")
     @other = create_conversation(@user.agents.sole, durable_id: "2")
     @service = Capybara::Server.new(FakeOauthMcp.new).boot
-    # The sign-in comes back to the app the browser is using.
-    @app_settings = Rails.application.config.x.app
-    Rails.application.config.x.app = @app_settings.merge(url: Capybara.current_session.server.base_url)
   end
   teardown do
-    Rails.application.config.x.app = @app_settings
     OmniAuth.config.mock_auth[:ajent] = nil
   end
 
@@ -107,7 +103,7 @@ class ConnectorsTest < ApplicationSystemTestCase
 
     visit conversation_connectors_path(@conversation)
     within "#pasted_connector" do
-      fill_in "Entries from pi's mcp.json", with: { mcpServers: { files: { command: "npx", args: [ "-y", "files-mcp" ] } } }.to_json
+      fill_in "Entries from pi’s mcp.json", with: { mcpServers: { files: { command: "npx", args: [ "-y", "files-mcp" ] } } }.to_json
       choose "Only this agent"
       click_on "Add from pi"
     end
@@ -117,7 +113,7 @@ class ConnectorsTest < ApplicationSystemTestCase
     visit conversation_connectors_path(@conversation)
     within("#connectors article", text: "files") do
       assert_text "npx -y files-mcp"
-      assert_text "Runs on the agent's own computer, with the agent's files and logins."
+      assert_text "Runs on the agent’s own computer, with the agent’s files and logins."
       assert_text "read_file"
     end
     assert @conversation.tool("mcp__files__read_file")
@@ -131,7 +127,7 @@ class ConnectorsTest < ApplicationSystemTestCase
       within "#new_connector" do
         fill_in "Name", with: name
         fill_in "Web address", with: "#{@service.base_url}/mcp"
-        click_on "Add connector"
+        click_on "Add a connection"
       end
     end
 end

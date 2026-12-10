@@ -80,7 +80,28 @@ module DurableAssistants
     extra = Rails.application.config_for(local)
     clash = own.keys.map(&:to_s) & extra.keys.map(&:to_s)
     raise ArgumentError, "#{local.basename} can't redefine #{clash.to_sentence}: it is core's" if clash.any?
-    own.merge(extra)
+    HidesSecrets.hide(own.merge(extra))
+  end
+
+  # Printing a setting (inspect, to_s, pp: what `bin/rails runner 'p ...'`
+  # shows) names a secret but never shows its value, by the names the logs
+  # filter (config/initializers/filter_parameter_logging.rb). Reading one is
+  # unchanged. Every hash in a setting, however deep, prints so.
+  module HidesSecrets
+    def self.hide(value)
+      case value
+      when Hash then value.each_value { hide(it) }.extend(self)
+      when Array then value.each { hide(it) }
+      end
+      value
+    end
+
+    def inspect = shown.inspect
+    def to_s = inspect
+    def pretty_print(printer) = printer.pp(shown)
+
+    private
+      def shown = ActiveSupport::ParameterFilter.new(Rails.application.config.filter_parameters).filter(to_h)
   end
 
   # Every name the internet reaches this app by.
@@ -101,6 +122,15 @@ module DurableAssistants
   class Application < Rails::Application
     # Initialize configuration defaults for originally generated Rails version.
     config.load_defaults 8.2
+
+    # No response says how long the server took (X-Runtime).
+    config.middleware.delete Rack::Runtime
+
+    # Content is written as plaintext and read either way (EncryptsContent);
+    # exact lookups must also find values a sealing release wrote. Each
+    # credential refuses plaintext on its own declaration.
+    config.active_record.encryption.support_unencrypted_data = true
+    config.active_record.encryption.extend_queries = true
 
     # Please, add to the `ignore` list any other `lib` subdirectories that do
     # not contain `.rb` files, or that should not be reloaded or eager loaded.
@@ -123,29 +153,36 @@ module DurableAssistants
 
     config.x.agent_computers = Rails.root.join("storage/agent/computers")
 
+    # Every service's settings print without their secrets (HidesSecrets).
+    def config_for(...) = HidesSecrets.hide(super)
+
     # Every service's configuration, read once here rather than in one-line
     # initializers (those load too late and in alphabetical order). Values are
     # read in the YAML with Rails.app.creds.option: ENV under SERVICE__KEY,
     # then encrypted credentials. config/environments/*.rb loads after this,
     # so an environment may override any of it.
     config.x.app = config_for(:app)
+    config.x.database_store = config_for(:database_store)
     config.x.glitchtip = config_for(:glitchtip)
     config.x.oidc = config_for(:oidc)
     config.x.analytics = config_for(:analytics)
     config.x.pi_durable = config_for(:pi_durable)
+    config.x.gateway = config_for(:gateway)
     config.x.access = config_for(:access)
+    config.x.alerts = config_for(:alerts)
     config.x.connectors = config_for(:connectors)
     config.x.concourse = config_for(:concourse)
     config.x.passbolt = config_for(:passbolt)
-    config.x.turnstile_preview = config_for(:turnstile_preview)
     config.x.forge = config_for(:forge)
     config.x.mail = config_for(:mail)
     config.x.campfire = config_for(:campfire)
     config.x.voipms = config_for(:voipms)
+    config.x.usernames = config_for(:usernames)
     config.x.voice = config_for(:voice)
     config.x.link = config_for(:link)
     config.x.bluebubbles = config_for(:bluebubbles)
     config.x.caldav = config_for(:caldav)
+    config.x.mxroute = config_for(:mxroute)
     config.x.web_push = config_for(:web_push)
     config.x.apns = config_for(:apns)
     # The office's connectors, each on once its key is set (docs/office.md).

@@ -32,7 +32,7 @@ class NewAgentFromHereTest < ActionDispatch::IntegrationTest
     assert_select "h1", "New agent"
     assert_select "input[type=hidden][name=from][value=?]", @answer.id.to_s
     assert Agent::Access.valid_id?(css_select("input[type=hidden][name=request_id]").sole["value"])
-    assert_select "#agent_from", text: /Starts with a copy of Trip planner's thread up to its reply from .*, and its instructions, skills and notes\./m
+    assert_select "#agent_from", text: /Starts with a copy of Trip planner’s thread up to its reply from .*, and its instructions, skills and notes\./m
   end
 
   test "makes a new agent with the instructions, skills and notes, its thread forked from the reply into its own workspace" do

@@ -6,6 +6,8 @@ class Workspaces::UsagesController < ApplicationController
 
   def show
     @workspace = Current.user.workspaces.find(params[:workspace_id])
+    # Not a self-serve owner's: its tokens, cache, prices and models are not for her, and billing isn't on.
+    raise ActiveRecord::RecordNotFound if @workspace.self_serve?
     @pilot_budgets = @workspace.pilot_budgets.where(month: Agent::PilotBudget.month_at(Time.current)).includes(:agent, :alerts).order(:agent_id, :kind)
     @from, @to = date(:from), date(:to)
     @periods = if @from || @to

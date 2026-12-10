@@ -1,0 +1,20 @@
+# bin/gitleaks-check's rules: gitleaks's own, less the made-up values the
+# tests use, each named. A new made-up value is marked on its line with
+# gitleaks:allow instead; add one here only when it repeats across files.
+# Never a whole file or folder: a real secret pasted into a test is still
+# found.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Made-up values the tests use"
+regexTarget = "secret"
+regexes = [
+  '''^dGhlIHNhbXBsZSBub25jZQ==$''',             # RFC 6455's sample WebSocket key
+  '''^correct-horse-battery-staple-7731$''',    # a made-up password
+  '''^eyJhbGciOiJub25lIn0\.e30\.$''',           # an unsigned, empty JWT
+  '''^\d-SynthBotKey\d$''',                      # made-up Campfire bot keys
+  '''^Ls93hJiZbQ3akF3HF3x1Bz8/zU4=$''',          # an OAuth 1.0a signature test vector
+  '''^voice-key-0123$''',                        # a made-up voice key
+  '''^AbC1dEf2GhI3jKl4MnO5pQr6StU7vWx8YzA9$''',  # secret_shapes_test's timeout value, unmarked in b95329bf
+]

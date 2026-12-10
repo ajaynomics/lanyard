@@ -32,6 +32,18 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
 
   teardown { Rails.application.config.x.connectors[:apps] = @apps }
 
+  test "in a self-serve workspace the owner binds Gmail to the agent, to read and draft only" do
+    @workspace.update!(self_serve: true)
+    @connector = @agent.reload.conversation.mcp_servers.create!(**McpServer.gallery_attributes(:gmail),
+      user: @member, name: "self_serve_gmail", enabled: false)
+    assert_equal SCOPE, @connector.oauth_scope
+    assert GoogleAccountStart.may_bind_agent?(@connector, by: @owner)
+
+    complete(spend(issue))
+    assert_equal 200, @visitor.response.status
+    assert @connector.reload.gmail_granted_to?(@agent.conversation)
+  end
+
   test "an unspent link expires and a successful link works only once" do
     expired = issue
     travel 15.minutes + 1.second
@@ -122,7 +134,7 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
   test "local revoke explains what it leaves in Google and in earlier reads before the owner acts" do
     complete(spend(issue))
     get conversation_connectors_path(@agent.conversation)
-    assert_select "#mcp_server_#{@connector.id} p", text: "Revoking here stops #{@agent.name}'s searches. It doesn't remove the permission you gave in Google or undo earlier reads; manage that in your Google Account settings." do
+    assert_select "#mcp_server_#{@connector.id} p", text: "Revoking here stops #{@agent.name}’s searches. It doesn’t remove the permission you gave in Google or undo earlier reads; manage that in your Google Account settings." do
       assert_select "a[href=?]", "https://myaccount.google.com/permissions", text: "Google Account settings"
     end
   end
@@ -132,7 +144,7 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
     delete connector_sign_in_path(@connector)
     assert_response :redirect
     get conversation_connectors_path(@agent.conversation)
-    assert_select "#mcp_server_#{@connector.id} p", text: "Revoking here stopped #{@agent.name}'s searches. It didn't remove the permission you gave in Google or undo earlier reads; manage that in your Google Account settings." do
+    assert_select "#mcp_server_#{@connector.id} p", text: "Revoking here stopped #{@agent.name}’s searches. It didn’t remove the permission you gave in Google or undo earlier reads; manage that in your Google Account settings." do
       assert_select "a[href=?]", "https://myaccount.google.com/permissions", text: "Google Account settings"
     end
   end
@@ -261,6 +273,10 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
     assert_requested get_request, times: 1
     assert_raises(McpServer::SignInNeeded) { McpServer::Google.new(stale).read_gmail_inbox { it.profile } }
     assert_raises(McpServer::SignInNeeded) { stale.call_tool("list_labels", {}, conversation: @agent.conversation) }
+    assert_equal SCOPE, stale.oauth_scope, "a search link does not retain the broader gallery scope"
+    refute_includes stale.listing.pluck("name"), "archive_threads"
+    assert_raises(McpServer::SignInNeeded) { stale.call_tool("archive_threads", { thread_ids: [ "a1" ] }, conversation: @agent.conversation) }
+    assert_not_requested :post, %r{#{GMAIL}/threads/.+/modify}
     delete connector_sign_in_path(@connector)
     assert_response :redirect
     forbid_content
@@ -349,6 +365,13 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
     assert_not_requested :any, CONTENT
   end
 
+  test "an unchanged older Gmail gallery connector can still issue a search-only grant" do
+    @connector.update!(oauth_scope: SCOPE)
+    complete(spend(issue))
+    assert_equal 200, @visitor.response.status
+    assert_equal SCOPE, @connector.reload.oauth_tokens.fetch("scope")
+  end
+
   test "only the disabled Gmail gallery connector with the install's OAuth client can be bound" do
     configs = [
       { enabled: true },
@@ -368,10 +391,8 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
 
   private
     def as_member
-      with_setting(:access, :emails, [ @owner.email, @member.email ]) do
-        sign_in_via_ajent(subject: @member.oidc_sub, email: @member.email, name: @member.name)
-        yield
-      end
+      sign_in_via_ajent(subject: @member.oidc_sub, email: @member.email, name: @member.name)
+      yield
     end
 
     def issue

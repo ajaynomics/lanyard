@@ -63,7 +63,7 @@ class Tool::ConcourseSend < Tool
     # Recorded before Concourse is asked; a call that has one already was tried, and never sends again.
     dispatch = Dispatch.record(invocation, tool_name: self.class.tool_name, sender: channel.organization, fingerprint: fingerprint) or
       return tried(invocation.reload_dispatch, to)
-    result = channel.client.send_message(to, message_id: self.class.message_id(invocation), text: text, task_id: task_id, context_id: earlier&.context_id)
+    result = deliver(channel, to, text, earlier)
     unless result["status"]
       dispatch.confirm(self.class.message_id(invocation))
       return { delivered: true, answer: PeerTask.text_of(result) }
@@ -89,7 +89,10 @@ class Tool::ConcourseSend < Tool
     channel = dispatch.agent.concourse_networks.find { it.organization == dispatch.sender } or
       raise Dispatch::LookupFailed, "#{dispatch.agent} is no longer on network #{dispatch.sender}."
     arguments = dispatch.invocation.call_arguments
-    receipt = channel.client.receipt(message_id(dispatch.invocation), recipient: arguments["to"], task_id: arguments["task_id"])
+    # A finished task takes no more messages: one sent on it went before it
+    # finished, or as a new task (deliver), and its recipient's receipts list either.
+    task_id = arguments["task_id"] unless dispatch.conversation.peer_tasks.outbound.find_by(task_id: arguments["task_id"])&.terminal?
+    receipt = channel.client.receipt(message_id(dispatch.invocation), recipient: arguments["to"], task_id: task_id)
     return unless receipt["accepted"] == true
     return message_id(dispatch.invocation) unless receipt["taskId"].is_a?(String)
     link(dispatch.conversation, channel, arguments["to"], channel.client.task(receipt["taskId"])).task_id
@@ -120,6 +123,21 @@ class Tool::ConcourseSend < Tool
   end
 
   private
+    # A2A finished tasks never restart, so a message Concourse refuses because
+    # its task is finished starts a new task in the same conversation, naming
+    # the finished one, as the Pi connector does. Only that refusal: nothing
+    # went, so it can't go twice. The same messageId, which the refusal never
+    # took, so its receipt is found the same way.
+    def deliver(channel, to, text, earlier)
+      channel.client.send_message(to, message_id: self.class.message_id(invocation), text: text, task_id: earlier&.task_id, context_id: earlier&.context_id)
+    rescue DurableAssistants::Concourse::Client::Error => problem
+      raise unless earlier && !problem.uncertain? && problem.reason == "TASK_TERMINAL"
+      finished = channel.client.task(earlier.task_id)
+      self.class.link(conversation, channel, to, finished)
+      channel.client.send_message(to, message_id: self.class.message_id(invocation), text: text, context_id: finished["contextId"],
+        reference_task_ids: [ finished["id"] ])
+    end
+
     def delivery_route(to, task_id, name)
       earlier = linked_task(task_id, direction: "outbound") if task_id
       raise Refusal, "Task #{task_id} was sent to #{earlier.peer}, not #{to}." if earlier && earlier.peer != to
@@ -151,7 +169,11 @@ class Tool::ConcourseSend < Tool
       if dispatch.sent?
         peer_task = conversation.peer_tasks.find_by(task_id: dispatch.provider_id)
         return { sent: to, network: dispatch.sender, note: "It went, so it wasn't sent again." } unless peer_task
-        { taskId: peer_task.task_id, state: peer_task.state, network: dispatch.sender, note: SENT }
+        note = SENT
+        if (earlier = arguments["task_id"]) && earlier != peer_task.task_id
+          note = "Task #{earlier} was already finished, so this message started a new task, #{peer_task.task_id}, in the same conversation. #{SENT}"
+        end
+        { taskId: peer_task.task_id, state: peer_task.state, network: dispatch.sender, note: note }
       else
         { unknown: to, network: dispatch.sender, key: dispatch.key, note: UNCONFIRMED }
       end

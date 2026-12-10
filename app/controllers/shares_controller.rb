@@ -18,13 +18,13 @@ class SharesController < ApplicationController
 
     share.save!
     threads = Current.user.conversations.threads.active.limit(2).to_a
-    redirect_to threads.one? ? conversation_path(threads.first, share: share) : share_path(share), status: :see_other
+    redirect_to threads.one? ? conversation_page_path(threads.first, share: share) : share_path(share), status: :see_other
   end
 
   # "Share with…": the person's agents, each opening its composer with the share in it.
   def show
     @share = Current.user.shares.find(params[:id])
-    @conversations = Current.user.conversations.threads.active.includes(agent: :workspace).sorted_by("recent").strict_loading
+    @conversations = Current.user.conversations.threads.active.includes(agent: %i[ workspace user ]).sorted_by("recent").strict_loading
   end
 
   private
@@ -38,6 +38,6 @@ class SharesController < ApplicationController
     end
 
     def ask_to_share_again
-      flash[:alert] = "Sign in, then share again." unless session[:user_id]
+      flash[:alert] = "Sign in, then share again." unless Session.from(request)
     end
 end

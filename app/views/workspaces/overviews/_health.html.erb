@@ -14,7 +14,7 @@
     <ul class="ui-group__rows">
       <% health.agents.each do |agent| %>
         <li>
-          <%= link_to agent.conversation ? conversation_path(agent.conversation) : agent_path(agent), class: "ui-row", data: { kind: "link" } do %>
+          <%= link_to agent.conversation ? conversation_page_path(agent.conversation) : agent_page_path(agent), class: "ui-row", data: { kind: "link" } do %>
             <%= agent_avatar(agent) %>
             <span class="ui-row__label"><%= agent %></span>
             <span class="ui-row__value"><% health.states(agent).each do |state| %><%= agent_state(state) %><% end %></span>
@@ -56,12 +56,12 @@
     <ul class="ui-group__rows">
       <% health.in_error.each do |agent| %>
         <li>
-          <%= link_to conversation_path(agent.conversation), class: "ui-row", data: { kind: "link" } do %>
+          <%= link_to conversation_page_path(agent.conversation), class: "ui-row", data: { kind: "link" } do %>
             <%= agent_avatar(agent) %>
             <span class="ui-row__label">
-              Couldn't finish its last run
+              Couldn’t finish its last run
               <span class="ui-row__detail"><%= [ agent, ("#{time_ago_in_words(agent.conversation.error_told_at)} ago" if agent.conversation.error_told_at),
-                truncate(failure_text(agent.conversation.failure).presence || "Its last run ended in an error.", length: 160) ].compact.join(" · ") %></span>
+                truncate(failure_text(agent.conversation.failure, agent.conversation).presence || "Its last run ended in an error.", length: 160) ].compact.join(" · ") %></span>
             </span>
             <span class="ui-row__value"><%= render "ui/status", text: "Error", kind: "error" %></span>
           <% end %>
@@ -69,7 +69,7 @@
       <% end %>
       <% health.failed_calls.each do |call| %>
         <li>
-          <%= link_to conversation_path(call.conversation), class: "ui-row", data: { kind: "link" } do %>
+          <%= link_to conversation_page_path(call.conversation), class: "ui-row", data: { kind: "link" } do %>
             <%= agent_avatar(call.agent) %>
             <span class="ui-row__label">
               <%= tool_label(call.tool_name, call.arguments).upcase_first %> failed
@@ -104,6 +104,6 @@
         <li><div class="ui-row"><span class="ui-row__label">None</span></div></li>
       <% end %>
     </ul>
-    <%= tag.p "A person's next message to any of its agents starts a held room again.", class: "ui-group__help" if health.held_rooms.any? %>
+    <%= tag.p "A person’s next message to any of its agents starts a held room again.", class: "ui-group__help" if health.held_rooms.any? %>
   </section>
 </section>

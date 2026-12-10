@@ -1,4 +1,4 @@
-# The owner of a shared workspace invites an email and cancels an invitation.
+# The owner or an admin of a shared workspace invites an email and cancels an invitation.
 # Anyone else finds no such workspace. What an invitation does, and that an
 # install serving one person invites nobody, is the workspace's
 # (Workspace#invite), as an agent's invite_to_workspace does it.
@@ -25,7 +25,7 @@ class Workspaces::InvitationsController < ApplicationController
 
   private
     def set_workspace
-      @workspace = Current.user.owned_workspaces.shared.find(params[:workspace_id])
+      @workspace = Current.user.managed_workspaces.shared.find(params[:workspace_id])
     end
 
     def invited_notice

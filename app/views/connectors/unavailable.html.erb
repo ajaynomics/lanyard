@@ -1,0 +1,17 @@
+<% content_for :title, "#{@connector.name} · #{Current.workspace.self_serve? ? "Connections" : "Connectors"}" %>
+
+<article id="<%= dom_id(@connector) %>" class="settings__article">
+  <header class="settings__header">
+    <%= connector_logo @connector %>
+    <h1><%= connector_title @connector %></h1>
+  </header>
+  <section class="ui-group">
+    <p class="ui-group__help"><%= McpServer::SelfServe::UNAVAILABLE %> Its tools are offered to no agent.</p>
+  </section>
+  <% unless @connector.install %>
+    <div class="page__actions">
+      <%= button_to "Remove", connector_path(@connector), method: :delete, class: "button", form_class: "inline",
+            data: { variant: "destructive", size: "sm", turbo_confirm: "Remove #{@connector.name}?" } %>
+    </div>
+  <% end %>
+</article>

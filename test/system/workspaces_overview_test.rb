@@ -12,6 +12,7 @@ class WorkspacesOverviewTest < ApplicationSystemTestCase
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/\d+/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
     @alice = create_user(name: "Alice", email: "member@example.com")
     sign_in_via_ajent
+    choose_the_list
     @bob = User.find_by!(oidc_sub: "42") # tenancy-ok: the test reads the person it signed in
     @bob.start_agent("Bob's own") if @bob.agents.none?
     @household = Workspace.create!(name: "Household")
@@ -29,7 +30,7 @@ class WorkspacesOverviewTest < ApplicationSystemTestCase
 
   test "from the agents list, every workspace's block; a stuck card opens in its own workspace" do
     skip "Quarantined: flaky, never-settles class: the page stayed html[aria-busy] past the wait before Overview's click (docs/flaky-tests.md)"
-    visit root_path
+    visit conversations_path
     within("#group_workspace_#{@household.id} .agent-group__title") { assert_text "1 waiting" }
     within(".agent-groups__more") { click_on "Overview" }
 

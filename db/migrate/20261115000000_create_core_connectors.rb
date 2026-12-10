@@ -30,13 +30,13 @@ class CreateCoreConnectors < ActiveRecord::Migration[8.2]
       INSERT INTO core_connectors (agent_id, mcp_server_id, created_at)
       SELECT agents.id, mcp_servers.id, CURRENT_TIMESTAMP
       FROM agents JOIN mcp_servers ON mcp_servers.user_id = agents.user_id
-      WHERE mcp_servers.conversation_id IS NULL AND mcp_servers.loaded = 1
+      WHERE mcp_servers.conversation_id IS NULL AND mcp_servers.loaded = #{connection.quote(true)}
     SQL
 
     # An agent that already keeps tools it found goes on keeping them, so
     # nothing it declares changes at deploy; its person can switch it off.
     execute <<~SQL
-      UPDATE agents SET promotes_found_tools = 1
+      UPDATE agents SET promotes_found_tools = #{connection.quote(true)}
       WHERE id IN (SELECT agent_id FROM conversations WHERE json_array_length(activated_tools) > 0)
     SQL
   end

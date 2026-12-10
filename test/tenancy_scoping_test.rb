@@ -3,7 +3,7 @@ require "test_helper"
 # Records owned by a workspace are reached through their owner, never
 # globally, and never through default_scope, which leaks through
 # unscoped, joins, and jobs that run without a Current. A convention alone will
-# not hold; this test is the enforcement (STANDARDS.md S7).
+# not hold; this test is the enforcement.
 #
 # It fails on any bare `Model.find` / `find_by` / `where` / ... against an
 # owned model, or one reached through one, anywhere in app/ that runs Ruby
@@ -27,7 +27,7 @@ class TenancyScopingTest < ActiveSupport::TestCase
   # Records that carry OWNER_COLUMN.
   OWNED_MODELS = %w[
     Agent Workspace::Membership Workspace::Invitation Workspace::InstallConnector Workspace::Import Workspace::ContactRoute Workspace::Revision Workspace::Proposal McpServer ModelUsage Workspace::CampfireRoom Workspace::MailDomain
-    Workspace::AgentSetup
+    Workspace::AgentSetup Workspace::ApprovalChange Agent::VoiceCall::Report SavedSignInGrant Workspace::OutboundContact
   ].freeze
 
   # The column that makes a record a person's own rather than the workspace's.
@@ -36,32 +36,37 @@ class TenancyScopingTest < ActiveSupport::TestCase
   # Records that stay a person's, each carrying PERSONAL_COLUMN: their
   # browsers, phones and watches, and what their Share sheet handed over.
   PERSONAL_MODELS = %w[
-    Push::Subscription Push::Device Push::Attempt Watch Share
+    Push::Subscription Push::Device Push::Attempt Watch Share ApprovalPhone Session
   ].freeze
+
+  # Membership belongs to the account; a workspace can be accountless during expansion.
+  ACCOUNT_OWNED_MODELS = %w[ Account::Membership ].freeze
 
   # The owner model itself when it is a tenant (Organization): it has no
   # OWNER_COLUMN, but reaching it unscoped is reaching every tenant.
   TENANT_ROOTS = %w[
-    User Workspace
+    User Workspace Account
   ].freeze
 
   # No OWNER_COLUMN of their own: each belongs to an owned record, so reaching
   # one is reaching that owner's records. Scanned all the same.
   REACHED_THROUGH_OWNER = %w[
-    Conversation Agent::Revision Note Invocation Approval Answer Message Computer Skill Skill::BundledFile Prompt ConcourseAgent PeerTask Routine CampfireBot TelegramBot TelegramMessage
+    Conversation Agent::Revision Note Invocation Approval ApprovalText Answer Message Computer Skill Skill::BundledFile Prompt ConcourseAgent PeerTask Routine CampfireBot TelegramBot TelegramMessage
     Permission Document Document::Version Upload PaymentRequest Helper Workflow Workflow::Run Workflow::Step
     Agent::CoreConnector Agent::ConnectorMove Conversation::Submission Agent::MailAccount Agent::MailAccount::Folder Agent::CalendarServer HeldEmail ScreenPass
     SignInLink Dispatch McpClientSecretSetup GoogleAccountStart Agent::GmailInbox Agent::GmailInbox::Receipt GmailReplyGrant
     Agent::PilotBudget Agent::PilotBudget::Reservation Agent::PilotBudget::Alert
-    Agent::VoiceCall
+    Agent::VoiceCall Agent::NotificationPreference OutboundCall Credential ReceivedText
   ].freeze
 
   # Deliberately not owned, each with the reason beside it.
   GLOBAL_MODELS = %w[
-    Ahoy::Visit Ahoy::Event
+    Ahoy::Visit Ahoy::Event PhoneNumberOrder Agent::AdminView
   ].freeze
   # Ahoy's visits and events: a visit starts before anyone signs in, so it may
   # have no person. Nothing on a page reads them; the operator does.
+  # PhoneNumberOrder is what the install's own account spent, kept when the agent goes, for its monthly cap.
+  # Agent::AdminView is the install's admins' record of opening an agent's thread, kept when the agent goes.
 
   # Jobs that take a record (as a GlobalID) rather than an id are scoped by
   # construction. A job with no arguments is a sweep over everyone's records
@@ -80,7 +85,18 @@ class TenancyScopingTest < ActiveSupport::TestCase
     HeldEmailSweepJob
     DocumentPurgeJob
     AlarmSweepJob
+    FailedJobsAlertJob
+    ClioTokenRefreshJob
+    SealContentBodiesJob
+    PhoneNumberSweepJob
   ].freeze
+
+  # Jobs whose argument is an outside provider's id, not a record of ours:
+  # nothing is found by it here, and what it names is read from the provider.
+  OUTSIDE_IDS = {
+    "ApprovalTextReplyJob" => "voip.ms's id for a text to an agent's number, with what its callback said of it or read back from voip.ms (Voipms.received_text)",
+    "TextReceiveJob" => "voip.ms's id for a text to an agent's number that wasn't an approval answer, with what its callback said of it or read back from voip.ms (Voipms.received_text)"
+  }.freeze
 
   UNSCOPED_CALLS = %w[
     find find_by find_by! where all first last count exists?
@@ -128,7 +144,7 @@ class TenancyScopingTest < ActiveSupport::TestCase
 
     assert_equal OWNED_MODELS.sort, owned.map(&:name).sort,
       "A record with #{OWNER_COLUMN} belongs in OWNED_MODELS, or in GLOBAL_MODELS with a reason"
-    assert_equal (REACHED_THROUGH_OWNER + PERSONAL_MODELS + GLOBAL_MODELS + TENANT_ROOTS).sort, (without_owner + (with_owner - owned)).map(&:name).sort,
+    assert_equal (REACHED_THROUGH_OWNER + PERSONAL_MODELS + ACCOUNT_OWNED_MODELS + GLOBAL_MODELS + TENANT_ROOTS).sort, (without_owner + (with_owner - owned)).map(&:name).sort,
       "A new record without #{OWNER_COLUMN} must say how it reaches an owner, that it is a person's own, or why it is global"
 
     owned.each do |klass|
@@ -137,15 +153,18 @@ class TenancyScopingTest < ActiveSupport::TestCase
     personal.each do |klass|
       assert_not klass.columns_hash.fetch(PERSONAL_COLUMN).null, "#{klass.name}.#{PERSONAL_COLUMN} must be NOT NULL"
     end
+    ACCOUNT_OWNED_MODELS.each do |name|
+      assert_not name.constantize.columns_hash.fetch("account_id").null, "#{name}.account_id must be NOT NULL"
+    end
   end
 
   test "a record reached through an owner cannot exist without one" do
-    scanned = OWNED_MODELS + PERSONAL_MODELS + REACHED_THROUGH_OWNER
+    scanned = OWNED_MODELS + PERSONAL_MODELS + REACHED_THROUGH_OWNER + TENANT_ROOTS
 
     REACHED_THROUGH_OWNER.each do |name|
       parents = name.constantize.reflect_on_all_associations(:belongs_to).reject { |reflection| reflection.options[:optional] }
 
-      assert parents.any? { |reflection| scanned.include?(reflection.klass.name) },
+      assert parents.any? { |reflection| owner_names(name, reflection).all? { scanned.include?(it) } },
         "#{name} needs a required belongs_to to an owned record"
     end
     pass if REACHED_THROUGH_OWNER.empty? # nothing to check until the first record is added
@@ -160,7 +179,7 @@ class TenancyScopingTest < ActiveSupport::TestCase
     # A record crosses the queue as its GlobalID: the worker finds that row and
     # no other, owner and all. A bare id would be looked up again, unscoped.
     models = application_records.map { |klass| klass.model_name.element }
-    record_jobs.each do |job|
+    record_jobs.reject { OUTSIDE_IDS.key?(it.name) }.each do |job|
       first = required_perform_arguments(job).first
       assert_includes models, first, "#{job.name}#perform takes #{first}; pass the record, not its id"
     end
@@ -189,6 +208,11 @@ class TenancyScopingTest < ActiveSupport::TestCase
   end
 
   private
+    # A polymorphic owner names the types it allows in its model's OWNERS.
+    def owner_names(name, reflection)
+      reflection.polymorphic? ? name.constantize::OWNERS : [ reflection.klass.name ]
+    end
+
     def application_records
       Rails.application.eager_load!
       ApplicationRecord.descendants.reject { |klass| klass.abstract_class? || klass.name.blank? }
@@ -206,7 +230,7 @@ class TenancyScopingTest < ActiveSupport::TestCase
 
     def scan_for_offenses
       SCANNED_GLOBS.flat_map { |glob| Rails.root.glob(glob) }.flat_map do |path|
-        offenses_in(path.relative_path_from(Rails.root).to_s, path.read, OWNED_MODELS + PERSONAL_MODELS + TENANT_ROOTS + REACHED_THROUGH_OWNER)
+        offenses_in(path.relative_path_from(Rails.root).to_s, path.read, OWNED_MODELS + PERSONAL_MODELS + ACCOUNT_OWNED_MODELS + TENANT_ROOTS + REACHED_THROUGH_OWNER)
       end
     end
 

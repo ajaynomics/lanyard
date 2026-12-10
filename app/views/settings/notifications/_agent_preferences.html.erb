@@ -1,0 +1,34 @@
+<%# locals: (memberships:, self_serve: false) -%>
+<% if self_serve %>
+  <%# Her assistant by name, without the workspace that is hers alone. -%>
+  <section class="ui-group" id="agent_notification_preferences" aria-label="Notifications">
+    <p class="ui-group__help">A notice shows her name and one line: what she needs, or the start of her reply.</p>
+    <ul class="ui-group__rows">
+      <% memberships.each do |membership| %>
+        <% choices = membership.notification_preferences.index_by(&:agent_id) %>
+        <% membership.workspace.agents.sort_by { |agent| [ agent.name.downcase, agent.id ] }.each do |agent| %>
+          <%= render "settings/notifications/agent_preference", workspace: membership.workspace, agent: agent,
+                label: agent.name, enabled: choices[agent.id]&.enabled %>
+        <% end %>
+      <% end %>
+    </ul>
+    <p class="ui-group__help">Off stops her “Needs you” emails.</p>
+  </section>
+<% else %>
+<section class="ui-group" id="agent_notification_preferences" aria-labelledby="agent_notification_preferences_title">
+  <h2 class="ui-group__title" id="agent_notification_preferences_title">By agent</h2>
+  <p class="ui-group__help">Use default follows your usual choices. On overrides them but doesn’t turn on notifications for a device. Off also stops that agent’s Needs you emails; its cards still appear in the app.</p>
+  <% memberships.each do |membership| %>
+    <% workspace = membership.workspace %>
+    <% next if workspace.agents.empty? %>
+    <% choices = membership.notification_preferences.index_by(&:agent_id) %>
+    <h3 class="ui-group__title"><%= workspace %></h3>
+    <ul class="ui-group__rows" aria-label="<%= workspace %>">
+      <% workspace.agents.sort_by { |agent| [ agent.name.downcase, agent.id ] }.each do |agent| %>
+        <%= render "settings/notifications/agent_preference", workspace: workspace, agent: agent,
+              label: agent.name, enabled: choices[agent.id]&.enabled %>
+      <% end %>
+    </ul>
+  <% end %>
+</section>
+<% end %>

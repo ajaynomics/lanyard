@@ -4,6 +4,9 @@
 # so with a 404 or 410; the row goes then. Other failures leave it, since a
 # push service that is down today is up tomorrow.
 class Push::Subscription < ApplicationRecord
+  encrypts_content :p256dh_key, :auth_key
+  encrypts_content :endpoint, deterministic: true
+
   # Only the browsers' own push services: the address is the person's to
   # give, and the server posts to it, so it must not be able to name
   # anything else (another site, a machine inside the host).
@@ -72,8 +75,8 @@ class Push::Subscription < ApplicationRecord
       uri = URI(endpoint.to_s)
       return if uri.scheme == "https" && uri.port == 443 && uri.userinfo.nil? &&
         PUSH_SERVICES.any? { uri.host.to_s.downcase == it || uri.host.to_s.downcase.end_with?(".#{it}") }
-      errors.add(:endpoint, "is not a browser's push service")
+      errors.add(:endpoint, "is not a browser’s push service")
     rescue URI::InvalidURIError
-      errors.add(:endpoint, "is not a browser's push service")
+      errors.add(:endpoint, "is not a browser’s push service")
     end
 end

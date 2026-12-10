@@ -1,11 +1,11 @@
 require "rack"
 
-# A stand-in for Ajent as one Rack app: its discovery document, key set, token
+# A stand-in for the sign-in provider as one Rack app: its discovery document, key set, token
 # endpoint and user info, which is all the real OmniAuth strategy calls. Tests
 # reach it through WebMock (`stub_request(...).to_rack`), so the whole sign-in
 # runs the real strategy and no network.
 #
-# It checks what Ajent checks: the registered client and secret, the redirect
+# It checks what the provider checks: the registered client and secret, the redirect
 # address, PKCE S256 against the verifier, `state` and `nonce` passed back, one
 # use per code, and an RS256 ID token for this client. A test that skips any of
 # it by mistake fails here, not in production.
@@ -14,7 +14,7 @@ class FakeAjent
 
   attr_accessor :claims
 
-  def initialize(sub: "ajent-maya", email: "operator@example.com", name: "Maya", email_verified: true)
+  def initialize(sub: "sub-maya", email: "operator@example.com", name: "Maya", email_verified: true)
     oidc = Rails.application.config.x.oidc
     @issuer, @client_id, @client_secret, @redirect_uri = oidc.issuer, oidc.client_id, oidc.client_secret, oidc.callback_uri
     @claims = { sub: sub, email: email, name: name, email_verified: email_verified }
@@ -24,7 +24,7 @@ class FakeAjent
   end
 
   # The browser reaches the authorization endpoint, and the person says yes:
-  # the address Ajent sends them back to.
+  # the address the provider sends them back to.
   def approve(authorization_url)
     params = authorization_request(authorization_url)
     code = "code-#{@counter += 1}"
@@ -45,8 +45,8 @@ class FakeAjent
       json issuer: @issuer, authorization_endpoint: "#{base}/oidc/authorize", token_endpoint: "#{base}/oidc/token",
         userinfo_endpoint: "#{base}/oidc/userinfo", jwks_uri: "#{base}/oidc/jwks", response_types_supported: %w[ code ],
         subject_types_supported: %w[ public ], id_token_signing_alg_values_supported: %w[ RS256 ],
-        code_challenge_methods_supported: %w[ S256 ]
-    in [ "GET", "/oidc/jwks" ] then json keys: [ JSON::JWK.new(@key.public_key, kid: "ajent-key-1") ]
+        code_challenge_methods_supported: %w[ S256 ], end_session_endpoint: "#{base}/oauth/logout"
+    in [ "GET", "/oidc/jwks" ] then json keys: [ JSON::JWK.new(@key.public_key, kid: "sub-key-1") ]
     in [ "POST", "/oidc/token" ] then token(request)
     in [ "GET", "/oidc/userinfo" ] then userinfo(request)
     else [ 404, {}, [] ]
@@ -75,7 +75,7 @@ class FakeAjent
 
       now = Time.current.to_i
       id_token = JSON::JWT.new(iss: @issuer, sub: @claims[:sub], aud: @client_id, iat: now, exp: now + 300, nonce: grant["nonce"])
-      id_token.kid = "ajent-key-1"
+      id_token.kid = "sub-key-1"
       access_token = "token-#{@counter += 1}"
       @access[access_token] = true
       json access_token: access_token, token_type: "Bearer", expires_in: 3600, id_token: id_token.sign(@key, :RS256).to_s

@@ -6,6 +6,9 @@ require "net/http"
 # agent's webhook (CampfireWebhooksController), whose secret token is the only
 # thing that admits it. The agent answers with campfire_say.
 class CampfireBot < ApplicationRecord
+  encrypts_content :rooms
+  encrypts_content :token, deterministic: true
+
   TIMEOUT = 10 # seconds
   PAGE = 40 # messages, as v1.5.8 lists them
   # Campfire's clock and ours may differ; a match is still this bot's own words.
@@ -24,10 +27,13 @@ class CampfireBot < ApplicationRecord
   belongs_to :agent
   broadcasts_refreshes_to :agent
   has_secure_token :token, length: 32
-  encrypts :bot_key
+  encrypts :bot_key, support_unencrypted_data: false
   normalizes :bot_key, with: -> { it.strip }
 
   validates :bot_key, format: { with: /\A[1-9][0-9]*-[A-Za-z0-9]+\z/, message: "is the key Campfire shows for the bot, like 4-abc123" }
+  # The install's rooms are its people's, so a self-serve workspace posts in none (docs/permissions.md).
+  UNAVAILABLE = "Campfire is not available in self-serve workspaces.".freeze
+  validate -> { errors.add(:base, UNAVAILABLE) if agent&.workspace&.self_serve? }, if: -> { new_record? || will_save_change_to_bot_key? }
 
   # The install's Campfire; a workspace may have its own (Agent#campfire).
   def self.url = DurableAssistants::Campfire.url
@@ -36,6 +42,7 @@ class CampfireBot < ApplicationRecord
   # With an administrator to sign in as, the bot is made in the agent's
   # Campfire, named for it and pointed at its webhook; it joins every open room.
   def self.make_for(agent)
+    raise DurableAssistants::Campfire::Error, UNAVAILABLE if agent.workspace.self_serve?
     bot = agent.build_campfire_bot(token: generate_unique_secure_token(length: 32))
     bot.bot_key = agent.campfire.admin.create_bot(name: agent.name, webhook_url: bot.webhook_url)
     bot.confirmed_at = Time.current
@@ -107,7 +114,7 @@ class CampfireBot < ApplicationRecord
     return if room["id"].blank? || message["id"].blank? || text.blank?
     # Campfire takes the bot's own @name out of the text it posts; the HTML keeps that a mention was there.
     mentioned = message.dig("body", "html").to_s.include?(%(content-type="#{DurableAssistants::Campfire::MENTION}"))
-    # A room post wakes the agent only if it @mentions it (Ajay, 18 Nov, #258);
+    # A room post wakes the agent only if it @mentions it (#258);
     # any other stays in the room, for campfire_history. A direct room, which
     # Campfire gives no name, is the person writing to the agent.
     return unless mentioned || room["name"].blank?

@@ -57,13 +57,18 @@ test('the fill socket takes a fill\'s few calls; any other is refused and never 
     `${filling};document.body.innerText`, `${filling}, (() => document.body.innerText)()`, `${fill}"example.com", true, false, document.cookie)`,
     `${fill}"example.com",true, false, null)`];
   const refused = [['Page.navigate', { url: 'https://example.net/' }], ['Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter' }],
-    ['DOM.getDocument'], ['Target.createTarget', { url: 'about:blank' }], ...scripts.map(expression => ['Runtime.evaluate', { expression, returnByValue: true }])];
+    ['DOM.getDocument'], ['Target.createTarget', { url: 'about:blank' }], ...scripts.map(expression => ['Runtime.evaluate', { expression, returnByValue: true }]),
+    // Typing is text alone.
+    ['Input.insertText'], ['Input.insertText', { text: 7 }], ['Input.insertText', { text: 'maya', replacementStart: 0, replacementEnd: 4 }]];
   for (const [index, [method, params]] of refused.entries())
     assert.match((await ask(index + 2, method, params)).error.message, /is not part of a fill/, params?.expression ?? method);
   assert.equal(FILL_SCRIPTS.length, 2, 'fill.mjs\'s fill and fillBoxes, read from its own file');
   assert.deepEqual((await ask(99, 'Runtime.evaluate', { expression: filling, returnByValue: true })).result, {});
+  const readying = `${fill}"example.com", true, false, {"box":"password","stage":"ready"})`;
+  assert.deepEqual((await ask(100, 'Runtime.evaluate', { expression: readying, returnByValue: true })).result, {});
+  assert.deepEqual((await ask(101, 'Input.insertText', { text: 'maya' })).result, {});
 
-  assert.deepEqual(seen.methods, ['GET /json/list', 'Page.getFrameTree', 'Runtime.evaluate']);
+  assert.deepEqual(seen.methods, ['GET /json/list', 'Page.getFrameTree', 'Runtime.evaluate', 'Runtime.evaluate', 'Input.insertText']);
   assert.deepEqual([...new Set(seen.hosts)], ['localhost'], 'Chromium answers only Host: localhost');
 });
 

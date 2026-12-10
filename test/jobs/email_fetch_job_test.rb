@@ -70,7 +70,28 @@ class EmailFetchJobTest < ActiveJob::TestCase
     end
   end
 
+  test "a mail server out of reach is logged and read again the next minute; only five minutes of it in a row fails the read, and a read that works starts again" do
+    out_of_reach
+    assert_nothing_raised { CatchAllFetchJob.perform_now }
+    travel PollingOutage::FOR - 1.second
+    assert_nothing_raised { CatchAllFetchJob.perform_now }
+    travel 1.second
+    assert_raises(Net::OpenTimeout) { CatchAllFetchJob.perform_now }
+
+    open_box({ 3 => raw_mail("one") }, validity: 7)
+    assert_difference(-> { ActionMailbox::InboundEmail.count }, 1) { CatchAllFetchJob.perform_now }
+    out_of_reach
+    assert_nothing_raised { CatchAllFetchJob.perform_now }
+  end
+
+  test "any other failure fails the read at once" do
+    Net::IMAP.define_singleton_method(:new) { |*, **| raise ArgumentError, "a bug" }
+    assert_raises(ArgumentError) { CatchAllFetchJob.perform_now }
+  end
+
   private
+    def out_of_reach = Net::IMAP.define_singleton_method(:new) { |*, **| raise Net::OpenTimeout, "execution expired" }
+
     def open_box(messages, validity:)
       FakeBox.new(messages, validity).tap { |box| Net::IMAP.define_singleton_method(:new) { |*, **| box } }
     end

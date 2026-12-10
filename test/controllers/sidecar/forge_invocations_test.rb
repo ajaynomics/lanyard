@@ -35,7 +35,7 @@ class Sidecar::ForgeInvocationsTest < ActionDispatch::IntegrationTest
     @owner = create_user(name: "Robin")
     @team = Workspace.make(name: "Sample crew", owner: @owner)
     attributes = @owner.agents.sole.attributes.slice(*%w[ user_id instructions model thinking_level time_zone tool_names capabilities ])
-    @agent = @team.agents.create!(attributes.merge(id: 19, name: "Sample desk"))
+    @agent = @team.agents.create!(attributes.merge(name: "Sample desk"))
     @conversation = create_conversation(@agent)
   end
 
@@ -61,7 +61,7 @@ class Sidecar::ForgeInvocationsTest < ActionDispatch::IntegrationTest
         assert_not_includes result.to_json, PR.fetch("title")
         invocation = invocation_for(call)
         request = JSON.parse(socket.writes.sole)
-        assert_equal({ "agent_id" => 19, "workspace_id" => @team.id, "conversation_id" => @conversation.id,
+        assert_equal({ "agent_id" => @agent.id, "workspace_id" => @team.id, "conversation_id" => @conversation.id,
           "invocation_id" => invocation.id, "task_id" => invocation.task_id, "call_id" => invocation.call_id }, request.fetch("context"))
         assert_equal call.fetch(:arguments), request.fetch("operation")
         assert_equal %w[ context operation ], request.keys.sort
@@ -246,6 +246,23 @@ class Sidecar::ForgeInvocationsTest < ActionDispatch::IntegrationTest
           assert_empty socket.writes
         end
       end
+    end
+  end
+
+  test "a queued wrapped forge call refuses a direct call in another thread of the same agent" do
+    enable_forge
+    # Older threads may still have a wrapped call in the ledger.
+    @conversation.invocations.create!(task_id: "7", call_id: "older-call", tool_name: "use_tool",
+      arguments: { "name" => "forge", "arguments" => operation("pr") }, digest: "older-digest", state: :running)
+
+    fork = @agent.conversations.create!(parent: @conversation, durable_id: "13", request_id: "r-13")
+    second = payload("ci-jobs", conversation: fork, call_id: "wrapped-busy")
+    live(second)
+    with_fake_forge_socket(SOCKET) do |socket|
+      post_call(second)
+      assert_response :ok
+      assert_equal BUSY, response.parsed_body.dig("result", "error")
+      assert_empty socket.writes
     end
   end
 

@@ -2,7 +2,7 @@ require "test_helper"
 require_relative "../test_helpers/fake_ajent"
 
 # The phone app's sign-in (NativeSignIn), through the real OmniAuth strategy
-# against a fake Ajent. The integration session here is the app's browser
+# against a fake provider. The integration session here is the app's browser
 # sheet; `open_session` is the app's own web view, a separate cookie jar, as on
 # the phone.
 class PhoneAppSignInTest < ActionDispatch::IntegrationTest
@@ -37,9 +37,9 @@ class PhoneAppSignInTest < ActionDispatch::IntegrationTest
     app.assert_redirected_to root_path, "back to the page the app was sent to sign in from"
     app.follow_redirect!
     app.assert_response :success
-    app.assert_select "h1", "Agents"
-    assert_equal User.find_by!(oidc_sub: "ajent-maya").id, app.session[:user_id] # tenancy-ok: test reads the person it signed in
-    assert_equal "operator@example.com", app.session[:email]
+    app.assert_select "h1", "Your office"
+    assert_equal User.find_by!(oidc_sub: "sub-maya"), signed_in_session(app)&.user # tenancy-ok: test reads the person it signed in
+    assert_equal "operator@example.com", signed_in_session(app)&.email
     cookie = Array(app.response.headers["Set-Cookie"]).flat_map(&:lines).grep(/_durable_assistants_session/).first.to_s.downcase
     assert_includes cookie, "httponly"
     assert_includes cookie, "samesite=lax"
@@ -63,6 +63,22 @@ class PhoneAppSignInTest < ActionDispatch::IntegrationTest
     app.assert_redirected_to sign_in_path
   end
 
+  test "the app's session ends at its sign-out: the cookies from before sign it in no more" do
+    app = open_session
+    app.post native_sign_in_path, params: { code: sign_in_in_the_sheet, code_verifier: VERIFIER }
+    app.assert_redirected_to root_path
+    app.get settings_account_path, headers: { "User-Agent" => APP_UA }
+    app.assert_response :success
+    before = app.cookies.to_hash
+
+    app.delete sign_out_path(format: :json)
+    app.assert_response :no_content
+    before.each { |name, value| app.cookies[name] = value }
+    app.get settings_account_path, headers: { "User-Agent" => APP_UA }
+
+    app.assert_response :unauthorized
+  end
+
   test "a code is good once" do
     code = sign_in_in_the_sheet
     first, second = open_session, open_session
@@ -72,7 +88,7 @@ class PhoneAppSignInTest < ActionDispatch::IntegrationTest
     second.post native_sign_in_path, params: { code: code, code_verifier: VERIFIER }
     second.assert_response :unprocessable_entity
     second.assert_select "h1", "Sign-in did not complete"
-    assert_nil second.session[:user_id]
+    assert_nil signed_in_session(second)
   end
 
   test "the wrong verifier signs nobody in, and spends the code" do
@@ -80,14 +96,14 @@ class PhoneAppSignInTest < ActionDispatch::IntegrationTest
     app = open_session
     app.post native_sign_in_path, params: { code: code, code_verifier: VERIFIER.reverse }
     app.assert_response :unprocessable_entity
-    assert_nil app.session[:user_id]
+    assert_nil signed_in_session(app)
 
     app.post native_sign_in_path, params: { code: code }
     app.assert_response :unprocessable_entity
 
     app.post native_sign_in_path, params: { code: code, code_verifier: VERIFIER }
     app.assert_response :unprocessable_entity, "a code tried with a wrong verifier is gone"
-    assert_nil app.session[:user_id]
+    assert_nil signed_in_session(app)
   end
 
   test "a code is good for two minutes" do
@@ -97,7 +113,7 @@ class PhoneAppSignInTest < ActionDispatch::IntegrationTest
     app = open_session
     app.post native_sign_in_path, params: { code: code, code_verifier: VERIFIER }
     app.assert_response :unprocessable_entity
-    assert_nil app.session[:user_id]
+    assert_nil signed_in_session(app)
   end
 
   test "a forged or altered code signs nobody in" do
@@ -107,28 +123,7 @@ class PhoneAppSignInTest < ActionDispatch::IntegrationTest
       app.post native_sign_in_path, params: { code: forged, code_verifier: VERIFIER }
       app.assert_response :unprocessable_entity, forged.inspect
     end
-    assert_nil app.session[:user_id]
-  end
-
-  test "someone taken off the list after signing in in the sheet is not let in" do
-    code = sign_in_in_the_sheet
-    app = open_session
-    with_setting(:access, :emails, []) do
-      app.post native_sign_in_path, params: { code: code, code_verifier: VERIFIER }
-    end
-    app.assert_response :unprocessable_entity
-    assert_nil app.session[:user_id]
-  end
-
-  test "someone not admitted gets no code, and no session" do
-    get new_native_sign_in_path(code_challenge: challenge, code_challenge_method: "S256")
-    sign_in_through FakeAjent.new(email: "stranger@example.com")
-
-    assert_redirected_to sign_in_path
-    follow_redirect!
-    assert_select ".flash", /not set up/
-    assert_nil session[:native_sign_in]
-    assert_equal 0, User.count # tenancy-ok: proving nobody was created
+    assert_nil signed_in_session(app)
   end
 
   test "without a well-formed S256 challenge the sheet is refused and nothing is kept" do
@@ -142,28 +137,28 @@ class PhoneAppSignInTest < ActionDispatch::IntegrationTest
 
   test "with no challenge in the browser's session, the callback signs that browser in as before" do
     sign_in_through @ajent
-    assert_redirected_to root_path
-    assert session[:user_id]
+    assert_redirected_to edit_username_path
+    assert signed_in_session
   end
 
   test "a sign-in begun for the app and left goes back to normal: after ten minutes, or from the web sign-in page" do
     get new_native_sign_in_path(code_challenge: challenge, code_challenge_method: "S256")
     travel NativeSignInsController::PENDING_FOR + 1.second
     sign_in_through @ajent
-    assert_redirected_to root_path
+    assert_redirected_to edit_username_path
     delete sign_out_path
 
     get new_native_sign_in_path(code_challenge: challenge, code_challenge_method: "S256")
     get sign_in_path
     sign_in_through @ajent
-    assert_redirected_to root_path
+    assert_redirected_to edit_username_path
   end
 
   test "the sheet's page goes straight on to the provider, as the sign-in button would" do
     with_forgery_protection { get new_native_sign_in_path(code_challenge: challenge, code_challenge_method: "S256") }
     assert_response :success
     assert_select "form[action=?][method=post][data-controller=auto-submit]", ajent_auth_path do
-      assert_select "button", "Continue with Ajent"
+      assert_select "button", "Continue with SSO"
     end
     assert_equal "no-referrer", response.headers["Referrer-Policy"]
   end
@@ -198,11 +193,11 @@ class PhoneAppSignInTest < ActionDispatch::IntegrationTest
 
   test "the sign-in page offers the phone app its sheet, and everyone else the button" do
     get sign_in_path, headers: { "User-Agent" => APP_UA }
-    assert_select "a[href=?]", new_native_sign_in_path, text: "Sign in with Ajent"
+    assert_select "a[href=?]", new_native_sign_in_path, text: "Continue with SSO"
     assert_select "form[action=?]", ajent_auth_path, false
 
     get sign_in_path, headers: { "User-Agent" => "Mozilla/5.0 (iPhone) Hotwire Native iOS; Turbo Native iOS;" }
-    assert_select "button", "Sign in with Ajent"
+    assert_select "button", "Continue with SSO"
     assert_select "a[href=?]", new_native_sign_in_path, false
 
     with_setting(:oidc, :client_id, nil) do
@@ -221,7 +216,7 @@ class PhoneAppSignInTest < ActionDispatch::IntegrationTest
       assert_response :success
       sign_in_through @ajent
       assert_redirected_to %r{\Aorg\.durableassistants\.companion://signed-in\?code=[^&]+\z}
-      assert_nil session[:user_id]
+      assert_nil signed_in_session
       assert_nil session[:native_sign_in]
       Rack::Utils.parse_query(URI(response.location).query).fetch("code")
     end

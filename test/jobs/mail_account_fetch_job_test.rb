@@ -134,6 +134,39 @@ class MailAccountFetchJobTest < ActiveJob::TestCase
       [ "email:#{@travel.id}:n@air.example.com", "followUp" ] ], @submissions.map { it.values_at("requestId", "whenBusy") }
   end
 
+  # Its own box names no agent here, so the workspace's contact routing still
+  # applies (Workspace::ContactRoute); mail to an agent's address here does not.
+  test "mail in its own box from a contact the workspace routes to another agent reaches that agent alone, saying so" do
+    @alice.personal_workspace.contact_routes.create!(contact: "maya@example.com", agent: @trips)
+    own_box(3 => [ raw(from: "maya@example.com", id: "routed@example.com", subject: "Lisbon", body: "Friday?"), 1.minute.ago ])
+    read_every_box
+
+    assert_equal [ "email:#{@trips.id}:routed@example.com" ], @submissions.pluck("requestId")
+    assert_equal @trips.conversation.reload.durable_id, @submissions.sole["thread"]
+    assert_match "Sent to travel@agents.example, the address of Travel; routed here by the workspace's contact routing.", @submissions.sole["content"]
+  end
+
+  # It is in the install's catch-all box too, which gives it to the agent its
+  # address names (AgentsMailbox): one thread, that agent's, whichever box is read first.
+  test "a routed contact's mail in its own box that also names an agent here reaches only the agent it names, in either order" do
+    @alice.personal_workspace.contact_routes.create!(contact: "maya@example.com", agent: @trips)
+    message = ->(id) { raw(from: "maya@example.com", to: "desk@mail.example.com, travel@agents.example", id: id, subject: "Lisbon", body: "Friday?") }
+    catch_all = ->(raw) { ActionMailbox::InboundEmail.create_and_extract_message_id!(raw).route }
+
+    own_first = message.("own-first@example.com")
+    own_box(3 => [ own_first, 1.minute.ago ])
+    read_every_box
+    catch_all.(own_first)
+
+    catch_all_first = message.("catch-all-first@example.com")
+    catch_all.(catch_all_first)
+    own_box(4 => [ catch_all_first, 1.minute.ago ])
+    read_every_box
+
+    assert_equal %w[ own-first catch-all-first ].map { "email:#{@travel.id}:#{it}@example.com" }, @submissions.pluck("requestId")
+    assert_nil @trips.conversation.reload.durable_id, "the routed agent is not woken"
+  end
+
   test "a message in its own box and in the install's, addressed to it there too, reaches it once" do
     message = raw(from: "maya@example.com", to: "desk@mail.example.com, travel@agents.example", id: "both@example.com", subject: "Lisbon", body: "Friday?")
     @boxes["imap.agents.example"] = FakeBox.new({ 9 => [ message, 1.minute.ago ] })

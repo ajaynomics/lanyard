@@ -29,7 +29,7 @@ class Agents::MailboxesControllerTest < ActionDispatch::IntegrationTest
 
     post agent_mailboxes_path(@agent), params: { mailbox: MAILBOX.merge(imap_host: "") }
     assert_response :unprocessable_entity
-    assert_select "#mailboxes [role=alert]", /Incoming server can't be blank/
+    assert_select "#mailboxes [role=alert]", /Incoming server can’t be blank/
     assert_select "#mailboxes input[name='mailbox[address]'][value='old@example.com']"
 
     post agent_mailboxes_path(@agent), params: { mailbox: MAILBOX }

@@ -25,8 +25,12 @@ module DurableAssistants
         refused unless kind == "events"
         response = request(Report, path(list), calendar_query(kind, from, to), { "Depth" => "1", "Content-Type" => "application/xml; charset=utf-8" })
         ensure!(response, "read the calendar")
-        xml = Nokogiri::XML(response.body) { |options| options.strict.nonet }
-        xml.xpath("/d:multistatus/d:response", "d" => "DAV:").filter_map { |entry| listed_item(entry) }
+        if @strict_reads
+          calendar_responses(response, report: true, namespaced: true).map { listed_item(it) || incomplete_calendar! }
+        else
+          xml = Nokogiri::XML(response.body) { |options| options.strict.nonet }
+          xml.xpath("/d:multistatus/d:response", "d" => "DAV:").filter_map { |entry| listed_item(entry) }
+        end
       rescue Nokogiri::XML::SyntaxError
         refused
       end

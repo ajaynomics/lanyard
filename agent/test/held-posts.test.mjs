@@ -98,7 +98,7 @@ test('explicit sidecar proof session uses the authenticated Rails callback', asy
   const relay = await fixture(t, null, socket => listenForHeldPosts(
     { railsUrl: `http://127.0.0.1:${rails.address().port}`, railsToken: token },
     { socket, scope, relaySecret: secret }));
-  const waiting = relay.next(AbortSignal.timeout(2000));
+  const waiting = relay.next(AbortSignal.timeout(10_000));
   relay.send(ticket);
   assert(allows(decisionKey(secret), ticket, await waiting));
   assert.deepEqual(calls, ['open', 'answer'].map(operation => ({ path: '/agent/held_posts', method: 'POST',

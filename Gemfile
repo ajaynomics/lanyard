@@ -1,6 +1,6 @@
 source "https://rubygems.org"
 
-# Edge Rails, one pinned commit for every app (STANDARDS.md S2). Upgrade the
+# Edge Rails, one pinned commit for every app. Upgrade the
 # ref in the template and in all apps together.
 # Lanyard temporarily ahead of the shared pin for the 4 Nov security fixes; re-align by 2026-11-24
 gem "rails", github: "rails/rails", ref: "6782df4a5e14aeea04a5a66cb4f3628b34f88f86"
@@ -8,7 +8,9 @@ gem "rails", github: "rails/rails", ref: "6782df4a5e14aeea04a5a66cb4f3628b34f88f
 gem "propshaft"
 # Use sqlite3 as the database for Active Record
 gem "sqlite3", ">= 2.1"
-# Fiber-per-request server (S1). Replaces Puma and Thruster.
+# Optional PostgreSQL adapter for the four Rails stores.
+gem "pg", "1.7.0", require: false
+# Fiber-per-request server. Replaces Puma and Thruster.
 gem "falcon", ">= 0.57.0"
 # Load the release vault in Rails without passing secrets to another process.
 gem "fiddle"
@@ -30,7 +32,7 @@ gem "solid_cable"
 # Reduces boot times through caching; required in config/boot.rb
 gem "bootsnap", ">= 1.24.1", require: false
 
-# Ajent is the sign-in boundary. The app stores no passwords.
+# The sign-in provider is the sign-in boundary. The app stores no passwords.
 gem "omniauth_openid_connect", "~> 0.8.0"
 gem "omniauth-rails_csrf_protection", "~> 2.0"
 
@@ -58,9 +60,6 @@ gem "commonmarker", "~> 2.0"
 
 # Reads a skill uploaded as a zip, each entry only up to its limit (Skill::Folder).
 gem "rubyzip", "~> 3.0"
-
-# Page numbers for the conversation list, 30 at a time (Basecamp's).
-gem "geared_pagination", "~> 1.2"
 
 # The agent's screen: Rails relays the page's websocket to the sidecar (Conversations::ScreensController).
 gem "async-websocket", "~> 0.30.2"
@@ -103,6 +102,6 @@ group :test do
   gem "capybara"
   gem "selenium-webdriver"
 
-  # Tests cannot reach the network (S6); see test/test_helper.rb.
+  # Tests cannot reach the network; see test/test_helper.rb.
   gem "webmock"
 end

@@ -80,7 +80,16 @@ of repository access.
 The agent can propose its own routine with `add_routine`: a prompt and either
 a repeating schedule or a single future time. Any workspace member authorized
 to approve may approve the prompt and timing. Each proposal needs approval,
-even under **Approve everything**, and offers no **Always** approval.
+even under **Approve everything**, and offers no **Always** approval. One
+exception: when the workspace owner texts the agent from her confirmed phone,
+and voip.ms lists that text from it when read back, the first one-off
+reminder of that run goes without a card. A second, a repeating one, mail and
+anything else still ask. Only the caller ID vouches for the sender.
+
+An approved routine is a repeating event, shown free, on the agent's own
+calendar; a one-off is a task due once on her task list. Each has a reminder
+at its time, which mails her (docs/calendar.md). The person sees and changes
+it there. Only an agent with a calendar of its own is offered `add_routine`.
 
 ## Forge work
 

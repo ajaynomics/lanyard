@@ -60,6 +60,17 @@ class Agent::MoveTest < ActiveSupport::TestCase
     assert_equal @team, @agent.reload.workspace
   end
 
+  test "no agent moves into a self-serve workspace, which would carry in what it never allows; one moves out as before" do
+    @home.update!(self_serve: true)
+    assert_not @agent.move_to(@home, by: @alice)
+    assert_equal [ "Tess can't move into Alice's workspace: it is self-serve." ], @agent.errors.full_messages
+    assert_equal @team, @agent.reload.workspace
+
+    mine = @home.agents.sole
+    assert mine.move_to(@team, by: @alice), mine.errors.full_messages.to_sentence
+    assert_equal @team, mine.reload.workspace
+  end
+
   test "an agent that passes its mail to another, or takes another's, stays until that ends" do
     other = @bob.start_agent("Old Tess", workspace: @team)
     other.update!(mail_to_agent: @agent)

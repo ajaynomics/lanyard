@@ -1,5 +1,5 @@
 # The owner hands a shared workspace to one of its members, and stays in it as
-# a member; from then on only the new owner invites and removes. Anyone else
+# a member; from then on the new owner has the owner's say. Anyone else
 # finds no such workspace.
 class Workspaces::OwnershipsController < ApplicationController
   def create

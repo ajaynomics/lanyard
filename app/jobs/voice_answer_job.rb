@@ -10,7 +10,6 @@ class VoiceAnswerJob < ApplicationJob
     return unless config&.enabled == true && config.api_key.present?
 
     voice_call.answer(config)
-    voice_call.listen(config)
   rescue DurableAssistants::Live::Error => error
     Rails.logger.warn("Voice call #{voice_call.id} not answered: #{error.message}")
   end

@@ -92,6 +92,22 @@ class EventOnlyCalendarTest < ActionDispatch::IntegrationTest
     assert_not_requested @get
   end
 
+  test "strict reports refuse the whole result when one row is outside the pin or incomplete" do
+    good = item("/calendars/work/one.ics", TAG, event.to_ical)
+    second = item("/calendars/work/two.ics", TAG, event.to_ical)
+    invalid = [ second.sub("/calendars/work/", "/team/second/"), second.sub("200 OK", "404 Not Found"),
+      second.gsub("C:calendar-data", "calendar-data"), second.sub("<response>", "<response xmlns=\"urn:other\">") ]
+    @client.strict_reads!
+    invalid.each do |row|
+      stub_request(:report, WORK).to_return(multistatus([ good, row ]))
+      assert_raises(DurableAssistants::Caldav::Error) { @client.items("work", "events") }
+    end
+    stub_request(:report, WORK).to_return(multistatus([]))
+    assert_empty @client.items("work", "events")
+    assert_requested :report, WORK, times: invalid.size + 1
+    assert_not_requested @get
+  end
+
   test "the owner can save pins; malformed pins are refused and a workspace member cannot change them" do
     workspace = Workspace.create!(name: "Group")
     workspace.memberships.create!(user: @owner, role: "owner")

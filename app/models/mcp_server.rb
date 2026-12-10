@@ -26,6 +26,9 @@ class McpServer < ApplicationRecord
   # second account of one service needs. The `mcp` gem has no setting for
   # extra authorization parameters, so they are added to the address it hands us.
   AUTHORIZATION_PARAMS = { "accounts.google.com" => { "access_type" => "offline", "prompt" => "consent select_account" } }.freeze
+  # A Drive file's id, as Google's Picker gives it, and how many picked files a connector lists.
+  PICKED_ID = /\A[\w-]{10,200}\z/
+  PICKED_LIMIT = 500
 
   # Anything the server or the wire can go wrong with, as one plain message.
   class Unreachable < StandardError; end
@@ -43,19 +46,20 @@ class McpServer < ApplicationRecord
   include GmailGrant
   # Made through a person alone, it is in their personal workspace.
   before_validation { self.workspace ||= conversation ? conversation.workspace : user&.personal_workspace }
+  include SelfServe
   # The agents it is core for: a workspace's connector only (Agent::CoreConnector).
   has_many :core_connectors, class_name: "Agent::CoreConnector", dependent: :delete_all
   has_many :connector_moves, class_name: "Agent::ConnectorMove", dependent: :nullify
   has_many :client_secret_setups, class_name: "McpClientSecretSetup", dependent: :delete_all
   has_many :google_account_starts, dependent: :delete_all
   has_many :gmail_reply_grants, dependent: :delete_all
-  encrypts :token
+  encrypts :token, support_unencrypted_data: false
   serialize :headers, coder: JSON
   serialize :oauth_client, coder: JSON
   serialize :oauth_tokens, coder: JSON
   serialize :oauth_pending, coder: JSON
   serialize :env, coder: JSON
-  encrypts :headers, :oauth_client, :oauth_tokens, :oauth_pending, :env
+  encrypts :headers, :oauth_client, :oauth_tokens, :oauth_pending, :env, support_unencrypted_data: false
 
   # A client the person registered with the service themselves, for one that
   # offers no dynamic registration (Slack, GitHub); pi's `oauth.clientId`.
@@ -72,6 +76,10 @@ class McpServer < ApplicationRecord
   scope :global, -> { where(conversation_id: nil) }
 
   normalizes :token, :client_id, :client_secret, :command, :cwd, with: -> { it.strip.presence }
+
+  encrypts_content :tools, :refresh_error, :args, :url, :command
+  encrypts_content :oauth_state, deterministic: true
+
   normalizes :vault_entry, with: -> { it.squish.presence }
   validates :name, format: { with: NAME, message: "must start with a letter and use only a-z, 0-9 and _ (up to 20)" },
     uniqueness: { scope: %i[ workspace_id conversation_id ], message: "is taken by another connector here; give this one its own" }
@@ -136,8 +144,16 @@ class McpServer < ApplicationRecord
   # key is set.
   def self.install_entries
     DurableAssistants.config(:install_connectors, default: {}).to_h.transform_keys(&:to_s)
-      .select { |_, entry| entry[:url].present? }
+      .select { |name, entry| entry[:url].present? && !switched_off?(name) }
   end
+
+  # The CRM is on unless the install switches it off (APP__CRM): off, it is no
+  # office connector at all, as if it had no address, though each workspace's
+  # is kept (install_for) for when it is switched back on.
+  def self.crm? = DurableAssistants.config(:app, :crm) != false
+
+  def self.switched_off = crm? ? [] : %w[ crm ]
+  def self.switched_off?(name) = switched_off.include?(name.to_s)
 
   # Keeps each office connector a workspace has following the install: its
   # address and the install's word on core. One whose entry, or every key for
@@ -145,11 +161,12 @@ class McpServer < ApplicationRecord
   # for is switched off, never deleted, and the log says so once. It never
   # makes one, nor switches one back on: that is a person's choice (turn_on).
   # A workspace whose owner was deleted has nobody to hold them, and is left as it is.
+  # One the install switched off is only hidden, so it is left as it is too.
   def self.install_for(workspace)
     return unless workspace.owner
     usable = workspace.install_entries.select { |_, entry| entry[:api_key].present? }
     keyed = install_entries.select { |_, entry| entry[:api_key].present? }.keys | usable.keys
-    installed = workspace.mcp_servers.global.where.not(install: nil)
+    installed = workspace.mcp_servers.global.where.not(install: [ nil, *switched_off ])
     installed.where.not(install: keyed).destroy_all
     installed.where(install: keyed).find_each do |connector|
       if (entry = usable[connector.install]) then connector.follow_install_entry(entry)
@@ -279,6 +296,8 @@ class McpServer < ApplicationRecord
   # command connector runs on a conversation's computer: its own, or for a
   # person's connector, the conversation the refresh was asked from.
   def refresh(conversation = self.conversation)
+    return if unavailable_in_self_serve?
+
     return refresh_google if google
     return refresh_imap if imap?
     return refresh_x if x?
@@ -301,6 +320,7 @@ class McpServer < ApplicationRecord
   # Tool::Mcp to read. A call that fails says so on the connector, and one
   # that succeeds clears a failure that is no longer true.
   def call_tool(name, arguments, conversation: nil)
+    ensure_self_serve_tool!(name)
     return Google.new(self).call_tool(name, arguments, conversation:) if gmail_grant?
 
     result = if google then Google.new(self).call_tool(name, arguments, conversation:)
@@ -349,6 +369,9 @@ class McpServer < ApplicationRecord
 
   # A command connector runs only on a computer, so a conversation without one that is on gets none of its tools.
   def usable_by?(conversation)
+    return false if unavailable_in_self_serve?
+    # One turned on before the install switched its entry off, kept until it is switched back on.
+    return false if install && McpServer.switched_off?(install)
     return gmail_granted_to?(conversation) if gmail_grant?
 
     !command? || conversation.agent.computer&.on? == true
@@ -361,14 +384,9 @@ class McpServer < ApplicationRecord
   # agents get: not one the person turned off for every agent.
   def listed_tools = listing.map { Tool::Mcp.new(self, it) }
 
+  # In a self-serve workspace, only the tools McpServer::SelfServe knows send to nobody.
   def listing
-    if google then Google.listing(google).select { offered?(it["name"]) && Google.allowed?(google, it["name"], oauth_scope) &&
-      (!gmail_grant? || it["name"] == GmailGrant::SEARCH) }
-    elsif imap? then Imap::TOOLS
-    elsif x? then X::TOOLS
-    elsif clio? then Clio::TOOLS
-    else tools.select { |tool| available_listing?(tool["name"]) }
-    end
+    workspace&.self_serve? ? full_listing.select { self_serve_tool?(it["name"]) } : full_listing
   end
 
   # :gmail, :calendar, :drive or :chat for a connector to Google's hosted servers, which this
@@ -413,6 +431,10 @@ class McpServer < ApplicationRecord
   # Set up to sign in, holding no tokens: only a sign-in changes that.
   def signed_out? = signs_in? && !signed_in? && !authorized_by_header?
 
+  # Its sign-in is this person's to carry on: theirs, for every agent, on, and signed
+  # out (the chat's Connect offer, and ConnectorsController's unfinished gallery connector).
+  def resumable_by?(person) = person.present? && user_id == person.id && conversation_id.nil? && enabled? && signed_out?
+
   # What goes with every request: pi's `headers`, and the token field as a bearer header.
   def request_headers = (headers || {}).merge(install_entry&.dig(:api_key) ? { "Authorization" => "Bearer #{install_entry[:api_key]}" } : {})
     .merge(token ? { "Authorization" => "Bearer #{token}" } : {})
@@ -431,14 +453,36 @@ class McpServer < ApplicationRecord
       "token_endpoint_auth_method" => app[:client_secret].present? ? "client_secret_post" : "none" }.compact
   end
 
+  # Google's Picker, on a Drive connector signed in with the instance's app:
+  # a file the person picks there is given to the app, so drive.file opens it.
+  # It needs the app's browser key and its project number, which starts its client ID.
+  def picker
+    return unless google == :drive && oauth_client.to_h["client_id"].blank? && (client_id = instance_client&.dig("client_id"))
+    api_key, app_id = DurableAssistants.config(:connectors, :apps, :google, :picker_api_key), client_id[/\A\d+(?=-)/]
+    { api_key:, app_id: } if api_key.present? && app_id
+  end
+
+  # The files picked in Google's Picker, by Drive's id, each once.
+  def pick(files)
+    picked = Array(files).filter_map { { "id" => it[:id].to_s, "name" => it[:name].to_s.first(500) } if it[:id].to_s.match?(PICKED_ID) }
+    update!(picked_files: (picked_files + picked).uniq { it["id"] }.last(PICKED_LIMIT))
+  end
+
   # Starts a sign-in: the address of the service's sign-in page to send the
   # person to, or nil when the server let us in without one. The `mcp` gem
   # does the work: the 401, discovery, registration, PKCE and `state`.
   def sign_in_url
+    raise Unreachable, SelfServe::UNAVAILABLE if unavailable_in_self_serve?
     return Clio.new(self).sign_in_url if clio?
     # Read first: a vault that refuses stops the sign-in before the service is asked or the old one forgotten.
     VaultClient.new(self).to_h if vault_app?
-    ordinary_oauth_write { update!(oauth_tokens: nil) }
+    ordinary_oauth_write do
+      scope = self_serve_oauth_scope || oauth_scope
+      if google == :gmail && scope == GmailGrant::SEARCH_SCOPE && !self_serve_oauth_scope && oauth_app == McpServer.gallery_attributes(:gmail)[:oauth_app]
+        scope = McpServer.gallery_attributes(:gmail)[:oauth_scope]
+      end
+      update!(oauth_tokens: nil, oauth_scope: scope)
+    end
     connect(signing_in: true) { nil }
     started_without_a_challenge if signs_in?
   rescue MCP::Client::OAuth::Flow::AuthorizationPendingError => pending
@@ -455,6 +499,7 @@ class McpServer < ApplicationRecord
 
   # Completes the sign-in with the service's redirect back to us.
   def finish_sign_in(callback_params)
+    raise Unreachable, SelfServe::UNAVAILABLE if unavailable_in_self_serve?
     raise SignInNeeded, "This connector uses an agent-bound Gmail grant." if gmail_grant?
     return Clio.new(self).finish_sign_in(callback_params.to_h.stringify_keys) if clio?
     MCP::Client::OAuth::Flow.new(provider: authorization.provider)
@@ -490,6 +535,16 @@ class McpServer < ApplicationRecord
   end
 
   private
+    def full_listing
+      if google then Google.listing(google).select { offered?(it["name"]) && Google.allowed?(google, it["name"], oauth_scope) &&
+        (!gmail_grant? || it["name"] == GmailGrant::SEARCH) }
+      elsif imap? then Imap::TOOLS
+      elsif x? then X::TOOLS
+      elsif clio? then Clio::TOOLS
+      else tools.select { |tool| available_listing?(tool["name"]) }
+      end
+    end
+
     def discovered_tool(tool)
       return WikiUpload::LISTING if tool.name == WikiUpload::SOURCE && WikiUpload.enabled?(self)
       return if (install && tool.name == WikiUpload::NAME) || !offered?(tool.name)
@@ -634,7 +689,7 @@ class McpServer < ApplicationRecord
       return imap_address if imap?
       uri = URI.parse(url.to_s)
       return if at_install_host? && uri.is_a?(URI::HTTP)
-      return errors.add(:url, "can't be this server or its private network") if uri.host.present? && self.class.internal?(uri.host) && !Rails.env.local?
+      return errors.add(:url, "can’t be this server or its private network") if uri.host.present? && self.class.internal?(uri.host) && !Rails.env.local?
       return if uri.is_a?(URI::HTTPS) && uri.host.present?
       return if uri.is_a?(URI::HTTP) && LOCAL_HOSTS.include?(uri.host)
       errors.add(:url, "must start with https://")
@@ -647,32 +702,32 @@ class McpServer < ApplicationRecord
     def imap_address
       uri = URI.parse(url)
       errors.add(:url, "needs a mail server, a username and a password") if uri.host.blank? || uri.user.blank? || token.blank?
-      errors.add(:url, "can't be this server or its private network") if uri.host.present? && self.class.internal?(uri.host) && !Rails.env.local?
+      errors.add(:url, "can’t be this server or its private network") if uri.host.present? && self.class.internal?(uri.host) && !Rails.env.local?
       errors.add(:url, "has a port out of range") unless (1..65_535).cover?(uri.port || Imap::PORT)
     rescue URI::InvalidURIError
-      errors.add(:url, "is not a mail server's address")
+      errors.add(:url, "is not a mail server’s address")
     end
 
     # The instance's secret goes only to the server its gallery entry names.
     def app_is_the_gallerys
       urls = DurableAssistants.config(:connectors, :gallery, default: {}).values.select { it[:app] == oauth_app }.pluck(:url)
-      errors.add(:base, "Only a gallery connector can use this instance's #{oauth_app} app") unless urls.include?(url)
+      errors.add(:base, "Only a gallery connector can use this instance’s #{oauth_app} app") unless urls.include?(url)
     end
 
     def switches_off_only_for_a_conversation
-      errors.add(:url, "can't be blank") unless conversation && !enabled?
+      errors.add(:url, "can’t be blank") unless conversation && !enabled?
     end
 
     def has_a_key_here
       return if install_entry&.dig(:api_key).present?
       # Saying the install's key is kept from it would mislead where the install has none at all (#241).
       why = McpServer.install_entries.dig(install, :api_key).present? ? "the install's is only for the install owner's workspaces" : "the install has none of its own"
-      errors.add(:base, "#{name} needs this workspace's own key: #{why}")
+      errors.add(:base, "#{name} needs this workspace’s own key: #{why}")
     end
 
     def x_keys
       keys = JSON.parse(token.to_s) rescue {}
-      errors.add(:token, "needs X's four values: consumer key and secret, access token and secret") unless keys.is_a?(Hash) && X::KEYS.all? { keys[it].present? }
+      errors.add(:token, "needs X’s four values: consumer key and secret, access token and secret") unless keys.is_a?(Hash) && X::KEYS.all? { keys[it].present? }
     end
 
     def url_or_command

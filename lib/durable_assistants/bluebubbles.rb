@@ -51,7 +51,9 @@ module DurableAssistants
     # whose name, number or address contains `query` when one is given.
     def self.chats(query = nil)
       book = contacts
-      chats = Array(request(CHATS, { limit: 1000, offset: 0, sort: "lastmessage", with: %w[ participants lastMessage ] })["data"]).map do |row|
+      rows = Array(request(CHATS, { limit: 1000, offset: 0, sort: "lastmessage", with: %w[ participants lastMessage ] })["data"])
+      rows.sort_by! { |row| [ -row.dig("lastMessage", "dateCreated").to_i, row["guid"].to_s ] }
+      chats = rows.map do |row|
         people = Array(row["participants"]).filter_map { it["address"] }
         chat = { guid: row["guid"], name: row["displayName"].presence || people.map { book.fetch(key(it), it) }.join(", ").presence || row["chatIdentifier"],
                  group: row["guid"].to_s.include?(";+;"), participants: people.map { named(it, book) },

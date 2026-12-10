@@ -16,6 +16,7 @@ shared:
     api_key: <%= Rails.app.creds.option(:wiki, :api_key).to_json %>
     fetches_attachments: true
     uploads_attachments: true
+    compact_document_updates: true
     tools: [ "list_*", "fetch", "get_*", "{create,update}_{document,comment}", "move_document" ]
   # Twenty. Agents read every record, and write people, companies,
   # opportunities, notes, tasks, attachments and the links between them. The

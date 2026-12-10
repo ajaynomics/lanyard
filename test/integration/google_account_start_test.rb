@@ -25,6 +25,12 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
     sign_in_via_ajent(subject: @owner.oidc_sub, email: @owner.email, name: @owner.name)
   end
 
+  test "a link is the start page with its one-use token as the fragment" do
+    link = URI(GoogleAccountStart.url(@connector, by: @owner, issued_email: @owner.email, expected_email: EXPECTED))
+    assert_equal [ "http://localhost", START, nil ], [ link.origin, link.path, link.query ]
+    assert_equal @connector, GoogleAccountStart.preview_connector(GoogleAccountStart.preview_digest(link.fragment))
+  end
+
   test "signed-out start exchanges the code and checks Gmail before saving only the matched grant, still disabled" do
     output = StringIO.new
     logger = ActiveSupport::Logger.new(output)
@@ -104,6 +110,21 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
       assert_not @connector.enabled?
     end
     assert_not_requested :get, PROFILE
+  end
+
+  test "in a self-serve workspace, Gmail and Calendar starts ask for the narrowed scopes, and Drive gets none" do
+    @owner.personal_workspace.update!(self_serve: true)
+    @connector.update!(oauth_scope: McpServer.gallery_attributes(:gmail)[:oauth_scope])
+    query = URI.decode_www_form(start(issue).query).to_h
+    assert_equal SCOPE, query.fetch("scope"), "an earlier Gmail asks again without gmail.modify"
+
+    @connector.update!(**McpServer.gallery_attributes(:calendar))
+    query = URI.decode_www_form(start(issue).query).to_h
+    assert_equal "#{McpServer.gallery_attributes(:calendar)[:oauth_scope]} openid email", query.fetch("scope")
+
+    @connector.update!(**McpServer.gallery_attributes(:drive))
+    post connector_google_account_start_path(@connector), params: { expected_email: EXPECTED }
+    assert_response :not_found
   end
 
   test "a mismatched provider email and a provider error preserve all ordinary OAuth state and the old grant" do
@@ -218,7 +239,7 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
     assert_not_requested :post, TOKEN
   end
 
-  test "a different issuer, expanded scopes, malformed profile or revoked admission cannot replace a grant" do
+  test "a different issuer, expanded scopes, or malformed profile cannot replace a grant" do
     state = URI.decode_www_form(start(issue).query).to_h.fetch("state")
     @visitor.get CALLBACK, params: { state: state, code: CODE, iss: "https://other.example" }
     assert_equal 422, @visitor.response.status
@@ -237,12 +258,6 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
     callback(query.fetch("state"))
     assert_equal 422, @visitor.response.status
     assert_not_includes @visitor.response.body, "malformed provider message"
-
-    query = URI.decode_www_form(start(issue).query).to_h
-    with_setting(:access, :emails, []) { callback(query.fetch("state")) }
-    assert_equal 410, @visitor.response.status
-    assert_equal OLD, @connector.reload.oauth_tokens
-    assert_equal "ordinary-state", @connector.oauth_state
   end
 
   test "only the workspace owner or connector creator can issue for a disabled eligible conversation connector" do
@@ -256,13 +271,11 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
     connector = workspace.mcp_servers.create!(@connector.attributes.slice("url", "oauth_scope", "oauth_client").merge(
       user: @owner, name: "shared_gmail", enabled: false, conversation: conversation))
     issue(connector)
-    with_setting(:access, :emails, [ owner.email, outsider.email ]) do
-      sign_in_via_ajent(subject: owner.oidc_sub, email: owner.email, name: owner.name)
-      issue(connector)
-      sign_in_via_ajent(subject: outsider.oidc_sub, email: outsider.email, name: outsider.name)
-      post connector_google_account_start_path(connector), params: { expected_email: EXPECTED }
-      assert_response :not_found
-    end
+    sign_in_via_ajent(subject: owner.oidc_sub, email: owner.email, name: owner.name)
+    issue(connector)
+    sign_in_via_ajent(subject: outsider.oidc_sub, email: outsider.email, name: outsider.name)
+    post connector_google_account_start_path(connector), params: { expected_email: EXPECTED }
+    assert_response :not_found
 
     sign_in_via_ajent(subject: @owner.oidc_sub, email: @owner.email, name: @owner.name)
     connector.update!(enabled: true)

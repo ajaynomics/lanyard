@@ -52,8 +52,11 @@ It brings in, each with a new id here and every reference following:
   workflows, held emails, and the files attached to them (a message's
   pictures, a card's held files, an upload).
 - **Secrets.** Every encrypted column but connectors' is read with the other
-  install's keys and written again under this install's. If any value cannot
-  be read, the import is refused, naming the column. Column by column:
+  install's keys and written again under this install's. A column that still
+  reads plaintext here (`invocations.gmail_reply_grant_address`, encrypted
+  after it had values) takes a value from before as it is; any other value,
+  and any ciphertext, must open with the keys given. If any value cannot be
+  read, the import is refused, naming the column. Column by column:
 
   | Column | What happens |
   |---|---|
@@ -114,6 +117,7 @@ The report lists, by name and number, every row and column it leaves.
 | SSH keyrings (`users.ssh_keyring`, `computers.ssh_keyring`) | Keys held by the other sidecar. An imported SSH computer uses its agent's own key here (`agent-<id>`): add that key's public half on the machine. |
 | `conversation_submissions` | The other sidecar's sending record. |
 | Devices, watches, Share sheet drafts, Campfire room pauses, visits | Tied to the other install's address, or to a person's own browser. People turn notifications on again here. |
+| Personal notification choices for an agent | Tied to a specific workspace membership. Set again on the imported agent if needed. |
 | Screen passes, sign-in links, inbound emails, image variants | Short-lived, or made again when needed. |
 | A newer copy's own workspaces, memberships, invitations and imports | All its agents come into one workspace. |
 | The cache, queue and cable databases | Each install builds these itself. Only `production.sqlite3` holds what people made. |
@@ -160,8 +164,13 @@ arguments. Put either of these in a file, readable only by you
 (`chmod 600`), and pass its path as `SOURCE_KEYS`:
 
 - what `bin/rails credentials:show` prints in the other install's folder, with
-  its master key. Its own `active_record_encryption` keys are used if it has
-  any; otherwise its `secret_key_base`, as its initializer derives them; or
+  its master key: its `secret_key_base`, from which its initializer derives
+  keys, and its `active_record_encryption` keys (`primary_key` and
+  `key_derivation_salt`, with `deterministic_key` if it set one) if it has
+  any. If it set those
+  in its environment instead, add them under `active_record_encryption:`.
+  Give both when it moved from derived keys to explicit ones: each reads what
+  it sealed; or
 - just `secret_key_base: ...`.
 
 Keys derived from a `secret_key_base` are derived the same way in every

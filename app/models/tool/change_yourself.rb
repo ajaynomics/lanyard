@@ -72,7 +72,7 @@ class Tool::ChangeYourself < Tool
     unasked = invocation.pending? && approval.nil? && !every_time?
     raise Refusal, Proposal::STALE unless approved || unasked
 
-    warning = Proposal.new(invocation).apply!(approval: approval)
+    warning = Proposal.apply!(invocation, approval: approval)
     { instructions: "saved", warning: warning }.compact
   end
 

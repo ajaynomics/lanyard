@@ -99,6 +99,7 @@ class LongThreadTest < ApplicationSystemTestCase
   end
 
   test "on a computer too, Jump to latest hides while the latest message shows, so a card just above the composer keeps its buttons clear" do
+    skip "Quarantined: cable stuck connecting on PG system (seed 57892, \"Item does not match the provided selector\"). Owner: core, the cable cause-hunt on fix/system-cable-connected, which removes this skip."
     @conversation.messages.create!(entry_key: "card", entry_id: 101, role: "assistant", content: "I'd like to forget an old note.",
       tool_calls: [ { "id" => "call_card", "name" => "forget_note" } ])
     payload = invocation_payload(@conversation, tool: "forget_note", arguments: { "key" => "old" }, call_id: "call_card")

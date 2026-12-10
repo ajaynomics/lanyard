@@ -38,7 +38,7 @@ class WorkspaceSecretsTest < ActionDispatch::IntegrationTest
 
   test "the owner gives the workspace its own vault user, sees only that it is set, and removes it" do
     get workspace_path(@household)
-    assert_select "#vault_user", text: /The install's/
+    assert_select "#vault_user", text: /The install’s/
     get edit_workspace_vault_user_path(@household)
     assert_response :success
 
@@ -96,7 +96,7 @@ class WorkspaceSecretsTest < ActionDispatch::IntegrationTest
     with_setting(:office, :owner_email, "operator@example.com") do
       McpServer.turn_on(@household, "wiki")
       get workspace_path(@household)
-      assert_select "#install_connector_wiki", text: /The install's/
+      assert_select "#install_connector_wiki", text: /The install’s/
       assert_select "#install_connector_crm", text: /None/
 
       get edit_workspace_install_connector_path(@household, "wiki")

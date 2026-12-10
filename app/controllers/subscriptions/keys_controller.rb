@@ -15,7 +15,7 @@ class Subscriptions::KeysController < ApplicationController
 
   def destroy
     @api_key.destroy(params.expect(:version))
-    redirect_to subscriptions_path, notice: "Removed. Agents on a #{@api_key.name} model can't reach #{@api_key.service} until a key is saved again.", status: :see_other
+    redirect_to subscriptions_path, notice: "Removed. Agents on a #{@api_key.name} model can’t reach #{@api_key.service} until a key is saved again.", status: :see_other
   end
 
   private

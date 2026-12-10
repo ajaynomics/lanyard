@@ -36,9 +36,11 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { checkoutOrigin, foregroundCheckout, paymentTab } from './payment-target.mjs';
 
 const CDP = process.env.AGENT_CDP ?? 'http://127.0.0.1:9222';
 const TAB_FILE = join(homedir(), '.visit-tab');
+const SIGN_IN_TAB_FILE = join(homedir(), '.visit-sign-in-tab');
 // A visit's tab's first page: no person or site opens it.
 const FIRST_PAGE = 'about:blank#visit_website';
 const MAX_TEXT = 6000;
@@ -173,11 +175,14 @@ async function choose() {
 // One that answers but is slow or short of memory is there on the screen:
 // a headless page would be reported as visited while the screen kept the
 // page before it (#73).
-let browser, tab;
+// Even a visit that does not finish must not authorize a later payment.
+await writeFile(paymentTab, '', { mode: 0o600 }).catch(() => fail(1, `The browser could not open ${url} (its checkout marker could not be cleared).`));
+let browser, browserSocket, tab;
 try {
   const version = await fetch(`${CDP}/json/version`, { signal: AbortSignal.timeout(5000) });
   if (!version.ok) throw new Error(`status ${version.status}`);
-  browser = await connect((await version.json()).webSocketDebuggerUrl);
+  browserSocket = (await version.json()).webSocketDebuggerUrl;
+  browser = await connect(browserSocket);
 } catch (error) {
   fail(3, `The screen's browser is not running (${error.message}).`);
 }
@@ -231,6 +236,8 @@ try {
     page = await connect(tab.webSocketDebuggerUrl);
     if (!await answers(page)) throw new Error('its new tab does not answer either');
   }
+  // Invalidate the old authorization until a live page has been reported.
+  await writeFile(SIGN_IN_TAB_FILE, '');
   await writeFile(TAB_FILE, tab.id).catch(() => {});
   // In front, so the person sees it and its page is painted.
   await browser.send('Target.activateTarget', { targetId: tab.id }, 5000);
@@ -260,7 +267,14 @@ try {
     expression: 'JSON.stringify({ url: location.href, title: document.title, text: document.body ? document.body.innerText : "" })' });
   const { url: showing, title, text } = JSON.parse(read.result.value);
   if (!arrived(url, showing, committed)) fail(1, `The browser could not open ${url} (the tab is on ${showing} instead).`);
+  const checkout = () => foregroundCheckout((method, params) => page.send(method, params, 1500), browserSocket, tab.id, checkoutOrigin(showing))
+    .catch(() => null);
+  const before = await checkout();
   const screenshot = await smallEnoughScreenshot();
+  if ((await readFile(TAB_FILE, 'utf8').catch(() => '')).trim() === tab.id) {
+    await writeFile(SIGN_IN_TAB_FILE, tab.id);
+    if (screenshot && before?.url === showing && before.proof === (await checkout())?.proof) await writeFile(paymentTab, before.proof);
+  }
   const trimmed = text.replace(/[ \t]+/g, ' ').replace(/\n\s*\n\s*/g, '\n\n').trim();
   process.stdout.write(JSON.stringify({ title, text: trimmed.length > MAX_TEXT ? `${trimmed.slice(0, MAX_TEXT)}…` : trimmed, screenshot }) + '\n');
   page.close();

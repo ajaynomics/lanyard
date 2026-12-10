@@ -9,6 +9,8 @@
 # never called "not sent": it stays unknown until a person who checked says
 # whether it went (#close).
 class Dispatch < ApplicationRecord
+  encrypts_content :sender
+
   STATES = %w[ pending checking sent not_sent unknown check_before_resend ].freeze
   # The tools that record one, by name, each of which looks its own up
   # (find_dispatched). Any other is a connector's own send (Gmail's
@@ -64,9 +66,12 @@ class Dispatch < ApplicationRecord
   # Recorded, before the provider is asked. Nil when the call has one
   # already: it was tried, so it is never sent again. Mail's id is its
   # Message-ID, chosen first, so it is known before the server is asked.
-  def self.record(invocation, tool_name:, sender:, fingerprint:, provider_id: nil)
+  def self.record(invocation, tool_name:, sender:, fingerprint:, provider_id: nil, recipients: nil)
     return if invocation.dispatch
-    invocation.create_dispatch!(tool_name: tool_name, sender: sender, fingerprint: fingerprint, provider_id: provider_id)
+    create = -> { invocation.create_dispatch!(tool_name: tool_name, sender: sender, fingerprint: fingerprint, provider_id: provider_id) }
+    return create.call unless recipients
+
+    Workspace::OutboundContact.reserve(invocation.workspace, recipients, &create)
   rescue ActiveRecord::RecordNotUnique
     nil
   end

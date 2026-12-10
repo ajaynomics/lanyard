@@ -7,7 +7,7 @@ import vm from 'node:vm';
 // Run it in a stand-in for the global; no notification is actually sent.
 const source = readFileSync(0, 'utf8');
 
-function worker({ windows = [], badge = true } = {}) {
+function worker({ windows = [], badge = true, fetch } = {}) {
   const handlers = {};
   const shown = [];
   const badges = [];
@@ -22,13 +22,14 @@ function worker({ windows = [], badge = true } = {}) {
     },
     navigator: badge ? { setAppBadge: async count => badges.push(count), clearAppBadge: async () => badges.push(0) } : {},
   };
-  const context = vm.createContext({ self, Response, URL });
+  const context = vm.createContext({ self, Response, URL, fetch });
   vm.runInContext(source, context);
   const wait = (type, event) => { let done; handlers[type]({ ...event, waitUntil: promise => { done = promise; } }); return done; };
   const push = notice => wait('push', { data: notice === null ? null : { json: () => notice } });
   const pushData = data => wait('push', { data });
   const click = url => wait('notificationclick', { notification: { close: () => {}, data: { url } } });
-  return { push, pushData, click, shown, badges };
+  const navigate = request => { let answer; handlers.fetch({ request, respondWith: promise => { answer = promise; } }); return answer; };
+  return { push, pushData, click, navigate, shown, badges };
 }
 
 const reply = { kind: 'reply', title: 'Iris', body: 'The flights are booked.', url: '/conversations/7', tag: 'conversation-7', badge: 0 };
@@ -102,4 +103,36 @@ test('a click focuses the window on the thread, else moves the app\'s open windo
   const none = worker();
   await none.click('/conversations/7');
   assert.deepEqual(none.shown, [ { opened: 'https://agents.example.com/conversations/7' } ]);
+});
+
+// A page always comes from the network; only a navigation that cannot reach it
+// gets the offline page. One that fails at a browser's cold start, before its
+// network is up, is asked once more first (#1058).
+const page = { mode: 'navigate', url: 'https://agents.example.com/' };
+const fetches = (...answers) => {
+  const asked = [];
+  return { asked, fetch: async request => { asked.push(request); const answer = answers.shift(); if (answer instanceof Error) throw answer; return answer; } };
+};
+
+test('a navigation whose first fetch fails is asked once more, and its answer is the page', async () => {
+  const network = fetches(new TypeError('Failed to fetch'), new Response('the page', { status: 200 }));
+  const answer = await worker({ fetch: network.fetch }).navigate(page);
+  assert.equal(await answer.text(), 'the page');
+  assert.deepEqual(network.asked, [ page, page ]);
+});
+
+test('a navigation that fails twice gets the offline page, which tries again by itself once online', async () => {
+  const network = fetches(new TypeError('Failed to fetch'), new TypeError('Failed to fetch'));
+  const body = await (await worker({ fetch: network.fetch }).navigate(page)).text();
+  assert.equal(network.asked.length, 2);
+  assert.match(body, /You are offline/);
+  assert.match(body, /<a href="">Try again<\/a>/);
+  assert.match(body, /addEventListener\("online", \(\) => location\.reload\(\)\)/);
+});
+
+test('a page that answers is the page, asked once, whatever its status', async () => {
+  const network = fetches(new Response('not here', { status: 404 }));
+  const answer = await worker({ fetch: network.fetch }).navigate(page);
+  assert.equal(answer.status, 404);
+  assert.equal(network.asked.length, 1);
 });

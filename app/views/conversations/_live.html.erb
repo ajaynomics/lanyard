@@ -5,7 +5,8 @@
 <%# working: the agent is at work with nothing written yet: the typing dots, which the reply replaces.
     compacting: earlier messages are being summarized, in a run or asked for.
     compaction_failed: the newest summary failed; it says so until one succeeds.
-    compaction_failure_reason: why, when the sidecar could say (Conversation::Failure.compaction_text). -%>
+    compaction_failure_reason: why, when the sidecar could say (Conversation::Failure.compaction_text).
+    While a card waits on the person (Invocation.waiting_on_person) the card comes first: nothing here, never the setup line. -%>
 <%# locals: (conversation:, seq: 0, tail: "", thinking: "", working: false, compacting: false, compaction_failed: false, compaction_failure_reason: nil) -%>
 <div id="<%= dom_id(conversation, :live) %>" class="chat__live" data-seq="<%= seq %>">
   <% if tail.present? || thinking.present? %>
@@ -15,10 +16,12 @@
       <% end %>
       <%= render("ui/bubble") { render "conversations/live_text", conversation: conversation, part: :reply, text: tail, seq: seq } if tail.present? %>
     <% end %>
-  <% elsif working || compacting %>
+  <% elsif compacting || (working && !(conversation.setting_up? && conversation.invocations.waiting_on_person.any?)) %>
     <%= render "ui/message", align: :start, role: "assistant", avatar: conversation.agent do %>
       <% if compacting %>
         <%= render "ui/shimmer", text: "Summarizing earlier messages…" %>
+      <% elsif conversation.setting_up? %>
+        <%= render "ui/shimmer", text: Conversation::SETTING_UP %>
       <% else %>
         <%= render "ui/typing" %>
       <% end %>

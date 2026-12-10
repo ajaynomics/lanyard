@@ -19,10 +19,20 @@ module AgentTestHelper
 
   # A person with an agent of their own: the starter for the first, and for a
   # later one, who would start with none (User#start_starter), one named for them.
+  # Their workspace is an ordinary one, not the self-serve one sign-up gives.
   def create_user(name: "Alice", email: "#{name.downcase}@example.com")
+    User.find_or_create_by!(oidc_sub: "sub-#{name.downcase}") { it.email = email } # tenancy-ok: the test's own person
     User.sign_in!(sub: "sub-#{name.downcase}", email: email, name: name).tap do
       it.start_agent("#{name}'s assistant") if it.agents.none?
     end
+  end
+
+  # Mail asks the person first, whoever it goes to: they approve the call
+  # once its card is ready, if it waits for them.
+  def approve_if_waiting(conversation, call_id, by: conversation.agent.user)
+    perform_enqueued_jobs(only: InvocationPreviewJob)
+    waiting = conversation.invocations.find_by(call_id: call_id)
+    waiting.approve!(by: by) if waiting&.awaiting_person? && waiting.asks == :approval && waiting.approvable?
   end
 
   # The agent's thread, admitted as the sidecar conversation `durable_id`. An

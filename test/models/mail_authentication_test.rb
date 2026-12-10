@@ -48,6 +48,17 @@ class MailAuthenticationTest < ActiveSupport::TestCase
     assert_not verified?("mx.example.com; dkim=pass header.d=example.net", authserv_id: " , ")
   end
 
+  # MXroute adds no result of its own, and one a sender wrote survives:
+  # with MAIL__AUTHSERV_ID unset, no result is anyone's to trust, the
+  # install's own mail hosts' names included.
+  test "unset, it trusts nothing: a pass in any receiver's name is not verified" do
+    [ "mx.example.com", "glacier.mxrouting.net", "imap.agents.example", "mx.google.com" ].each do |host|
+      [ nil, "" ].each do |unset|
+        assert_not verified?("#{host}; dmarc=pass header.from=example.net; dkim=pass header.d=example.net", authserv_id: unset), "#{host}, #{unset.inspect}"
+      end
+    end
+  end
+
   test "there must be one From field with a single mailbox" do
     result = "mx.example.com; dkim=pass header.d=example.net"
     assert_not verified?(result, from: "lee@example.net, alex@example.net")

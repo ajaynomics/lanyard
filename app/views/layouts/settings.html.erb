@@ -8,7 +8,7 @@
   <div class="settings" data-index="<%= settings_index? %>">
     <%# Beside the sidebar there is no header (settings.css), so its first row goes back out; a phone's header does. -%>
     <nav class="settings__nav" aria-label="Settings">
-      <%= link_to "‹ Agents", settings_out_path, class: "settings-nav__link settings-nav__out" %>
+      <%= link_to *settings_out, class: "settings-nav__link settings-nav__out" %>
       <%= render "settings/nav", agent: @agent %>
     </nav>
     <div class="settings__pane">

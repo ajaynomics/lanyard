@@ -1,0 +1,9 @@
+# The install's AI gateway (AiGateway, agent/ai-gateway.mjs). The sidecar holds
+# its address and key (GATEWAY_URL and GATEWAY_KEY, both or neither); this
+# says which workspaces are client workspaces, whose agents use only the
+# gateway's models, which no other workspace's agents use.
+<% ids = Rails.app.creds.option(:gateway, :workspace_ids).to_s.split(",").map(&:strip).compact_blank.uniq %>
+<% raise ArgumentError, "GATEWAY__WORKSPACE_IDS must be workspace ids, comma-separated, or blank" unless ids.all? { it.match?(/\A[1-9][0-9]{0,18}\z/) } %>
+shared:
+  # Blank: none.
+  workspace_ids: <%= ids.to_json %>

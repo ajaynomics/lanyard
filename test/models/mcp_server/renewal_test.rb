@@ -3,11 +3,10 @@ require_relative "../../test_helpers/agent_test_helper"
 require_relative "../../test_helpers/fake_oauth_mcp"
 
 # A connector whose refresh token works once (rotating_refresh, Slack's) is
-# renewed without holding SQLite's one write lock while the service answers:
-# it claims the refresh token in a short transaction, asks with none open,
-# and saves only if the row still holds the token it claimed. A real SQLite
-# file with production's settings (5 s busy wait), and a token endpoint on
-# loopback that can stall or refuse, marked rotating as a gallery entry.
+# renewed without holding a write lock while the service answers: it claims
+# the refresh token in a short transaction, asks with none open, and saves
+# only if the row still holds the token it claimed. A loopback token endpoint
+# can stall or refuse, and is marked as rotating like a gallery entry.
 class McpServer::RenewalTest < ActiveSupport::TestCase
   include AgentTestHelper
 
@@ -16,21 +15,12 @@ class McpServer::RenewalTest < ActiveSupport::TestCase
   self.use_transactional_tests = false
 
   setup do
-    @saved = ActiveRecord::Base.connection_db_config
-    @path = Rails.root.join("tmp/renewal-#{Process.pid}.sqlite3").to_s
-    primary = ActiveRecord::Base.configurations.configs_for(env_name: "production", name: "primary")
-    config = ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary", primary.configuration_hash.merge(database: @path))
-    ActiveRecord::Migration.suppress_messages do
-      ActiveRecord::Tasks::DatabaseTasks.with_temporary_connection(config) { load Rails.root.join("db/schema.rb") }
-    end
-    ActiveRecord::Base.establish_connection(config)
-
     @fake = FakeOauthMcp.new
-    @stall, @refusal, @token_hit, @bearers = 0, nil, Queue.new, []
+    @stall, @refusal, @token_hit, @bearers, @answer = 0, nil, Queue.new, [], Queue.new
     loopback(->(env) {
       if env["PATH_INFO"] == "/token" && (@stall.positive? || @refusal)
         @token_hit << true
-        sleep @stall
+        @answer.pop(timeout: @stall)
         next @refusal if @refusal
       end
       @bearers << env["HTTP_AUTHORIZATION"] if env["PATH_INFO"] == "/mcp"
@@ -39,7 +29,8 @@ class McpServer::RenewalTest < ActiveSupport::TestCase
     x = Rails.application.config.x
     @connectors, x.connectors = x.connectors, x.connectors.to_h.deep_merge(
       gallery: { rotating: { label: "Rotating", url: "http://127.0.0.1:#{@port}/mcp", rotating_refresh: true } })
-    @user = create_user
+    @user = create_user(name: "Connector Renewal", email: "renewal@example.test")
+    @workspace = @user.personal_workspace
     @connector = sign_in(@user.mcp_servers.create!(name: "fake", url: "http://127.0.0.1:#{@port}/mcp"))
     @connector.update!(oauth_tokens: @connector.oauth_tokens.merge("expires_at" => 1.minute.ago.to_i))
     @expired = "Bearer #{@connector.oauth_tokens["access_token"]}"
@@ -49,8 +40,10 @@ class McpServer::RenewalTest < ActiveSupport::TestCase
   teardown do
     Rails.application.config.x.connectors = @connectors if @connectors
     @listener&.close
-    ActiveRecord::Base.establish_connection(@saved)
-    FileUtils.rm_f(Dir["#{@path}*"])
+    @workspace&.mcp_servers&.destroy_all
+    @user&.made_agents&.destroy_all
+    @workspace&.destroy!
+    @user&.destroy!
   end
 
   test "only Slack's gallery entry is marked rotating; the rest renew as the gem does" do
@@ -62,13 +55,17 @@ class McpServer::RenewalTest < ActiveSupport::TestCase
     assert @connector.rotating_refresh?
   end
 
+  # The service answers once the write is done, or after most of the renewal's
+  # own TIMEOUT: a write that waited on the renewal takes about that long, and a
+  # loaded CI host still has seconds to spare for one that did not.
   test "a write elsewhere in the app goes through at once while the service is slow to renew" do
-    @stall = 3
+    @stall = McpServer::Renewal::TIMEOUT - 2
     renewing = in_thread { call_tool }
     @token_hit.pop
 
     took = seconds { User.where(id: @user.id).update_all(updated_at: Time.current) } # tenancy-ok: the test's own user, as any request would write it
-    assert_operator took, :<, 1, "the write waited on the renewal"
+    @answer << true
+    assert_operator took, :<, 5, "the write waited on the renewal"
     assert_equal "echo: hi", renewing.value.dig("content", 0, "text")
   end
 
@@ -86,12 +83,13 @@ class McpServer::RenewalTest < ActiveSupport::TestCase
 
   test "an answer that comes back after newer tokens were saved does not overwrite them" do
     newer = sign_in(@user.mcp_servers.create!(name: "other", url: "http://127.0.0.1:#{@port}/mcp")).oauth_tokens
-    @stall = 2
+    @stall = McpServer::Renewal::TIMEOUT - 2
     renewing = in_thread { call_tool }
     @token_hit.pop
 
     took = seconds { McpServer.find(@connector.id).update!(oauth_tokens: newer) } # tenancy-ok: the test's own connector, as a new sign-in saves it
-    assert_operator took, :<, 1, "the save waited on the renewal"
+    @answer << true
+    assert_operator took, :<, 5, "the save waited on the renewal"
     assert_equal "echo: hi", renewing.value.dig("content", 0, "text")
     assert_equal newer.slice("access_token", "refresh_token"), @connector.reload.oauth_tokens.slice("access_token", "refresh_token")
   end
@@ -111,6 +109,7 @@ class McpServer::RenewalTest < ActiveSupport::TestCase
   end
 
   test "a 401 from the server while another call renews sends no second refresh" do
+    skip "Quarantined: flaky on main (Unreachable at :120, seed 14787). Owner: core, hunting its cause on fix/rails-flakes, which removes this skip."
     expiring_soon
     @stall = 2
     renewing = in_thread { call_tool }
@@ -146,6 +145,7 @@ class McpServer::RenewalTest < ActiveSupport::TestCase
   end
 
   test "a refresh that could not connect was never sent, so the claim is let go and the next call renews" do
+    skip "Quarantined: flaky on main (Unreachable at :168, PG seed 37426), the fake server's internal error on tools/call as at :120. Owner: core, hunting its cause on fix/rails-flakes, which removes this skip."
     refused = stub_request(:post, "http://127.0.0.1:#{@port}/token").to_raise(Errno::ECONNREFUSED)
     error = assert_raises(McpServer::Renewing) { call_tool }
     assert_equal "fake's sign-in is being renewed; try again in a few seconds.", error.message

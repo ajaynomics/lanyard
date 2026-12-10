@@ -35,6 +35,38 @@ class Conversation::StatusLineTest < ActiveSupport::TestCase
     assert_includes details, "89% served from cache"
   end
 
+  test "a lent-plan agent set to Opus names Haiku, the model its runs use" do
+    @agent.workspace.update!(self_serve: true, install_sign_in: true)
+    @agent.update_columns(model: "anthropic/claude-opus-5-5")
+
+    with_setting(:pi_durable, :models, [ "anthropic/claude-haiku-5-5", "anthropic/claude-opus-5-5" ]) do
+      with_setting(:app, :default_model, nil) do
+        with_setting(:pi_durable, :model_limits, { "opus" => "off" }) do
+          assert_equal "Claude Haiku 5.5", Conversation::StatusLine.new(@conversation).model_name
+        end
+      end
+    end
+  end
+
+  # The rule for the whole class: what a reply read, cached or missed is said in Details, never in the chat or on
+  # the line above the composer, where a new person would meet it under their first answers.
+  test "no cache or token notice shows in the chat or on the status line, only in Details" do
+    missed = reply(tokens: 84_000)
+    missed.update_columns(usage: missed.usage.merge("cacheWrite" => 84_000,
+      "cacheMiss" => { "tokens" => 84_000, "reason" => "idle", "idle" => 7_200, "ttl" => 3_600 }))
+    travel 61.minutes # the cache has lapsed
+
+    chat = Nokogiri::HTML.fragment(ApplicationController.render(partial: "messages/message", locals: { message: missed.reload }))
+    assert_no_match(/cache|tokens/i, chat.text.squish)
+    assert_nil chat.at_css("[data-controller~=cache-timer]")
+    assert_no_match(/cache|tokens/i, html.at_css(".status-line__summary").text.squish)
+    assert_nil html.at_css(".status-line__summary [data-controller~=cache-timer]")
+
+    details = html.at_css(".status-line__panel").text.squish
+    assert_includes details, "Cache missed 84k tokens read again in full, after about 2 hours idle (the cache keeps an hour)."
+    assert_includes details, "Cache lapsed: your next message reads all 84k tokens again."
+  end
+
   test "an API key's agent says what the thread has cost; nearly at the summary point, it says so" do
     @agent.update_column(:model, "anthropic-api/claude-sonnet-5-5") # an install that allows the API key
     stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [
@@ -68,7 +100,7 @@ class Conversation::StatusLineTest < ActiveSupport::TestCase
     streams = capture_turbo_stream_broadcasts(@conversation) { concourse.update!(status: "disconnected") }
     assert_equal %W[ status_summary_conversation_#{@conversation.id} status_details_conversation_#{@conversation.id} ], streams.map { it["target"] }
     link = html.at_css(".status-line__concourse")
-    assert_equal [ "Concourse offline: mail can't arrive", "trouble" ], [ link.text, link["data-state"] ]
+    assert_equal [ "Concourse offline: mail can’t arrive", "trouble" ], [ link.text, link["data-state"] ]
 
     assert_empty capture_turbo_stream_broadcasts(@conversation) { concourse.update!(cursor: "c-2") }, "reading further back changes nothing shown"
   end

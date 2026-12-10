@@ -7,11 +7,11 @@
 
 <% if @skill.needs_review? %>
   <p class="flash" data-kind="alert" role="status">
-    <%= @agent %> can't use this skill yet. It has <%= @skill.review_reason %>, which go on <%= @agent %>'s computer<%= ", where it could run them" if @skill.programs.any? %>.
+    <%= @agent %> can’t use this skill yet. It has <%= @skill.review_reason %>, which go on <%= @agent %>’s computer<%= ", where it could run them" if @skill.programs.any? %>.
     Read every file below, then approve or reject it at the bottom.
   </p>
 <% elsif @skill.rejected? %>
-  <p class="flash" data-kind="alert" role="status">You rejected this skill, so <%= @agent %> doesn't see it. Remove it, or approve it after all at the bottom.</p>
+  <p class="flash" data-kind="alert" role="status">You rejected this skill, so <%= @agent %> doesn’t see it. Remove it, or approve it after all at the bottom.</p>
 <% end %>
 
 <section class="ui-group" aria-labelledby="skill_about">
@@ -65,7 +65,7 @@
     <h2 class="ui-group__title" id="skill_review">Review</h2>
     <div class="ui-group__body skill-review">
       <p>
-        Approve only if you've read <%= @skill.files.any? ? "its SKILL.md and every file" : "it" %> and are happy for <%= @agent %> to have them on its computer<%= " and run its programs" if @skill.programs.any? %>.
+        Approve only if you’ve read <%= @skill.files.any? ? "its SKILL.md and every file" : "it" %> and are happy for <%= @agent %> to have them on its computer<%= " and run its programs" if @skill.programs.any? %>.
         A change to its SKILL.md or any of its files asks you again.
       </p>
       <div class="form__actions">

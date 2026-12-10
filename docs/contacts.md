@@ -41,16 +41,24 @@ ten-digit number, with the agent that answers them
 (`Workspace::ContactRoute`). Its owner adds and removes them; every member
 sees the list.
 
-Mail from a routed contact to any of the workspace's agents, or a text from
-a routed number (voip.ms forwards texts as mail, `docs/phone.md`), reaches
-the routed agent alone. The agent it was sent to is not woken. The message
-says so: "Sent to bo@…, the address of Bo; routed here by the workspace's
-contact routing." Sent to several of the workspace's agents, it arrives once.
-The routed agent answers from its own address or number.
+Mail whose address names an agent goes to that agent, whoever sent it: a
+route never takes it. A text from a routed number that voip.ms forwards to an
+agent's address (`docs/phone.md`) still reaches the routed agent alone: the
+address names the number's agent, not who answers the texter. A text through
+the SMS callback goes to the agent whose number it was sent to. Mail from a
+routed contact found in an agent's own inbox (`docs/email.md`, "Its inbox")
+reaches the routed agent alone, unless it was also sent to an address at the
+agents' mail domain: the catch-all gives that to the agent it names, so the
+inbox's copy is not routed and stays with the inbox's agent. Sent to that
+agent's own address, it arrives once, in its thread.
+A routed message says so: "Sent to bo@…, the address of Bo; routed here by
+the workspace's contact routing." The routed agent answers from its own
+address or number.
 
 Routing follows the sender's address or number, which mail can forge; the
 routed agent still treats it as untrusted mail, and anything it sends still
 asks as usual. Mail found in a mailbox an agent only reads
-(`docs/email.md`, "Read-only mailboxes") stays with that agent. Routing comes
+(`docs/email.md`, "Read-only mailboxes"), or copied from its Gmail, stays
+with that agent. Routing comes
 after an agent's mail passes to the one that replaced it (`docs/email.md`,
 "When one agent replaces another").

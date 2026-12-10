@@ -47,7 +47,7 @@ class Subscriptions::KeysControllerTest < ActionDispatch::IntegrationTest
   test "a server without a place for a key says so" do
     stub_request(:get, "#{SIDECAR}/v1/subscriptions/anthropic-api").to_return(status: 404, body: { error: "subscription_not_configured" }.to_json)
     get subscriptions_path
-    assert_select "#api_key_anthropic_api", /isn't set up for a Claude API key/
+    assert_select "#api_key_anthropic_api", /isn’t set up for a Claude API key/
     assert_select "form[action=?]", subscription_key_path("anthropic-api"), count: 0
   end
 
@@ -71,7 +71,7 @@ class Subscriptions::KeysControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "a key Anthropic refuses, one it couldn't check, or a change in another tab says so in plain words" do
-    { "invalid_api_key" => [ 422, /didn't accept that key/ ], "api_key_unverified" => [ 503, /Couldn't reach Anthropic.*wasn't saved/ ],
+    { "invalid_api_key" => [ 422, /didn’t accept that key/ ], "api_key_unverified" => [ 503, /Couldn’t reach Anthropic.*wasn’t saved/ ],
       "subscription_changed" => [ 412, /another tab/ ] }.each do |category, (code, message)|
       stub_request(:put, "#{SIDECAR}/v1/subscriptions/anthropic-api/key").to_return(status: code, body: { error: category }.to_json)
       patch subscription_key_path("anthropic-api"), params: { api_key: { version: 0, key: KEY } }

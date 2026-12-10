@@ -1,29 +1,37 @@
-# The conversation's screen: a page that shows its Sprite's desktop through noVNC, and
-# the websocket that page opens to this same address. Rails relays the
-# websocket to the sidecar, which wakes the Sprite and pipes it to the
-# screen's websockify (docs/design/CONTRACT.md). You watch and type while the
-# conversation works. The page also makes one-time links to it (ScreenPass).
+# Watch and type on a conversation's screen through noVNC and the private
+# sidecar relay. Only a conversation's ordinary Sprite can be shared by link.
 class Conversations::ScreensController < ApplicationController
   include ScreenRelay
 
   def show
     @conversation = find_in_workspace(:conversations, params[:conversation_id])
-    @retained = @conversation.retained_browser_for?(Current.user)
-    raise ActiveRecord::RecordNotFound unless @retained || @conversation.shareable_screen?
-    # An operator is rebuilding its Sprite: opening the screen would make a fresh one.
-    @held = @conversation.agent.computer.held?
+    person = Current.user
+    ssh_screen = @conversation.ssh_screen_for(person)
+    retained = @conversation.retained_browser_for?(person)
+    @private_screen = retained || ssh_screen.present?
+    raise ActiveRecord::RecordNotFound unless @private_screen || @conversation.shareable_screen?
+
+    computer = @conversation.agent.computer
+    @held = computer.held?
     unless websocket?
-      @waking_from_cold = @conversation.waking_from_cold? unless @held || @retained
-      @passes = @conversation.screen_passes.live.order(:created_at)
+      @waking_from_cold = @conversation.waking_from_cold? unless @held || @private_screen
+      @passes = @conversation.screen_passes.live.order(:created_at) unless @private_screen
       return
     end
     return head :service_unavailable if @held
     # A websocket carries the person's cookies from any page that opens it.
     return head :forbidden unless request.origin == app_origin
 
-    return open_screen(@conversation) unless @retained
-
-    person = Current.user
-    open_screen(@conversation, retained: true) { @conversation.reload.retained_browser_for?(person) }
+    if ssh_screen
+      # Older sidecars must refuse a custom port instead of opening port 22.
+      binding = ssh_screen.dig(:ssh, :port) ? [ "ssh-endpoint", ssh_screen ] : ssh_screen
+      open_screen(@conversation, ssh_screen: Agent::Canonical.digest(binding)) do
+        @conversation.reload.ssh_screen_for(person) == ssh_screen && @conversation.agent.computer.id == computer.id
+      end
+    elsif retained
+      open_screen(@conversation, retained: true) { @conversation.reload.retained_browser_for?(person) }
+    else
+      open_screen(@conversation)
+    end
   end
 end

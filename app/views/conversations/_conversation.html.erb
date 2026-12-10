@@ -1,13 +1,15 @@
 <%# A status broadcast only morphs this part, not its menu or branch. -%>
-<%# locals: (conversation:, current: nil, waiting: 0) -%>
+<%# locals: (conversation:, current: nil, waiting: 0, waiting_for: nil) -%>
 <% active_at = conversation.listed_at %>
 <% standing = conversation.standing %>
+<%# The list hands in its newest waiting card's title (Workspace::Group::Tree); a row drawn alone asks. -%>
+<% waiting_for ||= conversation.waiting_for if standing == "needs_you" %>
 <%= tag.div id: dom_id(conversation, :row), class: "conversation-row",
       data: { standing: standing, at: active_at.utc.iso8601(6), waiting: waiting } do %>
   <%= link_to conversation, class: "conversation-row__link",
         aria: { current: ("page" if conversation == current) }, data: { list_nav_target: "link" } do %>
-    <%= tag.span class: "conversation-row__marker", title: standing_title(conversation, standing), role: ("img" unless standing == "idle"),
-          aria: { label: (standing_title(conversation, standing) unless standing == "idle"), hidden: (true if standing == "idle") } do %>
+    <%= tag.span class: "conversation-row__marker", title: standing_title(conversation, standing, waiting_for), role: ("img" unless standing == "idle"),
+          aria: { label: (standing_title(conversation, standing, waiting_for) unless standing == "idle"), hidden: (true if standing == "idle") } do %>
       <% if standing == "working" %><i></i><i></i><i></i><% elsif standing.in?(%w[ needs_you error ]) %>!<% end %>
     <% end %>
     <%= agent_avatar conversation.agent %>
@@ -20,7 +22,7 @@
       <%# In the row's words, so the sidebar, which shows nothing else of the row, says it too. -%>
       <% if conversation.agent.paused? %><span class="conversation-row__badge">Paused</span><% end %>
       <% if conversation.archived? %><span class="conversation-row__badge">Archived</span><% end %>
-      <span class="conversation-row__preview"><%= standing_line(conversation, standing) %></span>
+      <span class="conversation-row__preview"><%= standing_line(conversation, standing, waiting_for) %></span>
       <%= tag.span "#{waiting} need#{'s' if waiting == 1} you", class: "conversation-row__waiting" if waiting.positive? %>
     </span>
   <% end %>

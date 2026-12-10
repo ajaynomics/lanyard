@@ -11,6 +11,6 @@ class Conversations::Invocations::DispatchesController < ApplicationController
     dispatch = @invocation.dispatch or raise ActiveRecord::RecordNotFound
     went = WENT.fetch(params.expect(:state)) { raise ActionController::BadRequest, "a message either went or didn't" }
     redrawn_by_broadcast dispatch.close(went: went, by: Current.user),
-      refusal: "Whether that went isn't for a person to say now: it is still being checked, or is known.", fallback: @conversation
+      refusal: "Whether that went isn’t for a person to say now: it is still being checked, or is known.", fallback: @conversation
   end
 end

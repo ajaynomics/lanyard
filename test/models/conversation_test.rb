@@ -91,10 +91,12 @@ class ConversationTest < ActiveSupport::TestCase
     assert_nil third.conversation.reload.durable_id
   end
 
-  test "a frame streams the thinking, then the answer" do
+  test "a frame streams the thinking, closed until the person opens it, then the answer" do
     streams = capture_turbo_stream_broadcasts(@conversation) { @conversation.receive_frame(seq: 1, busy: true, tail: "", thinking: "Hmm, **maybe**", failure: nil) }
     live = streams.find { it["target"] == "live_conversation_#{@conversation.id}" }.to_html
     assert_includes live, "Thinking…"
+    assert_match %r{<details[^>]*class="ui-reasoning"}, live
+    assert_no_match %r{<details[^>]*\bopen\b}, live, "the thinking stays closed while it streams"
     assert_includes live, "<strong>maybe</strong>"
 
     streams = capture_turbo_stream_broadcasts(@conversation) { @conversation.receive_frame(seq: 2, busy: true, tail: "The *answer*", thinking: "Hmm", failure: nil) }
@@ -211,7 +213,7 @@ class ConversationTest < ActiveSupport::TestCase
     assert_includes line.to_html, "line1"
   end
 
-  test "each reply shows what it used, and the last frame records the conversation's total, cost labelled an estimate" do
+  test "what each reply used is in Details, not under it, and the last frame records the conversation's total, cost labelled an estimate" do
     stub_request(:get, @entries).with(query: @scope.merge(limit: "200")).to_return(body: page([
       entry(1, "assistant", "Priced.", usage: { input: 4, output: 312, cacheRead: 1200, cacheWrite: 0, totalTokens: 1516, cost: 0.0213 }),
       entry(2, "assistant", "Unpriced.", usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: 0 }),
@@ -224,17 +226,18 @@ class ConversationTest < ActiveSupport::TestCase
     assert_equal({ "input" => 4, "output" => 312, "cacheRead" => 1200, "cacheWrite" => 0, "totalTokens" => 1516, "cost" => 0.0213 }, priced.usage)
     assert_nil unpriced.usage["cost"]
     assert_nil person.usage
-    assert_includes ApplicationController.render(partial: "messages/message", locals: { message: priced }), "1,204 in · 312 out · about $0.02 at API prices"
-    line = ApplicationController.render(partial: "messages/message", locals: { message: unpriced })
-    assert_includes line, "10 in · 5 out"
-    assert_not_includes line, "$"
-    unpriced.usage = unpriced.usage.merge("cost" => 0.004)
-    assert_includes ApplicationController.render(partial: "messages/message", locals: { message: unpriced }), "10 in · 5 out · under $0.01 at API prices"
+    assert_not_includes ApplicationController.render(partial: "messages/message", locals: { message: priced }), " in · ", "a reply ends with its time alone"
+    helpers = ApplicationController.helpers
+    assert_equal "1,204 in · 312 out · about $0.02 at API prices", helpers.usage_line(priced.usage)
+    assert_equal "10 in · 5 out", helpers.usage_line(unpriced.usage)
+    assert_equal "10 in · 5 out · under $0.01 at API prices", helpers.usage_line(unpriced.usage.merge("cost" => 0.004))
 
     assert_equal 1531, @conversation.reload.usage["totalTokens"]
     total = streams.find { it["target"] == "status_details_conversation_#{@conversation.id}" }.to_html
     assert_includes total, "1k tokens"
     assert_includes total, "$0.02 at API prices, an estimate"
+    details = Nokogiri::HTML.fragment(ApplicationController.render(partial: "conversations/status_line", locals: { conversation: @conversation })).text.squish
+    assert_includes details, "Last reply #{helpers.usage_line(@conversation.latest_reply.usage)}"
   end
 
   test "a code mode script shows itself, and its calls to the agent's tools, approval cards included, inside its line" do
@@ -580,6 +583,51 @@ class ConversationTest < ActiveSupport::TestCase
 
     assert_equal "error", @conversation.status
     assert_equal "model_error", @conversation.failure
+  end
+
+  # A run that stopped on an error is over once a later reply comes: the
+  # header must not keep saying it stopped, whether or not a card waits.
+  test "a successful reply after a failed run clears the failure, and the header says so over the stream" do
+    @conversation.update!(failure: "rate_limited", execution_status: "error", status: "error")
+    stub_request(:get, @entries).with(query: @scope.merge(limit: "200"))
+      .to_return(body: page([ entry(1, "user", "Remind me to stretch"), entry(2, "assistant", "", isError: true),
+        entry(3, "user", "Try again"), entry(4, "assistant", "Done: I'll remind you at 9:40.") ], cursor: 4).to_json)
+
+    streams = capture_turbo_stream_broadcasts(@conversation) { @conversation.sync! }
+
+    @conversation.reload
+    assert_nil @conversation.failure
+    assert_equal "idle", @conversation.execution_status
+    status = streams.find { it["target"] == "status_conversation_#{@conversation.id}" }
+    assert status, "the header is re-rendered"
+    assert_no_match(/stopped/i, status.to_html)
+  end
+
+  test "with a card waiting, a successful reply after a failed run drops the stopped line beside it" do
+    @conversation.update!(failure: "rate_limited", execution_status: "error", status: "error")
+    @conversation.invocations.create!(task_id: "7", call_id: "toolu_q", tool_name: "ask_person", arguments: { "question" => "Tea?" },
+      digest: "q", state: "awaiting_person", expires_at: 1.hour.from_now)
+    @conversation.settle
+    assert_equal "waiting", @conversation.reload.shown_status
+    stub_request(:get, @entries).with(query: @scope.merge(limit: "200"))
+      .to_return(body: page([ entry(1, "assistant", "Here you go.") ], cursor: 1).to_json)
+
+    streams = capture_turbo_stream_broadcasts(@conversation) { @conversation.sync! }
+
+    assert_nil @conversation.reload.failure
+    status = streams.find { it["target"] == "status_conversation_#{@conversation.id}" }
+    assert status, "the header is re-rendered though it still says Waiting for you"
+    assert_match "Waiting for you", status.to_html
+    assert_no_match(/stopped/i, status.to_html)
+  end
+
+  test "an error, or a reply already recorded, leaves the failure as it is" do
+    @conversation.update!(failure: "rate_limited", execution_status: "error", status: "error")
+    stub_request(:get, @entries).with(query: @scope.merge(limit: "200"))
+      .to_return(body: page([ entry(1, "assistant", "Earlier answer."), entry(2, "assistant", "", isError: true) ], cursor: 2).to_json)
+    @conversation.sync!
+    assert_equal "rate_limited", @conversation.reload.failure, "the newest reply is the failed one"
+    assert_equal "error", @conversation.execution_status
   end
 
   private

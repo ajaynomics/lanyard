@@ -2,9 +2,9 @@ require "application_system_test_case"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/mcp_test_helper"
 
-# A refusal's toast: floating over the page put it on the page's heading, across
-# a phone's screen and on the heading's left at a desktop's width. It sits above
-# the heading instead (#241).
+# A refusal's toast: at the top it lay on the page's heading, across a phone's
+# screen and on the heading's left at a desktop's width. It floats at the page's
+# foot instead (#241).
 class RefusalToastTest < ApplicationSystemTestCase
   include AgentTestHelper
   include McpTestHelper
@@ -42,7 +42,7 @@ class RefusalToastTest < ApplicationSystemTestCase
       click_on "Turn on"
     end
 
-    assert_selector ".toasts .flash[data-kind='alert']", text: "needs this workspace's own key"
+    assert_selector ".toasts .flash[data-kind='alert']", text: "needs this workspace’s own key"
     assert_selector "h1", text: "Connectors"
     assert_toast_clears_heading
 

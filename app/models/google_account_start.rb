@@ -10,7 +10,7 @@ class GoogleAccountStart < ApplicationRecord
 
   belongs_to :mcp_server
   belongs_to :issued_by, class_name: "User"
-  encrypts :issued_email
+  encrypts :issued_email, support_unencrypted_data: false
 
   class << self
     def issue!(connector, by:, issued_email:, expected_email:, agent_id: nil)
@@ -34,6 +34,12 @@ class GoogleAccountStart < ApplicationRecord
           target_digest: target(connector, issuer), token_digest: digest("start", token), expires_at: LASTS.from_now)
       end
       token
+    end
+
+    # The start page's address, with a new one-use token (issue!) as its fragment.
+    def url(connector, **)
+      token = issue!(connector, **)
+      URI.join(canonical_origin, Rails.application.routes.url_helpers.google_account_start_path).tap { it.fragment = token }.to_s
     end
 
     def may_issue?(connector, by:)
@@ -111,7 +117,10 @@ class GoogleAccountStart < ApplicationRecord
       membership if membership && (membership.owner? || (!agent_bound && connector.user_id == user.id))
     end
 
+    # A self-serve workspace signs in Gmail and Calendar only, at its narrowed scopes (McpServer::SelfServe).
     def eligible?(connector)
+      return if connector.workspace.self_serve? && !connector.google.in?(%i[ gmail calendar ])
+
       return unless canonical_origin && !connector.enabled? && !connector.command? && connector.install.nil? &&
         connector.conversation_id && connector.conversation&.workspace == connector.workspace &&
         !connector.authorized_by_header? && grant_scope(connector)
@@ -125,7 +134,7 @@ class GoogleAccountStart < ApplicationRecord
     end
 
     def grant_scope(connector)
-      scope = connector.oauth_scope
+      scope = connector.self_serve_oauth_scope || connector.oauth_scope
       case connector.google
       when :gmail
         scope if scope.to_s.split.intersect?(Grant::PROFILE_SCOPES)
@@ -142,14 +151,15 @@ class GoogleAccountStart < ApplicationRecord
       def bindable?(connector)
         gallery = McpServer.gallery_attributes(:gmail)
         connector.url == gallery[:url] && connector.oauth_app == gallery[:oauth_app] &&
-          connector.oauth_scope == gallery[:oauth_scope] && connector.oauth_client.nil? &&
+          connector.oauth_scope.in?([ gallery[:oauth_scope], McpServer::GmailGrant::SEARCH_SCOPE ]) && connector.oauth_client.nil? &&
           !connector.signed_in? && connector.oauth_state.nil? && connector.oauth_pending.nil? &&
           (!connector.gmail_grant? || connector.gmail_grant_target?(connector.conversation))
       end
 
       def bind_agent!(connector, email)
         thread = connector.conversation
-        connector.update!(gmail_grant: { "agent_id" => thread.agent_id, "conversation_id" => thread.id,
+        connector.update!(oauth_scope: McpServer::GmailGrant::SEARCH_SCOPE,
+          gmail_grant: { "agent_id" => thread.agent_id, "conversation_id" => thread.id,
           "workspace_id" => connector.workspace_id, "email" => email })
       end
 

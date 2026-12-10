@@ -1,0 +1,37 @@
+<%# Her calendar on her owner's phone, for the workspace's owner alone: her mailbox's login, its password shown once (Agents::CalendarPasswordsController), or a read-only feed (CalendarFeedsController). A self-serve owner has the feed alone. -%>
+<% self_serve = agent.workspace.self_serve? %>
+<% feed = "webcal://#{URI(DurableAssistants.config(:app, :url)).host}#{calendar_feed_path(token: agent.calendar_feed_token)}" %>
+<section class="ui-group" id="phone_calendar" aria-labelledby="channel_phone_calendar">
+  <h2 class="ui-group__title" id="channel_phone_calendar">Add to your phone</h2>
+  <ul class="ui-group__rows">
+    <% if agent.own_mailbox? && !self_serve %>
+      <li class="ui-row">
+        <span class="ui-row__label">CalDAV URL</span>
+        <span class="ui-row__value"><%= agent.caldav_home %></span>
+      </li>
+      <li class="ui-row">
+        <span class="ui-row__label">Username</span>
+        <span class="ui-row__value"><%= agent.caldav_username %></span>
+      </li>
+      <li class="ui-row">
+        <span class="ui-row__label">Password</span>
+        <span class="ui-row__value">
+          <% if agent.caldav_password_revealed_at %>
+            Shown once already
+          <% else %>
+            <%= button_to "Show password once", agent_calendar_password_path(agent), class: "button", form_class: "inline", data: { turbo: false } %>
+          <% end %>
+        </span>
+      </li>
+    <% end %>
+    <li class="ui-row">
+      <span class="ui-row__label"><%= self_serve ? "Her calendar on your phone, read only." : "Read only" %></span>
+      <span class="ui-row__value"><%= link_to "Subscribe", feed %></span>
+    </li>
+  </ul>
+  <div class="page__actions">
+    <%= button_to "Reset link", agent_calendar_feed_path(agent), method: :patch, class: "button", form_class: "inline",
+          data: { variant: "outline", turbo_confirm: "Stop the old link working?" } %>
+  </div>
+  <% if self_serve %><p class="ui-group__help">Makes a new link. The old one stops working.</p><% end %>
+</section>

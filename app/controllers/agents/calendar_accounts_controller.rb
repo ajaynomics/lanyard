@@ -12,9 +12,9 @@ module Agents
       account.delete(:caldav_password) if account[:caldav_password].blank?
       account[:caldav_password] = nil if account[:caldav_username].blank?
       if @agent.update(account)
-        saved agent_channels_path(@agent)
+        saved agent_section_path(@agent, :channels)
       else
-        redirect_to agent_channels_path(@agent), alert: @agent.errors.full_messages.to_sentence
+        redirect_to agent_section_path(@agent, :channels), alert: @agent.errors.full_messages.to_sentence
       end
     end
   end

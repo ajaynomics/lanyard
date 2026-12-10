@@ -20,11 +20,11 @@
     <li class="ui-row">
       <label class="ui-row__label" for="<%= id %>_switch">
         Notifications on this device
-        <span class="ui-row__detail" data-when="checking on off">When an agent needs you, or finishes a reply while you're away.</span>
+        <span class="ui-row__detail" data-when="checking on off">When an agent needs you, or finishes a reply while you’re away.</span>
         <span class="ui-row__detail" data-when="blocked"><%= render "settings/notifications/notifications_blocked" %></span>
-        <span class="ui-row__detail" data-when="unsupported">This browser can't show notifications from a web app.</span>
+        <span class="ui-row__detail" data-when="unsupported">This browser can’t show notifications from a web app.</span>
         <span class="ui-row__detail" data-when="install">On iPhone and iPad they work once the app is on your Home Screen: tap Share, then Add to Home Screen, and open it from there.</span>
-        <span class="ui-row__detail" data-when="unconfigured">This app isn't set up to send notifications yet. Whoever runs it can turn them on.</span>
+        <span class="ui-row__detail" data-when="unconfigured">This app isn’t set up to send notifications yet. Whoever runs it can turn them on.</span>
       </label>
       <span class="ui-row__value">
         <span class="ui-row__note" data-when="on">On</span>
@@ -47,7 +47,7 @@
       </span>
     </li>
   </ul>
-  <p class="ui-group__help">A notice says only the agent's name and a line of what it needs or said.</p>
+  <p class="ui-group__help">A notice says only the agent’s name and a line of what it needs or said.</p>
 </section>
 
 <% unless state %>
@@ -58,7 +58,7 @@
       <button type="button" class="button" data-variant="outline" data-size="sm" data-action="notifications#turnOn">Turn on</button>
     </p>
     <p class="notifications__reason" data-when="blocked"><%= render "settings/notifications/notifications_blocked" %></p>
-    <p class="notifications__reason" data-when="unsupported install">Notifications can't be on for this device; see above.</p>
+    <p class="notifications__reason" data-when="unsupported install">Notifications can’t be on for this device; see above.</p>
     <%# Disabled until the browser says this device's are on. -%>
     <fieldset class="notifications__choices" data-notifications-target="choices" disabled>
     <ul class="ui-group__rows">
@@ -70,7 +70,7 @@
       <% end %>
     </ul>
     </fieldset>
-    <p class="ui-group__help">On every device where notifications are on. Kept as you set them while they're off.</p>
+    <p class="ui-group__help">On every device where notifications are on. Kept as you set them while they’re off.</p>
   </section>
 <% end %>
 <% end %>

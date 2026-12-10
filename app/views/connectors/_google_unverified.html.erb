@@ -1,0 +1,5 @@
+<%# Until Google verifies the app (APP__GOOGLE_UNVERIFIED), under each button that signs in to Google: how to get past its warning. -%>
+<%# locals: (css: "muted") -%>
+<% if DurableAssistants.config(:app, :google_unverified) %>
+  <%= tag.p class: css do %>Google will say it hasn’t verified <%= app_name %> yet. Tap Advanced, then Go to <%= app_name %>.<% end %>
+<% end %>

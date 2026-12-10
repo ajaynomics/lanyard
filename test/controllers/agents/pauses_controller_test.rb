@@ -19,7 +19,7 @@ class Agents::PausesControllerTest < ActionDispatch::IntegrationTest
 
     get agent_path(@agent)
     assert_select "#agent_pause button", text: "Resume"
-    get root_path
+    get conversations_path(lens: "list")
     assert_select ".conversation-row__badge", text: "Paused"
 
     @agent.conversation.receive("Hello", from: "sam@example.com", via: "Email", request_id: "email:1")

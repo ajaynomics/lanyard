@@ -108,6 +108,17 @@ class TelegramBotTest < ActionDispatch::IntegrationTest
     assert_equal [ "Are you free?" ], @bot.messages.pluck(:text), "a direct message wakes it without a mention, and is kept too (#189)"
   end
 
+  # As a text or mail is (Conversation#receive): what the model reads is masked.
+  test "a direct message with a password in it reaches the thread masked" do
+    post telegram_webhook_path(@bot), params: update(1003, chat: { id: 4242, type: "private", first_name: "Sam" }, from: { id: 4242, first_name: "Sam" },
+      text: "my bank password is Hunter2!x9"), as: :json, headers: { SECRET => @bot.webhook_secret } # made up, gitleaks:allow
+    perform_enqueued_jobs(only: TelegramReceiveJob)
+
+    content = @submissions.sole["content"]
+    assert_no_match "Hunter2!x9", content
+    assert_match "my bank password is #{SecretShapes::MASKED}", content
+  end
+
   # One rule for every channel (#85): the agent's own person steers; anyone
   # else waits in its inbox unless the message can't wait.
   test "someone else's direct message waits, an urgent one goes in at the next step, and the agent's own person's steers, alone or in a group" do
@@ -285,7 +296,7 @@ class TelegramBotTest < ActionDispatch::IntegrationTest
     assert_includes names, "telegram_file"
     assert_not_includes names, "telegram_messages", "looked up, so reading a chat costs no declared tool (#190, #249)"
     assert_includes @agent.own_tools.map(&:tool_name), "telegram_messages"
-    assert_equal 23, @agent.own_tools.size, "one read tool, as on main: #249's reading folded into telegram_messages"
+    assert_equal 25, @agent.own_tools.size, "one read tool, as on main: #249's reading folded into telegram_messages, with ask 15's two connector tools, and telegram_pin; no add_routine without a calendar"
     with_bot = @agent.tool_count
     assert_equal 10 + @agent.sidecar_tool_names.size + @agent.lookup_sidecar_tool_names.size, with_bot,
       "and the same number declared as before it, less find_tools and use_tool, with the sidecar's own, tool_search among them"

@@ -27,7 +27,7 @@ class NativeAppTest < ApplicationSystemTestCase
     install_sidecar_settings
     mock_ajent_auth
     visit "/sign_in"
-    click_button "Sign in with Ajent"
+    click_button "Continue with SSO"
     # The app would close its sign-in sheet here and start its tabs afresh.
     assert_current_path "/refresh_historical_location"
     visit "/"
@@ -286,7 +286,7 @@ class NativeAppTest < ApplicationSystemTestCase
           }, () => done(false))
         JS
 
-        assert_selector "#native_notifications .ui-row__note", exact_text: "Off", wait: 1
+        assert_selector "#native_notifications .ui-row__note", exact_text: "Off"
         assert_selector "#native_notifications a[href='app-settings:']", text: "Open iPhone Settings"
         assert_no_button "Turn on"
         assert_equal [], page.evaluate_script("window.sentToApp.filter(m => m.component === 'notification-token' && m.event === 'get')")
@@ -301,9 +301,47 @@ class NativeAppTest < ApplicationSystemTestCase
     with_apns do
       visit settings_notifications_path
       click_button "Turn on"
-      assert_selector "#native_notifications [role=status]", text: "This app can't turn notifications on: update it, then try again.", wait: 1
+      assert_selector "#native_notifications [role=status]", text: "This app can't turn notifications on: update it, then try again."
       assert_attempts [ [ "no_component", nil ] ]
     end
+  end
+
+  # A row's menu as the app's own sheet: held, the row gives the app its items and does not open its thread; the
+  # app's answer presses the page's own item. Its workspace's menu button opens the app's sheet, not the web's.
+  test "holding an agent's row opens its menu in the app, and the item chosen there is the page's own" do
+    workspace = @agent.workspace
+    with_user_agent(APP.sub("bridge-components: []", "bridge-components: [context-menu]")) do
+      visit "/"
+      stand_in_bridge "context-menu"
+      shown = -> { page.evaluate_script("window.sentToApp.filter(m => m.event == 'show').map(m => [ m.data.title, m.data.held, m.data.items ])") }
+
+      find("#group_workspace_#{workspace.id} .agent-group__more").click
+      wait_until { shown.().any? }
+      assert_equal [ workspace.to_s, false ], shown.().sole.first(2)
+      assert_includes shown.().sole.last, { "title" => "New agent here", "destructive" => false }
+      assert_no_selector "#menu_workspace_#{workspace.id}:popover-open"
+      assert_not hold(find("#row_conversation_#{@conversation.id} a")), "the hold's click should not open the thread"
+      assert_equal 2, shown.().size
+      title, held, items = shown.().last
+      assert_equal [ @agent.to_s, true ], [ title, held ]
+      assert_includes items, { "title" => "Archive", "destructive" => true }
+
+      page.execute_script(<<~JS, items.index { it["title"] == "Archive" })
+        const show = window.sentToApp.findLast(m => m.event == "show")
+        window.HotwireNative.web.receive({ id: show.id, component: "context-menu", event: "show", data: { index: arguments[0] } })
+      JS
+      wait_until { @conversation.reload.archived? }
+    end
+  end
+
+  # An app built before the sheet lists no such component: held, the row asks it for nothing, and ⋯ opens the web's menu.
+  test "an app without the context menu component keeps the web's menu" do
+    visit "/"
+    stand_in_bridge
+    hold find("#row_conversation_#{@conversation.id}")
+    find("#reporting_actions_agent_#{@agent.id}").click
+    assert_selector "#row_menu_agent_#{@agent.id}:popover-open", text: "Archive"
+    assert_empty page.evaluate_script("window.sentToApp.filter(m => m.component == 'context-menu')")
   end
 
   # TestFlight, 2026-11-17 (#171): two rules under the app's bar in a thread. The bar draws its own hairline
@@ -352,25 +390,38 @@ class NativeAppTest < ApplicationSystemTestCase
       page.driver.browser.execute_cdp("Network.emulateNetworkConditions", offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1)
     end
 
+    # The app's bridge, answering only the components given and keeping what the page sends it.
+    def stand_in_bridge(*components)
+      assert page.evaluate_async_script(<<~JS, components), "the stand-in bridge should be in place"
+        const [ components, done ] = arguments
+        import("@hotwired/hotwire-native-bridge").then(() => {
+          window.sentToApp = []
+          window.HotwireNative.web.setAdapter({
+            platform: "ios", supportedComponents: components,
+            supportsComponent: name => components.includes(name), receive: message => window.sentToApp.push(message)
+          })
+          done(true)
+        }, () => done(false))
+      JS
+    end
+
+    # A finger held still past iOS's long press, then lifted; false when the hold swallowed its click.
+    def hold(element)
+      page.evaluate_async_script(<<~JS, element)
+        const [ element, done ] = arguments
+        const at = { bubbles: true, isPrimary: true, pointerType: "touch", clientX: 40, clientY: 40 }
+        element.dispatchEvent(new PointerEvent("pointerdown", at))
+        setTimeout(() => {
+          element.dispatchEvent(new PointerEvent("pointerup", at))
+          done(element.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })))
+        }, 700)
+      JS
+    end
+
     def with_user_agent(agent)
       page.driver.browser.execute_cdp("Network.setUserAgentOverride", userAgent: agent)
       yield
     ensure
       page.driver.browser.execute_cdp("Network.setUserAgentOverride", userAgent: APP)
-    end
-
-    # The app's side of the bridge, answering only the named component; what the page sends it lands in window.sentToApp.
-    def stand_in_bridge(component)
-      assert page.evaluate_async_script(<<~JS, component), "the stand-in bridge should be in place"
-        const [ component, done ] = arguments
-        import("@hotwired/hotwire-native-bridge").then(() => {
-          window.sentToApp = []
-          window.HotwireNative.web.setAdapter({
-            platform: "ios", supportedComponents: [ component ],
-            supportsComponent: name => name == component, receive: message => window.sentToApp.push(message)
-          })
-          done(true)
-        }, () => done(false))
-      JS
     end
 end

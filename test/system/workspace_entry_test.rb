@@ -68,7 +68,7 @@ class WorkspaceEntryTest < ApplicationSystemTestCase
 
   private
     def reach_rename_and_make
-      visit root_path
+      choose_the_list
       wait_for_settled_turbo
       find(".page .agent-group__title a", exact_text: "Yours").click
       assert_selector "h1", text: "Test Operator"

@@ -173,7 +173,8 @@ component (`html[data-bridge-components]`).
 | `bridge--notification-token` | Pro, or the app's fallback | Turning on notifications (Settings, Notifications) |
 | `native--push-device` | the app's (`NotificationStatusComponent`) | Read the iPhone's notification permission without prompting or asking for a token |
 | `bridge--phone-location` | the app's (`LocationComponent`, CoreLocation) | A single, explicitly shared foreground location fix |
-| `native--approval` | the app's (`ApprovalComponent`) | Allow and Deny in a card sheet's toolbar; an answer that can't be sent says why on the page and offers them again (`failed`) |
+| `native--context-menu` | the app's (`ContextMenuComponent`) | An agent's row menu and a workspace's menu as an action sheet, opened by holding the row or the workspace's name, or by its ⋯ button; the chosen item presses the page's own |
+| `native--approval` | the app's (`ApprovalComponent`) | Allow and Deny in a card sheet's toolbar; Allow asks for Face ID or the passcode first (`AllowGate`), Deny never does; an answer that can't be sent says why on the page and offers them again (`failed`) |
 | `native--tab-badge` | the app's (`TabBadgeComponent`) | How many cards wait on the person: the badge on the tab the page names (`needs-you`) and the icon's |
 | `native--search` | the app's (`NativeSearchComponent`, core's `SearchComponent` under its own name) | The Agents list's search as the bar's own search field; it types into the page's field, which steps aside. Not core's `search`: builds already out answer that unchecked, so they keep the page's field |
 | `native--session` | the app's (`SessionComponent`) | Signed out from the Settings tab: the app forgets its cookies, tells the Watch and starts its tabs afresh |
@@ -213,13 +214,17 @@ and Location Services turned off on the phone. An unavailable fix,
 
 iOS and watchOS select the installed app's AppIcon for native notices. A
 mirrored iPhone notice is the iPhone app's notice. The badge count sent by
-APNs is a number; the OS chooses how to show it. A push does not set a
-different icon, and this app has no notification extension.
+APNs is a number; the OS chooses how to show it. The phone and Watch targets
+already use the approved brand AppIcon. A push does not set a different icon,
+and this app has no notification extension.
 
-In browsers, the service worker supplies an icon in the install's accent
-and a separate transparent monochrome badge. The Web Badging API count and
-manifest are unchanged. Some platforms choose the installed web app icon
-themselves. These surfaces are not yet checked on device.
+In browsers, the service worker supplies a color notification icon and a
+separate transparent monochrome badge image. `APP__WEB_PUSH_ICON=ak` selects
+the approved brand mark for both, independent of the app's display name.
+Without that explicit setting, the color image stays in the install's accent
+and the badge uses the default mark. The Web Badging API count and manifest
+are unchanged. Some platforms, including Apple devices, choose the installed
+web app icon themselves. These surfaces are not yet checked on device.
 
 ## Notifications (APNs)
 

@@ -42,6 +42,69 @@ test('A21 cancellation releases human waits, persists and retry does not cancel 
   assert.equal((await second).status, 'done');
 });
 
+test('Stop runs an already queued follow-up without a new delivery', async t => {
+  const f = await setup(t, [message(call('ask', { question: 'Wait here?' }), { stopReason: 'toolUse' }), message('Follow-up completed.')]);
+  const submit = (requestId, content, extra) => f.runtime.submit(f.id, { ...scope, requestId, content, ...extra });
+  const active = await submit('active', 'First turn', { definition: definition() });
+  await eventually(async () => (await f.runtime.snapshot(f.id, scope)).pendingInputs[0]);
+  const follow = await submit('follow', 'Already queued', { whenBusy: 'followUp', fromPerson: true });
+  assert.equal(follow.status, 'queued');
+  assert.equal(f.provider.faux.state.callCount, 1);
+
+  assert.deepEqual(await f.runtime.cancel(f.id, { ...scope, requestId: 'stop-active', preserveQueue: true }), { cancelled: true });
+  const stopped = await (await f.runtime.harness.submission(active.id, ctx)).status(ctx);
+  assert.deepEqual([stopped.status, stopped.reason], ['unanswered', 'aborted']);
+
+  // Read status without a new submission or a wait that asks Durable to resume work.
+  const queued = await f.runtime.harness.submission(follow.id, ctx);
+  const finished = await eventually(async () => {
+    const result = await queued.status(ctx);
+    return ['done', 'unanswered'].includes(result.status) && result;
+  }).catch(error => {
+    if (error.message !== 'fixture_deadline') throw error;
+    return queued.status(ctx);
+  });
+  assert.equal(finished.status, 'done', 'the queued input must finish without any new delivery');
+  assert.equal(f.provider.faux.state.callCount, 2);
+  const { entries } = await f.runtime.entries(f.id, scope);
+  assert.ok(entries.some(entry => entry.role === 'assistant' && entry.content === 'Follow-up completed.'));
+});
+
+// #810 as a person meets it: a long reply streams, they send B (Enter steers;
+// Queue makes it a follow-up), then press Stop. B is the next reply either way.
+for (const whenBusy of ['steer', 'followUp']) {
+  test(`Stop takes a waiting ${whenBusy} in as the next reply while a reply streams`, async t => {
+    const streaming = scriptedProvider([message('word '.repeat(400)), message('B answered.')], { tokensPerSecond: 50 });
+    const f = await setup(t, [], {}, streaming);
+    const submit = (requestId, content, extra) => f.runtime.submit(f.id, { ...scope, requestId, content, ...extra });
+    const a = await submit('a', 'A, long', { definition: definition() });
+    await eventually(async () => (await f.runtime.snapshot(f.id, scope)).status === 'running');
+    const b = await submit('b', 'B, sent while A streams', { whenBusy, fromPerson: true });
+    assert.equal(b.status, 'queued');
+    assert.deepEqual((await f.runtime.snapshot(f.id, scope)).queued.map(item => [item.mode, item.text]), [[whenBusy, 'B, sent while A streams']]);
+
+    assert.deepEqual(await f.runtime.cancel(f.id, { ...scope, requestId: 'stop', preserveQueue: true }), { cancelled: true });
+    const stopped = await (await f.runtime.harness.submission(a.id, ctx)).status(ctx);
+    assert.deepEqual([stopped.status, stopped.reason], ['unanswered', 'aborted']);
+
+    // Read status only: a wait or a new send would start work Stop should have started.
+    const queued = await f.runtime.harness.submission(b.id, ctx);
+    const finished = await eventually(async () => {
+      const result = await queued.status(ctx);
+      return ['done', 'unanswered'].includes(result.status) && result;
+    }).catch(error => {
+      if (error.message !== 'fixture_deadline') throw error;
+      return queued.status(ctx);
+    });
+    assert.equal(finished.status, 'done', `the waiting ${whenBusy} must run after Stop, not stay parked`);
+    assert.equal(streaming.faux.state.callCount, 2);
+    assert.deepEqual((await f.runtime.snapshot(f.id, scope)).queued, []);
+    const { entries } = await f.runtime.entries(f.id, scope);
+    assert.deepEqual(entries.filter(entry => entry.role === 'user').map(entry => entry.content), ['A, long', 'B, sent while A streams']);
+    assert.equal(entries.at(-1).content, 'B answered.');
+  });
+}
+
 // A background task that runs until it is aborted, created by a tool the way any
 // extension could: conversation-owned and excluded from ordinary aborts.
 const Background = defineTask({ name: 'fixture.background', version: 1, initial: () => ({ phase: 'run' }),

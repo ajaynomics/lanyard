@@ -19,6 +19,11 @@
   [data-bridge-components~="form"] [data-bridge--form-target="submit"],
   [data-bridge-components~="native-search"] .conversation-filters__search,
   [data-bridge-components~="approval"] [data-controller~="native--approval"] :is([data-native--approval-target="allow"], [data-native--approval-target="deny"]) { display: none; }
+  /* Holding a row or a workspace's name opens its menu as the app's sheet (native/context_menu_controller), not
+     iOS's link preview or a text selection. */
+  [data-bridge-components~="context-menu"] :is(.tree-row, .agent-group__title) {
+    -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
+  }
   /* The keyboard covers the foot of the page, not the page's layout: the composer rises with it (native.js). */
   [data-native-app] .chat__footer { bottom: var(--keyboard-inset, 0px); }
 

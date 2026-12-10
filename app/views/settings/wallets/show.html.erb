@@ -17,7 +17,7 @@
           <span class="ui-row__detail">Since <%= tag.time l(since, format: :long), datetime: since.iso8601, data: { controller: "local-time", local_time_format_value: "long" } %></span>
         </span>
         <span class="ui-row__value">
-          <%= button_to "Disconnect", settings_wallet_path, method: :delete, class: "button", data: { variant: "outline", turbo_confirm: "Disconnect your Link wallet? Agents can't ask to pay until you connect it again." }, form_class: "inline" %>
+          <%= button_to "Disconnect", settings_wallet_path, method: :delete, class: "button", data: { variant: "outline", turbo_confirm: "Disconnect your Link wallet? Agents can’t ask to pay until you connect it again." }, form_class: "inline" %>
         </span>
       </li>
     <% elsif (sign_in = Current.user.wallet_sign_in) %>
@@ -25,7 +25,7 @@
         <span class="ui-row__label">
           Enter this phrase at Link
           <strong class="wallet__phrase"><%= sign_in["phrase"] %></strong>
-          <span class="ui-row__detail"><%= link_to "Open Link's page", sign_in["url"], target: "_blank", rel: "noopener" %>, sign in, and enter the phrase. Then press Done.</span>
+          <span class="ui-row__detail"><%= link_to "Open Link’s page", sign_in["url"], target: "_blank", rel: "noopener" %>, sign in, and enter the phrase. Then press Done.</span>
         </span>
         <span class="ui-row__value">
           <%= button_to "Done", settings_wallet_path, method: :patch, class: "button", form_class: "inline" %>
@@ -40,7 +40,7 @@
     <% end %>
   </ul>
   <p class="ui-group__help">
-    Link may ask you to confirm who you are before your first payment. Disconnecting ends this app's access at Link too.
+    Link may ask you to confirm who you are before your first payment. Disconnecting ends this app’s access at Link too.
     <% if DurableAssistants::Link.test_mode? %>This install asks Link for test cards only, so nothing real is charged.<% end %>
   </p>
 </section>

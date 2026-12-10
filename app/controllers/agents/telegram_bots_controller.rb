@@ -10,10 +10,12 @@ module Agents
     before_action { head :not_found unless @agent.owned_by?(Current.user) && DurableAssistants::Passbolt.configured?(@agent) }
 
     def update
+      return redirect_to agent_section_path(@agent, :channels), alert: TelegramBot::UNAVAILABLE, status: :see_other if @agent.workspace.self_serve?
+
       @telegram_bot = @agent.telegram_bot || @agent.build_telegram_bot
       @telegram_bot.vault_entry = params.expect(telegram_bot: [ :vault_entry ])[:vault_entry]
       if @telegram_bot.connect
-        saved agent_channels_path(@agent)
+        saved agent_section_path(@agent, :channels)
       else
         render "agents/channels/show", status: :unprocessable_entity
       end
@@ -24,7 +26,7 @@ module Agents
         bot.disconnect
         bot.destroy!
       end
-      saved agent_channels_path(@agent)
+      saved agent_section_path(@agent, :channels)
     end
   end
 end

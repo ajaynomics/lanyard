@@ -1,0 +1,14 @@
+<section class="ui-group" id="delete_workspace" aria-labelledby="delete_workspace_title">
+  <h2 class="ui-group__title" id="delete_workspace_title">Delete empty workspace</h2>
+  <%= form_with url: workspace_path(workspace), method: :delete, class: "ui-group__body form" do |form| %>
+    <p>This permanently deletes <%= workspace.name %> and your membership in it. It does not delete your account or other workspaces.</p>
+    <%= form.hidden_field :confirmation, value: confirmation %>
+    <div class="field">
+      <%= form.label :confirm_name, "Type #{workspace.name} to confirm" %>
+      <%= form.text_field :confirm_name, required: true, autocomplete: "off", spellcheck: false, class: "input" %>
+    </div>
+    <div class="form__actions">
+      <%= form.submit "Delete #{workspace.name}", class: "button", data: { variant: "destructive" } %>
+    </div>
+  <% end %>
+</section>

@@ -154,7 +154,7 @@ class Tool::CalendarTest < ActiveSupport::TestCase
     assert_equal "Lunch", caldav_item("calendar", saved[:id]).events.sole.summary.to_s
   end
 
-  test "inviting someone outside the install waits for the person; the install's own people don't" do
+  test "inviting someone waits for the person; an event with no guests doesn't" do
     arguments = { "list" => "calendar", "title" => "Review", "start" => "2026-11-12T10:00", "invite" => [ "Sam@Elsewhere.example" ] }
     assert_equal "waiting", receive("c1", "calendar_save_event", arguments)[:status]
     assert_empty @items["calendar"]
@@ -163,12 +163,8 @@ class Tool::CalendarTest < ActiveSupport::TestCase
     saved = run_call("c1", "calendar_save_event", arguments)[:result][:saved]
     assert_equal [ "sam@elsewhere.example" ], saved[:attendees]
 
-    with_setting(:access, :emails, [ "maya@example.com" ]) do
-      run_call("c2", "calendar_save_event", "list" => "calendar", "title" => "Plan", "start" => "2026-11-13T10:00", "invite" => [ "maya@example.com" ])
-    end
-    assert_equal 2, @items["calendar"].size
     run_call("c3", "calendar_save_event", "list" => "calendar", "title" => "Plan", "start" => "2026-11-13T10:00")
-    assert_equal 3, @items["calendar"].size
+    assert_equal 2, @items["calendar"].size
   end
 
   test "a task is added, completed, and found by whether it's done and when it's due" do
@@ -191,6 +187,15 @@ class Tool::CalendarTest < ActiveSupport::TestCase
 
     task = run_call("c2", "calendar_find", "kind" => "tasks")[:result][:tasks].sole
     assert_equal [ { minutes: 15, before: "due", action: "display" } ], task[:alarms]
+  end
+
+  test "a task the agent saves with no reminder is not reminded at its due time either" do
+    saved = run_call("c1", "calendar_save_task", "list" => "tasks", "title" => "Pay rent", "due" => "2026-11-20T09:00", "alarm_minutes" => 15)[:result][:saved]
+    run_call("c2", "calendar_save_task", "list" => "tasks", "id" => saved[:id], "alarm_minutes" => -1)
+
+    assert_nil run_call("c3", "calendar_find", "kind" => "tasks")[:result][:tasks].sole[:alarms]
+    due = Time.utc(2026, 11, 20, 14)
+    assert_empty Agent::Alarm.due(@agent, from: due - 1.hour, to: due + 1.hour)
   end
 
   test "calendar_find shows each alarm as a phone wrote it: before or after the start or end, or at a time" do

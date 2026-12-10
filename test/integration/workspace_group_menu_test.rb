@@ -27,11 +27,12 @@ class WorkspaceGroupMenuTest < ActionDispatch::IntegrationTest
     @own_connector = @bob.personal_workspace.mcp_servers.create!(user: @bob, name: "bank", url: "https://bank.example.com/mcp")
     @cedar_connector = @cedar.mcp_servers.create!(user: @carol, name: "ledger", url: "https://ledger.example.com/mcp")
     sign_in_via_ajent(subject: "sub-bob", email: "bob@example.com", name: "Bob")
+    choose_the_list
   end
   teardown { remove_sidecar_settings }
 
   test "each group's menu leads into that group's workspace" do
-    get root_path
+    get conversations_path
     assert_response :success
 
     [ @bob.personal_workspace, @acorn, @birch ].each do |workspace|
@@ -50,7 +51,7 @@ class WorkspaceGroupMenuTest < ActionDispatch::IntegrationTest
   # Whoever may invite into a workspace finds Invite people… in its menu, the
   # same rule as its invite form (Workspace#invites_from?): today its owner, when shared.
   test "the owner of a shared workspace finds Invite people… in its menu, leading to its invite form" do
-    get root_path
+    get conversations_path
     assert_select "#menu_workspace_#{@birch.id} a[href=?]", workspace_path(@birch, anchor: "invitations_title"), text: "Invite people…"
     assert_select "#menu_workspace_#{@bob.personal_workspace.id} a", text: "Invite people…", count: 0
     assert_select "a", text: "Share with…", count: 0
@@ -60,12 +61,14 @@ class WorkspaceGroupMenuTest < ActionDispatch::IntegrationTest
     assert_select "form[action=?]", workspace_invitations_path(@birch)
 
     reset!
+    @alice.update!(username: "alice")
     sign_in_via_ajent(subject: "sub-alice", email: "alice@example.com", name: "Alice")
+    choose_the_list
     assert_select "#menu_workspace_#{@acorn.id} a[href=?]", workspace_path(@acorn, anchor: "invitations_title"), text: "Invite people…"
   end
 
   test "a member who doesn't own the workspace finds no Invite people…, as its page shows no invite form" do
-    get root_path
+    get conversations_path
     assert_select "#menu_workspace_#{@acorn.id}" do
       assert_select "a", text: "Invite people…", count: 0
       assert_select "a", text: "Share with…", count: 0
@@ -77,16 +80,14 @@ class WorkspaceGroupMenuTest < ActionDispatch::IntegrationTest
   end
 
   test "an install that serves one person invites nobody, so no menu offers Invite people…" do
-    with_setting(:access, :emails, [ "bob@example.com" ]) do
-      with_setting(:access, :owner, "bob@example.com") do
-        get root_path
-        assert_select "#menu_workspace_#{@birch.id}"
-        assert_select "a", text: "Invite people…", count: 0
+    with_setting(:access, :owner, "bob@example.com") do
+      get conversations_path(lens: "list")
+      assert_select "#menu_workspace_#{@birch.id}"
+      assert_select "a", text: "Invite people…", count: 0
 
-        get workspace_path(@birch)
-        assert_select "#invitations_refused"
-        assert_select "form[action=?]", workspace_invitations_path(@birch), count: 0
-      end
+      get workspace_path(@birch)
+      assert_select "#invitations_refused"
+      assert_select "form[action=?]", workspace_invitations_path(@birch), count: 0
     end
   end
 
@@ -97,7 +98,7 @@ class WorkspaceGroupMenuTest < ActionDispatch::IntegrationTest
 
     get workspace_connectors_path(@acorn)
     assert_response :success
-    assert_select "h2", text: "Acorn's connectors"
+    assert_select "h2", text: "Acorn’s connections"
     assert_select "a[href=?]", connector_path(@acorn_connector)
     assert_select "a[href=?]", connector_path(@own_connector), count: 0
 
@@ -123,7 +124,7 @@ class WorkspaceGroupMenuTest < ActionDispatch::IntegrationTest
   test "New agent from the top-level button starts in the workspace used last, and the form shows it to change" do
     stub_page_load(@ada.conversation)
     get conversation_path(@ada.conversation)
-    get root_path
+    get conversations_path
     assert_select "#new_agent[href=?]", new_agent_path(workspace_id: @acorn.id)
 
     get new_agent_path

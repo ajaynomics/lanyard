@@ -29,8 +29,8 @@ class GoogleFilesTest < ActionDispatch::IntegrationTest
   teardown { remove_sidecar_settings }
 
   test "an attachment is named and sized in the ledger, and its bytes go to the sidecar once asked, never into the ledger" do
-    connector("gmail")
-    done = run_call("mcp__gmail__get_attachment", { "message_id" => "m1", "attachment_id" => "1" })
+    connector("gmail").update!(name: "work_mail")
+    done = run_call("mcp__work_mail__get_attachment", { "message_id" => "m1", "attachment_id" => "1" })
 
     assert_equal true, done["file"]
     assert_equal({ "name" => "Plan.pdf", "type" => "application/pdf", "size" => PDF.bytesize }, done.dig("result", "file"))

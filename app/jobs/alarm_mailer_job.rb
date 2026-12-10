@@ -15,12 +15,12 @@ class AlarmMailerJob < ApplicationJob
   def perform(agent)
     now = Time.current
     # Its first read starts now: nothing before it was promised to it.
-    return agent.update!(alarms_read_until: now) unless agent.alarms_read_until
+    return advance_watermark!(agent, now) unless agent.alarms_read_until
 
     late, due = Agent::Alarm.due(agent, from: [ agent.alarms_read_until, now - CATCH_UP ].max, to: now).partition { it.at < now - LATE }
     mailed(agent, late.last.at) { AlarmMailer.missed(agent, late).deliver_now } if late.any?
     due.group_by(&:at).each { |at, alarms| mailed(agent, at) { alarms.each { AlarmMailer.due(agent, it).deliver_now } } }
-    agent.update!(alarms_read_until: now)
+    advance_watermark!(agent, now)
   rescue DurableAssistants::Caldav::Error, Net::SMTPError, IOError, SystemCallError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError => problem
     # One agent whose server cannot be reached must not hold up the rest; its
     # watermark stays where the last mail went, so the next read mails what
@@ -34,6 +34,13 @@ class AlarmMailerJob < ApplicationJob
     # send that fails is retried and none before it is sent again.
     def mailed(agent, through)
       yield
-      agent.update!(alarms_read_until: through)
+      advance_watermark!(agent, through)
+    end
+
+    # This cursor is not an edit to the agent's settings. Approval cards pin updated_at.
+    def advance_watermark!(agent, through)
+      unless agent.update_columns(alarms_read_until: through)
+        raise ActiveRecord::RecordNotSaved.new("Could not save the alarm watermark", agent)
+      end
     end
 end

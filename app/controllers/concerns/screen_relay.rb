@@ -14,10 +14,16 @@ module ScreenRelay
 
     def websocket? = Async::WebSocket::Adapters::Rack.websocket?(request.env)
 
-    def open_screen(conversation, retained: false, &live)
+    def open_screen(conversation, **route, &live)
       self.response = Async::WebSocket::Adapters::Rails.open(request, protocols: %w[ binary ]) do |browser|
-        conversation.screen(**(retained ? { retained: true } : {})) { |computer| relay(browser, computer, &live) }
-      rescue DurableAssistants::PiDurable::Client::Error
+        if !live || live.call
+          conversation.screen(**route) do |computer|
+            !live || live.call ? relay(browser, computer, &live) : browser.close
+          end
+        else
+          browser.close
+        end
+      rescue DurableAssistants::PiDurable::Client::Error, ActiveRecord::RecordNotFound
         browser.close
       end
     end

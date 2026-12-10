@@ -1,7 +1,11 @@
-# A one-time link for someone outside the install (a client's lawyer, say) to
-# put a sign-in into one empty vault entry, so it never passes through an
-# agent or a chat (Tool::AskOutsideForSignIn, docs/passwords.md). The agent
-# asks for it and the person approves each one; the agent sends it on.
+# A one-time link for someone outside the install (a client's lawyer, say),
+# or the owner herself by text or email, to put a sign-in into one empty
+# vault entry, or a new one when the agent gave its site, so it never passes
+# through an agent or a chat (Tool::AskOutsideForSignIn, docs/passwords.md).
+# The agent asks for it and the person approves each one; the agent sends it on.
+# Security answers typed with it go to the vault with the sign-in. Files
+# attached to it are sealed in this row (`files`), never shown back, and
+# reach only the agent's computer (Tool::SaveSignInFile).
 #
 # Only its token's digest is kept. Opening it only shows the form, since mail
 # scanners fetch links; the first submit uses it up before anything is
@@ -11,11 +15,20 @@
 # never to the database, a job, the log or the thread; the agent hears only
 # whether the entry was filled.
 class SignInLink < ApplicationRecord
+  encrypts_content :name, :address
+  serialize :files, coder: JSON
+  encrypts :files, support_unencrypted_data: false
+  self.filter_attributes += %i[ files ]
+
   LASTS = 30.minutes
   # How long a write begun just before the end may still take: passbolt-save's
   # own limit, with room. Only then is a link used with no outcome lost.
   WRITE_LIMIT = 1.minute
   OUTCOMES = %w[ filled failed revoked expired lost ].freeze
+  # What one link may carry: a requisition or a card's photos, not an archive.
+  MOST_FILES = 5
+  MOST_BYTES = 10.megabytes
+  MOST_ANSWERS = 3
 
   belongs_to :conversation
   belongs_to :invocation
@@ -29,9 +42,9 @@ class SignInLink < ApplicationRecord
 
   class << self
     # The link and its token, which nothing here keeps.
-    def issue!(invocation, entry_id:, name:)
+    def issue!(invocation, entry_id:, name:, address: nil)
       token = SecureRandom.base58(40)
-      link = invocation.conversation.sign_in_links.create!(invocation: invocation, entry_id: entry_id, name: name,
+      link = invocation.conversation.sign_in_links.create!(invocation: invocation, entry_id: entry_id, name: name, address: address,
         token_digest: digest(token), expires_at: LASTS.from_now)
       SignInLinkExpiryJob.set(wait_until: link.expires_at + WRITE_LIMIT).perform_later(link)
       [ link, token ]
@@ -43,6 +56,13 @@ class SignInLink < ApplicationRecord
     end
 
     def digest(value) = Digest::SHA256.hexdigest(value.to_s)
+
+    # Why these uploads can't go with a link, or nil when they can.
+    def files_refusal(uploads)
+      if uploads.size > MOST_FILES then "Attach up to #{MOST_FILES} files."
+      elsif uploads.sum(&:size) > MOST_BYTES then "Attach up to #{MOST_BYTES / 1.megabyte} MB in all."
+      end
+    end
   end
 
   def open? = used_at.nil? && outcome.nil? && expires_at.future?
@@ -65,12 +85,18 @@ class SignInLink < ApplicationRecord
     claimed
   end
 
-  # Writes what the visitor typed into the entry, once: "filled", "failed",
-  # or nil when the link was not open to it. A failed write is not retried
-  # through this link; the person sends a new one.
-  def fill(username:, password:, account: nil)
+  # Writes what the visitor typed into the entry, or a new one, once:
+  # "filled", "failed", or nil when the link was not open to it. A failed
+  # write is not retried through this link; the person sends a new one. Files
+  # are kept only with a sign-in that was saved.
+  def fill(username:, password:, account: nil, answers: [], files: [])
     return unless claim
-    DurableAssistants::Passbolt.fill(agent, entry_id, username: username, password: password, account: account)
+    if entry_id
+      DurableAssistants::Passbolt.fill(agent, entry_id, username:, password:, account:, answers:)
+    else
+      DurableAssistants::Passbolt.save(agent, name:, address:, username:, password:, account:, answers:)
+    end
+    self.files = files.map { sealed(it) }.presence
     finish("filled")
   rescue DurableAssistants::Passbolt::Error
     finish("failed")
@@ -99,7 +125,7 @@ class SignInLink < ApplicationRecord
   # What the agent is told: whether the entry was filled, never with what.
   def report
     case outcome
-    when "filled" then "The sign-in link for #{name} was filled: the entry now has a sign-in. Use it with sign_in_with_saved_password."
+    when "filled" then "The sign-in link for #{name} was filled: the entry now has a sign-in. Use it with sign_in_with_saved_password.#{attached}"
     when "failed" then "The sign-in link for #{name} was not filled: what was typed could not be saved to the password manager, " \
       "and the link is used up. Ask the person whether to send a new one."
     when "revoked" then "The sign-in link for #{name} was not filled: #{revoked_by&.name || "the person"} revoked it."
@@ -109,7 +135,22 @@ class SignInLink < ApplicationRecord
     end
   end
 
+  # An attached file's bytes, by its name, or nil.
+  def file_named(name) = Array(files).find { it["name"] == name }
+
   private
+    def sealed(upload)
+      name = ActiveStorage::Filename.new(upload.original_filename.to_s).sanitized.first(200).presence || "file"
+      { "name" => name, "type" => upload.content_type.to_s.first(100), "size" => upload.size,
+        "data" => Base64.strict_encode64(upload.read) }
+    end
+
+    def attached
+      return if files.blank?
+      " The person also attached #{files.size == 1 ? "a file" : "#{files.size} files"}: #{files.pluck("name").join(", ")}. " \
+        "Save one on your computer with save_sign_in_file when you need it."
+    end
+
     def finish(result)
       update!(outcome: result)
       tell

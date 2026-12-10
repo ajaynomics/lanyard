@@ -38,15 +38,44 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
     assert_nil agent.conversation.durable_id
   end
 
+  test "a self-serve workspace at its agent limit refuses New agent on a page saying how to get one; blank or ordinary is unlimited" do
+    workspace = @agent.workspace
+    workspace.update!(self_serve: true)
+    assert_difference -> { workspace.agents.count } do
+      post agents_path, params: { agent: { name: "Unlimited helper" } }
+    end
+
+    # The test install's operator is an admin, who has no limit.
+    with_setting(:access, :admins, []) do
+      with_setting(:app, :self_serve_agent_limit, 2) do
+        assert_no_difference -> { Agent.count } do # tenancy-ok: counts every agent, to show none was made anywhere
+          post agents_path, params: { agent: { name: "One too many" } }
+        end
+        assert_response :forbidden
+        assert_select "h1", I18n.t("agents.limit.heading")
+
+        workspace.agents.find_by!(name: "Unlimited helper").destroy!
+        assert_difference -> { workspace.agents.count } do
+          post agents_path, params: { agent: { name: "Room again" } }
+        end
+
+        workspace.update!(self_serve: false)
+        assert_difference -> { workspace.agents.count } do
+          post agents_path, params: { agent: { name: "Ordinary helper" } }
+        end
+      end
+    end
+  end
+
   test "New agent shows the address the name would get, numbered past one taken, and says who can change the address" do
     with_setting(:mail, :domain, "agents.example") do
       with_setting(:mail, :smtp_address, "smtp.agents.example") do
         get new_agent_path
-        assert_select "turbo-frame#agent_address #agent_address_hint", text: /Only its workspace's owner can change its address later/
+        assert_select "turbo-frame#agent_address #agent_address_hint", text: /Only its workspace’s owner can change its address later/
 
         get agents_address_path(name: "  Garden   planner ")
         assert_select "turbo-frame#agent_address strong", "garden-planner@agents.example"
-        assert_select "#agent_address_hint", text: /Only its workspace's owner can change its address later/
+        assert_select "#agent_address_hint", text: /Only its workspace’s owner can change its address later/
 
         get agents_address_path(name: "Assistant")
         assert_select "turbo-frame#agent_address strong", "assistant-2@agents.example"
@@ -88,7 +117,7 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
         end
 
         get agents_address_path(name: "Jordan Two", email_name: "jordan")
-        assert_select "#agent_address_hint .field__error", "That address is another agent's."
+        assert_select "#agent_address_hint .field__error", "That address is another agent’s."
         get agents_address_path(name: "Jordan Two", email_name: "Me nu")
         assert_select "#agent_address_hint .field__error", /only lowercase letters/
       end
@@ -117,6 +146,8 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "Chief of Staff", avery.title
 
     get conversations_path
+    assert_select "##{dom_id(avery, :card)} .agent-card__role", text: "Chief of Staff"
+    get conversations_path(lens: "list")
     assert_select "#conversations .conversation-row__name", text: "Avery Reyes"
     assert_select "#conversations .conversation-row__name + .conversation-row__time + .conversation-row__title", text: "Chief of Staff"
     get conversation_path(avery.conversation)
@@ -141,7 +172,7 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
         get agent_path(@agent)
         assert_select "#agent_identity input[name='agent[name]'][value='Assistant']"
         assert_select "#agent_identity #agent_email_address input[name='agent[email_name]'][value='assistant']"
-        assert_select "#agent_identity", text: /Only its workspace's owner changes the address/
+        assert_select "#agent_identity", text: /Only its workspace’s owner changes the address/
 
         patch agent_path(@agent), params: { agent: { name: "  Sam ", email_name: "helper", time_zone: "UTC" } }
         assert_equal [ "Sam", "assistant@agents.example", "UTC" ], @agent.reload.then { [ it.name, it.email_address, it.time_zone ] }
@@ -149,7 +180,7 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
         @agent.user.start_agent("Travel")
         patch agent_path(@agent), params: { agent: { name: "Travel" } }
         assert_response :unprocessable_entity
-        assert_select "#agent_name_error", "Name is another agent's"
+        assert_select "#agent_name_error", "Name is another agent’s"
         assert_equal "Sam", @agent.reload.name
       end
     end
@@ -189,7 +220,7 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
 
     assert_response :unprocessable_entity
     assert_select "input#agent_name[aria-invalid=true][aria-describedby~=agent_name_error]"
-    assert_select "p.field__error#agent_name_error", "Name can't be blank"
+    assert_select "p.field__error#agent_name_error", "Name can’t be blank"
     assert_select "textarea#agent_purpose", "Plans trips."
   end
 
@@ -231,7 +262,7 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
     Rails.application.config.x.pi_durable = Rails.application.config.x.pi_durable.merge(claude_routes: [ "main", "owner@example.test" ])
     get agent_path(@agent)
     assert_equal [ "", "main", "owner@example.test" ], css_select("select[name='agent[claude_route]'] option").map { it["value"].to_s }
-    assert_select "select[name='agent[claude_route]'] option[value='']", "The install's order"
+    assert_select "select[name='agent[claude_route]'] option[value='']", "The install’s order"
     assert_select "select[name='agent[claude_route]'] option[value='owner@example.test']", "owner@example.test"
     assert_no_match %r{/srv/lending}, response.body
     assert_select "#agent_claude_route_dropped", count: 0
@@ -248,7 +279,7 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
     @agent.update_columns(claude_route: "retired")
     get agent_path(@agent)
     assert_select "select[name='agent[claude_route]'] option[selected][value=retired]"
-    assert_select "#agent_claude_route_dropped", /retired is no longer one of this server's Claude accounts/
+    assert_select "#agent_claude_route_dropped", /retired is no longer one of this server’s Claude accounts/
   end
 
   test "with the sidecar unreachable, every allowed model is offered with every level, but ChatGPT's, which can't be known signed in" do
@@ -256,7 +287,8 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
     get agent_path(@agent)
 
     assert_response :success
-    assert_select "select[name='agent[model]'] option", Agent.models.grep_v(%r{\Aopenai-(codex|chatgpt)/}).size
+    assert_select "select[name='agent[model]'] option", Agent.models_for(@agent.workspace).grep_v(%r{\Aopenai-(codex|chatgpt)/}).size
+    assert_select "select[name='agent[model]'] option[value^='gateway/']", 0, "not a client workspace (AiGateway)"
     assert_select "select[name='agent[model]'] option[value^='openai-codex/']", 0
     assert_select "select[name='agent[model]'] option[value^='openai-chatgpt/']", 0
     assert_select "select[name='agent[model]'] option[value='anthropic/claude-sonnet-5-5']", "Claude Sonnet 5.5 · Subscription", "named in words, not by its route"
@@ -435,6 +467,56 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "an agent's page is at its person's username and its handle; the old address and a left username send there for good" do
+    @agent.user.update!(username: "maya")
+    address = "/maya/agents/#{@agent.handle}"
+
+    get address
+    assert_response :success
+    assert_select "h1", @agent.name
+    assert_select ".settings-nav a[href=?]", address, minimum: 1, message: "the sidebar links to it there"
+
+    get agent_path(@agent)
+    assert_response :moved_permanently
+    assert_redirected_to address
+
+    @agent.user.update!(username: "maya-k")
+    get address
+    assert_response :moved_permanently
+    assert_redirected_to "/maya-k/agents/#{@agent.handle}"
+
+    get "/maya-k/agents/nobody"
+    assert_response :not_found
+  end
+
+  test "her card on home links to her page at her address" do
+    @agent.user.update!(username: "maya")
+    get root_path
+    assert_select "##{dom_id(@agent, :home)} a[href=?]", "/maya/agents/#{@agent.handle}", text: @agent.name
+  end
+
+  test "before its person has a username, an agent's page stays at its id" do
+    assert_nil @agent.user.username
+    get agent_path(@agent)
+    assert_response :success
+  end
+
+  test "a member of its workspace opens it at its address; someone outside it, or naming another person, finds nothing" do
+    owner = @agent.user.tap { it.update!(username: "maya") }
+    shared = Workspace.create!(name: "Shop").tap { it.memberships.create!(user: owner, role: "owner") }
+    agent = owner.start_agent("Ada", workspace: shared)
+
+    sign_in_via_ajent(subject: "member", email: "member@example.com")
+    member = User.find_by!(oidc_sub: "member").tap { it.update!(username: "sam") } # tenancy-ok: the person this test signed in
+    shared.memberships.create!(user: member, role: "member")
+    get "/maya/agents/#{agent.handle}"
+    assert_response :success
+    get "/sam/agents/#{agent.handle}"
+    assert_response :not_found, "Sam did not make her"
+    get "/maya/agents/#{@agent.handle}"
+    assert_response :not_found, "Maya's own workspace is not Sam's"
+  end
+
   private
     def assert_email_off(address)
       shown = response.body.index(address)
@@ -442,4 +524,21 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
       assert_operator response.body.rindex("<!--email_off-->", shown) || -1, :>, response.body.rindex("<!--/email_off-->", shown) || -1
       assert response.body.index("<!--/email_off-->", shown), "the region is closed after #{address}"
     end
+
+  test "the owner switches AI assistant into its email signature from its Settings; it starts off" do
+    get agent_path(@agent)
+    assert_select "#agent_signature label", text: /Add “AI assistant” to her email signature/
+    assert_select "#agent_signature", text: /Off unless you turn it on\./
+    assert_select "#agent_signature form[action=?] input[role=switch][name='agent[ai_assistant_signature]']", agent_path(@agent)
+    assert_select "#agent_signature input[name='agent[ai_assistant_signature]'][checked]", count: 0
+
+    patch agent_path(@agent), params: { agent: { ai_assistant_signature: "1" } }
+    assert_response :see_other
+    assert @agent.reload.ai_assistant_signature?
+    get agent_path(@agent)
+    assert_select "#agent_signature input[name='agent[ai_assistant_signature]'][checked]"
+
+    patch agent_path(@agent), params: { agent: { ai_assistant_signature: "0" } }
+    assert_not @agent.reload.ai_assistant_signature?
+  end
 end

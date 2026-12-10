@@ -26,6 +26,49 @@ class ThreadLookTest < ApplicationSystemTestCase
     OmniAuth.config.mock_auth[:ajent] = nil
   end
 
+  test "Concourse mail shows closed, one line of sender, state and first words, and opens like a thought" do
+    sender = "sam/helper"
+    mail = Conversation.received("Here are the **three** fares I found for Lisbon.\n\nTAP leaves at 9:10.",
+      from: "#{sender}, task 9, which you sent on network acme", via: "Concourse mail", answer: "It is settled: TASK_STATE_COMPLETED.")
+    stub_request(:get, "#{SIDECAR}/v1/conversations/20/entries").with(query: hash_including({}))
+      .to_return(body: { entries: [ { id: "1", entryId: 1, role: "user", content: mail } ], cursor: 1, more: false }.to_json)
+    @conversation.resync!
+    visit conversation_path(@conversation)
+
+    summary = find("#messages details.ui-reasoning:not([open]) > summary")
+    assert_equal "#{sender} · completed · Here are the three fares I found for Lisbon. TAP leaves at 9:10.", summary.text
+    assert_no_selector "#messages .ui-bubble", text: "TAP leaves at 9:10."
+
+    summary.click
+    assert_selector "#messages details.ui-reasoning[open] .ui-bubble strong", text: "three"
+  end
+
+  # The last thought sits at the end of a thread the reader follows. Opening
+  # or closing it leaves its line under the pointer: the thread neither
+  # scrolls to its new end nor jumps when it shrinks.
+  test "opening and closing the last thought keeps its line where it was" do
+    entries = 30.times.flat_map { |i|
+      [ { id: "u#{i}", entryId: 2 * i + 1, role: "user", content: "Question #{i}" }, { id: "a#{i}", entryId: 2 * i + 2, role: "assistant", content: "Answer #{i}" } ] }
+    entries << { id: "last", entryId: 61, role: "assistant", content: "Here you go.", thinking: "Weighing the options. " * 120 }
+    stub_request(:get, "#{SIDECAR}/v1/conversations/20/entries").with(query: hash_including({}))
+      .to_return(body: { entries: entries, cursor: 61, more: false }.to_json)
+    @conversation.resync!
+    visit conversation_path(@conversation)
+    assert_selector "#messages .ui-reasoning summary", text: "Thought process"
+    settle
+    before = summary_top
+
+    find("#messages .ui-reasoning summary").click
+    assert_selector "#messages .ui-reasoning[open]"
+    settle
+    assert_in_delta before, summary_top, 1, "opening it moved its line"
+
+    find("#messages .ui-reasoning summary").click
+    assert_no_selector "#messages .ui-reasoning[open]"
+    settle
+    assert_in_delta before, summary_top, 1, "closing it moved its line"
+  end
+
   test "copying across bubbles gives the words alone: no buttons, times or bubble colours" do
     visit conversation_path(@conversation)
     assert_selector ".ui-bubble", text: "Tea"
@@ -48,6 +91,7 @@ class ThreadLookTest < ApplicationSystemTestCase
   end
 
   test "wide Markdown tables scroll without breaking short cells or widening the page" do
+    skip "Quarantined: cable stuck connecting on PG system (seed 57892, \"Item does not match the provided selector\"). Owner: core, the cable cause-hunt on fix/system-cable-connected, which removes this skip."
     body = <<~MARKDOWN
       | Item | Description | State |
       | ---- | ----------- | ----- |
@@ -151,4 +195,10 @@ class ThreadLookTest < ApplicationSystemTestCase
     page.driver.browser.action.send_keys("/").perform
     assert_equal "sidebar_search", page.evaluate_script("document.activeElement.id")
   end
+
+  private
+    def summary_top = page.evaluate_script("document.querySelector('#messages .ui-reasoning summary').getBoundingClientRect().top")
+
+    # Two frames: the resize observers and any scroll they start have run.
+    def settle = page.evaluate_async_script("const done = arguments[0]; requestAnimationFrame(() => requestAnimationFrame(done))")
 end

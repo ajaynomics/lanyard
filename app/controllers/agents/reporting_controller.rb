@@ -9,7 +9,7 @@ module Agents
       value = params.expect(reporting: [ :parent_id ]).fetch(:parent_id).to_s
       raise ActionController::BadRequest unless value.empty? || value.match?(/\A[1-9]\d*\z/)
 
-      moved = @agent.with_lock do
+      moved = @agent.with_reporting_lock do
         next false unless @agent.workspace_id == Current.workspace.id && @agent.owned_by?(Current.user)
         @agent.update(parent_id: value.presence)
       end

@@ -52,6 +52,20 @@ class ModelCatalogTest < ActiveSupport::TestCase
     assert_equal "GPT-6.1 Sol · API key", ModelCatalog::Choice.new(id: "openai/gpt-6.1-sol", name: "GPT-6.1 Sol", thinking_levels: []).option_label
   end
 
+  # Antigravity comes only through Google's own agy CLI, run as a tool whose
+  # output is a tool result: never a model, a provider or a sign-in here.
+  test "neither Antigravity nor agy is a model, a provider, the default or a fallback" do
+    %w[ production development test ].each do |env|
+      config = Rails.application.config_for(:pi_durable, env: env)
+      assert_empty config[:models].grep(/antigravity|agy/i), env
+      assert_no_match(/antigravity|agy/i, config[:default_model].to_s, env)
+      assert_empty Array(config[:claude_routes]).grep(/antigravity|agy/i), env
+    end
+    [ ModelCatalog::PROVIDERS.keys, ModelCatalog::SOURCES.keys, ModelCatalog::SIGNED_IN_FIRST, Subscription::PROVIDERS.keys ].each do |names|
+      assert_empty names.grep(/antigravity|agy/i)
+    end
+  end
+
   test "signing in or out of a subscription forgets the cached catalogue, so the menus change at once" do
     install_sidecar_settings
     saved, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new

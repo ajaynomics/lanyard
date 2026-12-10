@@ -81,9 +81,10 @@ deleted.
 
 A direct message, or a group's post that mentions or answers the bot (above),
 also reaches the thread as from its sender in its chat: "Maya Reyes in
-Weekend plans", or "Sam in a direct message", with its text or caption, and
-the chat's id to answer with. Telegram's update id makes it arrive once,
-however often Telegram posts it. Alone or in a group, a message goes by the
+Weekend plans", or "Sam in a direct message", with its text or caption (any
+password in it masked, as in a text or a mail; the kept copy above is as
+it came), and the chat's id to answer with. Telegram's update id makes it
+arrive once, however often Telegram posts it. Alone or in a group, a message goes by the
 one rule for every channel (`docs/agent.md`, "The inbox: one rule for every channel"): from the agent's
 own person, known by the name Telegram shows, it goes in at the agent's next
 step; anyone else's waits in its inbox unless it opens with "urgent", "stop"
@@ -137,6 +138,16 @@ Telegram setting; there is no
 "Always" for every chat ([Permissions](permissions.md#always-with-exact-recipients)).
 Declined, nothing is sent.
 
+### Pinning: `telegram_pin`
+
+`telegram_pin` pins one of the bot's messages, by the chat and the
+`messageId` `telegram_send` answered (Telegram's `pinChatMessage`; the bot
+must be allowed to pin in that group). It asks exactly as a send does: every
+time, even where the install approves everything, unless the person answered
+**Always for this chat** for pins in that chat. A pin's grant is its own,
+listed and removable beside the send's. Pinning again changes nothing, so a
+pin Telegram didn't answer may simply be tried again.
+
 ### When Telegram doesn't answer
 
 Each send is recorded (`Dispatch`) before Telegram is asked, as a text or an
@@ -161,5 +172,5 @@ whether it sent.
 
 `telegram_send` and `telegram_file` are declared only for an agent with a bot
 where it can read the vault, so other agents keep their tool count;
-`telegram_messages` is looked up (`tool_search`), so reading costs
-no agent a declared tool.
+`telegram_messages` and `telegram_pin` are looked up (`tool_search`), so
+reading and pinning cost no agent a declared tool.

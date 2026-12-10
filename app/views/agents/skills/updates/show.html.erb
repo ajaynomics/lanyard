@@ -19,11 +19,11 @@
 </section>
 
 <% if @error %>
-  <p class="flash" data-kind="alert" role="alert">Couldn't check for an update: <%= @error %></p>
+  <p class="flash" data-kind="alert" role="alert">Couldn’t check for an update: <%= @error %></p>
 <% elsif @diff.nil? %>
   <p class="muted" id="update_none">This is the latest version. Nothing to update.</p>
 <% elsif @diff.empty? %>
-  <p class="muted" id="update_none">There's a newer commit, but nothing in this skill changed.</p>
+  <p class="muted" id="update_none">There’s a newer commit, but nothing in this skill changed.</p>
   <%= button_to "Move the pin to #{@sha.first(7)}", agent_skill_update_path(@agent, @skill), params: { sha: @sha }, class: "button", data: { variant: "outline" } %>
 <% else %>
   <section class="ui-group" aria-labelledby="update_changes">
@@ -45,7 +45,7 @@
   </section>
   <p class="muted">
     Applying fetches <code><%= @sha.first(7) %></code> and pins the skill to it.
-    If either version has files beside its SKILL.md, <%= @agent %> can't use the skill until you review it again.
+    If either version has files beside its SKILL.md, <%= @agent %> can’t use the skill until you review it again.
   </p>
   <div class="form__actions">
     <%= button_to "Apply update", agent_skill_update_path(@agent, @skill), params: { sha: @sha }, class: "button", form_class: "inline" %>

@@ -19,7 +19,7 @@ class Tool::MakeAgent < Tool
   def approval_title(arguments)
     name = arguments["name"].to_s.squish
     name = "#{name} (#{arguments["title"].squish})" if arguments["title"].present?
-    address = Agent.new(email_name: arguments["address"]).email_name || Agent.email_name_for(name)
+    address = Agent.new(email_name: arguments["address"]).email_name || Agent.email_name_for(name, user)
     at = " at #{address}@#{agent.workspace.agents_mail_domain}" if agent.workspace.agents_mail?
     bot = " and Campfire bot" if DurableAssistants::Campfire.admin?
     "Make #{name}#{at}, a permanent agent with its own computer#{bot}?"
@@ -31,7 +31,7 @@ class Tool::MakeAgent < Tool
   def call(name:, title: nil, address: nil, purpose: nil)
     made = user.start_agent(name.squish, title: title, purpose: purpose, email_name: address, workspace: agent.workspace)
     { made: made.name, title: made.title, address: made.email_address || made.email_name,
-      thread: Rails.application.routes.url_helpers.conversation_path(made.conversation) }.compact
+      thread: Rails.application.routes.url_helpers.conversation_page_path(made.conversation, only_path: true) }.compact
   rescue ActiveRecord::RecordInvalid => invalid
     raise Refusal, invalid.record.errors.full_messages.to_sentence
   end

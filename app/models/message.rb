@@ -1,6 +1,9 @@
 # One message of Rails' copy of a conversation (see Conversation#sync!).
 # Appended once per sidecar entry, in order, and shown as it arrives.
 class Message < ApplicationRecord
+  # Sealed on every write; a row from before reads as plaintext (EncryptsContent).
+  encrypts :content, :thinking, :calls, :sender
+
   include PromptCache
 
   SHOWN = %w[ user assistant toolResult summary ].freeze
@@ -18,10 +21,38 @@ class Message < ApplicationRecord
   has_many_attached :files
 
   scope :shown, -> { where(role: SHOWN).order(:entry_id, :id) }
+  # A peer's message over Concourse (Conversation.received). Marked when saved,
+  # so it is still found once its words are encrypted; a row from before the
+  # mark is read from its words.
+  scope :concourse_mail, -> {
+    messages = where(role: "user")
+    pattern = "[concourse mail from %"
+    if connection_pool.db_config.adapter == "postgresql"
+      # Match the ASCII-only folding of SQLite's LIKE.
+      messages.where(<<~SQL.squish, pattern)
+        concourse_mail = TRUE OR (concourse_mail IS NULL AND
+          translate(content, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" LIKE ?)
+      SQL
+    else
+      messages.where("concourse_mail = TRUE OR (concourse_mail IS NULL AND content LIKE ?)", pattern)
+    end
+  }
   # Finished replies (answer?), in SQL.
-  # A peer's message over Concourse (Conversation.received).
-  scope :concourse_mail, -> { where(role: "user").where("content LIKE ?", "[Concourse mail from %") }
   scope :answers, -> { where(role: "assistant").where("json_array_length(messages.tool_calls) = 0") }
+
+  # What SQL reads from its words, kept beside them for when it no longer can.
+  before_save { assign_attributes(content_metadata) }
+
+  def content_metadata = self.class.content_metadata(role, self[:content], tool_calls)
+
+  # Words a list may show: a person's or a reply's, not only whitespace, and
+  # not a reply made entirely of the markers entryView writes for its calls.
+  def self.content_metadata(role, content, calls)
+    words = content.to_s.delete(" \t\r\n")
+    { concourse_mail: role == "user" && content.to_s.downcase.start_with?("[concourse mail from "),
+      list_preview: role.in?(%w[ user assistant ]) && !words.empty? &&
+        !(role == "assistant" && calls.present? && words == calls.map { |call| "[tool:#{call['name']}]" }.join) }
+  end
 
   # A helper the agent started in the background works from the call's result, before it first reports.
   after_create_commit :helper_started, if: -> { role == "toolResult" && tool_name == "subagent" && !error }
@@ -34,12 +65,26 @@ class Message < ApplicationRecord
     Nokogiri::HTML5.fragment(Commonmarker.to_html(markdown.to_s)).text.squish
   end
 
+  # Markdown as a text: the words it shows, a line for each paragraph, list
+  # item and break, a list's numbers and bullets ("- ") kept, the markup gone.
+  def self.text_body(markdown)
+    html = Nokogiri::HTML5.fragment(Commonmarker.to_html(markdown.to_s))
+    html.css("ol").each do |list|
+      start = (list["start"] || 1).to_i
+      list.css("> li").each_with_index { |item, index| item.prepend_child(Nokogiri::XML::Text.new("#{start + index}. ", html.document)) }
+    end
+    html.css("ul > li").each { it.prepend_child(Nokogiri::XML::Text.new("- ", html.document)) }
+    html.css("br").each { it.replace(Nokogiri::XML::Text.new("\n", html.document)) }
+    html.css("p, li, h1, h2, h3, h4, h5, h6, pre, blockquote, tr").each { it.add_next_sibling(Nokogiri::XML::Text.new("\n", html.document)) }
+    html.text.lines.map(&:squish).compact_blank.join("\n")
+  end
+
   # A summary takes the thread's date with what it summarizes: the next message tells it again.
   after_create -> { conversation.update!(dated_on: nil) }, if: -> { role == "summary" }
 
   # The thread's date (Conversation#date_note) is the model's alone: no view, copy or edit shows it.
   def content = self.class.without_notices(super)
-  def self.without_notices(text) = text&.sub(Conversation::DATE_NOTE, "")&.sub(WORKFLOWS_CANCELLED, "")&.sub(HELPERS_CANCELLED, "")
+  def self.without_notices(text) = text&.delete_suffix(Computer::OLDER_IMAGE_NOTICE)&.sub(Conversation::DATE_NOTE, "")&.sub(WORKFLOWS_CANCELLED, "")&.sub(HELPERS_CANCELLED, "")
 
   def shown? = SHOWN.include?(role)
   def from_person? = role == "user" && (spoken? ? author_id.present? : !incoming)
@@ -85,8 +130,8 @@ class Message < ApplicationRecord
     def markdown? = channel.in?(%w[ Concourse Campfire Helper Workflow ])
   end
   CHANNELS = { "Concourse mail" => "Concourse", "Email" => "Email", "Text" => "Text", "Campfire" => "Campfire", "Telegram" => "Telegram", "Routine" => "Routine", "Task alarm" => "Task alarm", "Phone call" => "Phone call", "Helper" => "Helper", "Workflow" => "Workflow", "Approval" => "Approval", "Question" => "Question", Workspace::AgentSetup::HANDOFF_CHANNEL => "Manager" }.freeze
-  # Only a routine, which the person set up, comes in trusted.
-  RECEIVED_TRUSTED = /\A\[(Routine) from ([^\n]+?)\. [^\n]*\]\n\n(.*)\z/m
+  # A routine, which the person set up, comes in trusted; so does her own mail, verified as hers, which says so (ReceivedMail::OWNERS_OWN).
+  RECEIVED_TRUSTED = /\A\[(Routine|Email) from ([^\n]+?)\. [^\n]*\]\n\n(.*)\z/m
   RECEIVED_UNTRUSTED = /\A\[(#{CHANNELS.keys.map { Regexp.escape(it) }.join("|")}) from ([^\n]+)\.#{Regexp.escape(Conversation::UNTRUSTED)} [^\n]*\]\n\n(.*)\z/m
 
   def incoming
@@ -94,11 +139,43 @@ class Message < ApplicationRecord
     if (match = content.to_s.match(RECEIVED_UNTRUSTED))
       via, from, body = match.captures
       Incoming.new(sender: sender_of(via, from), channel: CHANNELS[via], body: body, trusted: false)
-    elsif (match = content.to_s.match(RECEIVED_TRUSTED)) && !match[0].include?(Conversation::UNTRUSTED)
+    elsif (match = content.to_s.match(RECEIVED_TRUSTED)) && !match[0].include?(Conversation::UNTRUSTED) &&
+        (match[1] == "Routine" || content.to_s.lines.first.include?(ReceivedMail::OWNERS_OWN))
       via, from, body = match.captures
       Incoming.new(sender: sender_of(via, from), channel: CHANNELS[via], body: body, trusted: true)
     end
   end
+
+  # The agent's replies that made the call with this id.
+  scope :placing, ->(call_id) {
+    replies = where(role: "assistant")
+    if connection_pool.db_config.adapter == "postgresql"
+      replies.where("CAST(messages.tool_calls AS jsonb) @> CAST(? AS jsonb)", [ { id: call_id } ].to_json)
+    else
+      replies.where("EXISTS (SELECT 1 FROM json_each(messages.tool_calls) WHERE json_extract(json_each.value, '$.id') = ?)", call_id)
+    end
+  }
+
+  # Where a Concourse task stands, as the note before its words says
+  # (ConcourseAgent#receive_in): the state an answer or a progress note names,
+  # a note on a task the agent sent, or a task sent to it.
+  def concourse_state
+    note = content.to_s.lines.first.to_s
+    note[/TASK_STATE_([A-Z_]+)/, 1]&.downcase&.tr("_", " ") || (note.include?("which you sent") ? "note" : "task")
+  end
+
+  # Mail or a text from a member of the agent's workspace, by their own address
+  # or number (Conversation::AnswerBack.member?), is shown as theirs. A member's
+  # text is named as theirs (Agent::IncomingText), so its number is read from
+  # the note's send_text. Either may be forged, so the agent still reads it as untrusted.
+  def from_member?
+    return false unless (incoming = self.incoming)&.channel.in?(%w[ Email Text ])
+    from = content.to_s[/\A[^\n]*use send_text to (\d+)/, 1] || incoming.sender.to_s[/<([^>]+)>\z/, 1] || incoming.sender
+    (contact = Workspace::Contact.normalize(from)).present? && Conversation::AnswerBack.member?(conversation.agent.workspace, contact)
+  end
+
+  # Someone else's message, marked "Not from you": not trusted, as a routine is, and not a member's own mail or text.
+  def from_someone_else? = (incoming = self.incoming).present? && !(incoming.trusted || from_member?)
 
   def said = from_person? ? content.to_s.sub(DOCUMENT_CHANGES, "").sub(ATTACHED_FILES, "") : content.to_s
   def document_changes? = from_person? && content.to_s.match?(DOCUMENT_CHANGES)
@@ -127,9 +204,7 @@ class Message < ApplicationRecord
   # The call, as the reply that made it holds it, whose result this is.
   def placed_call
     return unless role == "toolResult" && tool_call_id
-    reply = conversation.messages.where(role: "assistant")
-      .where("EXISTS (SELECT 1 FROM json_each(messages.tool_calls) WHERE json_extract(json_each.value, '$.id') = ?)", tool_call_id).last
-    reply&.tool_calls&.find { it["id"] == tool_call_id }
+    conversation.messages.placing(tool_call_id).last&.tool_calls&.find { it["id"] == tool_call_id }
   end
 
   private
@@ -160,7 +235,10 @@ class Message < ApplicationRecord
       # The reply is on the page now: its live copy goes in the same breath, or
       # it shows twice. A reply that calls a tool has more coming.
       conversation.clear_live(working: tool_calls.any?) if role == "assistant"
-      broadcast_remove_to conversation, target: ActionView::RecordIdentifier.dom_id(conversation, :empty) if from_person?
+      # Not while Gmail or Calendar is still offered: the greeting and Connect stay until she connects.
+      if from_person? && !Conversation::Opening.new(conversation.agent, person: author).connect_offer
+        broadcast_remove_to conversation, target: ActionView::RecordIdentifier.dom_id(conversation, :empty)
+      end
     end
 
     def fill_in(call)

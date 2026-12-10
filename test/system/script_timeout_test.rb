@@ -1,7 +1,7 @@
 require "application_system_test_case"
 
 # Capybara's evaluate_async_script sets the browser's script timeout to its
-# own two-second wait. The browser lives across tests, so a test after one
+# own wait (Capybara.default_max_wait_time). The browser lives across tests, so a test after one
 # that called it (CanvasTest's Copy) failed any script the browser took over
 # two seconds to answer (CI run 10181), not thirty.
 class ScriptTimeoutTest < ApplicationSystemTestCase

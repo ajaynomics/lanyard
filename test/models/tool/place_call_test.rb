@@ -8,12 +8,14 @@ class Tool::PlaceCallTest < ActiveSupport::TestCase
   TRIGGER = "http://10.0.0.9:8080/call".freeze
   TOKEN = "synthetic-trigger-token-0123".freeze
   NUMBER = "15555550123".freeze
+  PURPOSE = "Ask them to hold the order until six.".freeze
+  LINE = "16135550100".freeze
 
   setup do
     @maya = create_user(name: "Maya")
     @agent = @maya.agents.sole
     @conversation = create_conversation(@agent)
-    @agent.workspace.update!(approval_policy: "everything")
+    @agent.workspace.update!(approval_policy: "everything", phone_line: LINE)
     @voice = Rails.application.config.x.voice
     @previous_voice = @voice.dup
     @token_file = Tempfile.new("trigger-token").tap { it.write("#{TOKEN}\n"); it.close }
@@ -25,21 +27,45 @@ class Tool::PlaceCallTest < ActiveSupport::TestCase
     @token_file.unlink
   end
 
-  test "only the install's voice agent has it, and only with the trigger and its token set" do
+  test "any agent in a workspace with a line has it, not only the one bound to voice, and only with the trigger and its token set" do
     assert_includes tool_names(@agent), "place_call"
 
     other = @agent.workspace.agents.create!(user: @maya, name: "Robin", instructions: "Help.", model: @agent.model)
-    assert_not_includes tool_names(other), "place_call"
+    assert_includes tool_names(other), "place_call"
+    with_setting(:voice, :agent_id, nil) { assert_includes tool_names(@agent), "place_call" }
     %i[ call_trigger_url call_trigger_token_file ].each do |key|
       with_setting(:voice, key, nil) { assert_not_includes tool_names(@agent), "place_call", "without #{key}" }
     end
     with_setting(:voice, :enabled, false) { assert_not_includes tool_names(@agent), "place_call" }
   end
 
+  test "a client workspace never offers or runs the install voice tool (AiGateway)" do
+    assert_includes tool_names(@agent), "place_call"
+    trigger = stub_request(:post, TRIGGER).to_return(status: 202)
+    with_setting(:gateway, :workspace_ids, [ @agent.workspace_id.to_s ]) do
+      assert_not_includes tool_names(@agent.reload), "place_call"
+      assert placed_call(NUMBER, call_id: "client")[:isError]
+    end
+    assert_not_requested trigger
+  end
+
+  test "a self-serve workspace never offers or runs the install voice tool" do
+    assert_includes tool_names(@agent), "place_call"
+    @agent.workspace.update!(self_serve: true)
+    @agent.reload
+    @conversation.reload
+
+    trigger = stub_request(:post, TRIGGER).to_return(status: 202)
+    assert_not_includes tool_names(@agent), "place_call"
+    assert placed_call(NUMBER, call_id: "self-serve")[:isError]
+    assert_not_requested trigger
+  end
+
   test "any number in international form is sent once, as digits in a JSON body, with no card" do
     { "+442071838750" => "442071838750", "15555550123" => "15555550123", "4155550123" => "4155550123", "+8613800138000" => "8613800138000" }.each do |number, digits|
       trigger = stub_request(:post, TRIGGER)
-        .with(body: { number: digits }.to_json, headers: { "Content-Type" => "application/json", "Authorization" => "Bearer #{TOKEN}" }).to_return(status: 202)
+        .with(headers: { "Content-Type" => "application/json", "Authorization" => "Bearer #{TOKEN}" }) { |request| JSON.parse(request.body).values_at("number", "line", "purpose") == [ digits, LINE, PURPOSE ] }
+        .to_return(status: 202)
 
       result = placed_call(number, call_id: number)[:result]
       assert_equal [ "carrier_answered", digits ], result.values_at(:call, :number), number
@@ -179,12 +205,137 @@ class Tool::PlaceCallTest < ActiveSupport::TestCase
     [ Net::ReadTimeout, Errno::ECONNRESET, EOFError ].each_with_index do |problem, index|
       trigger = stub_request(:post, TRIGGER).to_raise(problem)
 
-      result = placed_call(call_id: "c#{index}")[:result]
+      result = nil
+      # The phone may have rung, so its transcript, or the news that none came, is still awaited.
+      assert_enqueued_jobs(1, only: OutboundCallReportJob) { result = placed_call(call_id: "c#{index}")[:result] }
       assert_equal "uncertain", result[:call], problem.name
+      assert_nil OutboundCall.find_by!(invocation: @conversation.invocations.find_by!(call_id: "c#{index}")).ended_at, problem.name
       assert_match(/\AThe request was sent, then cut off or timed out \(\w+\)\. The phone may have rung/, result[:note])
       assert_not_sent_again(trigger, "c#{index}")
       WebMock.reset!
     end
+  end
+
+  test "a call carries its purpose and its own key to the gateway, and is tied to the call that asked for it" do
+    stub_request(:post, TRIGGER).to_return(status: 202)
+
+    result = placed_call[:result]
+    placed = OutboundCall.sole
+    assert_equal @conversation.invocations.find_by!(call_id: "c1"), placed.invocation
+    assert_equal PURPOSE, placed.purpose
+    assert_requested(:post, TRIGGER, times: 1) { |request| JSON.parse(request.body) == { "number" => NUMBER, "line" => LINE, "purpose" => PURPOSE, "call" => placed.key } }
+    assert_equal Tool::PlaceCall::TRANSCRIPT, result[:transcript]
+    assert_enqueued_jobs 1, only: OutboundCallReportJob
+    assert_nil placed.ended_at
+  end
+
+  test "an answered call whose transcript never comes back is reported failed to its thread" do
+    install_sidecar_settings
+    stub_request(:post, TRIGGER).to_return(status: 202)
+    report = stub_request(:post, "#{SIDECAR}/v1/conversations/12/phone-reports")
+      .with { |request| JSON.parse(request.body)["content"].include?(OutboundCall::NO_TRANSCRIPT) }.to_return(body: { id: 7 }.to_json)
+    stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/12/entries}).to_return(body: { entries: [], cursor: nil }.to_json)
+
+    placed_call
+    travel OutboundCall::WAIT + 1.minute
+    perform_enqueued_jobs(only: OutboundCallReportJob)
+
+    assert_equal OutboundCall::NO_TRANSCRIPT, OutboundCall.sole.failure
+    assert_requested report, times: 1
+  ensure
+    remove_sidecar_settings
+  end
+
+  # A line whose answered call the gateway hands to the install's voice agent
+  # itself: the agent is on the call, so nothing comes back, and nothing failed.
+  test "a call the gateway says brings no transcript waits for none, and its thread is never told it failed" do
+    stub_request(:post, TRIGGER).to_return(status: 202, headers: { "Transcript" => "none" })
+    report = stub_request(:post, %r{phone-reports})
+
+    result = placed_call[:result]
+    assert_equal "carrier_answered", result[:call]
+    assert_nil result[:transcript]
+    placed = OutboundCall.sole
+    assert_not placed.failed?
+    assert placed.ended_at
+    assert placed.reported_at
+    # The hour's give-up, scheduled before ringing, finds it ended and changes nothing.
+    travel(OutboundCall::WAIT + 1.minute) { perform_enqueued_jobs(only: OutboundCallReportJob) }
+    assert_not placed.reload.failed?
+    assert_not_requested report
+  end
+
+  test "a call that dialled nothing waits for no transcript, and is closed with the tool's own note" do
+    stub_request(:post, TRIGGER).to_return(status: 503)
+    report = stub_request(:post, %r{phone-reports})
+
+    placed_call
+    placed = OutboundCall.sole
+    assert placed.failed?
+    assert placed.reported_at
+    note = placed.failure
+    travel(OutboundCall::WAIT + 1.minute) { perform_enqueued_jobs(only: OutboundCallReportJob) }
+    assert_equal note, placed.reload.failure, "the tool's own note stands"
+    assert_not_requested report
+  end
+
+  test "a call with no purpose is refused before any request" do
+    trigger = stub_request(:post, TRIGGER)
+    [ {}, { "purpose" => "" }, { "purpose" => "x" * 2_001 } ].each_with_index do |purpose, index|
+      outcome = Invocation.receive(@conversation, **invocation_arguments({ "number" => NUMBER }.merge(purpose), "np#{index}"))
+      assert outcome.deep_symbolize_keys[:isError], purpose.inspect
+    end
+    perform_enqueued_jobs(only: InvocationCallJob)
+    assert_not_requested trigger
+    assert_not OutboundCall.exists?
+  end
+
+  test "an agent in a workspace without its own line can't call, though another workspace has one" do
+    trigger = stub_request(:post, TRIGGER).to_return(status: 202)
+    @agent.workspace.update!(phone_line: nil)
+    create_user(name: "Bo").agents.sole.workspace.update!(phone_line: "16135550199")
+    @agent.reload
+    @conversation.reload
+
+    assert_not_includes tool_names(@agent), "place_call"
+    assert placed_call(call_id: "no-line")[:isError]
+    assert_not_requested trigger
+    assert_not OutboundCall.exists?
+  end
+
+  test "an agent not bound to voice calls on its own workspace's line" do
+    with_setting(:voice, :agent_id, create_user(name: "Bo").agents.sole.id.to_s) do
+      trigger = stub_request(:post, TRIGGER).with { |request| JSON.parse(request.body)["line"] == LINE }.to_return(status: 202)
+
+      assert_equal "carrier_answered", placed_call[:result][:call]
+      assert_requested trigger, times: 1
+    end
+  end
+
+  test "a call goes out on its own workspace's line, never another's" do
+    create_user(name: "Bo").agents.sole.workspace.update!(phone_line: "16135550199")
+    trigger = stub_request(:post, TRIGGER).with { |request| JSON.parse(request.body)["line"] == LINE }.to_return(status: 202)
+
+    assert_equal "carrier_answered", placed_call[:result][:call]
+    assert_requested trigger, times: 1
+  end
+
+  test "a line taken away after the call was asked for makes no call" do
+    trigger = stub_request(:post, TRIGGER)
+    assert_equal "waiting", receive({ "number" => NUMBER }, call_id: "c1")[:status]
+    @agent.workspace.update!(phone_line: nil)
+
+    assert run_call("c1")[:result][:error].present?
+    assert_not_requested trigger
+  end
+
+  test "a line is one workspace's: no other can take it, and only digits in international form are a line" do
+    other = create_user(name: "Bo").agents.sole.workspace
+    assert_not other.update(phone_line: "+#{LINE}")
+    assert other.errors[:phone_line].any?
+    other.update!(phone_line: " +1 613 555 0199 ")
+    assert_equal "16135550199", other.phone_line
+    [ "0613555", "phone", "1" * 16 ].each { |line| assert_not other.update(phone_line: line), line }
   end
 
   test "a job lost after beginning the call never begins it again, and past RUN_LIMIT the call may or may not have happened" do
@@ -197,6 +348,39 @@ class Tool::PlaceCallTest < ActiveSupport::TestCase
     outcome = receive({ "number" => NUMBER }, call_id: "c1")
     assert_equal "place_call: #{Invocation::LOST}", outcome[:result][:error]
     assert_not_requested trigger
+  end
+
+  # Row 49 (outbound call 23): a call the gateway never answered in time, whose
+  # job ended without its result, never ended. Only a result scheduled the
+  # hour's give-up, so the call stayed open, and its thread unheard, for good.
+  test "a call whose job ends unexpectedly while the phone rings still ends after the hour, and its thread hears it failed, once" do
+    install_sidecar_settings
+    [ OpenSSL::SSL::SSLError.new("unexpected eof"), Class.new(Exception).new("worker killed") ].each_with_index do |problem, index|
+      perform_enqueued_jobs
+      clear_enqueued_jobs
+      report = stub_request(:post, "#{SIDECAR}/v1/conversations/12/phone-reports").to_return(body: { id: 7 }.to_json)
+      stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/12/entries}).to_return(body: { entries: [], cursor: nil }.to_json)
+      stub_request(:post, TRIGGER).to_raise(problem)
+
+      receive({ "number" => NUMBER }, call_id: "lost#{index}")
+      begin
+        run_call("lost#{index}")
+      rescue Exception => escaped # rubocop:disable Lint/RescueException
+        raise unless escaped.equal?(problem)
+      end
+      placed = OutboundCall.find_by!(invocation: @conversation.invocations.find_by!(call_id: "lost#{index}"))
+      assert_nil placed.ended_at, problem.message
+
+      travel OutboundCall::WAIT + 1.minute do
+        perform_enqueued_jobs(only: OutboundCallReportJob)
+      end
+      assert placed.reload.ended_at, problem.message
+      assert_equal OutboundCall::NO_TRANSCRIPT, placed.failure, problem.message
+      assert_requested report, times: 1
+      WebMock.reset_executed_requests!
+    end
+  ensure
+    remove_sidecar_settings
   end
 
   private
@@ -220,9 +404,13 @@ class Tool::PlaceCallTest < ActiveSupport::TestCase
       receive({ "number" => number }, call_id: call_id)
     end
 
+    # Every call names its purpose unless a test says otherwise.
     def receive(arguments, call_id:)
+      Invocation.receive(@conversation, **invocation_arguments({ "purpose" => PURPOSE }.merge(arguments), call_id)).deep_symbolize_keys
+    end
+
+    def invocation_arguments(arguments, call_id)
       payload = invocation_payload(@conversation, tool: "place_call", arguments: arguments, call_id: call_id)
-      Invocation.receive(@conversation, task_id: payload[:taskId], call_id: call_id, tool: "place_call",
-        arguments: arguments, digest: payload[:digest]).deep_symbolize_keys
+      { task_id: payload[:taskId], call_id: call_id, tool: "place_call", arguments: arguments, digest: payload[:digest] }
     end
 end

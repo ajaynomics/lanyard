@@ -23,8 +23,8 @@ module DurableAssistants
     # `answers` are its security questions' answers, each {question, answer}.
     # `account` is a site's separate account box (an account or customer
     # number), saved as a line "Account: ..." in the entry's description.
-    SignIn = Data.define(:id, :name, :address, :username, :password, :answers, :account) do
-      def initialize(answers: [], account: nil, **) = super
+    SignIn = Data.define(:id, :name, :address, :addresses, :username, :password, :answers, :account) do
+      def initialize(addresses: nil, answers: [], account: nil, **) = super
       # The site's host, which the browser's page must be on to be filled. A
       # bare "example.com", as people often save it, means its https site.
       def host
@@ -66,11 +66,12 @@ module DurableAssistants
     def self.url = setting(:url).presence || DurableAssistants.kamal_url("passbolt")
 
     # What is shared with the agents: names and addresses, no passwords.
-    def self.sign_ins(agent)
-      read(agent, "list").map do |entry|
-        SignIn.new(id: entry["id"], name: entry["name"].to_s, address: entry["uri"].to_s, username: nil, password: nil)
-      end.sort_by { it.name.downcase }
+    def self.sign_ins(agent) = read(agent, "list").map { |entry| listed_sign_in(entry) }.sort_by { it.name.downcase }
+
+    def self.listed_sign_in(entry)
+      SignIn.new(id: entry["id"], name: entry["name"].to_s, address: entry["uri"].to_s, addresses: entry["uris"], username: nil, password: nil)
     end
+    private_class_method :listed_sign_in
 
     def self.find_by_name(agent, name)
       sign_ins(agent).find { it.name.casecmp?(name.to_s) } or raise Error, "Nothing called #{name} is shared with the agents."
@@ -78,11 +79,87 @@ module DurableAssistants
 
     # One entry with its password, its answers and its account, for the
     # browser and nothing else.
-    def self.sign_in(agent, id)
-      entry = read(agent, "read", id: id.to_s)
-      SignIn.new(id: id.to_s, name: entry["name"].to_s, address: entry["uri"].to_s, username: entry["username"].to_s,
+    def self.sign_in(agent, id) = secret_entry(read(agent, "read", id: id.to_s), id: id.to_s)
+
+    SCREEN_METADATA_UNAVAILABLE = "Saved passwords need a password manager that can check an exact item's site without reading its secret. This password manager connection cannot do that.".freeze
+
+    def self.screen_sign_in_choice(agent, name, include_vault_user: false)
+      connection = reachable_connection_for(agent)
+      require_screen_metadata(connection.first)
+      options = include_vault_user ? { include_vault_user: true } : {}
+      matches = read(agent, "list", connection:, **options).select { |entry| entry["name"].to_s.casecmp?(name) }
+      raise Error, "Nothing called #{name} is shared with the agents." if matches.empty?
+      raise Error, "More than one item is called #{name}. Use a unique saved sign-in name." unless matches.one?
+      entry = matches.first
+      [ listed_sign_in(entry), connection.first, screen_route_scope(connection), same_screen_connection(connection), vault_user_id(entry["vault_user_id"]) ]
+    end
+
+    def self.screen_sign_in_route(agent) = screen_route_scope(connection_for(agent))
+
+    def self.screen_sign_in_grant_scope(route, vault_user)
+      Digest::SHA256.hexdigest([ route, vault_user ].to_json) if route.present? && vault_user_id(vault_user)
+    end
+
+    def self.screen_sign_in_metadata(agent, id)
+      connection = reachable_connection_for(agent)
+      metadata, vault_user = screen_metadata(agent, id, connection)
+      return unless metadata
+      yield metadata, connection.first, screen_route_scope(connection), same_screen_connection(connection), vault_user
+    end
+
+    def self.screen_sign_in(agent, id, expected_vault_user: nil)
+      connection = reachable_connection_for(agent)
+      metadata, vault_user = screen_metadata(agent, id, connection)
+      return if expected_vault_user && expected_vault_user != vault_user
+      return unless metadata && yield(metadata, connection.first, screen_route_scope(connection), same_screen_connection(connection), vault_user)
+      return unless reachable_connection_for(agent.reload) == connection
+
+      # The secret read logs in separately. It must prove the same account
+      # before requesting a secret, even when local settings did not change.
+      options = vault_user ? { expected_vault_user: expected_vault_user || vault_user } : {}
+      entry = read(agent, "screen-read", id:, connection:, **options)
+      return unless entry.slice("id", "name", "uris") == metadata
+      return unless connection_for(agent.reload) == connection
+      secret_entry(entry, id:)
+    end
+
+    def self.screen_metadata(agent, id, connection)
+      require_screen_metadata(connection.first)
+      entry = read(agent, "metadata", id:, connection:, include_vault_user: true)
+      [ entry.slice("id", "name", "uris"), vault_user_id(entry["vault_user_id"]) ] if entry["id"] == id
+    end
+    private_class_method :screen_metadata
+
+    def self.vault_user_id(value)
+      value if value.is_a?(String) && value.match?(/\A[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\z/)
+    end
+    private_class_method :vault_user_id
+
+    def self.same_screen_connection(connection)
+      ->(holder) { connection_for(holder) == connection }
+    end
+    private_class_method :same_screen_connection
+
+    # Keep route provenance separate from the verified account and from the
+    # transient connection comparison. None of the secrets enter either digest.
+    def self.screen_route_scope(connection)
+      origin, _, _, user_source, server_source = connection
+      Digest::SHA256.hexdigest([ origin, user_source, server_source ].to_json)
+    end
+    private_class_method :screen_route_scope
+
+    def self.secret_entry(entry, id:)
+      SignIn.new(id:, name: entry["name"].to_s, address: entry["uri"].to_s, addresses: entry["uris"], username: entry["username"].to_s,
         password: entry["password"].to_s, answers: answers_in(entry), account: account_in(entry))
     end
+    private_class_method :secret_entry
+
+    def self.require_screen_metadata(origin)
+      raise Error, SCREEN_METADATA_UNAVAILABLE unless URI.parse(origin.to_s).scheme == "https"
+    rescue URI::InvalidURIError
+      raise Error, SCREEN_METADATA_UNAVAILABLE, cause: nil
+    end
+    private_class_method :require_screen_metadata
 
     # How long the id a name was found at is kept. An id never changes while
     # its entry exists, and each read is still made as the holder's own user,
@@ -136,21 +213,25 @@ module DurableAssistants
     # A sign-in a person typed for the agents (Tool::AskForSignIn), owned by
     # the agents' user. go-passbolt-cli takes a new password only as an
     # argument, so passbolt-save (passbolt-save/main.go, built into the image)
-    # creates it from standard input instead.
-    def self.save(agent, name:, address:, username:, password:)
+    # creates it from standard input instead. A secure form (SignInLink) may
+    # add an account and security answers, each {question, answer}.
+    def self.save(agent, name:, address:, username:, password:, account: nil, answers: [])
       raise Error, "A sign-in called #{name} is already saved; ask someone to change it in the password manager." if
         sign_ins(agent).any? { it.name.casecmp?(name.to_s) }
-      execute(agent, "passbolt-save", input: { name: name.to_s, uri: address.to_s, username: username.to_s, password: password.to_s }.to_json)
+      input = { name: name.to_s, uri: address.to_s, username: username.to_s, password: password.to_s,
+        account: account.to_s.squish.presence, answers: answers.presence }.compact
+      execute(agent, "passbolt-save", input: input.to_json)
     end
 
     # A sign-in someone outside typed into an empty entry (SignInLink).
     # passbolt-save's fill mode reads it on standard input, refuses an entry
     # that already has a password, puts the account in the entry's encrypted
     # description as the line account_in reads, and encrypts the secret again
-    # for everyone the entry is shared with.
-    def self.fill(agent, id, username:, password:, account: nil)
-      execute(agent, "passbolt-save", "fill",
-        input: { id: id.to_s, username: username.to_s, password: password.to_s, account: account.to_s.squish }.to_json)
+    # for everyone the entry is shared with. Security answers, each
+    # {question, answer}, join its custom fields, as answers_in reads them.
+    def self.fill(agent, id, username:, password:, account: nil, answers: [])
+      input = { id: id.to_s, username: username.to_s, password: password.to_s, account: account.to_s.squish, answers: answers.presence }
+      execute(agent, "passbolt-save", "fill", input: input.compact.to_json)
     end
 
     # The server and user every call reaches the vault with: the first whole
@@ -162,13 +243,17 @@ module DurableAssistants
     # agent holds (a connector's app).
     def self.connection_for(agent)
       workspace = agent.is_a?(Workspace) ? agent : agent&.workspace
-      user = [ agent, workspace ].compact.uniq.map { [ it.passbolt_private_key, it.passbolt_passphrase ] }.find { it.all?(&:present?) }
-      if workspace&.passbolt_url.present?
-        raise MissingVaultUser, "#{workspace}'s own password manager has no user set, so nothing is read from it or any other." unless user
-        [ workspace.passbolt_url, *user ]
-      else
-        [ url, *(user || [ setting(:private_key), setting(:passphrase) ]) ]
+      owner = [ agent, workspace ].compact.uniq.find { it.passbolt_private_key.present? && it.passbolt_passphrase.present? }
+      workspace_server = workspace&.passbolt_url.presence
+      if workspace_server && !owner
+        raise MissingVaultUser, "#{workspace}'s own password manager has no user set, so nothing is read from it or any other."
       end
+
+      user = owner ? [ owner.passbolt_private_key, owner.passbolt_passphrase ] : [ setting(:private_key), setting(:passphrase) ]
+      # A fallback can have identical settings without being the same binding.
+      user_source = owner ? [ owner.class, owner.id ] : :install
+      server_source = workspace_server ? [ Workspace, workspace.id ] : :install
+      [ workspace_server || url, *user, user_source, server_source ]
     end
     private_class_method :connection_for
 
@@ -186,18 +271,21 @@ module DurableAssistants
     end
     private_class_method :reachable_connection_for
 
-    def self.read(agent, operation, id: nil)
-      origin, key, passphrase = reachable_connection_for(agent)
+    def self.read(agent, operation, id: nil, connection: reachable_connection_for(agent), **screen_options)
+      origin, key, passphrase = connection
       raise Error, "Saved sign-ins are not set up here." if [ origin, key, passphrase ].any?(&:blank?)
 
       case URI.parse(origin).scheme
       when "https"
-        Native.call(origin:, key: key.to_s.gsub("\\n", "\n"), passphrase:, operation:, id:, internal_hosts: internal_hosts(origin))
+        Native.call(origin:, key: key.to_s.gsub("\\n", "\n"), passphrase:, operation:, id:, internal_hosts: internal_hosts(origin), **screen_options)
       when "http"
-        if operation == "list"
+        case operation
+        when "list"
           run(agent, "list", "resource", "--column", "id", "--column", "name", "--column", "uri")
-        else
+        when "read"
           run(agent, "get", "resource", "--id", id)
+        else
+          raise Error, SCREEN_METADATA_UNAVAILABLE
         end
       else
         raise Error, "The password manager could not be reached."
@@ -226,17 +314,20 @@ module DurableAssistants
       end
     rescue Errno::ENOENT
       raise Error, "The password manager's command is not installed."
+    rescue Errno::EACCES, Errno::ENOEXEC
+      raise Error, "The password manager's command could not be run."
     rescue JSON::ParserError
       raise Error, "The password manager answered with something unreadable."
     end
     private_class_method :execute
 
     # Its configuration file would live under XDG_CONFIG_HOME; a fresh, empty
-    # folder per call means only these settings apply. Kamal passes a
+    # folder per call means only these settings apply. PATH is the app's own,
+    # so the command is found where the app finds it (not a secret). Kamal passes a
     # multi-line secret with its newlines escaped, and an armored key cannot
     # be read on one line, so a literal \n is a newline again.
     def self.environment(home, origin, private_key, passphrase)
-      { "HOME" => home, "XDG_CONFIG_HOME" => home, "SERVERADDRESS" => origin, "INTERNAL_HOSTS" => internal_hosts(origin),
+      { **ENV.slice("PATH"), "HOME" => home, "XDG_CONFIG_HOME" => home, "SERVERADDRESS" => origin, "INTERNAL_HOSTS" => internal_hosts(origin),
         "USERPRIVATEKEY" => private_key.to_s.gsub("\\n", "\n"), "USERPASSWORD" => passphrase }
     end
     private_class_method :environment

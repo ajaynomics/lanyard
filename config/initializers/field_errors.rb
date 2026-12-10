@@ -10,6 +10,9 @@ Rails.application.config.action_view.field_error_proc = proc do |html_tag, insta
   messages = instance.object.errors.full_messages_for(method).to_sentence
   id = "#{field['id'] || "#{instance.object_name}_#{method}"}_error"
   field["aria-invalid"] = "true"
+  # A field that already names its message says it itself, outside its box (sign_ups/_error).
+  next field.to_html.html_safe if field["aria-describedby"].to_s.split.include?(id)
+
   field["aria-describedby"] = [ field["aria-describedby"], id ].compact.join(" ")
   "#{field.to_html}<p class=\"field__error\" id=\"#{id}\">#{ERB::Util.html_escape(messages)}</p>".html_safe
 end

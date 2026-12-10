@@ -1,7 +1,72 @@
 <% content_for :title, "Models · Settings" %>
 
 <header class="settings__header"><h1>Models</h1></header>
-<p class="muted">Your agents reach Claude and ChatGPT through subscriptions signed in here, once each, or Claude through an API key saved here. Each agent's model says which it uses; one never stands in for another. They are shared by every person's agents.</p>
+<p class="muted">Your agents reach their models through subscriptions signed in here, once each, or Claude through an API key saved here. Each agent’s model says which it uses; one never stands in for another. They are shared by every person’s agents.</p>
 <%# Named in full: Subscriptions::LoginsController renders this page too. %>
 <%= render partial: "subscriptions/subscription", collection: @subscriptions %>
 <%= render partial: "subscriptions/api_key", collection: @api_keys %>
+<%# Set by SubscriptionsController#index alone; a sign-in's page (Subscriptions::LoginsController) leaves them out. -%>
+<% if @lent %>
+  <section class="ui-group" id="lendings" aria-labelledby="lendings_title">
+    <h2 class="ui-group__title" id="lendings_title">Lent the Claude sign-in</h2>
+    <p class="muted">Self-serve workspaces and agents that think on this install’s Claude with no plan or key of their own.</p>
+    <% if @lent.any? %>
+      <ul class="ui-group__rows">
+        <% @lent.each do |borrower| %>
+          <% key = borrower.is_a?(Agent) ? :agent_id : :workspace_id %>
+          <li class="ui-row">
+            <span class="ui-row__label"><%= borrower %>
+              <span class="ui-row__detail"><%= borrower.is_a?(Agent) ? "Agent #{borrower.id}, in #{borrower.workspace}" : "Workspace #{borrower.id}" %></span>
+            </span>
+            <span class="ui-row__value">
+              <%= button_to "Take back", subscriptions_lending_path, method: :delete, params: { lending: { key => borrower.id } }, class: "button", form_class: "inline",
+                    data: { variant: "outline", turbo_confirm: "Take back the Claude sign-in from #{borrower}? Without a plan or key of its own it stops at its next message." } %>
+            </span>
+          </li>
+        <% end %>
+      </ul>
+    <% else %>
+      <p class="muted">None.</p>
+    <% end %>
+    <%= form_with scope: :lending, url: subscriptions_lending_path, class: "form", data: { turbo: false } do |form| %>
+      <div class="field">
+        <%= form.label :workspace_id, "Workspace number" %>
+        <%= form.number_field :workspace_id, class: "input", min: 1 %>
+      </div>
+      <div class="field">
+        <%= form.label :agent_id, "Or one agent’s number" %>
+        <%= form.number_field :agent_id, class: "input", min: 1 %>
+      </div>
+      <div class="form__actions"><%= form.submit "Lend", class: "button" %></div>
+    <% end %>
+  </section>
+<% end %>
+
+<% if @gateway_workspaces && AiGateway.offered? %>
+  <section class="ui-group" id="gateway_workspaces" aria-labelledby="gateway_workspaces_title">
+    <h2 class="ui-group__title" id="gateway_workspaces_title">Gateway models only</h2>
+    <p class="muted">These workspaces’ agents use only the gateway’s models, and no other workspace’s use them. Each agent moves to the same model on its new side.</p>
+    <% if @gateway_workspaces.any? %>
+      <ul class="ui-group__rows">
+        <% @gateway_workspaces.each do |workspace| %>
+          <li class="ui-row">
+            <span class="ui-row__label"><%= workspace %><span class="ui-row__detail">Workspace <%= workspace.id %></span></span>
+            <span class="ui-row__value">
+              <%= button_to "Turn off", subscriptions_gateway_workspace_path(workspace), method: :delete, class: "button", form_class: "inline",
+                    data: { variant: "outline", turbo_confirm: "Take #{workspace} off the gateway’s models? Its agents move to this install’s own." } %>
+            </span>
+          </li>
+        <% end %>
+      </ul>
+    <% else %>
+      <p class="muted">None.</p>
+    <% end %>
+    <%= form_with url: subscriptions_gateway_workspaces_path, class: "form", data: { turbo: false } do |form| %>
+      <div class="field">
+        <%= form.label :workspace_id, "Workspace number", for: "gateway_workspace_id" %>
+        <%= form.number_field :workspace_id, id: "gateway_workspace_id", class: "input", min: 1, required: true %>
+      </div>
+      <div class="form__actions"><%= form.submit "Turn on", class: "button" %></div>
+    <% end %>
+  </section>
+<% end %>

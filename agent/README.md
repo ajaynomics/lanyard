@@ -81,6 +81,55 @@ sidecar's storage folder, read from a private copy of it; the new thread
 starts with what the model saw there, as one `app.carried` entry, which the
 answer names (`carried`). Anything else is `invalid_carry`.
 
+## Protected post-call summaries and reports
+
+Both POST routes are private. Use the sidecar bearer (not the Rails callback
+bearer) and send `actorId` and `workspaceId` as the recorded nonblank strings
+for the conversation. Responses are JSON and not cacheable.
+
+- `/v1/conversations/:id/phone-summaries` takes `requestId`
+  (`voice-call-summary:<positive decimal Rails call ID, up to 19 digits>`),
+  `transcript` (nonblank text, at most 32 KiB UTF-8), `model` (the exact
+  offered `provider/modelId`), and `thinkingLevel` (one that model supports).
+  Send `claudeRoute` only to name a configured Claude subscription route.
+  If absent on a named-route install, only the first configured route is
+  used. If the binding cannot be proved, no model is called.
+- `200 {"summary":"…"}` confirms one finished summary, at most 2,000 UTF-8
+  bytes. `200 {}` means no confirmed result: for example a duplicate, a pause
+  or revoked permission, a refused or unavailable model/route, or a timeout.
+  An admitted request spends its one attempt in SQLite before dispatch.
+  Only its request-key marker is stored, not the transcript or the answer.
+  A lost response or a crash after that commit cannot be replayed. Rails
+  must not treat `{}` as an empty summary to publish.
+- The model sees only the fixed summary prompt and the transcript, not the
+  conversation, its tools, files, or agent definition. The sidecar checks
+  Rails permission before dispatch and again before releasing the answer.
+  No SDK retries, app or provider fallback, cache requests, or continuation.
+  With provider SDK debug logging enabled, no summary is attempted.
+  The attempt deadline is 20 seconds; the provider stream is cut at 512 KiB.
+  Some subscription APIs do not accept a requested token cap. These limits
+  do not change a provider's own retention policy. Allow more than 20 seconds
+  in the Rails client if it needs to receive the sidecar's deadline response.
+- `/v1/conversations/:id/phone-reports` takes `requestId` (nonblank string,
+  at most 1,024 characters) and `content` (nonblank text, at most 4,096 UTF-8
+  bytes). Rails must send only a final notice or result, never raw transcript
+  text. The first request appends one durable `app.message` entry with role
+  `user` and the request ID. A repeat with identical content appends nothing.
+  Both return `200 {}`. Rails pulls the entry; no agent turn, tools, phone
+  marker, or run notifications are started.
+
+Other responses are `400 invalid_json` for a malformed or non-object body,
+`401 unauthorized` for a missing/wrong bearer, `404 not_found` for an absent
+conversation or mismatched scope, `409 request_conflict` for a report key
+reused with different content, and `413 request_too_large` for JSON over
+256 KiB (summary) or 32 KiB (report). Both routes can return `422` with
+`invalid_actor`, `invalid_workspace`, `invalid_fields`, or `invalid_request`.
+The report may also return `invalid_content`. The summary may return
+`invalid_transcript`, `invalid_model`, `model_unavailable`,
+`invalid_thinking_level`, or `invalid_claude_route`. The usual `503 not_ready`
+and `500 operation_failed` (unexpected server failure) also
+apply. Error bodies are `{"error":"code"}`.
+
 ## Models
 
 Which models an agent may choose is Rails' allow-list (`config/pi_durable.yml`).
@@ -91,6 +140,15 @@ subscription signed in from Rails' owner console through
 
 - Claude: `CLAUDE_SUBSCRIPTION_FILE` (`claude-subscription.mjs`), never with
   `ANTHROPIC_API_KEY`.
+- The install's AI gateway: `GATEWAY_URL` and `GATEWAY_KEY`, both or neither
+  (`ai-gateway.mjs`, provider `gateway`). Claude's models from pi's catalogue,
+  at the catalogue's prices, under routes such as `gateway/bedrock/claude-opus-5-5`;
+  one key for the install, in the gateway's `apikey` header (or `GATEWAY_HEADER`'s). Only client
+  workspaces' agents use them, and only them: Rails says which
+  (`GATEWAY__WORKSPACE_IDS`, `AiGateway`) and is asked at every model request,
+  which says whether it goes to the gateway (`gateway`); a refusal stops the
+  run as `gateway_only` or `gateway_not_allowed`. Web search isn't offered on
+  these models yet.
 - ChatGPT: `CHATGPT_SUBSCRIPTION_FILE` (`chatgpt-subscription.mjs`, provider
   `openai-codex`, beside `openai`). The owner pastes back the
   `localhost:1455` address its sign-in ends on (`openai-codex-oauth.mjs`).

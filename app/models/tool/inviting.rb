@@ -29,11 +29,10 @@ module Tool::Inviting
   # else organises: nothing is mailed about either.
   def recipients = (guests + invitees).uniq
 
-  # The same rule as mail to those people: nothing asks when every one of them
-  # is on the install's list, and a person's "Always" with them covers the
-  # next one (Agent#allows?). When the event could not be read, who would be
-  # mailed is unknown, so it asks rather than slipping past.
-  def asks = (guests_known? && recipients.all? { Admission.listed?(it) }) ? nil : super
+  # Nothing asks when nobody would be mailed, and a person's "Always" with
+  # them covers the next one (Agent#allows?). When the event could not be
+  # read, who would be mailed is unknown, so it asks rather than slipping past.
+  def asks = (guests_known? && recipients.empty?) ? nil : super
 
   private
     # A tool that names people to invite says so; a delete names nobody.
@@ -82,10 +81,11 @@ module Tool::Inviting
     def guests_in_words = recipients.any? ? recipients.to_sentence : "its guests"
     def guests_take = recipients.one? ? "gets" : "get"
 
+    # An invitation is mail, so it counts against a self-serve workspace's daily new recipients (Workspace::OutboundContact).
     def invitation(invite)
       return { notSent: invite.attendees, why: NO_ACCOUNT % agent.name } unless own_address
       send_once(to: invite.attendees, sender: own_address, domain: own_address.split("@").last,
-        tool_name: self.class.tool_name, parts: invite.fingerprint_parts) do |message_id|
+        tool_name: self.class.tool_name, parts: invite.fingerprint_parts, recipients: invite.attendees) do |message_id|
         deliver(invite, message_id)
         { sent: invite.attendees, messageId: message_id }
       end

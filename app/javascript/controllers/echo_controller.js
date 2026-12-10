@@ -1,12 +1,8 @@
 import { Controller } from "@hotwired/stimulus"
+import { Turbo } from "@hotwired/turbo-rails"
 import { fileChip } from "controllers/attachments_controller"
 
-// Shows the person's message the moment they send it, with "Working…"
-// under it, before the server answers. Pictures and other files show from the
-// files being sent; the committed copy brings the stored ones. The echo stays until the committed
-// copy of the same words lands in the conversation, then goes; a send that
-// fails takes the echo away and puts the words back in the box. A queued copy
-// (below the reply) retires it too; one taken back to edit refills the box.
+// Echo a send while it is in flight. Restore the draft only on refusal.
 export default class extends Controller {
   static targets = ["message", "working"]
 
@@ -27,8 +23,11 @@ export default class extends Controller {
     if (!form.matches("[data-echo]")) return
     const field = form.querySelector("[name=content]")
     const text = field?.value.trim() ?? ""
-    const body = formSubmission?.body
-    const sent = name => body instanceof FormData ? body.getAll(name).filter(file => file instanceof File && file.size) : []
+    const body = formSubmission?.body instanceof FormData ? formSubmission.body : null
+    const id = form.id === "composer" && body?.get("request_id")
+    const author = form.dataset.authorId
+    const thread = this.messages.dataset.conversationId
+    const sent = name => body?.getAll(name).filter(file => file instanceof File && file.size) ?? []
     const pictures = sent("images[]")
     const files = sent("files[]")
     if (!text && !pictures.length && !files.length) return
@@ -47,7 +46,7 @@ export default class extends Controller {
     } else {
       echo.dataset.seen = this.sent(text)
     }
-    this.messages.querySelector(".chat__empty")?.remove()
+    this.messages.querySelector(".chat__empty:not([data-connect])")?.remove()
     this.messages.append(echo)
 
     const live = this.element.querySelector(".chat__live")
@@ -57,12 +56,32 @@ export default class extends Controller {
     const typed = field.tagName === "TEXTAREA"
     // The input event lets the box shrink and grow with the words it holds.
     if (typed) refill(field, "")
-    form.addEventListener("turbo:submit-end", ({ detail }) => {
-      if (detail.success) return
-      discard(echo)
-      // Nothing is working on words that never arrived.
+    const keepPage = e => {
+      const r = e.detail.fetchResponse
+      if (r.isHTML && (r.serverError || r.statusCode === 499)) e.preventDefault()
+    }
+    const beforeResponse = "turbo:before-fetch-response"
+    form.addEventListener(beforeResponse, keepPage)
+    form.addEventListener("turbo:submit-end", ({ detail: { success, fetchResponse: r } }) => {
+      form.removeEventListener(beforeResponse, keepPage)
+      if (success) return
       working?.remove()
-      if (typed && !field.value) refill(field, text)
+      if (r instanceof Turbo.FetchResponse && r.clientError && r.statusCode < 499) {
+        discard(echo)
+        if (typed && !field.value) refill(field, text)
+        return
+      }
+      if (id && author) {
+        this.recover = () => {
+          const input = this.element.querySelector("#composer_request_id")
+          if (input?.value !== id || input.form?.dataset.authorId !== author || this.messages.dataset.conversationId !== thread) return
+          if (![...this.messages.querySelectorAll(committed)].some(({ dataset }) => dataset.requestId === id && dataset.authorId === author)) return
+          input.value = crypto.randomUUID()
+          this.recover = null
+        }
+        this.recover()
+      }
+      if (echo.isConnected) echo.insertAdjacentHTML("beforeend", '<span class="message__usage" role="status">Not confirmed yet</span>')
     }, { once: true })
   }
 
@@ -78,6 +97,7 @@ export default class extends Controller {
 
   // One committed copy retires one echo of the same words, oldest first.
   retire() {
+    this.recover?.()
     const echoes = [ ...this.messages.querySelectorAll(":scope > [data-pending]") ]
     for (const echo of echoes) {
       const expanded = "expands" in echo.dataset
@@ -94,10 +114,12 @@ export default class extends Controller {
   // The person's messages on the page, committed or queued: those with these words, or all.
   sent(text) {
     const waiting = this.element.querySelectorAll(".chat__queued > [data-role=user]")
-    return [ ...this.messages.querySelectorAll(":scope > [data-role=user]:not([data-pending])"), ...waiting ]
+    return [ ...this.messages.querySelectorAll(committed), ...waiting ]
       .filter(message => text === undefined || words(message) === squish(text)).length
   }
 }
+
+const committed = ":scope > [data-role=user]:not([data-pending])"
 
 const refill = (field, value) => {
   field.value = value

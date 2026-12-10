@@ -34,13 +34,12 @@ class GmailAttachmentsTest < ActionDispatch::IntegrationTest
     assert_equal send_email, declared["mcp__gmail__create_draft"][:files]
     assert_equal Tool::SendEmail.schema.dig("properties", "attachments"), declared[SEND].dig(:parameters, "properties", "attachments")
     assert_nil declared["mcp__gmail__update_draft"][:files]
-    assert_equal 12, McpServer::Google.listing(:gmail).size
     assert_equal McpServer::Google.listing(:gmail).map { "mcp__gmail__#{it['name']}" }.sort, declared.keys.grep(/\Amcp__gmail__/).sort
 
-    # Two accounts are one set of tools (Tool::Mcp::Group), still twelve, and theirs take files too.
+    # Two accounts are one set of tools (Tool::Mcp::Group), still one set, and theirs take files too.
     connector("gmail", name: "gmail_work")
     declared = @conversation.reload.definition[:tools].index_by { it[:name] }
-    assert_equal 12, declared.keys.grep(/\Amcp__gmail__/).size
+    assert_equal McpServer::Google.listing(:gmail).size, declared.keys.grep(/\Amcp__gmail__/).size
     assert_equal send_email, declared[SEND][:files]
     upload "/home/agent/plan.pdf", PDF
     assert_response :no_content

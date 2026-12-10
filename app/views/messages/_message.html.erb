@@ -8,14 +8,22 @@
 <% incoming = message.incoming %>
 <% case incoming ? "incoming" : message.role %>
 <% when "incoming" %>
-  <%= render "ui/incoming", sender: incoming.sender, channel: incoming.channel, trusted: incoming.trusted, id: dom_id(message), data: { entry_id: message.entry_id, at: message.created_at.iso8601 } do %>
-    <%= render "messages/incoming_body", incoming: incoming %>
+  <%= render "ui/incoming", sender: incoming.sender, channel: incoming.channel, trusted: !message.from_someone_else?, id: dom_id(message), data: { entry_id: message.entry_id, at: message.created_at.iso8601 } do %>
+    <% if incoming.channel == "Concourse" %>
+      <%# A peer agent's mail opens like a thought: closed to one line of who, where the task stands and its first words. -%>
+      <%= render("ui/reasoning", summary: [ incoming.sender, message.concourse_state, Message.plain_text(incoming.body).truncate(80) ].compact_blank.join(" · ")) do %>
+        <%= render "messages/incoming_body", incoming: incoming %>
+      <% end %>
+    <% else %>
+      <%= render "messages/incoming_body", incoming: incoming %>
+    <% end %>
     <%= message_time message %>
   <% end %>
 <% when "user" %>
   <%# A skill the person invoked shows as its name and their words, not the skill's whole text. -%>
   <% skill = message.skill_name %>
-  <%= render "ui/message", align: :end, role: "user", id: dom_id(message), data: { entry_id: message.entry_id, at: message.created_at.iso8601, typed: (message.typed if skill) } do %>
+  <%= render "ui/message", align: :end, role: "user", id: dom_id(message), data: { entry_id: message.entry_id, at: message.created_at.iso8601,
+        typed: (message.typed if skill), request_id: (message.request_id if message.author_id), author_id: message.author_id } do %>
     <%# Everyone in a shared workspace gets the same broadcast, so each person's words carry their name. -%>
     <%= tag.p message.author.to_s, class: "message__author" if message.author && !message.conversation.agent.workspace.personal? %>
     <%= render "ui/images", images: message.images, alt: "Picture you sent" if message.images.attached? %>
@@ -28,11 +36,15 @@
   <% end %>
 <% when "assistant" %>
   <% text = message.content.gsub(/\[tool: [\w-]+\]/, "").strip %>
-  <%# A run that failed before its first word leaves an empty reply: nothing to show; the status says why. -%>
-  <% if text.present? || message.thinking.present? || message.tool_calls.any? %>
+  <%# A reply that failed, or ended with no words and nothing done, says so: the status that explained it is
+      gone by the next message. A stopped one (no error, nothing in it) leaves nothing to show. -%>
+  <% unanswered = text.blank? && message.tool_calls.none? && (message.error || message.thinking.present?) %>
+  <% if text.present? || message.thinking.present? || message.tool_calls.any? || unanswered %>
     <%= render "ui/message", align: :start, role: "assistant", avatar: message.conversation.agent, id: dom_id(message), data: { entry_id: message.entry_id, at: message.created_at.iso8601 } do %>
       <%= render "ui/reasoning", text: message.thinking if message.thinking.present? %>
       <%= render("ui/bubble") { render "ui/markdown", text: text } if text.present? %>
+      <%# A failed try may be retried, and answered just below: no advice to send again. -%>
+      <%= tag.p(message.error ? "This reply failed." : "This reply ended without any words.", class: "message__unanswered") if unanswered %>
       <% message.tool_calls.each do |call| %>
         <% if (invocation = invocations[call["id"]]) %>
           <%# Named, not `render invocation`: from a Conversations:: controller Rails would look under conversations/. -%>
@@ -41,15 +53,8 @@
           <%= render "messages/tool_call", call: call, result: results[call["id"]], invocations: invocations %>
         <% end %>
       <% end %>
-      <% if (miss = cache_miss_line(message)) %>
-        <p class="message__cache-miss" role="note"><%= miss %></p>
-      <% end %>
-      <%# The time leads the usage line, so a reply ends in one quiet line. -%>
-      <% if (usage = usage_line(message.usage)) %>
-        <p class="message__usage" title="Cost is an estimate at API prices: an API key is billed this way; a subscription is not billed per token."><%= message_time message %><span><%= usage %></span></p>
-      <% else %>
-        <%= message_time message %>
-      <% end %>
+      <%# What it used, and any cache miss, is in Details, under the status line, as the last reply's: a reply ends with its time alone. -%>
+      <%= message_time message %>
       <% if text.present? || message.answer? %>
         <div class="message__actions">
           <%= render "messages/copy", text: text if text.present? %>

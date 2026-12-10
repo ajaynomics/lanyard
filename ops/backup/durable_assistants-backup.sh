@@ -46,8 +46,8 @@ LOG="${BACKUP_LOG:-/var/log/${SERVICE}-backup.log}"
 WEB_FILTER="${BACKUP_WEB_FILTER:-^${SERVICE}-web}"
 AGENT_FILTER="${BACKUP_AGENT_FILTER:-^${SERVICE}-agent}"
 STORAGE=/rails/storage
-# config/database.yml's production databases, primary first. test/standards_test.rb
-# (S11) fails if one is added there and not here.
+# config/database.yml's production databases, primary first. test/backup_test.rb
+# fails if one is added there and not here.
 DATABASES=(production production_cache production_queue production_cable)
 
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || true

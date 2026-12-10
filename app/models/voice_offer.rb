@@ -4,7 +4,10 @@ require "openssl"
 # A signed OpenAI event authenticates delivery, not the person calling.
 class VoiceOffer
   MAX_BYTES = 32.kilobytes
+  OFFER_AGE = 30.seconds
+  OFFER_CLOCK_SKEW = 5.seconds
   ID = /\A[A-Za-z0-9_-]{1,128}\z/
+  NAME_ADDRESS = /\A(?:"[^"\\\r\n]*" ?|[A-Za-z0-9 ._-]*)<([^<>]+)>(?:;tag=[A-Za-z0-9_.!%*+\`'~-]+)?\z/
 
   def initialize(body, headers)
     @body, @id, @timestamp, @signature = body, headers["webhook-id"], headers["webhook-timestamp"], headers["webhook-signature"]
@@ -32,52 +35,47 @@ class VoiceOffer
     @refusal = check(event)
     return if @refusal
 
+    @created_at = event.fetch("created_at")
     { delivery_id: @id, event_id: event["id"], session_id: event.dig("data", "session_id"), body_digest: Digest::SHA256.hexdigest(@body) }
   rescue JSON::ParserError
     @refusal = "body is not JSON"
     nil
   end
 
+  def timing(now: Time.current)
+    age = now.to_f - @created_at
+    return :stale if age > OFFER_AGE
+    return :future if age < -OFFER_CLOCK_SKEW
+
+    :current
+  end
+
   # Which check an offer failed, by name only: never a value or a header.
   attr_reader :refusal
 
-  # The calling number, for Agent::VoiceCall::Reach to compare with the
-  # owner's and nothing else: never kept, logged or told to the agent. The user
-  # part of the one From header's sip:, sips: or tel: address; nil when there
-  # isn't exactly one From, or its address isn't a number.
-  def calling_number
-    froms = sip_headers.select { |header| header["name"].to_s.downcase.in?(%w[ from f ]) }
-    number_in(froms.sole["value"].to_s) if froms.one?
-  end
+  def calling_numbers = caller_assertion.calling_numbers
 
-  def caller_header_presence
-    names = sip_headers.map { |header| header["name"].to_s.downcase }
-    { from: names.intersect?(%w[ from f ]), asserted_identity: names.include?("p-asserted-identity") }
-  end
+  def caller_assertion_digest(secret:, target:) = caller_assertion.nonce_digest(secret:, target:)
 
   private
-    def sip_headers
-      Array(JSON.parse(@body).dig("data", "sip_headers")).grep(Hash)
+    def caller_assertion = (@caller_assertion ||= CallerAssertion.new(raw_sip_headers))
+
+    def raw_sip_headers
+      JSON.parse(@body).dig("data", "sip_headers")
     rescue JSON::ParserError, TypeError
-      []
+      nil
     end
 
     def check(event)
       return "event is not an object" unless event.is_a?(Hash)
       return "type is not live.transport.incoming" unless event["type"] == "live.transport.incoming"
-      return "created_at is not a number" unless event["created_at"].is_a?(Numeric)
+      created_at = event["created_at"]
+      return "created_at is not a number" unless created_at.is_a?(Numeric)
+      return "created_at is not a valid time" unless created_at.finite? && created_at >= 0
       return "event id is missing or malformed" unless event["id"].is_a?(String) && ID.match?(event["id"])
       data = event["data"]
       return "data is not an object" unless data.is_a?(Hash)
       return "data.type is not sip" unless data["type"] == "sip"
       "data.session_id is missing or malformed" unless data["session_id"].is_a?(String) && DurableAssistants::Live::SESSION.match?(data["session_id"])
-    end
-
-    # "Name" <sip:+14165550100@host>;tag=x, or the bare address: a quoted name
-    # may hold anything, so it goes first, then whatever is outside <>.
-    def number_in(from)
-      address = from.sub(/\A\s*"(?:[^"\\]|\\.)*"/, "")
-      address = address[/<([^<>]*)>/, 1] || address
-      address[/\A\s*(?:sips?|tel):(\+?[\d.()-]+)(?=[@;]|\z)/i, 1]
     end
 end

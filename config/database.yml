@@ -29,6 +29,24 @@ test:
 # Store production database in the storage/ directory, which by default
 # is mounted as a persistent Docker volume in config/deploy.yml.
 production:
+<% if Rails.env.production? && (stores = Rails.application.config.x.database_store)[:adapter].present? %>
+<% raise ArgumentError, "DATABASE_STORE__ADAPTER must be postgresql" unless stores[:adapter] == "postgresql" %>
+<% %i[primary cache queue cable].each do |store| %>
+<% url = stores[:"#{store}_url"].to_s %>
+<% unless url.start_with?("postgresql://", "postgres://") %>
+<% raise ArgumentError, "DATABASE_STORE__#{store.upcase}_URL must be a PostgreSQL URL" %>
+<% end %>
+  <%= store %>:
+    url: <%= url.to_json %>
+    max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>
+<% if store == :primary %>
+    # Bootstrap from migrations rather than the SQLite schema file.
+    schema_dump: false
+<% else %>
+    migrations_paths: db/<%= store %>_migrate
+<% end %>
+<% end %>
+<% else %>
   primary:
     <<: *default
     database: storage/production.sqlite3
@@ -49,3 +67,4 @@ production:
     <<: *default
     database: storage/production_cable.sqlite3
     migrations_paths: db/cable_migrate
+<% end %>

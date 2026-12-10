@@ -15,11 +15,13 @@
 # Pushable registers for Concourse's pushes and Listening reads the mail; this
 # delivers it: each new peer message becomes a message in the
 # agent's own thread, marked as untrusted peer mail with its
-# sender and task; answers to tasks this agent sent go to the thread or
-# branch that sent them, and progress notes on them are only kept on the
-# task. The sidecar keeps the first submission of each request id, so a
-# sweep that stops halfway is repeated safely.
+# sender and task; answers and notes on tasks this agent sent go to the
+# thread or branch that sent them, each once. The sidecar keeps the first
+# submission of each request id, so a sweep that stops halfway is repeated
+# safely.
 class ConcourseAgent < ApplicationRecord
+  encrypts_content :check_error
+
   include Bridge, Pushable, Listening
 
   RECHECK_AFTER = 1.minute
@@ -30,7 +32,7 @@ class ConcourseAgent < ApplicationRecord
   after_commit -> { agent.conversation&.broadcast_status_line },
     if: -> { saved_change_to_status? || saved_change_to_check_error? || saved_change_to_push_token? || saved_change_to_bridge_approved_at? }
 
-  encrypts :client_secret, :push_token
+  encrypts :client_secret, :push_token, support_unencrypted_data: false
 
   enum :status, %w[ admitted awaiting_approval declined disconnected ].index_by(&:itself), validate: true
   JOINED = %w[ admitted awaiting_approval ]
@@ -127,18 +129,23 @@ class ConcourseAgent < ApplicationRecord
         peer_task.deliver(message["messageId"])
       end
       # Held for a paused agent: the task stays open, and its sender knows why it waits.
-      peer_task.answer("TASK_STATE_WORKING", Conversation::Holding::PAUSED) if agent.paused?
+      if agent.paused?
+        peer_task.answer("TASK_STATE_WORKING", Conversation::Holding::PAUSED)
+      elsif agent.workspace.over_monthly_ceiling?
+        # Not held, so the task ends, and its sender knows why (Submission#deliver).
+        peer_task.answer("TASK_STATE_REJECTED", Conversation::Failure::MONTHLY_LIMIT_REFUSAL)
+      end
     rescue DurableAssistants::PiDurable::Client::Error, Conversation::Mismatch, Conversation::ImagesRefused, Conversation::Submission::Refused => problem
       # One task this agent cannot take must not hold up the rest; the next sweep tries it again.
       Rails.logger.warn("Concourse task #{task["id"]} not delivered: #{problem.class.name}")
     end
 
-    # A task this agent sent: an answer, a question or an end goes to the
-    # conversation that sent it, once per status. A note while the peer still
-    # works is only kept on the task, by its id, and starts no turn: most are
-    # "still on it", and the agent reads them with concourse_get if it needs
-    # to. A note it has yet to see when the task moves on goes before the
-    # answer, once. A bare change of state wakes nobody.
+    # A task this agent sent: each of the peer's messages with words goes to
+    # the conversation that sent it, once, by its id, even while the peer
+    # still works: it waits in the inbox like any mail, and the agent need
+    # not answer a note. One the agent read with concourse_get counts as
+    # read. An answer, a question or an end comes once per status. A bare
+    # change of state wakes nobody.
     def follow(client, peer_task)
       task = client.task(peer_task.task_id)
       state = task.dig("status", "state")
@@ -148,20 +155,17 @@ class ConcourseAgent < ApplicationRecord
       status_id = task.dig("status", "message", "messageId") if task.dig("status", "message", "role") == "ROLE_AGENT"
       from = "#{peer_task.peer}, task #{peer_task.task_id}, which you sent on network #{organization}"
       catch_up(peer_task, task, settled ? status_id : nil)
+      note = state == "TASK_STATE_WORKING" ? "A note on its progress; it is still working on it (TASK_STATE_WORKING)." : "A note it wrote while it worked; the task has moved on since."
 
-      replies_of(task).each do |message|
+      PeerTask.replies_of(task).each do |message|
         next if peer_task.delivered?(message["messageId"]) || (settled && message["messageId"] == status_id)
-        unless state == "TASK_STATE_WORKING"
-          receive_in peer_task, message["messageId"], PeerTask.text_of(message), from: from,
-            answer: "A note it wrote while it worked; the task has moved on since. Nothing to answer unless it asks.",
-            sent_at: time_of(message["timestamp"] || (stamp if message["messageId"] == status_id))
-        end
+        receive_in peer_task, message["messageId"], PeerTask.text_of(message), from: from, answer: "#{note} Nothing to answer unless it asks.",
+          sent_at: time_of(message["timestamp"] || (stamp if message["messageId"] == status_id))
         peer_task.deliver(message["messageId"])
       end
       return unless settled
 
-      # The status message's words come whole, even when it repeats a note:
-      # notes kept while the peer worked never reached the agent.
+      # The status message's words come whole, even when it repeats a note.
       summary = PeerTask.summary(task)
       receive_in peer_task, stamp, [ summary[:answer], *summary[:artifacts] ].compact.join("\n\n"), from: from,
         answer: "It #{state == "TASK_STATE_INPUT_REQUIRED" ? "asks a question" : "is settled"}: #{state}.#{" To answer, use concourse_send with this task_id." if state == "TASK_STATE_INPUT_REQUIRED"}",
@@ -174,19 +178,12 @@ class ConcourseAgent < ApplicationRecord
       Rails.logger.warn("Concourse task #{peer_task.task_id} not delivered: #{problem.class.name}")
     end
 
-    # The peer's messages on a task, oldest first, each with an id and words.
-    # Concourse's history holds them all; status.message repeats the newest.
-    def replies_of(task)
-      messages = Array(task["history"]) + [ task.dig("status", "message") ].compact
-      messages.select { it["role"] == "ROLE_AGENT" && it["messageId"].present? && PeerTask.text_of(it).present? }.uniq { it["messageId"] }
-    end
-
     # A task sent before progress notes were passed on (#66): the notes it
     # holds count as seen, so none arrives late; only an answer still to
     # come does.
     def catch_up(peer_task, task, pending_answer)
       return if peer_task.notes_followed?
-      seen = replies_of(task).map { it["messageId"] } - [ pending_answer ]
+      seen = PeerTask.replies_of(task).map { it["messageId"] } - [ pending_answer ]
       peer_task.update!(notes_followed: true, delivered_ids: peer_task.delivered_ids | seen)
     end
 
@@ -201,11 +198,11 @@ class ConcourseAgent < ApplicationRecord
 
     # A peer's mail goes by the one rule for every channel (Conversation#receive):
     # it waits in the agent's inbox unless it can't. An answer on a task the
-    # agent sent itself is what it asked for, so it goes in at the agent's
-    # next step.
+    # agent sent itself is mail like any other, so it waits too unless it opens
+    # with stop, urgent or asap.
     def receive_in(peer_task, event, text, from:, answer:, sent_at: nil)
       peer_task.conversation.receive(text, from: from, via: "Concourse mail", answer: answer, sent_at: sent_at,
-        when_busy: ("steer" if peer_task.direction == "outbound"), request_id: peer_task.request_id_for(event))
+        request_id: peer_task.request_id_for(event))
     end
 
     def time_of(value) = (Time.iso8601(value.to_s) rescue nil)

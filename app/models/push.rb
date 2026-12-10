@@ -15,7 +15,7 @@ module Push
 
   # Each kind of notice, by the choice in Settings that lets it through.
   CHOICES = { "reply" => :push_messages, "needs_you" => :push_needs_you, "held" => :push_needs_you,
-              "error" => :push_errors, "texts" => :push_errors }.freeze
+              "error" => :push_errors, "texts" => :push_errors, "computer" => :push_errors }.freeze
 
   # How a notice arrives (#82). Priority is what needs the person now, a card
   # waiting on them: it sounds, reaches the Watch, and breaks through a Focus
@@ -44,8 +44,16 @@ module Push
   # should open the card itself; its kind, its level, from the agent it is
   # from where there is one, and the badge's count are added.
   def self.deliver(user, kind:, agent: nil, **notice)
-    return unless user.public_send(CHOICES.fetch(kind)) && reaches?(user)
-    Push::DeliveryJob.perform_later(user, { kind: kind, level: level(kind, agent), **notice, badge: user.needs_you_count })
+    if agent
+      audience = Push::Audience.for(user, agent)
+      return unless audience&.allows?(kind)
+    else
+      return unless user.public_send(CHOICES.fetch(kind))
+    end
+    return unless reaches?(user)
+
+    payload = { kind: kind, level: level(kind, agent), **notice, badge: user.needs_you_count }
+    Push::DeliveryJob.new(user, payload).tap { it.notice_scope = audience&.scope }.enqueue
   end
 
   def self.public_key = DurableAssistants.config(:web_push, :public_key)

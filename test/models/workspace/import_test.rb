@@ -41,6 +41,58 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     end
   end
 
+  test "a new person's notification choices are written as booleans" do
+    insert "users", id: 1, oidc_sub: @maya.oidc_sub, email: @maya.email
+    insert "users", id: 2, oidc_sub: "sub-omar", email: "omar@example.com", push_messages: false, push_needs_you: true, push_errors: false
+    @copy.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    writes = []
+    capture = ->(*, payload) { writes << payload[:sql] if payload[:sql].start_with?('INSERT INTO "users"') }
+    import = ActiveSupport::Notifications.subscribed(capture, "sql.active_record") do
+      Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS))
+    end
+
+    # SQLite accepts integer literals too, but PostgreSQL requires boolean SQL here.
+    assert_match(/VALUES \(.*FALSE, TRUE, FALSE,/, writes.sole)
+    omar = import.workspace.memberships.find_by!(role: "member").user
+    assert_equal [ false, true, false ], [ omar.push_messages, omar.push_needs_you, omar.push_errors ]
+  end
+
+  test "a malformed SQLite boolean refuses the import rather than changing a notification choice" do
+    insert "users", id: 1, oidc_sub: @maya.oidc_sub, email: @maya.email
+    insert "users", id: 2, oidc_sub: "sub-omar", email: "omar@example.com", push_messages: "yes"
+    @copy.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    error = assert_no_difference [ -> { User.count }, -> { Workspace.count } ] do
+      assert_raises(Workspace::Import::Refused) do
+        Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS))
+      end
+    end
+    assert_match(/users\.push_messages/, error.message)
+  end
+
+  test "a timestamp changed by one microsecond on write rolls back the import" do
+    insert "users", id: 1, oidc_sub: @maya.oidc_sub, email: @maya.email
+    insert "agents", id: 1, user_id: 1, name: "Scout", instructions: "Find things.", model: "made-up/model", email_name: "scout-there"
+    @copy.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    changed = 0
+    change_timestamp = ->(*, payload) do
+      if payload[:sql].start_with?('INSERT INTO "agents"')
+        changed += Agent.where(email_name: "scout-there").update_all(created_at: NOW + Rational(1, 1_000_000))
+      end
+    end
+    error = assert_no_difference [ -> { Workspace.count }, -> { Agent.count }, -> { Workspace::Import.count } ] do
+      assert_raises(Workspace::Import::Refused) do
+        ActiveSupport::Notifications.subscribed(change_timestamp, "sql.active_record") do
+          Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS))
+        end
+      end
+    end
+    assert_equal 1, changed
+    assert_match(/^agents\s+1 in the copy\s+1 came\s+0 stayed\s+checksum DIFFERS/, error.message)
+  end
+
   test "a newer copy remaps reporting IDs before validation" do
     build_install
     @copy.execute("ALTER TABLE agents ADD COLUMN parent_id INTEGER")
@@ -66,6 +118,17 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     revision = import.workspace.agents.find_by!(name: "Scout").revisions.sole
     assert_equal "Find things.", revision.instructions
     assert_nil revision.invocation_id
+  end
+
+  test "per-agent notice preferences stay with the source memberships" do
+    build_install
+    @copy.execute("CREATE TABLE agent_notification_preferences (membership_id INTEGER, agent_id INTEGER, enabled BOOLEAN)")
+    @copy.execute("INSERT INTO agent_notification_preferences VALUES (1, 1, 0)")
+    @copy.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    import = Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS), owner: "Maya@example.com")
+    assert_equal 1, import.report.dig("stays", "agent_notification_preferences")
+    assert_empty import.workspace.agents.flat_map(&:notification_preferences)
   end
 
   test "the importer refuses a reporting cycle instead of writing it" do
@@ -121,6 +184,7 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     document = scout.documents.sole
     assert_carried "documents", 1, document, except: %w[ agent_id seen_version_id ]
     assert_carried "document_versions", 1, document.versions.sole, except: %w[ document_id ]
+    assert_equal "# Plan".length, document.versions.sole.body_characters, "made afresh from the words"
     assert_equal document.versions.sole.id, document.seen_version_id
     assert_carried "routines", 1, scout.routines.sole, except: %w[ agent_id ]
     permission = scout.permissions.sole
@@ -167,6 +231,7 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     assert_equal messages.map { it.entry_id.to_s }, messages.map(&:entry_key)
     assert_equal messages.first.entry_id, branch.forked_at_entry_id
     messages.zip([ 1, 2 ]).each { |message, id| assert_carried "messages", id, message, except: %w[ conversation_id entry_id entry_key ] }
+    assert_equal [ [ true, false ], [ true, false ] ], messages.map { [ it.list_preview, it.concourse_mail ] }, "made afresh from the words"
     assert_equal "a picture of the whiteboard", messages.first.images.sole.download
 
     invocation = thread.invocations.sole
@@ -187,6 +252,7 @@ class Workspace::ImportTest < ActiveSupport::TestCase
   test "an install at this release brings its agents' mail accounts, calendar servers and Telegram bot with the posts it heard, and its workspaces fold into one" do
     build_install
     migrate_source { it > 20261115040000 }
+    @copy.execute("UPDATE agents SET own_instruction_approval = 0 WHERE id = 1")
     insert "agent_mail_accounts", id: 1, agent_id: 1, address: "scout@mail.example.com", display_name: "Scout", smtp_host: "smtp.example.com",
       imap_host: "imap.example.com", vault_entry: "Scout mail", forced_bcc: "archive@example.com", primary: true, inbox_last_uid: 7
     insert "agent_mail_accounts", id: 2, agent_id: 1, address: "former@mail.example.com", imap_host: "imap.example.com", vault_entry: "Former mail", read_only: true
@@ -206,6 +272,8 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     workspace = import.workspace
     scout, ledger = workspace.agents.find_by!(email_name: "scout-there"), workspace.agents.find_by!(email_name: "ledger-there")
     assert_equal omar, workspace.owner, "the same sign-in, whatever their email here"
+    assert_equal false, scout.own_instruction_approval
+    assert_nil ledger.own_instruction_approval
     sending, reading = scout.mail_accounts.order(:read_only).to_a
     assert_carried "agent_mail_accounts", 1, sending, except: %w[ agent_id ]
     assert_carried "agent_mail_accounts", 2, reading, except: %w[ agent_id ]
@@ -276,7 +344,8 @@ class Workspace::ImportTest < ActiveSupport::TestCase
       error = assert_no_difference [ -> { Workspace.count }, -> { Agent.count }, -> { McpServer.count } ] do
         assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: @directory, keys:, owner: "maya@example.com", name: "Old office", rehearse:) }
       end
-      assert_match(%r{the connector crm comes from two of the copy's workspaces, .+ \(https://crm.example.com/mcp\) and Side project \(https://other-crm.example.com/mcp\)}, error.message)
+      assert_match(/the connector crm comes from two of the copy's workspaces, .+ and Side project/, error.message)
+      assert_no_match(/other-crm\.example\.com/, error.message, "a connector's address is content, and is not said")
       assert_match(/rename or switch off one of them there first/, error.message)
       assert_no_match(/connector old/, error.message, "one switched off there stays, so it cannot clash")
     end
@@ -349,6 +418,20 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     assert_match(/scout-there/, error.message)
   end
 
+  test "a value from before its column was encrypted comes as it was where the column still reads plaintext, and is written encrypted" do
+    build_install
+    migrate_source { it > 20261115040000 }
+    @copy.update("UPDATE invocations SET gmail_reply_grant_address = 'omar@example.com' WHERE id = 1")
+    @copy.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    import = Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS), owner: "maya@example.com", name: "Old office")
+
+    invocation = import.workspace.agents.find_by!(name: "Scout").conversation.invocations.sole
+    assert_equal "omar@example.com", invocation.gmail_reply_grant_address
+    assert ActiveRecord::Encryption.encryptor.encrypted?(invocation.read_attribute_before_type_cast(:gmail_reply_grant_address))
+    assert import.check.all?(&:matches?)
+  end
+
   test "the wrong keys refuse it, naming the column, and nothing is written" do
     build_install
     wrong = Workspace::Import::Keys.new(primary_key: "not-the-key", key_derivation_salt: "not-the-salt")
@@ -376,7 +459,7 @@ class Workspace::ImportTest < ActiveSupport::TestCase
   # workspaces:import` loads them after. Each is booted here as
   # config/initializers/active_record_encryption.rb boots it, from a
   # secret_key_base that is not this test process's.
-  test "what the import task writes, the install's web and job processes read with their own keys alone, and the other install's keys do not" do
+  test "the web reads credentials the import task wrote, and the other install's keys do not" do
     build_install
     target = "made-up-target-secret-key-base-#{SecureRandom.hex(16)}"
     web, task = [ OpenSSL::Digest::SHA1, OpenSSL::Digest::SHA256 ].map { booted_keys(target, digest_at_boot: it) }
@@ -388,6 +471,8 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     assert import.check.all?(&:matches?)
     sealed = [ Workspace::Import::People::TABLE, *Workspace::Import::Table.all ].flat_map do |table|
       table.model.encrypted_attributes.to_a.flat_map do |column|
+        # Content, written as plaintext (EncryptsContent).
+        next [] if table.model.type_for_attribute(column.to_s).support_unencrypted_data?
         table.model.connection.select_rows("SELECT id, #{column} FROM #{table.name} WHERE #{column} IS NOT NULL").map { [ table.model, column, *it ] }
       end
     end
@@ -404,6 +489,28 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     end
     source = Workspace::Import::Keys.new(**SOURCE_KEYS)
     sealed.each { |model, column, _, text| assert_raises(ActiveRecord::Encryption::Errors::Decryption, "#{model.table_name}.#{column}, with the other install's keys") { source.decrypt(text) } }
+  end
+
+  # This install's own explicit keys, made up: all three, or just the primary
+  # key and salt, which is enough for a column not read by exact value.
+  TARGET_KEYS = { primary_key: "made-up-primary-key-of-this-install", deterministic_key: "made-up-deterministic-key-of-this-install",
+                  key_derivation_salt: "made-up-salt-of-this-install" }.freeze
+
+  { "the primary key and salt alone" => TARGET_KEYS.except(:deterministic_key), "all three" => TARGET_KEYS }.each do |set, explicit|
+    test "an install with explicit keys, #{set}, imports, sealing what it brings under its own primary key" do
+      build_install
+      provider = booted_with_explicit_keys(explicit)
+
+      import = ActiveRecord::Encryption.with_encryption_context(key_provider: provider) do
+        Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS), owner: "maya@example.com", name: "Old office")
+      end
+
+      assert import.check.all?(&:matches?)
+      scout = import.workspace.agents.find_by!(name: "Scout")
+      sealed = Agent.connection.select_value("SELECT passbolt_passphrase FROM agents WHERE id = #{scout.id}")
+      ours = ActiveRecord::Encryption::KeyProvider.new(DurableAssistants::EncryptionKeys.derive(explicit[:primary_key], explicit[:key_derivation_salt]))
+      assert_equal "made-up-passphrase", ActiveRecord::Encryption::Encryptor.new.decrypt(sealed, key_provider: ours)
+    end
   end
 
   test "what a web process or a task sealed before keys were derived alike reads with the same secret_key_base, in an import and in the install itself" do
@@ -553,18 +660,18 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     sprite_there "otheroffice-production-b1"
     build_store(41, 42)
 
-    import = with_setting(:pi_durable, :sprite_prefix, "thisoffice") do
-      Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS), owner: "maya@example.com", name: "Old office")
-    end
+    with_setting(:pi_durable, :sprite_prefix, "thisoffice") do
+      import = Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS), owner: "maya@example.com", name: "Old office")
 
-    scout, ledger = import.workspace.agents.find_by!(name: "Scout"), import.workspace.agents.find_by!(name: "Ledger")
-    assert_equal "thisoffice-#{ENV.fetch("DEPLOYMENT_ENVIRONMENT", Rails.env)}-b#{scout.id}", scout.computer.name
-    assert_carried "computers", 1, scout.computer, except: %w[ agent_id name ]
-    assert_carried "computers", 2, ledger.computer, except: %w[ agent_id ]
-    assert_equal "ledger", ledger.computer.name, "an SSH computer keeps its name"
-    host_steps = import.summary.lines.grep(/\AOn its host: /)
-    assert_includes host_steps.join, "Scout's computer is a Sprite: its files stay on the other install's Sprites (otheroffice-production-b1-c41, otheroffice-production-b1-c42)"
-    assert_equal [], import.summary.lines.grep_v(/\AOn its host: /).grep(/otheroffice/), "the old name is only where its files are"
+      scout, ledger = import.workspace.agents.find_by!(name: "Scout"), import.workspace.agents.find_by!(name: "Ledger")
+      assert_equal "thisoffice-#{ENV.fetch("DEPLOYMENT_ENVIRONMENT", Rails.env)}-b#{scout.id}", scout.computer.name
+      assert_carried "computers", 1, scout.computer, except: %w[ agent_id name ]
+      assert_carried "computers", 2, ledger.computer, except: %w[ agent_id ]
+      assert_equal "ledger", ledger.computer.name, "an SSH computer keeps its name"
+      host_steps = import.summary.lines.grep(/\AOn its host: /)
+      assert_includes host_steps.join, "Scout's computer is a Sprite: its files stay on the other install's Sprites (otheroffice-production-b1-c41, otheroffice-production-b1-c42)"
+      assert_equal [], import.summary.lines.grep_v(/\AOn its host: /).grep(/otheroffice/), "the old name is only where its files are"
+    end
   end
 
   # The sidecar asks the Sprites bridge for `<the computer's name>-c<thread>`
@@ -588,7 +695,7 @@ class Workspace::ImportTest < ActiveSupport::TestCase
       { status: 202, body: { id: 1 }.to_json }
     end
 
-    thread.submit("Make a file on your computer.", request_id: "first-tool-call")
+    with_setting(:pi_durable, :sprite_prefix, "thisoffice") { thread.submit("Make a file on your computer.", request_id: "first-tool-call") }
 
     assert_equal [ "thisoffice-#{ENV.fetch("DEPLOYMENT_ENVIRONMENT", Rails.env)}-b#{thread.agent_id}-c#{thread.durable_id}" ], asked
     assert asked.none? { it.start_with?("otheroffice") }
@@ -649,7 +756,7 @@ class Workspace::ImportTest < ActiveSupport::TestCase
       insert "campfire_bots", id: 1, agent_id: 2, askers: json({ "9" => "omar" }), bot_key: encrypt("7-madeupbotkey"), token: "madeuptokenmadeuptokenmadeuptokn",
         rooms: json({ "3" => "Books" }), confirmed_at: NOW
       insert "conversations", id: 1, user_id: 1, agent_id: 1, request_id: "req-root", durable_id: "41", title: "", status: "idle",
-        last_entry_id: 1012, usage: json({ "input" => 10 }), listed_at: NOW, last_message_at: NOW, activated_tools: json([])
+        last_entry_id: 1012, usage: json({ "input" => 10 }), listed_at: NOW, last_message_at: NOW, dated_on: NOW.to_date, activated_tools: json([])
       insert "conversations", id: 2, user_id: 1, agent_id: 1, request_id: "req-branch", durable_id: "42", title: "A branch", parent_id: 1, root_id: 1,
         forked_at_entry_id: 1010, listed_at: NOW, activated_tools: json([])
       insert "mcp_servers", id: 1, user_id: 1, name: "crm", url: "https://crm.example.com/mcp", token: encrypt("made-up-crm-token"),
@@ -692,7 +799,8 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     # key generator digest is the one given; this process's are put back.
     def booted_keys(secret_key_base, digest_at_boot:)
       config, generators = ActiveRecord::Encryption.config, Rails.application.instance_variable_get(:@key_generators)
-      saved = [ ActiveSupport::KeyGenerator.hash_digest_class, Rails.application.config.secret_key_base, config.primary_key, config.key_derivation_salt, ActiveRecord::Encryption.default_context ]
+      saved = [ ActiveSupport::KeyGenerator.hash_digest_class, Rails.application.config.secret_key_base,
+        config.primary_key, config.key_derivation_salt, config.deterministic_key, ActiveRecord::Encryption.default_context ]
       ActiveSupport::KeyGenerator.hash_digest_class = digest_at_boot
       Rails.application.config.secret_key_base = secret_key_base
       generators.delete(secret_key_base)
@@ -701,9 +809,27 @@ class Workspace::ImportTest < ActiveSupport::TestCase
       ActiveRecord::Encryption.key_provider
     ensure
       ActiveSupport::KeyGenerator.hash_digest_class, Rails.application.config.secret_key_base = saved[0], saved[1]
-      config.primary_key, config.key_derivation_salt = saved[2], saved[3]
-      ActiveRecord::Encryption.default_context = saved[4]
+      config.primary_key, config.key_derivation_salt, config.deterministic_key = saved[2, 3]
+      ActiveRecord::Encryption.default_context = saved.last
       generators.delete(secret_key_base)
+    end
+
+    # The keys a process encrypts with when explicit keys are set in its
+    # environment: Rails configures them, then the initializer runs.
+    def booted_with_explicit_keys(explicit)
+      env = explicit.to_h { |name, value| [ "ACTIVE_RECORD_ENCRYPTION__#{name.upcase}", value ] }
+      config, saved_env = ActiveRecord::Encryption.config, ENV.slice(*env.keys)
+      saved = [ config.primary_key, config.key_derivation_salt, config.deterministic_key, config.previous_schemes.dup, ActiveRecord::Encryption.default_context ]
+      ENV.update(env)
+      Rails.app.creds.reload
+      ActiveRecord::Encryption.configure(**explicit)
+      load Rails.root.join("config/initializers/active_record_encryption.rb").to_s
+      ActiveRecord::Encryption.key_provider
+    ensure
+      env.each_key { |name| saved_env.key?(name) ? ENV[name] = saved_env[name] : ENV.delete(name) }
+      Rails.app.creds.reload
+      config.primary_key, config.key_derivation_salt, config.deterministic_key, config.previous_schemes = saved[0, 4]
+      ActiveRecord::Encryption.default_context = saved.last
     end
 
     # The other install's sidecar store, as its backup set names it: here only
@@ -749,33 +875,55 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     def json(value) = value.to_json
 
     # The copy upgraded by this release's own migrations, as its install would have been.
+    # As the other install ran them, sealing what they seal under its own keys.
     def migrate_source
-      Dir[Rails.root.join("db/migrate/*.rb")].sort_by { File.basename(it).to_i }.each do |file|
-        version, name = File.basename(file, ".rb").match(/\A(\d+)_(.+)\z/).captures
-        next unless yield version.to_i
-        class_name = name.camelize
-        Object.send(:remove_const, class_name) if Object.const_defined?(class_name)
-        load file
-        migration = class_name.constantize.new(class_name, version.to_i)
-        migration.verbose = false
-        @copy.transaction { migration.exec_migration(@copy, :up) }
-        @copy.execute("INSERT INTO schema_migrations (version) VALUES ('#{version}')")
+      ActiveRecord::Encryption.with_encryption_context(key_provider: source_keys) do
+        Dir[Rails.root.join("db/migrate/*.rb")].sort_by { File.basename(it).to_i }.each do |file|
+          version, name = File.basename(file, ".rb").match(/\A(\d+)_(.+)\z/).captures
+          next unless yield version.to_i
+          class_name = name.camelize
+          Object.send(:remove_const, class_name) if Object.const_defined?(class_name)
+          load file
+          migration = class_name.constantize.new(class_name, version.to_i)
+          migration.verbose = false
+          @copy.transaction { migration.exec_migration(@copy, :up) }
+          @copy.execute("INSERT INTO schema_migrations (version) VALUES ('#{version}')")
+        end
       end
     end
 
     # As the other install's Active Record would have written it, under its own keys.
-    def encrypt(text)
+    def encrypt(text) = ActiveRecord::Encryption::Encryptor.new.encrypt(text, key_provider: source_keys)
+
+    def source_keys
       key = ActiveSupport::KeyGenerator.new(SOURCE_KEYS[:primary_key], hash_digest_class: ActiveRecord::Encryption.config.hash_digest_class)
         .generate_key(SOURCE_KEYS[:key_derivation_salt], ActiveRecord::Encryption.cipher.key_length)
-      ActiveRecord::Encryption::Encryptor.new.encrypt(text, key_provider: ActiveRecord::Encryption::KeyProvider.new(ActiveRecord::Encryption::Key.new(key)))
+      ActiveRecord::Encryption::KeyProvider.new(ActiveRecord::Encryption::Key.new(key))
     end
 
     # Every column the release here shares with the other, but those named,
     # holds the same value as stored there.
     def assert_carried(table, source_id, record, except: [])
       source = @copy.select_one("SELECT * FROM #{table} WHERE id = #{source_id}")
-      target = record.class.connection.select_one("SELECT * FROM #{table} WHERE id = #{record.id}")
-      columns = source.keys & target.keys - %w[ id ] - except
-      assert_equal source.slice(*columns), target.slice(*columns), "#{table} #{source_id}"
+      connection = record.class.connection
+      target = connection.select_one("SELECT * FROM #{table} WHERE id = #{record.id}")
+      columns = source.keys & target.keys - %w[ id ] - Workspace::Import::Table::METADATA.fetch(table, []) - except
+      # SELECT * also sees columns ignored by the model.
+      schema = connection.schema_cache.columns_hash(table)
+      stored = columns.index_with { |column| sqlite_fixture_value(schema.fetch(column).type, target[column]) }
+      # A body sealed here (Message, Note, TelegramMessage) is compared by its words, read with each install's keys.
+      sealed = columns.select { record.class.encrypted_attributes.to_a.include?(it.to_sym) && ActiveRecord::Encryption.encryptor.encrypted?(target[it]) }
+      source = source.merge(sealed.index_with { Workspace::Import::Keys.new(**SOURCE_KEYS).decrypt(source[it], allow_plain: true) })
+      stored.merge!(sealed.index_with { ActiveRecord::Encryption.encryptor.decrypt(target[it]) })
+      assert_equal source.slice(*columns), stored, "#{table} #{source_id}"
+    end
+
+    def sqlite_fixture_value(type, value)
+      native = case type
+      when :boolean then value == true || value == false
+      when :datetime, :timestamp, :timestamptz then value.is_a?(Time) && value.subsec * 1_000_000 == value.usec
+      when :date then value.instance_of?(Date)
+      end
+      native ? @copy.type_cast(value) : value
     end
 end

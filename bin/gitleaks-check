@@ -1,0 +1,66 @@
+#!/usr/bin/env ruby
+# Scans a change's own commits for secrets with gitleaks, under its own rules
+# and the allowlist in .gitleaks.toml. A finding fails the step, named by its
+# rule, file, line and commit, never by what matched: the log is not a place
+# for a secret, even one that turns out to be real. CI runs it from bin/ci on
+# a pull request's commits since its target; it once was a hand-run check
+# that, with gitleaks absent, silently checked nothing.
+#
+#   bin/gitleaks-check <base>              commits after <base>, up to HEAD
+#   bin/gitleaks-check <base> <gitleaks>   with that gitleaks, not the pinned one
+#
+# The pinned one is downloaded once into tmp/ and run only if its checksum,
+# written here, matches.
+require "digest"
+require "fileutils"
+require "json"
+require "tmpdir"
+
+VERSION = "8.30.1"
+SHA256 = {
+  "x86_64" => "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
+  "aarch64" => "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+}.freeze
+ROOT = File.expand_path("..", __dir__)
+
+def pinned_gitleaks
+  machine = `uname -m`.strip
+  checksum = SHA256.fetch(machine) { abort "gitleaks-check: no pinned gitleaks for #{machine}" }
+  dir = File.join(ROOT, "tmp/gitleaks", VERSION)
+  binary = File.join(dir, "gitleaks")
+  return binary if File.executable?(binary)
+
+  FileUtils.mkdir_p(dir)
+  tarball = File.join(dir, "gitleaks.tar.gz")
+  platform = { "x86_64" => "x64", "aarch64" => "arm64" }.fetch(machine)
+  url = "https://github.com/gitleaks/gitleaks/releases/download/v#{VERSION}/gitleaks_#{VERSION}_linux_#{platform}.tar.gz"
+  system("curl", "-fsSL", "--retry", "3", "--max-time", "120", "-o", tarball, url) or abort "gitleaks-check: could not download #{url}"
+  unless Digest::SHA256.file(tarball).hexdigest == checksum
+    File.delete(tarball)
+    abort "gitleaks-check: #{url} does not match its pinned checksum"
+  end
+  system("tar", "-xzf", tarball, "-C", dir, "gitleaks") or abort "gitleaks-check: could not unpack #{tarball}"
+  File.delete(tarball)
+  binary
+end
+
+base, gitleaks = ARGV
+abort "Usage: gitleaks-check <base> [gitleaks]" unless base && ARGV.size <= 2
+gitleaks ||= pinned_gitleaks
+
+Dir.mktmpdir("gitleaks-check") do |dir|
+  report = File.join(dir, "report.json")
+  ran = system(gitleaks, "git", "--no-banner", "--redact=100", "--log-level=error", "--exit-code=0",
+    "--config", File.join(ROOT, ".gitleaks.toml"), "--log-opts=#{base}..HEAD",
+    "--report-format", "json", "--report-path", report, ".")
+  abort "gitleaks-check: gitleaks did not run (exit #{$?.exitstatus})" unless ran && File.exist?(report)
+
+  findings = JSON.parse(File.read(report))
+  if findings.empty?
+    puts "gitleaks-check: no secrets in the commits after #{base[0, 8]}"
+  else
+    findings.each { |found| puts "#{found["RuleID"]} #{found["File"]}:#{found["StartLine"]} (commit #{found["Commit"].to_s[0, 8]})" }
+    abort "gitleaks-check: #{findings.size} possible secret(s). Remove each, or if it is a made-up test value, " \
+      "mark its line with gitleaks:allow (or, for a fixed value used in many places, add it to .gitleaks.toml)."
+  end
+end

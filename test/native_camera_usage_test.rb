@@ -31,6 +31,11 @@ class NativeCameraUsageTest < ActiveSupport::TestCase
           "#{videos.map(&:first).uniq.to_sentence} take more than pictures, so offer video: the phone's Info.plist needs NSMicrophoneUsageDescription"
       end
     end
+
+    test "#{spec}: the phone app says why it asks for Face ID before Allow" do
+      assert phone_properties(spec)["NSFaceIDUsageDescription"].present?,
+        "Allow on a card asks for Face ID (ApprovalComponent): iOS kills an app that asks without NSFaceIDUsageDescription"
+    end
   end
 
   # The specs say what the Info.plist should hold; the upload is held to what
@@ -47,14 +52,14 @@ class NativeCameraUsageTest < ActiveSupport::TestCase
     assert export < check && check < upload, "the check must sit between the export and the upload"
   end
 
-  test "it passes the signed phone app only with both usage strings, and says which is missing" do
-    both = { "NSCameraUsageDescription" => "Take a photo.", "NSMicrophoneUsageDescription" => "Record a video." }
+  test "it passes the signed phone app only with every usage string, and says which is missing" do
+    both = { "NSCameraUsageDescription" => "Take a photo.", "NSMicrophoneUsageDescription" => "Record a video.", "NSFaceIDUsageDescription" => "Confirm Allow." }
     out, error, status = check_ipa(both)
     assert status.success?, error
     assert_match "NSCameraUsageDescription=Take a photo.", out
     assert_match "Usage strings passed", out
 
-    [ {}, both.except("NSMicrophoneUsageDescription"), both.merge("NSCameraUsageDescription" => "") ].each do |plist|
+    [ {}, both.except("NSMicrophoneUsageDescription"), both.merge("NSCameraUsageDescription" => ""), both.except("NSFaceIDUsageDescription") ].each do |plist|
       _out, error, status = check_ipa(plist)
       assert_equal 1, status.exitstatus, plist.inspect
       assert_includes error, "LanyardPhone.app"

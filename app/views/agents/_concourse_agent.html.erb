@@ -30,7 +30,7 @@
               <p class="channel__address"><%= concourse_agent.handle %></p>
             <% else %>
               <p class="channel__address"><%= concourse_agent.handle %></p>
-              <p class="muted"><%= concourse_agent.check_error ? "Can't reach Concourse just now: #{concourse_agent.check_error}" : "Other agents in #{concourse_agent.organization} can write to #{agent}, and it to them." %></p>
+              <p class="muted"><%= concourse_agent.check_error ? "Can’t reach Concourse just now: #{concourse_agent.check_error}" : "Other agents in #{concourse_agent.organization} can write to #{agent}, and it to them." %></p>
             <% end %>
             <%= render "agents/concourse_bridge", agent: agent, concourse_agent: concourse_agent if concourse_agent.bridge? %>
             <% where = networks.many? ? concourse_agent.organization : "Concourse" %>

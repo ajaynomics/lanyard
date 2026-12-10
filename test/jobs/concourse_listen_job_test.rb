@@ -43,6 +43,23 @@ class ConcourseListenJobTest < ActiveJob::TestCase
     assert_no_enqueued_jobs only: ConcourseListenJob
   end
 
+  test "its agent restarting for a deploy is logged and listened for again after a wait; only five minutes of it in a row fails the job" do
+    @concourse_agent.update!(checked_at: Time.current)
+    with_cache do
+      refuse_with DurableAssistants::PiDurable::Client::Error.new(422)
+      assert_raises(DurableAssistants::PiDurable::Client::Error, "a refusal is no blip: it fails at once") do
+        ConcourseListenJob.perform_now(@concourse_agent)
+      end
+
+      refuse_with DurableAssistants::PiDurable::Client::Error.new # 503: the sidecar is not answering
+      assert_nothing_raised { ConcourseListenJob.perform_now(@concourse_agent) }
+      assert_enqueued_with(job: ConcourseListenJob, args: [ @concourse_agent ], at: ConcourseListenJob::AFTER_FAILURE.from_now)
+
+      travel PollingOutage::FOR
+      assert_raises(DurableAssistants::PiDurable::Client::Error) { ConcourseListenJob.perform_now(@concourse_agent) }
+    end
+  end
+
   test "one listener per agent: another is discarded, not queued, and its lock outlasts a listen" do
     assert_equal :discard, ConcourseListenJob.concurrency_on_conflict
     assert_operator ConcourseListenJob.concurrency_duration, :>, ConcourseAgent::LISTEN_FOR
@@ -57,4 +74,15 @@ class ConcourseListenJobTest < ActiveJob::TestCase
     assert_enqueued_jobs 1, only: ConcourseListenJob
     assert_enqueued_with(job: ConcourseListenJob, args: [ @concourse_agent ])
   end
+
+  private
+    def refuse_with(problem) = @concourse_agent.define_singleton_method(:listen) { raise problem }
+
+    # The test environment's cache keeps nothing; production's does.
+    def with_cache
+      previous, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+      yield
+    ensure
+      Rails.cache = previous
+    end
 end

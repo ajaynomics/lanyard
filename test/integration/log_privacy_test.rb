@@ -68,6 +68,27 @@ class LogPrivacyTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # voip.ms's text callback (TextWebhooksController) carries a text's words, sender and number.
+  test "the request log filters a text's words, sender and number, not its id" do
+    filter = ActiveSupport::ParameterFilter.new(Rails.application.config.filter_parameters)
+    params = { "id" => "9001", "message" => "YES 1234", "from" => "6045550199", "to" => "4165550123" }
+
+    assert_equal({ "id" => "9001", "message" => "[FILTERED]", "from" => "[FILTERED]", "to" => "[FILTERED]" }, filter.filter(params))
+  end
+
+  # A mail's subject and a search's words say what someone wrote or looked for.
+  test "the request log filters a subject and a search's query, not a key that only contains a q" do
+    log = logged do
+      post "/agent/frames", headers: rails_bearer, as: :json, params: {
+        actorId: @agent.user_id.to_s, workspaceId: @agent.id.to_s, conversationId: @conversation.durable_id, seq: 1, busy: true,
+        subject: SECRET, query: SECRET, q: SECRET, request_id: "r-visible" }
+    end
+
+    assert_match "Parameters", log
+    assert_no_match SECRET, log
+    assert_match "r-visible", log
+  end
+
   private
     def logged
       log = StringIO.new

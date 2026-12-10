@@ -156,7 +156,7 @@ class McpServer::ClioTest < ActiveSupport::TestCase
   test "it needs a vault entry, and that entry is the app's, never the agent's to use" do
     missing = @agent.user.mcp_servers.build(name: "clio2", **McpServer.gallery_attributes(:clio))
     assert_not missing.valid?
-    assert_includes missing.errors[:vault_entry], "can't be blank"
+    assert_includes missing.errors[:vault_entry], "can’t be blank"
 
     assert @agent.reload.reserved_sign_in?("clio APP")
     assert_not @agent.reserved_sign_in?("Bank")

@@ -12,6 +12,7 @@ module DurableAssistants::Voipms
       transcription transcription_locale transcription_redaction transcription_summary
       transcription_sentiment transcription_format transcription_delay
     ].freeze
+    TRANSCRIPTION_FLAGS = %w[ transcription transcription_redaction transcription_summary transcription_sentiment ].freeze
 
     def initialize(request)
       @request = request
@@ -52,6 +53,12 @@ module DurableAssistants::Voipms
       end
       if recording_id != expected
         form = box.slice(*PRESERVED_FIELDS).merge("unavailable_message_recording" => recording_id)
+        # getVoicemails returns Y/N for these flags, but setVoicemail wants yes/no.
+        write_values = { "Y" => "yes", "N" => "no" }
+        TRANSCRIPTION_FLAGS.each do |field|
+          value = form.fetch(field)
+          form[field] = write_values.fetch(value, value)
+        end
         @request.call("setVoicemail", **form)
       end
       recording_id

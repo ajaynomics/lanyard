@@ -1,0 +1,86 @@
+<% content_for :title, "#{@viewed.name} · All assistants" %>
+<%# For the install's admins: one assistant's thread and status, read-only. The thread shows only once the admin
+    says why; each opening is recorded (Agent::AdminView). -%>
+<header class="settings__header">
+  <%= agent_avatar @viewed %>
+  <h1><%= @viewed.name %></h1>
+</header>
+<p><%= link_to "‹ All assistants", admin_agents_path %></p>
+
+<% if @views.nil? %>
+  <section class="ui-group">
+    <%= form_with url: admin_agent_path(@viewed), method: :get, id: "admin_agent_reason" do |form| %>
+      <ul class="ui-group__rows">
+        <li class="ui-row">
+          <%= form.label :reason, "Why are you opening it?", class: "ui-row__label" %>
+          <span class="ui-row__value">
+            <%= form.text_field :reason, required: true, class: "ui-row__input", autofocus: true,
+                  placeholder: "Bob says it stopped answering", aria: { describedby: "admin_agent_reason_help" } %>
+          </span>
+        </li>
+      </ul>
+      <p class="ui-group__help" id="admin_agent_reason_help">
+        <%= @viewed.workspace %> · made by <%= @viewed.user.email %>. Its thread shows once you say why; your email, the time and
+        your reason are recorded.
+      </p>
+      <%= form.submit "Open", class: "button" %>
+    <% end %>
+  </section>
+<% else %>
+  <section class="ui-group" aria-labelledby="admin_agent_status_title">
+    <h2 class="ui-group__title" id="admin_agent_status_title">Status</h2>
+    <ul class="ui-group__rows" id="admin_agent_status">
+      <li class="ui-row"><span class="ui-row__label">Workspace</span><span class="ui-row__value"><%= @viewed.workspace %></span></li>
+      <li class="ui-row"><span class="ui-row__label">Made by</span><span class="ui-row__value"><%= @viewed.user.email %></span></li>
+      <li class="ui-row"><span class="ui-row__label">Model</span><span class="ui-row__value"><%= @viewed.model %></span></li>
+      <% if @viewed.paused? %>
+        <li class="ui-row"><span class="ui-row__label">Paused</span><span class="ui-row__value">Yes</span></li>
+      <% end %>
+      <% if @conversation %>
+        <li class="ui-row"><span class="ui-row__label">Thread</span><span class="ui-row__value"><%= @conversation.status.humanize %></span></li>
+        <li class="ui-row"><span class="ui-row__label">Run</span><span class="ui-row__value"><%= @conversation.execution_status.humanize %></span></li>
+        <% if @conversation.current_tool.present? %>
+          <li class="ui-row"><span class="ui-row__label">Using</span><span class="ui-row__value"><%= @conversation.current_tool %></span></li>
+        <% end %>
+        <% if @conversation.failure.present? %>
+          <li class="ui-row"><span class="ui-row__label">Failure</span><span class="ui-row__value"><%= @conversation.failure %></span></li>
+        <% end %>
+        <% if @conversation.last_message_at %>
+          <li class="ui-row"><span class="ui-row__label">Last message</span>
+            <span class="ui-row__value"><%= tag.time "#{time_ago_in_words(@conversation.last_message_at)} ago", datetime: @conversation.last_message_at.iso8601 %></span></li>
+        <% end %>
+      <% end %>
+    </ul>
+  </section>
+
+  <section class="ui-group" aria-labelledby="admin_agent_thread_title">
+    <h2 class="ui-group__title" id="admin_agent_thread_title">Thread, latest <%= Admin::AgentsController::SHOWN_MESSAGES %></h2>
+    <ol class="ui-group__rows" id="admin_agent_thread">
+      <% @messages.each do |message| %>
+        <li class="ui-row" id="<%= dom_id(message, :admin) %>">
+          <span class="ui-row__label">
+            <span class="ui-row__detail"><%= message.role == "toolResult" ? "Result of #{message.tool_name}" : message.role.humanize %>
+              <%= tag.time "#{time_ago_in_words(message.created_at)} ago", datetime: message.created_at.iso8601 %></span>
+            <%= simple_format truncate(message.content.to_s, length: 2_000) %>
+          </span>
+        </li>
+      <% end %>
+      <% if @messages.none? %>
+        <li class="ui-row"><span class="ui-row__label">Nothing in its thread yet.</span></li>
+      <% end %>
+    </ol>
+  </section>
+
+  <section class="ui-group" aria-labelledby="admin_agent_views_title">
+    <h2 class="ui-group__title" id="admin_agent_views_title">Opened by admins</h2>
+    <ul class="ui-group__rows" id="admin_agent_views">
+      <% @views.each do |view| %>
+        <li class="ui-row" id="<%= dom_id(view) %>">
+          <span class="ui-row__label"><%= view.reason %>
+            <span class="ui-row__detail"><%= view.email %>
+              <%= tag.time "#{time_ago_in_words(view.created_at)} ago", datetime: view.created_at.iso8601 %></span></span>
+        </li>
+      <% end %>
+    </ul>
+  </section>
+<% end %>

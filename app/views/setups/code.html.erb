@@ -1,0 +1,35 @@
+<% content_for :title, "#{@phone.agent.name} just texted you a code." %>
+<% content_for :head, stylesheet_link_tag("handle") %>
+<%# Signed up, her number here: the code she texted from it, typed back (ApprovalPhone#confirm). -%>
+<section class="handle">
+  <div class="handle__intro">
+    <p>FORM NH-1 · CONFIRM YOUR CELL</p>
+    <h1><%= @phone.agent.name %> just texted you a code.</h1>
+    <p>It went to <%= @phone.label %>. Type it below.</p>
+  </div>
+  <%= form_with model: @phone, url: settings_approval_phone_path, method: :patch, class: "handle__form" do |form| %>
+    <%= hidden_field_tag :setup, 1, id: nil %>
+    <%= form.label :code, "Code", class: "handle__label" %>
+    <div class="handle__field">
+      <%= form.text_field :code, value: nil, required: true, inputmode: "numeric", autocomplete: "one-time-code", autofocus: true,
+            maxlength: 6, aria: { invalid: @code_error.present?, describedby: ("approval_phone_code_error" if @code_error) } %>
+    </div>
+    <% if @code_error %>
+      <p class="field__error" id="approval_phone_code_error" role="alert"><%= @code_error %></p>
+    <% end %>
+    <%= form.submit "Confirm my cell", class: "handle__claim" %>
+  <% end %>
+  <%# Confirmed by a text to the agent instead (ApprovalPhone.confirm_by_text), this page moves on by itself. -%>
+  <%= turbo_stream_from Current.user, :setup %>
+  <div class="handle__form">
+    <%# The approved words. The code to text is the screen's own (code_to_text), never the one we texted. -%>
+    <% name, number = @phone.agent.name.presence, @phone.agent.phone_label %>
+    <p>Didn’t get our text? From your mobile, text <strong><%= @phone.code_to_text %></strong> to <%= name ? "#{name} at #{number}" : number %>.</p>
+    <p><small>This is a different code from ours. Once it arrives, this screen moves on by itself.</small></p>
+    <% if @code_sent %>
+      <p role="status">Sent. Check your texts.</p>
+    <% end %>
+    <%= button_to "Didn’t get it? Send a new code", settings_approval_phone_path, params: { approval_phone: { number: @phone.number }, setup: 1 },
+          class: "button", data: { variant: "link" }, form_class: "inline" %>
+  </div>
+</section>

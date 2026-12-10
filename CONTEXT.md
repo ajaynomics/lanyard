@@ -16,21 +16,22 @@ begin with what every app has and grow with the domain.
 | Office | The services every install runs beside the app, where its people and agents work together: chat (Campfire), wiki (Outline), code (Forgejo), CRM (Twenty) and vault (Passbolt). The template owns them (`config/deploy.example.yml`, `config/install_connectors.yml`); the person's own tools come as connectors or through a computer. `docs/office.md`. |
 | Starter agent | The agent every new person starts with, made from `config/agents/<APP__STARTER_AGENT>`; the template's is `config/agents/assistant`. |
 | Conversation | An agent's thread (`Agent#conversation`, no parent). One thread is one agent: branches are no longer made, though an install may keep old ones (`docs/design.md`, "One conversation, one agent"); "New agent from here" makes a new agent whose thread starts as a copy of another's up to a reply. Its durable state lives in the sidecar, which admits it the first time it is used; Rails keeps the mapping and a copy of its messages. A code name only: screens never say "conversation". |
-| User | A person who has signed in through the Ajent sign-in provider, identified by the OIDC `sub`. The app stores no passwords. |
+| User | A person who has signed in through the sign-in provider, identified by the OIDC `sub`. The app stores no passwords. |
 | Workspace | The boundary for everything an agent can reach (`docs/design/workspaces.md`). Every agent belongs to exactly one; its workspace owner can transfer it. Each person has a personal one (`User#personal_workspace`), which shows their name; a shared one has its own name and many members. A request works in one, `Current.workspace`: the one its record or address names (`/workspaces/:id/connectors`), otherwise the one they used last (`session[:workspace_id]`) while the person belongs to it, their personal one otherwise. The agents list shows every one the person is in, a group each (`Workspace::Group`) with its own menu, so nobody switches to see one; opening an agent, its thread, a card or a workspace's own page works there, and that becomes the one they used last, where the list's New agent starts unless they choose another. |
 | Reporting line | An optional link from an agent to a manager agent in the same workspace. The Agents list renders a tree of at most three levels. The workspace owner changes a line in the agent's row menu; the link grants no access or approval authority. See [Reporting tree](docs/reporting-tree.md). |
 | Payer | The workspace whose model account a workspace's calls are billed to (`Workspace#payer`): none, the install's, as before; itself; or another workspace, chosen by someone who owns both. The calls still run on the install's model accounts; the payer says whose they are billed to. `docs/billing.md`. |
 | Model usage | What one model or tool used in one run or background helper (`ModelUsage`): tokens and an estimated cost, against the workspace and agent that made the calls and the payer then, never worked out again from later settings. A workspace's members see its own on its Usage page. |
 | Filed under | The client file or matter named with `file_under`. Each conversation usage row takes the label in effect when written; a background helper's usage takes the label copied at its start. Old rows never change. Blank labels stay blank and show as untagged in By file. |
 | Membership | A person in a workspace (`Workspace::Membership`), as its `owner` (exactly one) or a `member`. Both use the workspace alike; only the owner invites, removes and cancels invitations, and hands the workspace to a member, staying as a member; a member may leave. |
+| Agent notification preference | A member's personal On or Off choice (`Agent::NotificationPreference`) for one agent in their workspace. Without a row, the person keeps their normal defaults. The choice doesn't change Priority, device permissions, cards or badges. |
 | Shared instructions | What every agent of a workspace follows beside its own instructions (`Workspace::SharedInstructions`), read by its model as a labelled section after its own. Only the workspace's owner changes them, on its page; a member proposes a change there (`Workspace::Proposal`) and an agent through `change_yourself` with scope "workspace", which only the owner may allow, every time. Each change is a `Workspace::Revision`, naming who made it and who proposed it. |
 | Sole contact | The one agent of a workspace a member chose to hear from (`Workspace::Membership#sole_contact`). No other agent of it sends to their email or the mobile number they gave, nor mails them its cards: the send is refused, naming the agent to go through, even where everything is approved. `docs/contacts.md`. |
 | Contact route | An outside email address or number the owner of a workspace routed to one of its agents (`Workspace::ContactRoute`): their mail and texts to any agent of the workspace reach that one alone, saying so. `docs/contacts.md`. |
 | Workspace's own key | A shared workspace's own address and key for one of the install's connectors (`Workspace::InstallConnector`), which only its owner sets: its connector uses them instead of the install's, and no other workspace's does. `docs/office.md`, "A workspace's own key". |
 | Invitation | An email the owner of a shared workspace invited (`Workspace::Invitation`). Once an admin approves it (the inviter, being one, as it is made; otherwise another admin in Settings, Invitations), it admits the email, and the install emails it, until the person signs in with it verified, when it becomes their `member` membership, or until it is cancelled. |
 | Import | Another install moved in as a shared workspace (`Workspace::Import`, `docs/import.md`). It records which copy came, from which release, and the report of what came and what stayed behind. |
-| Ajent sign-in provider | The identity provider (`OIDC__ISSUER`). It says who someone is; the app decides what they may do. Another install may name another OIDC provider in settings. |
-| Admission | The list of verified emails (`ACCESS__EMAILS`) the app lets in, asked on every request, and the emails a shared workspace invited, with an admin's approval, or has as members (not where the install serves one person). The provider proves who; Admission says who comes in. Its admins (`ACCESS__ADMINS`) may also manage the model accounts every agent shares, and approve the invitations to workspaces; everyone else is an ordinary user. |
+| Sign-in provider | The identity provider (`OIDC__ISSUER`). It says who someone is; the app decides what they may do. Another install may name another OIDC provider in settings. |
+| Admission | Who the app lets in, asked on every request: anyone whose email the provider verified, or only the owner where the install serves one person. The provider proves who; Admission says who comes in. Its admins (`ACCESS__ADMINS`) may also manage the model accounts every agent shares, and approve the invitations to workspaces; everyone else is an ordinary user. |
 | Destination | A Kamal deploy target of a deployment, in the install's `config/deploy.<name>.yml`. One whose file says `x-express: <VARIABLE>` deploys only when that variable is 1. The template has only `config/deploy.example.yml`. |
 | Role | A Kamal server role. `web` runs Falcon; `job` runs Solid Queue (`bin/jobs`). Both boot the whole app. |
 | Setting | A value read with `Rails.app.creds.option(:service, :key)`: ENV `SERVICE__KEY` first, then encrypted credentials. Listed in `.env.example`. |
@@ -106,14 +107,14 @@ own, reached through an owned record, or deliberately global, and
   thread. Solid Queue runs in its own `job` role because Falcon has no
   in-process worker; the web container migrates on boot.
 - **Edge Rails, one pinned SHA.** Moved deliberately, with `bin/ci` green.
-- **The Ajent sign-in provider is the sign-in boundary, and the only door.**
+- **The sign-in provider is the sign-in boundary, and the only door.**
   OIDC with PKCE and RS256 pinned; the app stores no passwords. The client is
   an application at the provider whose redirect URIs equal each destination's
   `OIDC__CALLBACK_URI`.
   People are keyed by `sub`; admission is by verified email, on every request.
   Sign-in fails closed. No header identifies anyone (a Sprite can write any).
 - **A product image, and installs as configuration.** This repository holds
-  generic code only and publishes an image from every green commit on main;
+  generic code only; the operator builds and pushes its images locally;
   each deployment is an install that pins one and keeps its own
   destinations, secrets and credentials (`docs/deployments.md`). Nobody
   merges this code into an install. Production
@@ -167,7 +168,8 @@ own, reached through an owned record, or deliberately global, and
   marks read-only runs without asking. MCP has no idempotency key, so a crash
   between the call and its record can repeat it; approval limits the damage.
   Headers, tokens and sign-ins are encrypted with keys derived from
-  `secret_key_base` unless credentials set `active_record_encryption`.
+  `secret_key_base` unless explicit `active_record_encryption` keys are set;
+  the derived keys then still decrypt.
 - **Concourse, natively.** `DurableAssistants::Concourse::Client` (lib/) is the
   only code that speaks Concourse. An agent on Concourse has `concourse_find`,
   `concourse_get`, `concourse_send` (asks first; its A2A messageId names the
@@ -244,6 +246,6 @@ own, reached through an owned record, or deliberately global, and
   always need the owner's. Both bind the change to the saved revision. Each
   workspace's owner may choose its own general policy (`Workspace::ApprovalPolicy`).
   Every call is still recorded, and questions and sign-ins still wait.
-- **Notifications: Rails decides when, the device whether**: an agent that needs the person or finished a reply, opted into per device in Settings; the service worker skips a reply on the thread already in front.
+- **Notifications: Rails decides when, the device whether**: choose defaults and optional per-agent exceptions in Settings, and turn push on per device; the service worker skips a reply on the thread already in front.
 - **The badge counts agents waiting on the person**, re-broadcast whenever a thread starts or stops waiting.
 - **The Share sheet sends nothing by itself**: its post is let in by `Sec-Fetch-Site: none` and fills an agent's composer for the person to send.

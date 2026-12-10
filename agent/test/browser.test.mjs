@@ -98,6 +98,39 @@ test('on a Sprite the page opens in a tab of the screen\'s browser; with no scre
   }
 });
 
+test('an unavailable screen visit does not go headless when its installed fill helper answers in the old protocol', async () => {
+  for (const reply of [
+    { exitCode: 1, output: { ok: false, error: 'No sign-in was given.' } },
+    { exitCode: 0, output: { ok: false, error: 'Open the sign-in page with visit_website first.' } },
+    { exitCode: 3 }
+  ]) {
+    const screens = [], shells = [];
+    const env = {
+      id: 'sprites:ss-b1-c3', cwd: '/home/agent', createDir: async () => ({ ok: true }),
+      async onScreen(argv, options) {
+        screens.push(argv);
+        if (argv[1] === '/opt/agent/visit.mjs') return { ok: true, value: { exitCode: 3 } };
+        assert.deepEqual(options.env, {}, 'the capability probe gets no credential or origin');
+        if (reply.output) options.onOutput(JSON.stringify(reply.output), ctx, { stream: 'stdout' });
+        return { ok: true, value: { exitCode: reply.exitCode } };
+      },
+      exec: async argv => { shells.push(argv[0]); return { ok: true, value: { exitCode: 0 } }; },
+      readBinaryFile: async () => ({ ok: true, value: new Uint8Array([1]) })
+    };
+    const visit = () => visitWebsite.execute({ url: 'https://bank.example/login' }, { env }, ctx);
+    if (reply.exitCode === 1) {
+      await assert.rejects(visit, { message: "This computer's screen helpers are older than this app: have them updated." });
+      assert.deepEqual(shells, []);
+    } else {
+      assert.match((await visit()).output[0].text, /^Visited https:\/\/bank\.example\/login/);
+      assert.deepEqual(shells, ['chromium', 'chromium']);
+    }
+    assert.deepEqual(screens, [
+      ['node', '/opt/agent/visit.mjs', 'https://bank.example/login'], ['node', '/opt/agent/fill.mjs', '--screen-tab']
+    ]);
+  }
+});
+
 test('a screen visit that fails says why, once: the guest\'s exit code or time limit and its last line of error, cut short', async () => {
   const failing = (ran, stderr = '') => ({
     id: 'sprites:ss-b1-c4', cwd: '/home/agent', createDir: async () => ({ ok: true }),

@@ -216,7 +216,7 @@ class ProductionDeployConfigTest < ActiveSupport::TestCase
         assert_includes clear, "APP__URL", "#{destination}/#{role}: production_secrets.rb requires app.url, and so does config.hosts"
         assert_includes clear, "OIDC__ISSUER", "#{destination}/#{role}"
         assert_includes clear, "OIDC__CALLBACK_URI",
-          "#{destination}/#{role}: Ajent rejects a redirect_uri it has not registered, so this and the Doorkeeper application are edited together"
+          "#{destination}/#{role}: the provider rejects a redirect_uri it has not registered, so this and the Doorkeeper application are edited together"
       end
     end
   end

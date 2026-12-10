@@ -81,15 +81,18 @@ class Workflow::Run < ApplicationRecord
     "\n\n<workflows_cancelled>\n#{lines.join("\n")}\n</workflows_cancelled>"
   end
 
-  # The app and the job process both redraw a run. Each draws it afresh under
-  # the run's lock (with_lock reloads it), so they take turns and the last one
-  # sent shows everything saved before it, never an older copy. So are the
-  # Helpers panels.
+  # The app and the job process both redraw a run, after each change is
+  # saved. Neither draws it: each tells its thread's page to fetch the run as
+  # the database has it then (Conversations::WorkflowRunsController), so no
+  # process's older copy is ever shown, and the cable database keeps a line,
+  # not the run. A page fetches one at a time, and a signal that arrives
+  # meanwhile asks for one more after it (the refetch stream action,
+  # application.js), so the last run it shows has everything saved before the
+  # last signal. So are the Helpers panels.
   def show
-    with_lock do
-      broadcast_replace_to conversation, target: ActionView::RecordIdentifier.dom_id(self), partial: "workflow/runs/run", locals: { run: self }
-      redraw_helpers_panels
-    end
+    broadcast_action_to conversation, action: :refetch, target: ActionView::RecordIdentifier.dom_id(self), render: false,
+      attributes: { src: Rails.application.routes.url_helpers.conversation_workflow_run_path(conversation, self) }
+    redraw_helpers_panels
   end
 
   private

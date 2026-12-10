@@ -3,5 +3,5 @@
 <% if @agent_name %>
   <p>The requested account matched. Gmail search is now on for <%= @agent_name %>. You can close this page.</p>
 <% else %>
-  <p>The requested account matched. The connector is still turned off. You can close this page.</p>
+  <p>The requested account matched. The <%= @self_serve ? "connection" : "connector" %> is still turned off. You can close this page.</p>
 <% end %>

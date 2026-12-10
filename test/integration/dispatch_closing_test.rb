@@ -44,7 +44,7 @@ class DispatchClosingTest < ActionDispatch::IntegrationTest
 
     assert_select ".dispatch .ui-card__title", "Text to 4165550199"
     assert_select ".dispatch [role=status]", "Still unknown whether this text went. Check the phone or voip.ms's message log, then say."
-    assert_equal [ "It went", "It didn't go" ], css_select(".dispatch .ui-card__actions button").map { it.text.strip }
+    assert_equal [ "It went", "It didn’t go" ], css_select(".dispatch .ui-card__actions button").map { it.text.strip }
   end
 
   test "a person who checked closes it as gone: the agent is told once not to send it again, and it can't be closed twice" do

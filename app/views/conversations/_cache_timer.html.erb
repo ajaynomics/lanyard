@@ -1,5 +1,4 @@
-<%# The prompt cache's minutes, counted down in the page (cache_timer_controller); on the status line only when it
-    is about to lapse or has, and always in Details. -%>
+<%# The prompt cache's minutes, counted down in the page (cache_timer_controller), in Details only. -%>
 <%# locals: (reply:, expires:) -%>
 <% tokens = thousands(reply.usage["totalTokens"].to_i) %>
 <span class="chat__cache" data-level="<%= cache_level(expires, reply.cache_warning) %>"

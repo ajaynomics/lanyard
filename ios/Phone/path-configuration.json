@@ -47,6 +47,7 @@
       "patterns": [
         "^/settings",
         "^/agents/\\d+",
+        "^/[a-z0-9-]+/agents/[a-z0-9_-]+(/|$)",
         "^/connectors",
         "^/subscriptions",
         "^/helpers$",

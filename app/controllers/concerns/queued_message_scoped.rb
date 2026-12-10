@@ -16,7 +16,7 @@ module QueuedMessageScoped
         format.turbo_stream do
           render turbo_stream: turbo_stream.update("composer_error", notice.to_s), status: done ? :ok : :conflict
         end
-        format.html { redirect_to @conversation, alert: notice, status: :see_other }
+        format.html { redirect_to conversation_page_path(@conversation), alert: notice, status: :see_other }
       end
     end
 end

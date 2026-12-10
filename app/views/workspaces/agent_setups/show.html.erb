@@ -28,7 +28,7 @@
 
   <p>This setup creates no Concourse membership. The manager uses their own Concourse identity and ordinary send approvals.</p>
   <% if (manager = agent&.manager) && manager.id == @setup.manager_id && !@setup.revoked_at && !@setup.undone_at %>
-    <%= link_to "Open #{manager.name}’s thread for a handoff", conversation_path(manager.conversation), class: "button", data: { variant: "outline" } %>
+    <%= link_to "Open #{manager.name}’s thread for a handoff", conversation_page_path(manager.conversation), class: "button", data: { variant: "outline" } %>
     <p>The manager can use Brief report for the first turn, if enabled. The workspace owner reviews the exact message before it goes.</p>
   <% end %>
 

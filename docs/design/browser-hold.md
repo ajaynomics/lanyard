@@ -59,9 +59,8 @@ Between the computer and Rails:
   build is byte-identical.
 - **A separate Dockerfile target, `hold-proof`,** builds from the same stage
   and adds the proxy, `nftables`, `openssl`, `nss-tools`, `util-linux` and
-  `iproute2`. The existing `publish` job builds, checks (#295,
-  `bin/check-core-images`) and pushes it as `…-agent-hold-proof:<sha>`. No new
-  runner, registry, token or credential.
+  `iproute2`. `bin/check-core-images` checks it (#295) before anyone pushes
+  it as `…-agent-hold-proof:<sha>`.
 - Turning this on for real agents (an off-by-default setting and the change to
   the everyday image) is a later PR, after the real-computer run.
 
@@ -88,17 +87,5 @@ synthetic site inside the computer:
    `http/1.1`. A client offering only `h2` gets a no-protocol alert: the
    tunnel never offers `h2`.
 
-Run the local Docker checks from clean commits. The acceptance script writes
-the exact build commit and image config digest at the top of each run log,
-including the everyday-image identity comparison. PR CI covers the code tests.
-The binding acceptance check is the later real-computer run using the digest
-published from main. Nothing turns on for agents until that check passes.
-
-That run is on a throwaway Sprite made from the hold-proof image by digest:
-`bin/check-hold-proof-sprite sudo -n sprite ssh <name> --` on the Sprites
-host. As root inside the Sprite, `agent/test/hold-proof-sprite-guest.sh` first
-checks that the hold came up under the platform's own boot (tmpfs, the
-nftables table, the proxy as `hold`). It prints its files' checksums, to
-compare with the same files copied out of the image. Then it stops the
-platform's restarter and computer, and runs `hold-proof-check.mjs` unchanged,
-which starts the computer itself as it does in a container.
+The binding acceptance check is a later run on a real computer, using the
+digest published from main. Nothing turns on for agents until that check passes.

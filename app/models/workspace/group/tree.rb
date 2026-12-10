@@ -2,7 +2,7 @@ class Workspace::Group::Tree
   def initialize(threads, matches, cards)
     @threads = threads.index_by(&:agent_id)
     @tree = Workspace::ReportingTree.new(threads.map(&:agent))
-    @cards = cards.map(&:conversation_id).tally
+    @cards = cards.group_by(&:conversation_id)
     @shown = matches ? threads.select { matches.include?(it.id) }.map(&:agent_id).to_set : active_paths(threads)
   end
 
@@ -20,7 +20,13 @@ class Workspace::Group::Tree
 
   def depth(conversation) = @tree.path(conversation.agent).size - 1
 
-  def waiting(conversation) = @cards.fetch(conversation.id, 0)
+  def waiting(conversation) = @cards.fetch(conversation.id, []).size
+  # What its newest waiting card asks, for its row's line: the card's own
+  # title, as the card, the bar and Needs you say it.
+  def waiting_for(conversation)
+    card = @cards[conversation.id]&.max_by(&:id)
+    Invocation::Card.new(card).title if card
+  end
 
   def waiting_below(conversation)
     reports(conversation).sum { waiting(it) + waiting_below(it) }

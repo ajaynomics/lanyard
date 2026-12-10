@@ -1,5 +1,7 @@
 <% content_for :title, "Overview · Workspaces" %>
-<% content_for :back, link_to("Workspaces", workspaces_path, class: "app-header__back", data: { up: true }) %>
+<%# A self-serve owner has no Workspaces. -%>
+<% content_for :back, Current.workspace.self_serve? ? link_to("Settings", settings_path, class: "app-header__back", data: { up: true }) :
+  link_to("Workspaces", workspaces_path, class: "app-header__back", data: { up: true }) %>
 <% content_for :head, stylesheet_link_tag("workspaces") %>
 <%# Every workspace the person is in, their own first: a block each, stacked on a phone, side by side when there is room. -%>
 <header class="settings__header"><h1>Overview</h1></header>

@@ -156,6 +156,18 @@ class ConfigTest < ActiveSupport::TestCase
     Rails.app.creds.reload
   end
 
+  test "the sign-in page calls an unnamed provider SSO" do
+    with_env("OIDC__NAME" => nil) do
+      Rails.app.creds.reload
+      shared = YAML.load(ERB.new(Rails.root.join("config/oidc.yml").read).result, aliases: false).fetch("shared")
+
+      assert_equal "SSO", shared["name"]
+    end
+    [ nil, "" ].each { assert_equal "SSO", DurableAssistants::Oidc.label(ActiveSupport::OrderedOptions.new.merge(name: it)) }
+  ensure
+    Rails.app.creds.reload
+  end
+
   test "errors are inert without a DSN, so development and CI never report anywhere" do
     assert_nil Rails.application.config.x.glitchtip.dsn
     assert_not Sentry.initialized?
@@ -169,6 +181,14 @@ class ConfigTest < ActiveSupport::TestCase
     assert options[:pkce]
     assert_equal :RS256, options[:client_signing_alg]
     assert_equal "test_client_id", options.dig(:client_options, :identifier)
+  end
+
+  test "OIDC asks the provider for one door only when an install names it" do
+    assert_equal({}, DurableAssistants::Oidc.provider_options[:extra_authorize_params])
+
+    with_setting(:oidc, :connection, "google") do
+      assert_equal({ connection: "google" }, DurableAssistants::Oidc.provider_options[:extra_authorize_params])
+    end
   end
 
   test "error reports carry no request bodies or locals" do

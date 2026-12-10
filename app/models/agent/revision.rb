@@ -1,6 +1,8 @@
 class Agent::Revision < ApplicationRecord
   include InstructionRevision
 
+  encrypts_content :instructions, :skills, :prompts
+
   belongs_to :agent
   belongs_to :invocation, optional: true
   belongs_to :instruction_workspace, class_name: "Workspace", optional: true

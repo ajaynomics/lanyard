@@ -5,7 +5,9 @@
     <%= form.label :name %>
     <%= form.text_field :name, required: !workspace.personal?, maxlength: 100, autofocus: true, class: "input", autocomplete: "off",
           placeholder: (workspace.owner.to_s if workspace.personal?) %>
-    <%= tag.p "Your own workspace. Left blank, it goes by your name.", class: "field__hint" if workspace.personal? %>
+    <%# A self-serve owner's in the approved words. -%>
+    <%= tag.p workspace.self_serve? ? "Your business name. Leave it blank to use your own name." : "Your own workspace. Left blank, it goes by your name.",
+          class: "field__hint" if workspace.personal? %>
   </div>
   <div class="form__actions"><%= form.submit workspace.new_record? ? "Create workspace" : "Save", class: "button", data: { bridge__form_target: "submit" } %></div>
 <% end %>

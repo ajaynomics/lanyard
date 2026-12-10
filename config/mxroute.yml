@@ -1,0 +1,9 @@
+# Each agent's own mailbox on the install's MXroute account, for her calendar
+# alone (Agent::Mailbox, docs/email.md "Her own mailbox"): the account's
+# server, username and API key, and where a mailbox's calendars live, with
+# %{address} for its address. Unset, no mailbox is made.
+shared:
+  server: <%= Rails.app.creds.option(:mxroute, :server).to_json %>
+  username: <%= Rails.app.creds.option(:mxroute, :username).to_json %>
+  api_key: <%= Rails.app.creds.option(:mxroute, :api_key).to_json %>
+  caldav_url: <%= (Rails.app.creds.option(:mxroute, :caldav_url).presence || "https://dav.mxroute.com/%{address}/").to_json %>

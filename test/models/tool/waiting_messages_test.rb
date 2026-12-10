@@ -60,7 +60,7 @@ class Tool::WaitingMessagesTest < ActiveSupport::TestCase
   end
 
   test "a queued phone transcript is not previewed before the read-only turn" do
-    text = Conversation.received("Take a note.", from: Agent::VoiceCall::FROM, via: Agent::VoiceCall::VIA, answer: Agent::VoiceCall::SUMMARY)
+    text = Conversation.received("Take a note.", from: Agent::VoiceCall::FROM, via: Agent::VoiceCall::VIA, answer: "Summarize the completed call.")
     @waiting.unshift(id: "29", mode: "followUp", text: text, pictures: 0, phone: true)
 
     assert_equal [ "31", "32" ], use[:waiting].pluck(:id)

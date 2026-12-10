@@ -10,7 +10,24 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
+ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
+  create_table "account_memberships", force: :cascade do |t|
+    t.integer "account_id", null: false
+    t.integer "user_id", null: false
+    t.string "role", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["account_id", "user_id"], name: "index_account_memberships_on_account_id_and_user_id", unique: true
+    t.index ["user_id"], name: "index_account_memberships_on_user_id"
+    t.check_constraint "role IN ('owner', 'member')", name: "account_membership_role"
+  end
+
+  create_table "accounts", force: :cascade do |t|
+    t.string "name", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+  end
+
   create_table "action_mailbox_inbound_emails", force: :cascade do |t|
     t.integer "status", default: 0, null: false
     t.string "message_id", null: false
@@ -46,6 +63,17 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.bigint "blob_id", null: false
     t.string "variation_digest", null: false
     t.index ["blob_id", "variation_digest"], name: "index_active_storage_variant_records_uniqueness", unique: true
+  end
+
+  create_table "agent_admin_views", force: :cascade do |t|
+    t.integer "agent_id"
+    t.string "agent_name", null: false
+    t.integer "user_id"
+    t.string "email", null: false
+    t.text "reason", null: false
+    t.datetime "created_at", null: false
+    t.index ["agent_id"], name: "index_agent_admin_views_on_agent_id"
+    t.index ["user_id"], name: "index_agent_admin_views_on_user_id"
   end
 
   create_table "agent_calendar_servers", force: :cascade do |t|
@@ -118,6 +146,16 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.index ["agent_id"], name: "index_agent_mail_accounts_sending", unique: true, where: "NOT read_only AND NOT only_when_named"
   end
 
+  create_table "agent_notification_preferences", force: :cascade do |t|
+    t.integer "membership_id", null: false
+    t.integer "agent_id", null: false
+    t.boolean "enabled", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["agent_id"], name: "index_agent_notification_preferences_on_agent_id"
+    t.index ["membership_id", "agent_id"], name: "idx_on_membership_id_agent_id_66f6e67abf", unique: true
+  end
+
   create_table "agent_pilot_budgets", force: :cascade do |t|
     t.integer "agent_id", null: false
     t.string "kind", null: false
@@ -152,6 +190,24 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.index ["restored_from_id"], name: "index_agent_revisions_on_restored_from_id"
   end
 
+  create_table "agent_voice_call_reports", force: :cascade do |t|
+    t.integer "voice_call_id", null: false
+    t.integer "workspace_id", null: false
+    t.integer "actor_id", null: false
+    t.boolean "matched_at_answer", default: false, null: false
+    t.datetime "captured_at"
+    t.text "transcript"
+    t.boolean "incomplete", default: false, null: false
+    t.datetime "claimed_at"
+    t.text "summary"
+    t.datetime "settled_at"
+    t.datetime "posted_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.text "diagnostics"
+    t.index ["voice_call_id"], name: "index_agent_voice_call_reports_on_voice_call_id", unique: true
+  end
+
   create_table "agent_voice_calls", force: :cascade do |t|
     t.integer "agent_id"
     t.string "body_digest", null: false
@@ -162,9 +218,16 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.string "reach", default: "stranger", null: false
     t.string "session_id"
     t.datetime "updated_at", null: false
+    t.string "caller_assertion_digest"
+    t.integer "matched_workspace_id"
+    t.integer "matched_membership_id"
+    t.integer "pending_report_workspace_id"
+    t.string "end_call_reason"
     t.index ["agent_id"], name: "index_agent_voice_calls_on_agent_id"
+    t.index ["caller_assertion_digest"], name: "index_agent_voice_calls_on_caller_assertion_digest", unique: true
     t.index ["delivery_id"], name: "index_agent_voice_calls_on_delivery_id", unique: true
     t.index ["event_id"], name: "index_agent_voice_calls_on_event_id", unique: true
+    t.index ["pending_report_workspace_id"], name: "index_agent_voice_calls_on_pending_report_workspace_id"
     t.index ["session_id"], name: "index_agent_voice_calls_on_session_id", unique: true
   end
 
@@ -209,9 +272,20 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.boolean "own_instruction_approval"
     t.json "former_email_names", default: [], null: false
     t.datetime "alarms_read_until"
+    t.boolean "ai_assistant_signature", default: false, null: false
+    t.datetime "mailbox_created_at"
+    t.datetime "caldav_password_revealed_at"
+    t.string "calendar_feed_token"
+    t.text "intake"
+    t.json "model_limits", default: {}, null: false
+    t.json "texts_stopped", default: [], null: false
+    t.boolean "install_sign_in", default: false, null: false
+    t.string "handle"
+    t.index ["calendar_feed_token"], name: "index_agents_on_calendar_feed_token", unique: true
     t.index ["email_name"], name: "index_agents_on_email_name", unique: true
     t.index ["mail_to_agent_id"], name: "index_agents_on_mail_to_agent_id"
     t.index ["phone_number"], name: "index_agents_on_phone_number", unique: true
+    t.index ["user_id", "handle"], name: "index_agents_on_user_id_and_handle", unique: true
     t.index ["user_id"], name: "index_agents_on_user_id"
     t.index ["workspace_id", "parent_id"], name: "index_agents_on_workspace_id_and_parent_id"
     t.index ["workspace_id"], name: "index_agents_on_workspace_id"
@@ -259,6 +333,40 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.datetime "created_at", null: false
     t.index ["decided_by_id"], name: "index_answers_on_decided_by_id"
     t.index ["invocation_id"], name: "index_answers_on_invocation_id", unique: true
+  end
+
+  create_table "approval_phones", force: :cascade do |t|
+    t.integer "user_id", null: false
+    t.string "number", null: false
+    t.integer "agent_id", null: false
+    t.string "code"
+    t.datetime "code_sent_at"
+    t.integer "attempts", default: 0, null: false
+    t.datetime "confirmed_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["agent_id"], name: "index_approval_phones_on_agent_id"
+    t.index ["number"], name: "index_approval_phones_on_number"
+    t.index ["user_id"], name: "index_approval_phones_on_user_id", unique: true
+  end
+
+  create_table "approval_texts", force: :cascade do |t|
+    t.integer "invocation_id", null: false
+    t.integer "user_id", null: false
+    t.integer "agent_id", null: false
+    t.string "code", null: false
+    t.string "version", null: false
+    t.integer "attempts", default: 0, null: false
+    t.datetime "expires_at", null: false
+    t.datetime "answered_at"
+    t.bigint "last_reply_id"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["agent_id"], name: "index_approval_texts_on_agent_id"
+    t.index ["invocation_id", "user_id"], name: "index_approval_texts_on_invocation_id_and_user_id", unique: true
+    t.index ["invocation_id"], name: "index_approval_texts_on_invocation_id"
+    t.index ["user_id", "agent_id", "id"], name: "index_approval_texts_on_user_id_and_agent_id_and_id"
+    t.index ["user_id"], name: "index_approval_texts_on_user_id"
   end
 
   create_table "approvals", force: :cascade do |t|
@@ -310,6 +418,16 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.integer "cpus"
     t.integer "memory_mib"
     t.integer "disk_mib"
+    t.boolean "ssh_guest_screen", default: false, null: false
+    t.string "ssh_screen_display"
+    t.integer "ssh_screen_port"
+    t.integer "ssh_port"
+    t.string "ssh_browser_relay_user"
+    t.string "ssh_browser_relay_host"
+    t.integer "ssh_browser_relay_port"
+    t.string "image"
+    t.datetime "image_told_at"
+    t.boolean "keep_image", default: false, null: false
     t.index ["agent_id"], name: "index_computers_on_agent_id", unique: true
   end
 
@@ -357,6 +475,9 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.datetime "compacted_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.boolean "waiting_for_computer", default: false, null: false
+    t.json "answer_back"
+    t.datetime "answered_back_at"
     t.index ["conversation_id", "request_id"], name: "idx_on_conversation_id_request_id_10dc5d00ac", unique: true
     t.index ["conversation_id"], name: "index_conversation_submissions_on_conversation_id"
   end
@@ -392,6 +513,10 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.string "execution_status", default: "idle", null: false
     t.json "metered_usage"
     t.string "filed_under"
+    t.string "sprite_image"
+    t.datetime "setting_up_texted_at"
+    t.integer "computer_retries", default: 0, null: false
+    t.datetime "computer_retry_at"
     t.index ["agent_id", "archived_at", "last_message_at"], name: "index_conversations_for_listing"
     t.index ["agent_id", "durable_id"], name: "index_conversations_on_agent_id_and_durable_id", unique: true
     t.index ["agent_id", "request_id"], name: "index_conversations_on_agent_id_and_request_id", unique: true
@@ -408,6 +533,17 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.datetime "created_at", null: false
     t.index ["agent_id", "mcp_server_id"], name: "index_core_connectors_on_agent_id_and_mcp_server_id", unique: true
     t.index ["mcp_server_id"], name: "index_core_connectors_on_mcp_server_id"
+  end
+
+  create_table "credentials", force: :cascade do |t|
+    t.string "owner_type", null: false
+    t.integer "owner_id", null: false
+    t.string "kind", null: false
+    t.string "name", null: false
+    t.text "secret", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["owner_type", "owner_id", "kind", "name"], name: "index_credentials_on_owner_type_and_owner_id_and_kind_and_name", unique: true
   end
 
   create_table "dispatches", force: :cascade do |t|
@@ -436,6 +572,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.string "author", null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.integer "body_characters"
     t.index ["document_id", "number"], name: "index_document_versions_on_document_id_and_number", unique: true
     t.index ["document_id"], name: "index_document_versions_on_document_id"
   end
@@ -453,6 +590,18 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.index ["agent_id", "title"], name: "index_documents_on_agent_id_and_title", unique: true, where: "deleted_at IS NULL"
     t.index ["agent_id"], name: "index_documents_on_agent_id"
     t.index ["deleted_at"], name: "index_documents_on_deleted_at"
+  end
+
+  create_table "email_proofs", force: :cascade do |t|
+    t.string "email", null: false
+    t.string "purpose", null: false
+    t.string "token_digest", null: false
+    t.datetime "expires_at", null: false
+    t.datetime "consumed_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.string "email_binding"
+    t.index ["token_digest"], name: "index_email_proofs_on_token_digest", unique: true
   end
 
   create_table "gmail_reply_grants", force: :cascade do |t|
@@ -545,6 +694,8 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.string "gmail_reply_grant_address"
     t.string "location_session_digest"
     t.datetime "location_claimed_at"
+    t.json "saved_sign_in_check"
+    t.string "asked"
     t.index "conversation_id, substr(call_id, 1, instr(call_id || '/', '/') - 1)", name: "index_invocations_on_conversation_id_and_call_root"
     t.index ["conversation_id", "task_id", "call_id"], name: "index_invocations_on_conversation_id_and_task_id_and_call_id", unique: true
     t.index ["conversation_id"], name: "index_invocations_on_conversation_id"
@@ -599,6 +750,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.text "gmail_grant"
     t.string "refresh_claim"
     t.datetime "refresh_claimed_at"
+    t.json "picked_files", default: [], null: false
     t.index ["conversation_id", "name"], name: "index_mcp_servers_on_conversation_id_and_name", unique: true, where: "conversation_id IS NOT NULL"
     t.index ["conversation_id"], name: "index_mcp_servers_on_conversation_id"
     t.index ["oauth_state"], name: "index_mcp_servers_on_oauth_state", unique: true
@@ -625,6 +777,8 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.string "request_id"
     t.integer "author_id"
     t.string "sender"
+    t.boolean "list_preview"
+    t.boolean "concourse_mail"
     t.index ["conversation_id", "created_at"], name: "index_messages_on_conversation_id_and_created_at", where: "role = 'summary'"
     t.index ["conversation_id", "entry_id"], name: "index_messages_on_conversation_id_and_entry_id"
     t.index ["conversation_id", "entry_key"], name: "index_messages_on_conversation_id_and_entry_key", unique: true
@@ -663,6 +817,21 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.datetime "updated_at", null: false
     t.index ["agent_id", "key"], name: "index_notes_on_agent_id_and_key", unique: true
     t.index ["agent_id"], name: "index_notes_on_agent_id"
+  end
+
+  create_table "outbound_calls", force: :cascade do |t|
+    t.integer "invocation_id", null: false
+    t.string "key", null: false
+    t.text "purpose", null: false
+    t.text "transcript"
+    t.string "recording"
+    t.string "failure"
+    t.datetime "ended_at"
+    t.datetime "reported_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["invocation_id"], name: "index_outbound_calls_on_invocation_id", unique: true
+    t.index ["key"], name: "index_outbound_calls_on_key", unique: true
   end
 
   create_table "payment_requests", force: :cascade do |t|
@@ -717,6 +886,17 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.index ["agent_id", "tool_name", "recipient"], name: "index_permissions_on_agent_id_and_tool_name_and_recipient", unique: true
     t.index ["agent_id"], name: "index_permissions_on_agent_id"
     t.index ["granted_by_id"], name: "index_permissions_on_granted_by_id"
+  end
+
+  create_table "phone_number_orders", force: :cascade do |t|
+    t.integer "agent_id"
+    t.string "number", null: false
+    t.string "state", default: "ordering", null: false
+    t.string "detail"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["agent_id"], name: "index_phone_number_orders_on_agent_id"
+    t.index ["agent_id"], name: "index_phone_number_orders_one_per_agent", unique: true, where: "state <> 'failed'"
   end
 
   create_table "pilot_budget_alerts", force: :cascade do |t|
@@ -783,6 +963,14 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.index ["user_id"], name: "index_push_subscriptions_on_user_id"
   end
 
+  create_table "received_texts", force: :cascade do |t|
+    t.integer "agent_id", null: false
+    t.string "sms_id", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["agent_id", "sms_id"], name: "index_received_texts_on_agent_id_and_sms_id", unique: true
+  end
+
   create_table "routines", force: :cascade do |t|
     t.integer "agent_id", null: false
     t.string "schedule", null: false
@@ -795,6 +983,22 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.datetime "once_at"
     t.index ["agent_id"], name: "index_routines_on_agent_id"
     t.index ["next_run_at"], name: "index_routines_on_next_run_at"
+  end
+
+  create_table "saved_sign_in_grants", force: :cascade do |t|
+    t.integer "workspace_id", null: false
+    t.integer "agent_id", null: false
+    t.integer "grantor_id", null: false
+    t.string "vault_scope", null: false
+    t.string "vault_item_id", null: false
+    t.string "saved_site_origin", null: false
+    t.text "item_name", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["agent_id", "workspace_id", "vault_scope", "vault_item_id", "saved_site_origin"], name: "idx_on_agent_id_workspace_id_vault_scope_vault_item_2044cffe35", unique: true
+    t.index ["agent_id"], name: "index_saved_sign_in_grants_on_agent_id"
+    t.index ["grantor_id"], name: "index_saved_sign_in_grants_on_grantor_id"
+    t.index ["workspace_id"], name: "index_saved_sign_in_grants_on_workspace_id"
   end
 
   create_table "screen_passes", force: :cascade do |t|
@@ -812,6 +1016,14 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.index ["token_digest"], name: "index_screen_passes_on_token_digest", unique: true
   end
 
+  create_table "sessions", force: :cascade do |t|
+    t.integer "user_id", null: false
+    t.string "email", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["user_id"], name: "index_sessions_on_user_id"
+  end
+
   create_table "shares", force: :cascade do |t|
     t.integer "user_id", null: false
     t.text "text", default: "", null: false
@@ -826,7 +1038,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.integer "conversation_id", null: false
     t.integer "invocation_id", null: false
     t.integer "revoked_by_id"
-    t.string "entry_id", null: false
+    t.string "entry_id"
     t.string "name", null: false
     t.string "token_digest", null: false
     t.datetime "expires_at", null: false
@@ -834,6 +1046,8 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.string "outcome"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.string "address"
+    t.text "files"
     t.index ["conversation_id"], name: "index_sign_in_links_on_conversation_id"
     t.index ["invocation_id"], name: "index_sign_in_links_on_invocation_id"
     t.index ["revoked_by_id"], name: "index_sign_in_links_on_revoked_by_id"
@@ -890,6 +1104,21 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.index ["telegram_bot_id", "chat_id", "sent_at"], name: "idx_on_telegram_bot_id_chat_id_sent_at_8985ae4aa1"
   end
 
+  create_table "text_parts", force: :cascade do |t|
+    t.integer "agent_id", null: false
+    t.integer "dispatch_id"
+    t.text "to", null: false
+    t.text "body", null: false
+    t.integer "tries", default: 1, null: false
+    t.boolean "last", default: false, null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.string "text_key"
+    t.index ["agent_id"], name: "index_text_parts_on_agent_id"
+    t.index ["dispatch_id"], name: "index_text_parts_on_dispatch_id"
+    t.index ["text_key"], name: "index_text_parts_on_text_key"
+  end
+
   create_table "uploads", force: :cascade do |t|
     t.integer "conversation_id", null: false
     t.string "task_id", null: false
@@ -913,7 +1142,20 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.boolean "push_needs_you", default: true, null: false
     t.boolean "push_errors", default: true, null: false
     t.text "link_session"
+    t.string "username"
+    t.string "browser_time_zone"
+    t.datetime "welcomed_at"
+    t.json "former_usernames", default: [], null: false
+    t.datetime "emergency_notice_accepted_at"
+    t.datetime "terms_accepted_at"
+    t.datetime "welcome_emailed_at"
+    t.json "model_limits", default: {}, null: false
+    t.datetime "trial_ends_at"
+    t.datetime "trial_reminded_at"
+    t.string "address"
+    t.datetime "plan_nudged_at"
     t.index ["oidc_sub"], name: "index_users_on_oidc_sub", unique: true
+    t.index ["username"], name: "index_users_on_username", unique: true
   end
 
   create_table "watches", force: :cascade do |t|
@@ -998,6 +1240,20 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.index ["undone_by_id"], name: "index_workspace_agent_setups_on_undone_by_id"
     t.index ["workspace_id", "request_id"], name: "index_workspace_agent_setups_on_workspace_id_and_request_id", unique: true
     t.index ["workspace_id"], name: "index_workspace_agent_setups_on_workspace_id"
+  end
+
+  create_table "workspace_approval_changes", force: :cascade do |t|
+    t.integer "workspace_id", null: false
+    t.integer "agent_id"
+    t.integer "changed_by_id"
+    t.string "alias_email"
+    t.string "field", null: false
+    t.string "old_value"
+    t.string "new_value"
+    t.datetime "created_at", null: false
+    t.index ["agent_id"], name: "index_workspace_approval_changes_on_agent_id"
+    t.index ["changed_by_id"], name: "index_workspace_approval_changes_on_changed_by_id"
+    t.index ["workspace_id", "agent_id", "created_at", "id"], name: "index_workspace_approval_changes_on_history"
   end
 
   create_table "workspace_campfire_rooms", force: :cascade do |t|
@@ -1089,6 +1345,14 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.index ["workspace_id"], name: "index_workspace_memberships_one_owner", unique: true, where: "role = 'owner'"
   end
 
+  create_table "workspace_outbound_contacts", force: :cascade do |t|
+    t.integer "workspace_id", null: false
+    t.string "recipient_key", limit: 64, null: false
+    t.datetime "created_at", null: false
+    t.index ["workspace_id", "created_at"], name: "idx_on_workspace_id_created_at_d02f9dd79b"
+    t.index ["workspace_id", "recipient_key"], name: "idx_on_workspace_id_recipient_key_741c2d2ddf", unique: true
+  end
+
   create_table "workspace_proposals", force: :cascade do |t|
     t.integer "workspace_id", null: false
     t.integer "proposed_by_id", null: false
@@ -1143,11 +1407,23 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
     t.json "asks_every", default: [], null: false
     t.boolean "own_instruction_approval"
     t.string "passbolt_url"
+    t.integer "account_id"
+    t.boolean "self_serve", default: false, null: false
+    t.string "phone_line"
+    t.json "model_limits", default: {}, null: false
+    t.boolean "install_sign_in", default: false, null: false
+    t.boolean "gateway_only", default: false, null: false
+    t.index ["account_id"], name: "index_workspaces_on_account_id"
     t.index ["payer_id"], name: "index_workspaces_on_payer_id"
+    t.index ["phone_line"], name: "index_workspaces_on_phone_line", unique: true
   end
 
+  add_foreign_key "account_memberships", "accounts", on_delete: :cascade
+  add_foreign_key "account_memberships", "users", on_delete: :cascade
   add_foreign_key "active_storage_attachments", "active_storage_blobs", column: "blob_id"
   add_foreign_key "active_storage_variant_records", "active_storage_blobs", column: "blob_id"
+  add_foreign_key "agent_admin_views", "agents", on_delete: :nullify
+  add_foreign_key "agent_admin_views", "users", on_delete: :nullify
   add_foreign_key "agent_calendar_servers", "agents"
   add_foreign_key "agent_gmail_inbox_receipts", "agent_gmail_inboxes", column: "gmail_inbox_id", on_delete: :cascade
   add_foreign_key "agent_gmail_inboxes", "agents", on_delete: :cascade
@@ -1155,6 +1431,8 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
   add_foreign_key "agent_gmail_inboxes", "users", column: "enabled_by_id", on_delete: :cascade
   add_foreign_key "agent_mail_account_folders", "agent_mail_accounts", column: "mail_account_id", on_delete: :cascade
   add_foreign_key "agent_mail_accounts", "agents"
+  add_foreign_key "agent_notification_preferences", "agents", on_delete: :cascade
+  add_foreign_key "agent_notification_preferences", "workspace_memberships", column: "membership_id", on_delete: :cascade
   add_foreign_key "agent_pilot_budgets", "agents", on_delete: :cascade
   add_foreign_key "agent_revisions", "agent_revisions", column: "restored_from_id", on_delete: :nullify
   add_foreign_key "agent_revisions", "agents"
@@ -1162,7 +1440,9 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
   add_foreign_key "agent_revisions", "invocations", on_delete: :nullify
   add_foreign_key "agent_revisions", "users", column: "restored_by_id", on_delete: :nullify
   add_foreign_key "agent_revisions", "workspaces", column: "instruction_workspace_id", on_delete: :nullify
+  add_foreign_key "agent_voice_call_reports", "agent_voice_calls", column: "voice_call_id"
   add_foreign_key "agent_voice_calls", "agents", on_delete: :nullify
+  add_foreign_key "agent_voice_calls", "workspaces", column: "pending_report_workspace_id"
   add_foreign_key "agents", "agents", column: "mail_to_agent_id", on_delete: :nullify
   add_foreign_key "agents", "users"
   add_foreign_key "agents", "workspaces"
@@ -1171,6 +1451,11 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
   add_foreign_key "ahoy_visits", "users", on_delete: :nullify
   add_foreign_key "answers", "invocations"
   add_foreign_key "answers", "users", column: "decided_by_id"
+  add_foreign_key "approval_phones", "agents"
+  add_foreign_key "approval_phones", "users"
+  add_foreign_key "approval_texts", "agents"
+  add_foreign_key "approval_texts", "invocations"
+  add_foreign_key "approval_texts", "users"
   add_foreign_key "approvals", "invocations"
   add_foreign_key "approvals", "users", column: "decided_by_id"
   add_foreign_key "campfire_bots", "agents"
@@ -1212,19 +1497,26 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
   add_foreign_key "model_usages", "workspaces", column: "payer_id", on_delete: :nullify
   add_foreign_key "model_usages", "workspaces", on_delete: :cascade
   add_foreign_key "notes", "agents"
+  add_foreign_key "outbound_calls", "invocations"
   add_foreign_key "payment_requests", "invocations"
   add_foreign_key "peer_tasks", "conversations"
   add_foreign_key "permissions", "agents"
   add_foreign_key "permissions", "users", column: "granted_by_id"
+  add_foreign_key "phone_number_orders", "agents", on_delete: :nullify
   add_foreign_key "pilot_budget_alerts", "agent_pilot_budgets", column: "pilot_budget_id", on_delete: :cascade
   add_foreign_key "pilot_budget_reservations", "agent_pilot_budgets", column: "pilot_budget_id", on_delete: :cascade
   add_foreign_key "prompts", "agents"
   add_foreign_key "push_attempts", "users", on_delete: :cascade
   add_foreign_key "push_devices", "users", on_delete: :cascade
   add_foreign_key "push_subscriptions", "users"
+  add_foreign_key "received_texts", "agents", on_delete: :cascade
   add_foreign_key "routines", "agents"
+  add_foreign_key "saved_sign_in_grants", "agents"
+  add_foreign_key "saved_sign_in_grants", "users", column: "grantor_id"
+  add_foreign_key "saved_sign_in_grants", "workspaces"
   add_foreign_key "screen_passes", "conversations", on_delete: :cascade
   add_foreign_key "screen_passes", "users", column: "created_by_id", on_delete: :cascade
+  add_foreign_key "sessions", "users", on_delete: :cascade
   add_foreign_key "shares", "users"
   add_foreign_key "sign_in_links", "conversations", on_delete: :cascade
   add_foreign_key "sign_in_links", "invocations", on_delete: :cascade
@@ -1233,6 +1525,8 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
   add_foreign_key "skills", "agents"
   add_foreign_key "telegram_bots", "agents", on_delete: :cascade
   add_foreign_key "telegram_messages", "telegram_bots", on_delete: :cascade
+  add_foreign_key "text_parts", "agents", on_delete: :cascade
+  add_foreign_key "text_parts", "dispatches", on_delete: :nullify
   add_foreign_key "uploads", "conversations"
   add_foreign_key "watches", "users", on_delete: :cascade
   add_foreign_key "workflow_runs", "workflows", on_delete: :cascade
@@ -1244,6 +1538,9 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
   add_foreign_key "workspace_agent_setups", "users", column: "revoked_by_id"
   add_foreign_key "workspace_agent_setups", "users", column: "undone_by_id"
   add_foreign_key "workspace_agent_setups", "workspaces"
+  add_foreign_key "workspace_approval_changes", "agents", on_delete: :cascade
+  add_foreign_key "workspace_approval_changes", "users", column: "changed_by_id", on_delete: :nullify
+  add_foreign_key "workspace_approval_changes", "workspaces", on_delete: :cascade
   add_foreign_key "workspace_campfire_rooms", "workspaces", on_delete: :cascade
   add_foreign_key "workspace_contact_routes", "agents", on_delete: :cascade
   add_foreign_key "workspace_contact_routes", "workspaces", on_delete: :cascade
@@ -1256,6 +1553,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
   add_foreign_key "workspace_memberships", "agents", column: "sole_contact_id", on_delete: :nullify
   add_foreign_key "workspace_memberships", "users"
   add_foreign_key "workspace_memberships", "workspaces"
+  add_foreign_key "workspace_outbound_contacts", "workspaces", on_delete: :cascade
   add_foreign_key "workspace_proposals", "users", column: "proposed_by_id", on_delete: :cascade
   add_foreign_key "workspace_proposals", "workspaces", on_delete: :cascade
   add_foreign_key "workspace_revisions", "agents", column: "proposed_by_agent_id", on_delete: :nullify
@@ -1265,5 +1563,6 @@ ActiveRecord::Schema[8.2].define(version: 2026_11_26_150000) do
   add_foreign_key "workspace_revisions", "users", column: "restored_by_id", on_delete: :nullify
   add_foreign_key "workspace_revisions", "workspace_revisions", column: "restored_from_id", on_delete: :nullify
   add_foreign_key "workspace_revisions", "workspaces", on_delete: :cascade
+  add_foreign_key "workspaces", "accounts"
   add_foreign_key "workspaces", "workspaces", column: "payer_id", on_delete: :nullify
 end

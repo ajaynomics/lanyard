@@ -11,7 +11,7 @@ class Tool::MakeWorkspace < Tool
   def approval_title(arguments) = "Make a workspace called #{arguments["name"].to_s.squish}, owned by #{person}?"
 
   def call(name:)
-    workspace = Workspace.make(name: name.squish, owner: person)
+    workspace = Workspace.make(name: name.squish, owner: person, source: agent.workspace)
     refuse_unless_saved(workspace)
     { made: workspace.name, owner: person.to_s }
   end

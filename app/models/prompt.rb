@@ -4,6 +4,7 @@
 # the model only ever sees the expanded text.
 class Prompt < ApplicationRecord
   include Agent::Part
+  encrypts_content :description, :body
 
   # The composer's own commands. Their names are taken, so a typed command
   # always does what the help says it does.

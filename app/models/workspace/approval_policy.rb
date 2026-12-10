@@ -18,7 +18,15 @@ class Workspace::ApprovalPolicy
     "ask" => "Ask before anything"
   }.freeze
 
-  def self.of(workspace) = new(workspace.approval_policy || install_default)
+  # A choice the workspace may no longer make (one saved before it was refused) counts as none.
+  def self.of(workspace)
+    choice = workspace.approval_policy
+    new(choices_for(workspace).key?(choice) ? choice : install_default, self_serve: workspace.self_serve?)
+  end
+
+  # What its owner may choose. Whoever signs up makes a self-serve workspace,
+  # so its owner may not approve everything: what reaches other people still asks.
+  def self.choices_for(workspace) = workspace.self_serve? ? CHOICES.except("everything") : CHOICES
 
   # The install's settings, which were the whole policy before workspaces chose.
   def self.install_default
@@ -30,7 +38,9 @@ class Workspace::ApprovalPolicy
 
   attr_reader :name
 
-  def initialize(name) = @name = name
+  def initialize(name, self_serve: false)
+    @name, @self_serve = name, self_serve
+  end
 
   # Whether a call of `tool` runs unasked under this policy alone. "allow" is
   # the install's APP__APPROVALS=allow, no workspace's choice: as "everything",
@@ -39,7 +49,15 @@ class Workspace::ApprovalPolicy
   # Tool.changes_itself), or a send that stays inside (Tool#reaches_outsiders?).
   # "ask", the install's when neither setting is on,
   # leaves every call to a person's "Always".
+  #
+  # Whatever the policy, in a self-serve workspace what its owner asked for
+  # herself (Tool#owners_ask?) runs at once, sends included: she asked, so a
+  # card would only ask her again. A stranger's ask still asks, and what asks
+  # even where everything is approved, or every time, or is paid for, never
+  # reaches here (Agent#allows?, Invocation#begin_work).
   def allows?(tool)
+    return true if @self_serve && !tool.every_time? && tool.owners_ask?
+
     case name
     when "everything" then true
     when "allow" then !tool.every_time?

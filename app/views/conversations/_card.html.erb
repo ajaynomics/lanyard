@@ -1,0 +1,25 @@
+<%# One assistant in the directory (Agent::Card). Open covers the whole card, so a tap anywhere on it opens her thread,
+    or `open` instead: after sign-up, her card on home. -%>
+<%# locals: (card:, open: conversation_page_path(card.conversation)) -%>
+<%= tag.li class: "agent-card", id: dom_id(card.agent, :card) do %>
+  <div class="agent-card__header">
+    <%= agent_avatar(card.agent) %>
+    <div>
+      <h3 class="agent-card__name"><%= card.name %></h3>
+      <p class="agent-card__role"><%= card.role %></p>
+    </div>
+  </div>
+  <p class="agent-card__contact"><% if card.phone_label %><span>Text</span> <%= card.phone_label %><% else %>No number yet<% end %></p>
+  <p class="agent-card__contact"><% if card.email_address %><span>Email</span> <%= card.email_address %><% else %>No email yet<% end %></p>
+  <%= tag.p card.waiting.positive? ? "Needs you · #{card.waiting}" : "Nothing waiting on you",
+        class: [ "agent-card__needs", ("agent-card__needs--waiting" if card.waiting.positive?) ] %>
+  <% if card.week.any? %>
+    <section class="agent-card__week">
+      <h4>This week</h4>
+      <ul><% card.week.each do |item| %><li><%= item.text %></li><% end %></ul>
+    </section>
+  <% else %>
+    <p class="agent-card__week">Nothing yet this week.</p>
+  <% end %>
+  <%= link_to "Open", open, class: "button agent-card__open", aria: { label: "Open #{card.name}" } %>
+<% end %>

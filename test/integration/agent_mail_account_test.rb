@@ -78,7 +78,7 @@ class AgentMailAccountTest < ActionDispatch::IntegrationTest
   test "the agent's own Cc and Bcc go as it set them, and the forced Bcc is added beside them, out of its sight" do
     declared = @conversation.definition[:tools].find { it[:name] == "send_email" }
     assert_equal false, declared.dig(:parameters, "additionalProperties")
-    assert_equal %w[ attachments bcc body cc from in_reply_to new_thread note_to_approver subject to ], declared.dig(:parameters, "properties").keys.sort
+    assert_equal %w[ attachments bcc body cc format from in_reply_to new_thread note_to_approver subject to ], declared.dig(:parameters, "properties").keys.sort
     assert_not_includes @conversation.definition.to_json, BCC
 
     done = run_call(mail_to("alice@example.com").merge("cc" => [ "bob@example.com" ], "bcc" => [ "carol@example.com" ]))
@@ -119,7 +119,7 @@ class AgentMailAccountTest < ActionDispatch::IntegrationTest
     done = run_call(mail_to("alice@example.com"))
 
     assert done["isError"]
-    assert_equal "Your mail account couldn't sign in, so nothing was sent: Agent mailbox is saved for webmail.elsewhere.example, not #{SERVER}, so it is not sent there.",
+    assert_equal "Approved, but it failed: Your mail account couldn't sign in, so nothing was sent: Agent mailbox is saved for webmail.elsewhere.example, not #{SERVER}, so it is not sent there.",
       done.dig("result", "error")
     assert_empty ActionMailer::Base.deliveries
   end
@@ -156,7 +156,8 @@ class AgentMailAccountTest < ActionDispatch::IntegrationTest
   end
 
   test "a notice that it needs the person goes the install's way, without the Bcc" do
-    mail = AgentMailer.needs_you(@conversation, to: "alice@example.com", title: "Travel needs you", body: "Allow send_email?").deliver_now
+    card = @conversation.invocations.create!(task_id: "7", call_id: "notice", tool_name: "send_email", arguments: {}, digest: "d")
+    mail = AgentMailer.needs_you(card, to: "alice@example.com").deliver_now
     assert_equal [ @agent.email_address ], mail.from
     assert_nil mail.bcc
     assert_nil mail.delivery_method.settings[:user_name]
@@ -164,7 +165,7 @@ class AgentMailAccountTest < ActionDispatch::IntegrationTest
 
     @account.update!(primary: true)
     remove_fake_passbolt
-    mail = AgentMailer.needs_you(@conversation.reload, to: "alice@example.com", title: "Travel needs you", body: "Allow send_email?").deliver_now
+    mail = AgentMailer.needs_you(card.reload, to: "alice@example.com").deliver_now
     assert_equal [ @agent.email_address ], mail.from, "as its only address too: it goes to the owner alone, and the vault may be down"
   end
 
@@ -174,7 +175,7 @@ class AgentMailAccountTest < ActionDispatch::IntegrationTest
     done = run_call(mail_to("alice@example.com"))
 
     assert done["isError"], done.inspect
-    assert_equal "Your mail account couldn't sign in, so nothing was sent: #{@agent.name} can't read the password manager, " \
+    assert_equal "Approved, but it failed: Your mail account couldn't sign in, so nothing was sent: #{@agent.name} can't read the password manager, " \
       "and it sends only from desk@mail.example.com.", done.dig("result", "error")
     assert_empty ActionMailer::Base.deliveries
   end
@@ -326,14 +327,14 @@ class AgentMailAccountTest < ActionDispatch::IntegrationTest
       response.parsed_body
     end
 
-    # Mail to the install's own people goes at once; an outside call runs from
-    # a job once claimed, and the replay then reads its result.
+    # Alice approves the mail; an outside call runs from a job once claimed,
+    # and the replay then reads its result.
     def run_call(arguments, call_id: "c1")
-      with_setting(:access, :emails, [ "alice@example.com", "bob@example.com", "carol@example.com" ]) do
-        invoke(arguments, call_id: call_id)
-        perform_enqueued_jobs(only: InvocationCallJob)
-        invoke(arguments, call_id: call_id)
-      end
+      invoke(arguments, call_id: call_id)
+      approve_if_waiting(@conversation, call_id)
+      invoke(arguments, call_id: call_id)
+      perform_enqueued_jobs(only: InvocationCallJob)
+      invoke(arguments, call_id: call_id)
     end
 
     def capture_log

@@ -24,17 +24,27 @@ module DurableAssistants
     LOST = [ Async::WebSocket::ConnectionError, Protocol::WebSocket::Error, Async::TimeoutError, *NOT_SENT, *MAYBE ].freeze
     FIRST_ATTACH_WAIT = 0.25 # seconds; well within the sideband's replay window
     REFUSAL_CODES = %w[ invalid_api_key model_not_found rate_limit_exceeded session_not_found unknown_parameter ].freeze
+    REFUSAL_TYPES = %w[ invalid_request_error authentication_error rate_limit_error server_error ].freeze
     REFUSAL_LIMIT = 4.kilobytes
+    TOOL_NAMES = %w[ ask_agent end_call ].freeze
 
     class Error < StandardError; end
     class Unknown < Error; end
 
-    def self.accept(key, session_id, model:, instructions:, delegation: nil)
-      post(key, session_id, "accept", session: { type: "live", model:, instructions:, delegation: }.compact)
+    def self.accept(key, session_id, model:, instructions:, opening:, caller_verified:, delegation: nil)
+      # Startup input is part of the one accept, not a sideband event to replay.
+      input = [ { type: "message", role: "developer", content: [ { type: "input_text", text: opening.text } ] } ]
+      session = { type: "live", model:, instructions:, input:, delegation: }.compact
+      names = Array(session.dig(:delegation, :responses, :tools)).map { |tool| tool_name(tool[:name]) }.uniq
+      post(key, session_id, "accept", { session: }) do |stage|
+        Rails.logger.info("Voice accept stage=#{stage} caller_verified=#{caller_verified == true} tools=#{names.join(',').presence || 'none'}")
+      end
     end
 
     # 603 is Decline: this call won't be answered, here or elsewhere.
     def self.reject(key, session_id) = post(key, session_id, "reject", status_code: 603)
+
+    def self.hangup(key, session_id, &status) = post(key, session_id, "hangup", nil, &status)
 
     # Keep one collector across sockets; accept is never repeated. Yield each
     # event with its own socket so answers never write to a closed connection.
@@ -51,6 +61,12 @@ module DurableAssistants
       end
     end
 
+    def self.function_call(event)
+      response = event["event"] if event["type"] == "response.event"
+      item = response["item"] if response.is_a?(Hash) && response["type"] == "response.output_item.done"
+      item if item.is_a?(Hash) && item["type"] == "function_call"
+    end
+
     def self.attach_once(endpoint, key, call_id, attempt)
       stage = "connect"
       Async::WebSocket::Client.connect(endpoint, headers: [ [ "authorization", "Bearer #{key}" ] ]) do |connection|
@@ -60,6 +76,9 @@ module DurableAssistants
         while (message = connection.read)
           event = parsed(message)
           next unless event.is_a?(Hash)
+          if (item = function_call(event))
+            Rails.logger.info("Voice sideband tool=#{tool_name(item['name'])}")
+          end
           yield event, sideband
           return true if event["type"] == "session.closed"
         end
@@ -75,10 +94,15 @@ module DurableAssistants
       code = problem.code if problem.is_a?(Protocol::WebSocket::ClosedError)
       code = nil unless code.is_a?(Integer) && code.between?(1000, 4999)
       kind = problem.class.name.demodulize
-      provider = " protocol=http/1.1 provider_code=#{refusal_code(response) || 'unknown'}" if status
+      refused_upgrade = stage == "connect" && status == 400
+      if status
+        provider_code, provider_type = refusal_labels(response)
+        provider = " protocol=http/1.1 provider_code=#{provider_code || 'unknown'}"
+        provider += " provider_type=#{provider_type || 'unknown'}" if refused_upgrade
+      end
       audit(call_id, attempt, "stage=#{stage} failed error=#{kind} http=#{status || 'unknown'} ws_close=#{code || 'unknown'}#{provider}")
-      if attempt == 1 && (status == 400 || transient?(problem, status, code))
-        Async::Task.current.sleep(FIRST_ATTACH_WAIT) if status == 400
+      if attempt == 1 && (refused_upgrade || transient?(problem, status, code))
+        Async::Task.current.sleep(FIRST_ATTACH_WAIT) if refused_upgrade
         return false
       end
 
@@ -88,14 +112,20 @@ module DurableAssistants
     end
 
     # The WebSocket client has already buffered a refused upgrade. Parse
-    # only small JSON responses, and return a literal from our allowlist.
-    def self.refusal_code(response)
+    # only small JSON responses, and return literals from our allowlists.
+    def self.refusal_labels(response)
       return unless (1..REFUSAL_LIMIT).cover?(response.body&.length)
-      return unless Array(response.headers["content-type"]).first.to_s.split(";", 2).first == "application/json"
+      content_types = Array(response.headers["content-type"])
+      return unless content_types.one? && content_types.first.split(";", 2).first&.strip&.casecmp?("application/json")
 
-      data = JSON.parse(response.read, max_nesting: 8, allow_duplicate_key: false)
-      return unless data.is_a?(Hash) && data["error"].is_a?(Hash)
-      REFUSAL_CODES.find { |allowed| allowed == data["error"]["code"] }
+      body = response.read
+      return unless (1..REFUSAL_LIMIT).cover?(body&.bytesize)
+
+      data = JSON.parse(body, max_nesting: 8, allow_duplicate_key: false)
+      error = data["error"] if data.is_a?(Hash)
+      return unless error.is_a?(Hash)
+
+      [ REFUSAL_CODES.find { |allowed| allowed == error["code"] }, REFUSAL_TYPES.find { |allowed| allowed == error["type"] } ]
     rescue JSON::ParserError
       nil
     end
@@ -110,7 +140,9 @@ module DurableAssistants
       Rails.logger.info("Voice call #{call_id} sideband attempt=#{attempt} at=#{Time.now.utc.iso8601(3)} #{detail}") if call_id
     end
 
-    private_class_method :attach_once, :refusal_code, :transient?, :audit
+    def self.tool_name(name) = TOOL_NAMES.find { |known| known == name } || "unknown"
+
+    private_class_method :attach_once, :refusal_labels, :transient?, :audit, :tool_name
 
     # Takes a call's events back while it runs. Work that waits, as on the
     # agent's answer, runs beside the events, never holding them up, and stops
@@ -122,6 +154,7 @@ module DurableAssistants
       end
 
       def async(&) = barrier.async(&)
+      def after(seconds, &block) = async { sleep seconds; block.call }
     end
 
     def self.parsed(message)
@@ -132,13 +165,22 @@ module DurableAssistants
     def self.post(key, session_id, action, body)
       raise Error, "Not a Live session ID" unless SESSION.match?(session_id.to_s)
       request = Net::HTTP::Post.new("/v1/live/sessions/#{session_id}/#{action}", "Authorization" => "Bearer #{key}", "Content-Type" => "application/json")
-      request.body = body.to_json
+      request.body = body.to_json unless body.nil?
+      yield :attempted if block_given?
       response = Net::HTTP.start(HOST, 443, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
-      return if response.is_a?(Net::HTTPSuccess)
-      raise (response.is_a?(Net::HTTPClientError) ? Error : Unknown), "OpenAI answered HTTP #{response.code} to #{action}"
+      if response.is_a?(Net::HTTPSuccess)
+        yield :confirmed if block_given?
+        return
+      end
+
+      refused = response.is_a?(Net::HTTPClientError)
+      yield(refused ? :refused : :unknown) if block_given?
+      raise (refused ? Error : Unknown), "OpenAI answered HTTP #{response.code} to #{action}"
     rescue *NOT_SENT => problem
+      yield :unavailable if block_given?
       raise Error, "Couldn't reach OpenAI to #{action} (#{problem.class.name.demodulize})"
     rescue *MAYBE => problem
+      yield :unknown if block_given?
       raise Unknown, "OpenAI didn't answer the #{action} (#{problem.class.name.demodulize})"
     end
   end

@@ -11,7 +11,7 @@ class ConversationDeliveryJobTest < ActiveJob::TestCase
   setup do
     install_sidecar_settings
     install_push_settings
-    @owner = create_user
+    @owner = create_user(email: "member@example.com")
     @agent = @owner.agents.sole
     @computer = @agent.create_computer!(provider: "sprites", state: "on")
     @thread = create_conversation(@agent)
@@ -34,7 +34,8 @@ class ConversationDeliveryJobTest < ActiveJob::TestCase
     remove_push_settings
   end
 
-  test "a Concourse reply waits in a delayed job and uses its original envelope once the hold is released" do
+  test "release wakes a held Concourse reply before its back-off, and the delayed job does not send it again" do
+    freeze_time
     hold_and_receive
     submission = @thread.submissions.sole
     prepared = JSON.parse(submission.payload)
@@ -43,14 +44,19 @@ class ConversationDeliveryJobTest < ActiveJob::TestCase
     assert_nil submission.accepted_at
 
     perform_enqueued_jobs(only: ConversationDeliveryJob, at: Time.current)
-    assert_operator delivery_jobs.sole.fetch(:at), :>, Time.current.to_f
+    delayed_retry = delivery_jobs.sole
+    assert_operator delayed_retry.fetch(:at), :>, Time.current.to_f
     assert_still_waiting
 
     @computer.release!
-    retry_delivery
+    perform_enqueued_jobs(only: ConversationDeliveryJob, at: Time.current)
+    assert submission.reload.accepted_at, "release did not deliver before the retry"
     assert_equal prepared.except("definition"), @sent.sole.except("definition")
     assert_nil @sent.sole.dig("definition", "computer", "held")
-    assert submission.reload.accepted_at
+    assert_equal delayed_retry, delivery_jobs.sole
+
+    retry_delivery
+    assert_equal submission.request_id, @sent.sole.fetch("requestId")
 
     entries = [ { id: "reply-1", entryId: 1, role: "assistant", content: "I have the booking." } ]
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/12/entries})
@@ -86,8 +92,35 @@ class ConversationDeliveryJobTest < ActiveJob::TestCase
     assert_equal 1, error_notices.size
 
     @computer.release!
+    assert_empty delivery_jobs, "release should not wake an expired delivery"
     @thread.receive("A new message.", from: "Robin", via: "Campfire", request_id: "campfire-2")
     assert_equal "running", @thread.reload.shown_status
+  end
+
+  test "only a committed release wakes that computer's waiting submissions" do
+    hold_and_receive
+    waiting = @thread.submissions.sole
+    Conversation::Submission.prepare(@thread, "An unsent composer message", request_id: "composer", when_busy: "followUp")
+
+    other_agent = create_user(name: "Robin").agents.sole
+    other_agent.create_computer!(provider: "sprites", state: "on").hold!
+    other_thread = create_conversation(other_agent, durable_id: "13")
+    other_thread.receive("Another held message", from: "Pat", via: "Campfire", request_id: "campfire-3")
+    assert_equal 2, delivery_jobs.size
+
+    assert_no_enqueued_jobs(only: ConversationDeliveryJob) do
+      Computer.transaction(requires_new: true) do
+        @computer.release!
+        raise ActiveRecord::Rollback
+      end
+    end
+    assert @computer.reload.held?
+
+    assert_enqueued_with(job: ConversationDeliveryJob, args: [ waiting ], at: nil) do
+      @computer.release!
+    end
+    assert_equal 3, delivery_jobs.size
+    assert_no_enqueued_jobs(only: ConversationDeliveryJob) { @computer.release! }
   end
 
   test "an unheld Concourse reply is delivered once without a delivery job" do

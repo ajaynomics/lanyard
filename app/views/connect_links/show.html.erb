@@ -1,0 +1,12 @@
+<% content_for :title, "Connect #{@entry[:label]}" %>
+<%# One tap from a text or an email: the button the chat offers (conversations/_empty), back to her thread once signed in. -%>
+<div class="page">
+  <section>
+    <h1>Connect <%= @entry[:label] %></h1>
+    <p><%= @agent.name %> asked to connect your <%= @entry[:label] %>. <%= @entry[:description] %></p>
+    <%= button_to "Connect #{@entry[:label]}", connectors_path(workspace_id: @agent.workspace_id),
+          params: { connector: { name: @service, gallery: @service }, return_to_conversation_id: @agent.conversation.id },
+          class: "button", form_class: "inline", form: { data: { turbo: false } } %>
+    <p class="muted">You sign in to <%= @entry[:label] %> yourself. <%= @agent.name %> never sees your password.</p>
+  </section>
+</div>

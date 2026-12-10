@@ -6,7 +6,7 @@
 # boots the whole app (web and job) hits this, so each role's env needs the
 # same values.
 #
-# A way in is required: an Ajent (or other OIDC) client. Without one nobody can
+# A way in is required: an OIDC client at the sign-in provider. Without one nobody can
 # sign in. GlitchTip is optional: without a DSN errors stay in the logs
 # (config/initializers/glitchtip.rb). Web Push is optional too, but half of it
 # is a mistake: one VAPID key without the other, or keys with no subject, would

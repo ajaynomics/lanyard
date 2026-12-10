@@ -8,6 +8,6 @@ class Conversations::Helpers::MessagesController < ApplicationController
     conversation = find_in_workspace(:conversations, params[:conversation_id])
     helper = conversation.helpers.find(params[:helper_id])
     redrawn_by_broadcast helper.message(params.expect(:text)),
-      refusal: "That helper had already finished, so it didn't get your message.", fallback: conversation
+      refusal: "That helper had already finished, so it didn’t get your message.", fallback: conversation
   end
 end

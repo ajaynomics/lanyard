@@ -2,8 +2,7 @@
 // attachments (Rails' ReceivedMail::Files). Rails asks the sidecar to save
 // them (POST /v1/conversations/:id/files); each is fetched back from Rails by
 // its place (POST /agent/files) and saved on the computer as a connector's
-// files are (files.mjs): its own name in the call's folder, a PDF's words
-// beside it, and only a computer with no room refusing one.
+// files are (files.mjs): its own name in the call's folder, without reading it.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { join } from 'node:path';
@@ -22,7 +21,7 @@ function sprite({ freeKb = 10 * 1024 * 1024 } = {}) {
   return { files, env: { id: 'sprites:as-test-b1-c3',
     async exec(argv, options) {
       if (argv[0] === 'df') options.onOutput(`Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda 20000000 1000 ${freeKb} 1% /home\n`, {}, { stream: 'stdout' });
-      if (argv[0] === 'node') options.onOutput(JSON.stringify({ ok: true, pages: 1, shown: 1, ocr: [], text: 'Statement', truncated: false, full: `${argv[2]}.txt` }), {}, { stream: 'stdout' });
+      assert.notEqual(argv[0], 'node', 'saving mail does not run the PDF reader');
       if (argv[0] === 'mv') { files.set(argv.at(-1), files.get(argv.at(-2))); files.delete(argv.at(-2)); }
       return { ok: true, value: { exitCode: 0 } };
     },
@@ -32,7 +31,7 @@ function sprite({ freeKb = 10 * 1024 * 1024 } = {}) {
 
 const held = [{ name: 'Extract.pdf', type: 'application/pdf', size: PDF.length, held: 0 }, { name: 'room.jpg', type: 'image/jpeg', size: JPEG.length, held: 1 }];
 
-test('each file is fetched from Rails by its place and saved in the call\'s folder; a PDF\'s words beside it', async () => {
+test('each file is fetched from Rails by its place and saved without being read', async () => {
   const { files, env } = sprite();
   const asked = [];
   const fetchFile = async data => { asked.push(data); return [PDF, JPEG][data.index]; };
@@ -44,7 +43,7 @@ test('each file is fetched from Rails by its place and saved in the call\'s fold
   assert.equal(jpeg.saved, pdf.saved.replace('Extract.pdf', 'room.jpg'));
   assert.deepEqual(files.get(pdf.saved), PDF);
   assert.deepEqual(files.get(jpeg.saved), JPEG);
-  assert.equal(pdf.full_text, `${pdf.saved}.txt`);
+  assert.equal(pdf.full_text, undefined);
   assert.equal(jpeg.note, undefined);
 });
 

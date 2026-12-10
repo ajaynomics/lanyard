@@ -1,6 +1,6 @@
 <% content_for :title, "Share with…" %>
 <% content_for :head, stylesheet_link_tag("share") %>
-<% content_for :back, link_to("Agents", conversations_path, class: "app-header__back", data: { up: true }) %>
+<% content_for :back, link_to("Your office", conversations_path, class: "app-header__back", data: { up: true }) %>
 <%# What came from the Share sheet, and the agents it could go to. Choosing one opens its composer with the words in
     the box and the pictures attached; nothing is sent until the person presses Send there. -%>
 <section class="page share">
@@ -24,7 +24,7 @@
   <ul class="share__agents" aria-label="Agents">
     <% @conversations.each do |conversation| %>
       <li>
-        <%= link_to conversation_path(conversation, share: @share), class: "share__agent" do %>
+        <%= link_to conversation_page_path(conversation, share: @share), class: "share__agent" do %>
           <%= agent_avatar conversation.agent %>
           <span class="share__agent-name"><%= conversation %></span>
           <%= tag.span conversation.agent.workspace, class: "muted" if several %>
@@ -32,5 +32,5 @@
       </li>
     <% end %>
   </ul>
-  <p class="muted">It opens in the agent's message box. Nothing is sent until you press Send.</p>
+  <p class="muted">It opens in the agent’s message box. Nothing is sent until you press Send.</p>
 </section>

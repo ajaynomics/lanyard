@@ -14,7 +14,8 @@ module PassboltTestHelper
   # password: "" stands for an entry someone made with nothing saved in it
   # yet, for a person outside to fill (SignInLink).
   def install_fake_passbolt(fail: false, name: "Bank", uri: "https://bank.example/login", description: nil, password: PASSWORD, username: "maya")
-    @passbolt_dir = Dir.mktmpdir("fake-passbolt")
+    # Under the app's own tmp, not /tmp, which a CI box may mount noexec (the CI host does).
+    @passbolt_dir = Dir.mktmpdir("fake-passbolt", Rails.root.join("tmp"))
     @passbolt_calls = File.join(@passbolt_dir, "calls")
     listed = [ { id: "7f0c", name:, uri: } ].to_json
     # A password-and-description entry keeps its description in the secret;
@@ -68,13 +69,13 @@ module PassboltTestHelper
   # whose library is not here): this one answers as the commands do and
   # records which server each read went to, as whom, and which hosts inside
   # it was told it may reach.
-  def install_fake_native_vault
+  def install_fake_native_vault(&answer)
     answers, @native_reads, @native_inside = @passbolt_answers, (reads = []), (inside = [])
     @native_call = DurableAssistants::Passbolt::Native.method(:call)
-    DurableAssistants::Passbolt::Native.define_singleton_method(:call) do |origin:, key:, passphrase:, operation:, id: nil, internal_hosts: ""|
+    DurableAssistants::Passbolt::Native.define_singleton_method(:call) do |origin:, key:, passphrase:, operation:, id: nil, internal_hosts: "", **screen_options|
       reads << [ URI(origin).host, Digest::SHA256.hexdigest("#{key}|#{passphrase}").first(16) ]
       inside << internal_hosts
-      answers.fetch(operation)
+      answer ? answer.call(operation, id, answers, **screen_options) : answers.fetch(operation)
     end
   end
 

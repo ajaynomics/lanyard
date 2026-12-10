@@ -9,19 +9,18 @@ class SessionsControllerTest < ActionDispatch::IntegrationTest
     assert_redirected_to sign_in_path
   end
 
-  test "an admitted, verified Ajent account signs in and gets the starter agent" do
+  test "an admitted, verified account at the provider signs in and gets the starter agent" do
     sign_in_via_ajent(email: "Operator@example.com")
+    claim_username
 
     assert_equal "Assistant", User.find_by!(oidc_sub: "42").agents.sole.name # tenancy-ok: test reads the person it signed in
-    assert_select "h1", "Agents"
-    assert_select ".conversation-row__name", "Assistant"
+    assert_select "h1", "Your office"
+    assert_select ".home-card h2", "Assistant"
   end
 
-  test "an address that is not admitted, or not verified, is turned away" do
-    sign_in_via_ajent(email: "stranger@example.com")
-    assert_select ".flash", /not set up/
-    sign_in_via_ajent(email_verified: false)
-    assert_select ".flash", /not set up/
+  test "an address the provider has not verified is turned away" do
+    sign_in_via_ajent(email_verified: false, ordinary: false)
+    assert_select ".flash", "Confirm your email first. We sent you a link."
 
     assert_equal 0, User.count # tenancy-ok: proving nobody was created
   end

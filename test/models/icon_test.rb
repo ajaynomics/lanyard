@@ -20,4 +20,10 @@ class IconTest < ActiveSupport::TestCase
     assert_equal [ 0, 1, 1 ], ico.unpack("v3")
     assert_equal Icon.new(255).png("favicon"), ico.byteslice(22..)
   end
+
+  test "every SVG icon is well-formed XML, or a browser draws a broken image in its place" do
+    files = Icon::MASKS.glob("**/*.svg")
+    files.each { assert_empty Nokogiri::XML(it.read).errors.map(&:message), it.basename.to_s }
+    Icon::VARIANTS.each_value { |(_, full_bleed)| assert_empty Nokogiri::XML(Icon.new(200).svg(full_bleed:)).errors.map(&:message) }
+  end
 end

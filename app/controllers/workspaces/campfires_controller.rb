@@ -4,6 +4,8 @@ module Workspaces
   # of the vault entry its administrator signs in with, never the password.
   # Without one, the install's. For anyone else it is not found.
   class CampfiresController < ApplicationController
+    # Not found on an install without Campfire (APP__CAMPFIRE).
+    before_action { raise ActiveRecord::RecordNotFound unless DurableAssistants::Campfire.on? }
     before_action { @workspace = Current.user.owned_workspaces.shared.find(params[:workspace_id]) }
 
     def update

@@ -1,0 +1,54 @@
+<%# One assistant on home: her face and name, her number and address each with a way to reach her, and her connectors
+    as chips: each the workspace has, connected once it works (McpServer#status), to its page; Gmail and Google Calendar
+    until it has them (Conversation::Opening), and the office's wiki and CRM until it turns them on, to Connectors. A
+    self-serve workspace has no office connectors. Jane has her drawing (public/brand); one renamed, her initial. Her
+    name opens her own page. What of hers waits on the person (waiting, by agent id, in every workspace) shows once,
+    lower down, and links to Needs you, where they answer it. -%>
+<%# locals: (agent:, waiting: {}) -%>
+<%= tag.section class: "home-card", id: dom_id(agent, :home) do %>
+  <% workspace = agent.workspace %>
+  <div class="home-card__face">
+    <%= agent_face(agent) %>
+    <h2><%= link_to agent.name, agent_page_path(agent) %></h2>
+  </div>
+
+  <% if agent.phone_label %>
+    <p class="home-card__reach"><span><%= agent.phone_label %></span> <%= link_to "Text her", "sms:+1#{agent.phone_number}", class: "button" %></p>
+  <% else %>
+    <p class="home-card__reach">No number yet</p>
+  <% end %>
+  <% if agent.email_address %>
+    <p class="home-card__reach"><span><%= agent.email_address %></span> <%= mail_to agent.email_address, "Email her", class: "button" %></p>
+  <% else %>
+    <p class="home-card__reach">No email yet</p>
+  <% end %>
+  <%# A self-serve owner's words are the approved copy; the ordinary card's are placeholders. -%>
+  <% if (count = waiting.fetch(agent.id, 0)).positive? %>
+    <%= link_to workspace.self_serve? ? "#{pluralize(count, "thing")} waiting for your yes" : "#{count} waiting for your OK", approvals_path, class: "home-card__waiting" %>
+  <% end %>
+
+  <% connectors = workspace.mcp_servers.global.reject { it.install && workspace.self_serve? } %>
+  <% unconnected = (Conversation::Opening.new(agent).connect_offer || {}).keys.map(&:to_s) - connectors.map(&:name) %>
+  <% office = workspace.self_serve? ? {} : workspace.install_entries.except(*connectors.filter_map(&:install)) %>
+  <ul class="home-card__chips">
+    <% connectors.each do |connector| %>
+      <% connected = connector.status == "ok" %>
+      <li><%= link_to "#{connector_title connector} #{connected ? "connected" : "not connected"}", connector_path(connector), data: { connected: connected } %></li>
+    <% end %>
+    <% (unconnected.map { DurableAssistants.config(:connectors, :gallery, it.to_sym)[:label] } + office.keys).each do |name| %>
+      <li><%= link_to "#{name} not connected", workspace_connectors_path(workspace), data: { connected: false } %></li>
+    <% end %>
+  </ul>
+
+  <%# Read from her calendar server once shown, so the card never waits for it (Agents::CalendarsController); until then it says so. -%>
+  <section class="home-calendar">
+    <h3>Her calendar</h3>
+    <%= turbo_frame_tag dom_id(agent, :calendar), src: agent_calendar_path(agent), loading: :lazy do %>
+      <p class="home-calendar__none">Checking her calendar…</p>
+      <h4>Her reminders</h4>
+      <p class="home-calendar__none">Checking her reminders…</p>
+    <% end %>
+  </section>
+
+  <%= link_to "Conversations", conversations_path(agent_id: agent.id), class: "home-card__more" %>
+<% end %>

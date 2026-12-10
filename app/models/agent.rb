@@ -1,11 +1,13 @@
 class Agent < ApplicationRecord
   include Pausable
   include LinkedCalendar
-  include SendingHours
+  include PhonePool
   include Movable, Reporting
 
   # Old workers still read this during a rolling deploy.
   self.ignored_columns += %w[ asks_every_instruction_change promotes_found_tools ]
+  # Sending hours, gone ("No quiet hours"); the columns go in a later deploy.
+  self.ignored_columns += %w[ send_from send_until send_time_zone ]
 
   # Every level pi-ai knows, in order, as people read them. Which of them a
   # model supports is pi-ai's fact (ModelCatalog); the sidecar runs a model at
@@ -35,14 +37,18 @@ class Agent < ApplicationRecord
   has_many :mail_from_agents, class_name: "Agent", foreign_key: :mail_to_agent_id, inverse_of: :mail_to_agent
   # Its own Passbolt user's key, entered by whoever made that user, so what it
   # saves and reads in the vault is its own (DurableAssistants::Passbolt).
-  encrypts :passbolt_private_key, :passbolt_passphrase, :caldav_password
+  encrypts :passbolt_private_key, :passbolt_passphrase, :caldav_password, support_unencrypted_data: false
   has_many :revisions, dependent: :delete_all
   # An agent is one thread (CONTEXT.md): `conversation` is it. Any others are
   # branches made before they were dropped, kept for the installs that have them.
   has_many :conversations, dependent: :destroy
+  has_many :sign_in_links, through: :conversations
+  has_many :submissions, through: :conversations
   has_one :conversation, -> { where(parent_id: nil) }, inverse_of: :agent
   has_one :workspace_setup, class_name: "Workspace::AgentSetup", inverse_of: :agent
+  has_many :notification_preferences, class_name: "Agent::NotificationPreference", dependent: :delete_all, inverse_of: :agent
   has_many :notes, dependent: :delete_all
+  has_many :received_texts, dependent: :delete_all
   # Its canvas: what it and the person write beside the thread.
   # Its canvas; a deleted document waits apart until it is restored or purged (Document::Deletable).
   has_many :documents, -> { kept }, dependent: :destroy, inverse_of: :agent
@@ -52,6 +58,8 @@ class Agent < ApplicationRecord
   # Its Telegram bot, which only the workspace's owner sets (TelegramBot).
   has_one :telegram_bot, dependent: :destroy
   has_one :computer, dependent: :destroy
+  # The person's mobile, confirmed through this agent's number: asked for again on their next agent.
+  has_many :approval_phones, dependent: :delete_all
   has_many :pilot_budgets, class_name: "Agent::PilotBudget", dependent: :delete_all
   has_many :voice_calls, class_name: "Agent::VoiceCall"
   # Its mail accounts and calendar servers, which only the workspace's owner
@@ -80,14 +88,18 @@ class Agent < ApplicationRecord
   has_many :prompts, -> { order(:name) }, dependent: :delete_all
   # What the person said "Always" to (Permission).
   has_many :permissions, -> { order(:tool_name, :recipient) }, dependent: :delete_all
+  has_many :saved_sign_in_grants, dependent: :delete_all
+  has_many :credentials, as: :owner, dependent: :destroy
   # The person's connectors that are core for it; every other one is lookup.
   has_many :core_connectors, class_name: "Agent::CoreConnector", dependent: :delete_all
   # Connectors that stopped being core for it on their own (McpServer#refresh).
   has_many :connector_moves, class_name: "Agent::ConnectorMove", dependent: :delete_all
 
   validates :name, :instructions, presence: true
+  # However it is made: New agent, from a reply, or by another agent.
+  validate :within_self_serve_agent_limit, on: :create
   normalizes :name, with: -> { it.squish }
-  validates :name, uniqueness: { scope: :workspace_id, case_sensitive: false, message: "is another agent's" },
+  validates :name, uniqueness: { scope: :workspace_id, case_sensitive: false, message: "is another agent’s" },
     on: :update, if: :will_save_change_to_name?
   # The app puts the identity (below) above the instructions. An agent asked
   # to start from its current ones copies it in, and would then read it twice,
@@ -107,14 +119,27 @@ class Agent < ApplicationRecord
   # whichever domain it is at (AgentsMailbox).
   EMAIL_NAME = /\A[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?\z/
   validates :email_name, format: { with: EMAIL_NAME, message: "may have only lowercase letters, digits, dots, dashes and underscores" },
-    uniqueness: { message: "is another agent's" }
+    uniqueness: { message: "is another agent’s" }
   # One it left stays its own, so its mail reaches no other; it may go back.
-  validate(if: :will_save_change_to_email_name?) { errors.add(:email_name, "was another agent's") if Agent.where.not(id: id).once_at(email_name).exists? } # tenancy-ok: addresses are unique across the install
+  # A dot splits a person's handle off an address (addressed_by_handle), so a new name has none but before its
+  # own person's handle: it could take another person's agent's address.
+  validate(if: :will_save_change_to_email_name?) { errors.add(:email_name, "may not have a dot") if email_name.to_s.delete_suffix(".#{user&.username}").include?(".") }
+  validate(if: :will_save_change_to_email_name?) { errors.add(:email_name, "was another agent’s") if Agent.where.not(id: id).once_at(email_name).exists? } # tenancy-ok: addresses are unique across the install
   before_update :leave_email_name, if: :will_save_change_to_email_name?
-  scope :once_at, ->(email_name) { where("EXISTS (SELECT 1 FROM json_each(agents.former_email_names) WHERE value = ?)", email_name) }
+  scope :once_at, ->(email_name) do
+    if connection_db_config.adapter == "postgresql"
+      # A JSONB array contains a string only when that whole string is an element.
+      where("CAST(agents.former_email_names AS jsonb) @> to_jsonb(CAST(? AS text))", email_name)
+    else
+      where("EXISTS (SELECT 1 FROM json_each(agents.former_email_names) WHERE value = ?)", email_name)
+    end
+  end
   # The person may choose it at New agent, as they type it: "Jordan@" is jordan@.
   normalizes :email_name, with: -> { it.strip.downcase.delete_suffix("@").presence }
   before_validation :name_email, on: :create
+  # Its page's address under its person's username, /maya/agents/ada (config/routes.rb): its name, numbered past
+  # one its person's other agent has. Kept through a rename, so a link to it keeps working.
+  before_validation :name_handle, unless: :handle?
   # Its workspace's owner may change it (Agents::EmailAddressesController).
   # The new address is its only one; replies in a thread it started from the
   # old one still reach it, by the thread (AgentsMailbox). Not while its
@@ -128,11 +153,26 @@ class Agent < ApplicationRecord
   PHONE_NUMBER = /\A[2-9]\d{2}[2-9]\d{6}\z/
   normalizes :caldav_username, :caldav_password, with: -> { it.strip.presence }
   normalizes :phone_number, with: -> { it.gsub(/\D/, "").sub(/\A1(?=\d{10}\z)/, "").presence }
+
+  encrypts_content :instructions, :title, :caldav_username
+  # What its person said about their business as they signed up (SignUp#intake).
+  serialize :intake, coder: JSON
+  encrypts_content :intake
+  encrypts_content :phone_number, deterministic: true
+
   validates :phone_number, format: { with: PHONE_NUMBER, message: "should be a ten-digit North American number" },
-    uniqueness: { message: "is another agent's" }, allow_nil: true
+    uniqueness: { message: "is another agent’s" }, allow_nil: true
+  # Any number on the install's voip.ms account could be claimed by hand, so in
+  # a self-serve workspace only the install's pool gives one.
+  validate(if: -> { workspace&.self_serve? && will_save_change_to_phone_number? }) { errors.add(:phone_number, NUMBER_FROM_POOL) }
+  NUMBER_FROM_POOL = "is given by the install in a self-serve workspace"
   # A model no longer allowed is kept by an agent that has it, and runs as before; it can't be chosen anew.
-  validates :model, inclusion: { in: ->(_) { models } }, unless: -> { persisted? && !will_save_change_to_model? }
+  validates :model, inclusion: { in: ->(agent) { models_for(agent.workspace, agent) } }, unless: -> { persisted? && !will_save_change_to_model? }
+  # A new agent starts on its workspace's side of the AI gateway's line (AiGateway).
+  before_validation(on: :create) { self.model = AiGateway.counterpart(model, workspace) if model }
   validates :thinking_level, inclusion: { in: THINKING_LEVELS }
+  # Its own model limits only narrow its workspace's and the install's (ModelLimits).
+  validate(if: :will_save_change_to_model_limits?) { errors.add(:model_limits, ModelLimits::INVALID) unless ModelLimits.valid?(model_limits) }
   # Its own Claude route, first before the install's order (docs/agent.md,
   # "Claude routes"); none is the install's order. One the install has since
   # dropped is kept, and the sidecar goes by the install's order instead.
@@ -141,18 +181,29 @@ class Agent < ApplicationRecord
   validates :time_zone, inclusion: { in: ActiveSupport::TimeZone.all.map(&:name) + %w[ UTC ] }
   validate :tools_are_catalogued, :capabilities_are_allowed
   validate :mail_goes_one_step, if: :mail_to_agent
-  # A name the install lists in APP__OWNER_APPROVAL_AGENTS is never given to a
-  # new agent: the listed agent would approve everything (Agent#approvals), so
-  # a deleted one's name must not pass to someone else's.
-  validate :email_name_not_reserved, on: :create
+  # A name the install lists in APP__OWNER_APPROVAL_AGENTS is never given to
+  # another agent, made or renamed: the listed agent would approve everything
+  # (Agent#approvals), so a deleted one's name must not pass to someone else's.
+  # An agent that already holds it keeps it.
+  validate :email_name_not_reserved, if: :will_save_change_to_email_name?
 
   # Its thread exists from the start; the sidecar admits it when first used (Conversation#admit!).
   after_create { conversations.create!(request_id: "thread") }
   after_create :carry_office_connectors
   # A delegated setup approves one local agent, not an external Campfire bot.
   after_create_commit -> { CampfireBotJob.perform_later(self) }, if: -> { campfire.admin? && !workspace_setup }
+  after_create_commit -> { AgentMailboxJob.perform_later(self) }, if: -> { Agent::Mailbox.configured? }
+  # Signs each alarm AlarmMailer mails it, so its own reminder is told from
+  # mail dressed as one (ReceivedMail#own_alarm?). Past two days, longer than
+  # the clock ever reads back (AlarmMailerJob::CATCH_UP), a leaked one is spent.
+  generates_token_for :own_alarm, expires_in: 2.days
+  # The link to her read-only calendar feed, for a phone (CalendarFeedsController).
+  has_secure_token :calendar_feed_token
   # Read before the conversations go; deleted after the agent is.
   before_destroy :remember_sprites, prepend: true
+  # Its number goes back to the pool for the next agent (PhoneNumberOrder.take_spare).
+  before_destroy { PhoneNumberOrder.where(agent: self, state: "ordered").update_all(agent_id: nil, state: "spare", updated_at: Time.current) }
+  before_update -> { notification_preferences.delete_all }, if: :will_save_change_to_workspace_id?
   after_destroy_commit :remove_sprites
   after_update -> { routines.each(&:replan) }, if: :saved_change_to_time_zone?
   after_update_commit -> { conversation&.broadcast_status_line }, if: -> { saved_change_to_model? || saved_change_to_thinking_level? }
@@ -163,6 +214,14 @@ class Agent < ApplicationRecord
   # The model routes the sidecar will run, per environment (config/pi_durable.yml).
   def self.models
     DurableAssistants.config(:pi_durable, :models, default: [])
+  end
+
+  # Those an agent in this workspace may choose: a client workspace only the AI
+  # gateway's, any other none of them (AiGateway), and none its limits turn
+  # off (ModelLimits).
+  def self.models_for(workspace, agent = nil)
+    limits = ModelLimits.for(workspace, agent)
+    models.select { AiGateway.allows?(workspace, it) && limits.offers?(it) }
   end
 
   # The install's Claude routes by name, in its order (config/pi_durable.yml).
@@ -176,41 +235,128 @@ class Agent < ApplicationRecord
   end
 
   # The part before @ that an agent of this name gets: its name made into an
-  # address, numbered past any taken. New agent shows it as the name is typed.
-  def self.email_name_for(name)
-    base = email_base(name)
-    (1..).lazy.map { it == 1 ? base : "#{base}-#{it}" }.find { !email_name_taken?(it) && !it.in?(owner_approval_names) } # tenancy-ok: addresses are unique across the install
+  # address at its person's handle, jane.maya, unique as a whole; Maya's
+  # second Jane is jane2.maya. Without a handle yet, its name alone, numbered
+  # past any taken (jane-2), until sign-up gives it one (name_at_sign_up!).
+  # New agent shows it as the name is typed.
+  def self.email_name_for(name, user = nil)
+    base, handle = email_base(name), user&.username
+    candidates = handle ? (1..).lazy.map { "#{base.first(30).delete_suffix("-")}#{it unless it == 1}.#{handle}" } : (1..).lazy.map { it == 1 ? base : "#{base}-#{it}" }
+    candidates.find { !email_name_taken?(it) && !it.in?(owner_approval_names) } # tenancy-ok: addresses are unique across the install
   end
 
-  def self.email_name_taken?(email_name) = exists?(email_name: email_name) || once_at(email_name).exists? # tenancy-ok: addresses are unique across the install
+  # Named by its person as they sign up (UsernamesController), the starter is
+  # told its new name, and its address follows unless mail has already reached
+  # it: then someone knows it by that address. Later names leave the address
+  # to its own page (Agents::EmailAddressesController).
+  def name_at_sign_up!(new_name)
+    old_name, self.name = name, new_name.to_s.squish
+    unless name == old_name
+      self.instructions = instructions.gsub(old_name, name) if name.present?
+    end
+    self.email_name = Agent.where.not(id: id).email_name_for(name, user) unless mailed? || email_name_fixed? # tenancy-ok: addresses are unique across the install
+    # Nobody has a link to it yet: its page's address follows the name too.
+    self.handle = nil
+    save!
+  end
+
+  # What limits its models: the install's, its workspace owner's, its workspace's and its own.
+  def model_limits_in_force = ModelLimits.for(workspace, self)
+
+  # Its thinking level, no higher than its model's limit allows.
+  def running_thinking_level = model_limits_in_force.clamp(running_model, basic_plan? ? Agent.basic[:thinking_level] : thinking_level)
+
+  # The basic plan's one model: Haiku, on the install's lent Claude
+  # sign-in (the anthropic/ route, ModelCatalog::SOURCES "Subscription"; config/pi_durable.yml:48).
+  BASIC_MODEL = "anthropic/claude-haiku-5-5"
+
+  # The model a run uses: its own, except on the basic plan, where it is BASIC_MODEL whatever its own model or the
+  # install's default. Nothing stored changes, so her own plan restores it.
+  def running_model = basic_plan? ? BASIC_MODEL : model
+
+  # On the basic plan: a self-serve agent thinking on the install's sign-in an
+  # admin lent it, with no plan of its own, its workspace's or its owner's for
+  # its model (thinking_credential_for). Its settings are the starter's.
+  def basic_plan? = workspace.self_serve? && (install_sign_in? || workspace.install_sign_in?) && thinking_credential_for.nil?
+
+  # The starter's settings (Agent.starter), which an agent on the basic plan runs on.
+  def self.basic = starter(DurableAssistants.config(:app, :starter_agent))
+
+  # Mail reaches its thread under its own request ids (ReceivedMail#deliver_to).
+  def mailed? = submissions.exists?([ "conversation_submissions.request_id LIKE ?", "email:#{id}:%" ])
+
+  # The model sign-in or key a model runs on: its own, else its workspace's,
+  # else its workspace owner's, never anyone else's; and only one that runs
+  # that model (Credential.kinds_for). None: the install's.
+  def thinking_credential_for(model = self.model)
+    kinds = Credential.kinds_for(model)
+    [ self, workspace, workspace.owner ].compact.lazy.filter_map { it.credentials.thinking.find_by(kind: kinds) }.first if kinds.any?
+  end
+
+  def thinking_credential = thinking_credential_for
+
+  # Whether a run may start (Conversation::Submission#deliver). In a self-serve
+  # workspace, a model that needs a credential runs on the nearest that runs
+  # it (thinking_credential), else on the install's Claude only while an
+  # admin lends it the install's sign-in (install_sign_in, its own or its
+  # workspace's), and only a Claude model. Her own plan is required:
+  # no trial or first assistant stands in for one.
+  # Elsewhere, the install's credentials serve every agent, as before. The
+  # stand-in needs none.
+  # `model`: the one a run asks for, which a helper or a request may name (Sidecar::AccessesController).
+  def can_think?(model = self.model)
+    !workspace.self_serve? || Credential.kinds_for(model).none? || thinking_credential_for(model).present? ||
+      (model.to_s.split("/").first.in?(Credential::CLAUDE) && (install_sign_in? || workspace.install_sign_in?))
+  end
+
+  # Taken as a name, as a former one, or as the whole address another agent has under its person's handle.
+  def self.email_name_taken?(email_name) = exists?(email_name: email_name) || once_at(email_name).exists? || addressed_by_handle(email_name).present? # tenancy-ok: addresses are unique across the install
 
   def self.email_base(name) = name.to_s.parameterize.first(40).delete_suffix("-").presence || "agent"
-
-  # Whether an agent somewhere in the install already goes by this name or the
-  # address it would make.
-  def self.taken?(name)
-    exists?(name: name) || email_name_taken?(email_base(name)) # tenancy-ok: names and addresses are seen across the install
-  end
-
   # A starter agent's reviewed defaults: config/agents/<name>/agent.yml and its
   # instructions.md. The created record is then the live agent. Its model is the
   # starter's when this environment offers it, since an install names the route
   # it pays for; otherwise the environment's default (development's stand-in).
+  # An install may give it another name (APP__STARTER_NAME), and its own model
+  # and thinking level (APP__DEFAULT_MODEL, APP__DEFAULT_THINKING_LEVEL).
   def self.starter(name)
     directory = Rails.root.join("config/agents", name.to_s)
     settings = YAML.safe_load_file(directory.join("agent.yml"))
-    { name: settings.fetch("name"), tool_names: settings.fetch("tools"),
-      model: settings["model"].presence_in(models) || DurableAssistants.config(:pi_durable, :default_model, default: settings["model"]),
-      thinking_level: settings.fetch("thinking_level", "medium"), time_zone: settings.fetch("time_zone", "UTC"),
+    model = DurableAssistants.config(:app, :default_model) || settings["model"]
+    { name: DurableAssistants.config(:app, :starter_name).presence || settings.fetch("name"), tool_names: settings.fetch("tools"),
+      model: model.presence_in(models) || DurableAssistants.config(:pi_durable, :default_model, default: model),
+      thinking_level: DurableAssistants.config(:app, :default_thinking_level) || settings.fetch("thinking_level", "medium"),
+      time_zone: settings.fetch("time_zone", "UTC"),
       capabilities: starter_capabilities(settings.fetch("capabilities")),
-      instructions: directory.join("instructions.md").read.strip,
-      computer_attributes: starter_computer(settings["computer"]) }.compact
+      instructions: starter_instructions(directory),
+      computer_attributes: starter_computer(DurableAssistants.config(:app, :starter_computer).presence || settings["computer"]) }.compact
   end
 
-  # A starter may name the kind of computer its agents get, on; the
-  # environment must offer that kind (config/pi_durable.yml), or they get none.
+  # A starter may name the kind of computer its agents get, on, and an install
+  # may name it instead (APP__STARTER_COMPUTER); the environment must offer
+  # that kind (config/pi_durable.yml), or they get none.
   def self.starter_computer(provider)
     { provider: provider, state: "on" } if Computer.providers.include?(provider)
+  end
+
+  # An install may open them with its own first paragraph (APP__STARTER_INTRO),
+  # who the agent is and how it talks, in place of the starter's. Its advice to
+  # start a new agent (new_agent.md), where it has one, comes last.
+  def self.starter_instructions(directory)
+    instructions = directory.join("instructions.md").read.strip
+    intro = DurableAssistants.config(:app, :starter_intro).presence
+    instructions = instructions.sub(/\A.*?(?=\n\n|\z)/m, intro.strip) if intro
+    [ instructions, new_agent_advice(directory) ].compact.join("\n")
+  end
+
+  # The starter's advice to start a new agent ("New agent" or /new), or nil where it gives none.
+  def self.new_agent_advice(directory = Rails.root.join("config/agents", DurableAssistants.config(:app, :starter_agent).to_s))
+    directory.join("new_agent.md").then { it.read.strip if it.exist? }
+  end
+
+  # `text` without the starter's advice to start a new agent: a self-serve person has one assistant and no New agent.
+  def self.without_new_agent_advice(text)
+    (advice = new_agent_advice) ? text.sub(/^#{Regexp.escape(advice)}(?:\n|\z)/, "") : text
   end
 
   # Code mode is how an agent reaches its looked-up connectors' tools in one
@@ -306,11 +452,12 @@ class Agent < ApplicationRecord
 
   # Settings must still show a tool that a higher level has turned off.
   def available_own_tools
-    own = built_in_tools + Tool::Catalog::ALWAYS + Tool::Catalog::CANVAS
+    own = built_in_tools + Tool::Catalog::ALWAYS.select { it.available_to?(self) } + Tool::Catalog::CANVAS
     # A workflow's every step is a helper; the agent checks on and cancels its own.
     own.push(Tool::RunWorkflow, Tool::CheckHelper, Tool::CancelHelper) if capabilities.include?("subagents")
     own << Tool::ReadSkill if skills.ready.any?
     own.concat(Tool::Catalog::CARDS)
+    own.concat(Tool::Catalog::CONNECTORS)
     own.concat(Tool::Catalog::QUESTIONS) if own.include?(Tool::AskPerson)
     own.concat(Tool::Catalog::CONCOURSE) if concourse_networks.any? && DurableAssistants::Concourse.configured?
     own.concat(Tool::Catalog::EMAIL) if sends_email?
@@ -320,10 +467,14 @@ class Agent < ApplicationRecord
     own.concat(Tool::Catalog::VOICE.select { it.available_to?(self) })
     own.concat(Tool::Catalog::TELEGRAM) if telegram_bot&.usable?
     own.concat(Tool::Catalog::CALENDAR) if calendar?
-    own.concat(saved_sign_ins) if screen? && DurableAssistants::Passbolt.configured?(self)
-    # What goes to the screen's browser is for an agent with a screen alone,
-    # and a card only for its computer's: its own browser on the host takes no card.
-    own.uniq(&:tool_name).select { (!it.on_screen? || screen?) && (!it.pays? || computer&.screen?) }
+    own << Tool::ScreenLink if computer&.screen? # looked up: a link to show its owner the screen over the thread
+    guest_screen = !workspace.self_serve? && computer&.guest_screen_selected?
+    own.concat(saved_sign_ins) if (guest_screen || screen?) && DurableAssistants::Passbolt.configured?(self)
+    # The guest has no browser launcher. Advertise only the saved-fill refusal, not a route for a card.
+    own.uniq(&:tool_name).select do |tool|
+      (guest_screen && tool == Tool::SignInWithSavedPassword) ||
+        ((!tool.on_screen? || screen?) && (!tool.pays? || computer&.screen?))
+    end
   end
 
   # Whether a connector's tools are in every message it reads (core), or found
@@ -401,19 +552,25 @@ class Agent < ApplicationRecord
   # names the models they may run on (ModelCatalog.for_helpers); without, or
   # for a sidecar from before them, the key is left out likewise.
   def definition(tools, lookup: [], helper_models: capabilities.include?("subagents"), retained_browser: false)
-    prompt = identity + instructions + workspace.instructions_prompt + reporting_instructions +
-      skills_listing + lookup_note + notes_listing
-    body = { instructions: prompt, model: model, thinkingLevel: thinking_level,
+    # For a self-serve agent made before its starter left the advice out (User#start_agent); it can go once their
+    # stored instructions are cleaned, a production write, after GO, on the owner's yes.
+    read = workspace.self_serve? ? Agent.without_new_agent_advice(instructions) : instructions
+    prompt = identity + read + (own_address ? "\n\nSign the email you send: #{email_signature}" : "") +
+      workspace.instructions_prompt + reporting_instructions +
+      skills_listing + lookup_note + screen_note + card_note + notes_listing + basic_plan_note
+    body = { instructions: prompt, model: running_model, thinkingLevel: running_thinking_level,
              tools: tools.map(&:declaration), capabilities: capabilities, computer: computer&.descriptor }
     if retained_browser
       body[:computer] = body[:computer].merge(retainedBrowser: true)
+    elsif computer&.relays_browser?
+      body[:computer] = body[:computer].merge(browserRelay: true)
     elsif sandbox_drive_browser
       body[:computer] = body[:computer].merge(sandboxBrowser: true)
     end
     # The sidecar adds tool_search iff this is sent; keep it within #toolset's `searched.any?` that counts tool_search.
     body[:lookup] = lookup.first(LOOKUP_LIMIT).map(&:declaration) if lookup.any?
     body[:claudeRoute] = claude_route if claude_route
-    body[:helperModels] = ModelCatalog.for_helpers if helper_models
+    body[:helperModels] = ModelCatalog.for_helpers(workspace, self) if helper_models
     if (named = computer&.named_computers)
       body[:namedComputers] = named
     end
@@ -487,6 +644,16 @@ class Agent < ApplicationRecord
       (concourse_networks.many? ? "#{CONCOURSE_NETWORKS_LINE} #{concourse_networks.map { "#{it.organization} as #{it.handle}" }.to_sentence}.\n\n" : "")
   end
 
+  # Who it works for, as it signs its email: its workspace's owner by first
+  # name, and the workspace's name, which stands in for a business's. A
+  # personal workspace has no name, so none is said. "AI assistant" only
+  # where the owner switched it on, in its Settings.
+  def email_signature
+    owner = workspace.owner || user
+    first_name = owner.named? ? owner.name.split.first : owner.to_s
+    [ name, "#{"AI " if ai_assistant_signature?}assistant to #{first_name}", workspace.name.presence ].compact.join(", ")
+  end
+
   # Said only on two or more networks, where a new concourse_send must name one;
   # on one, the agent's words are as they were before networks.
   CONCOURSE_NETWORKS_LINE = "On Concourse you are in these networks, so name one when you send a new task:"
@@ -504,6 +671,19 @@ class Agent < ApplicationRecord
   # It sends texts with a number of its own where its workspace or the install has voip.ms.
   def texts? = phone_number.present? && DurableAssistants::Voipms.configured?(voipms_account)
 
+  # Whether `number` texted her STOP (Agent::IncomingText): she texts it nothing until it texts START.
+  def texts_stopped?(number) = texts_stopped.include?(number)
+
+  # True when it changes: one confirmation goes for each change, not for each word.
+  def stop_texts(number) = with_lock { !texts_stopped?(number) && update!(texts_stopped: texts_stopped + [ number ]) }
+  def start_texts(number) = with_lock { texts_stopped?(number) && update!(texts_stopped: texts_stopped - [ number ]) }
+
+  # A text from its number (Voipms.send_text): every part, in order, now. voip.ms's id for the last.
+  # Her own reply (`reply:`) goes in the fewest SMS, its lines whole (Voipms.parts).
+  def text(to:, body:, tries: nil, reply: false)
+    DurableAssistants::Voipms.send_text(from: phone_number, to:, body:, account: voipms_account, **{ tries:, reply: (true if reply) }.compact)
+  end
+
   # The voip.ms account its texts go through: its workspace's own, or the install's (nil).
   def voipms_account = workspace.voipms_account(as: self)
 
@@ -516,7 +696,7 @@ class Agent < ApplicationRecord
   def own_calendar? = own_calendar_server? || install_calendar?
   def own_calendar_server? = !!(calendar_server&.event_only? || calendar_server&.usable?)
   def alarm_calendar? = !calendar_server&.event_only? && own_calendar?
-  def install_calendar? = caldav_username.present? && caldav_password.present? && DurableAssistants::Caldav.configured?
+  def install_calendar? = caldav_username.present? && caldav_password.present? && (own_mailbox? || DurableAssistants::Caldav.configured?)
   def caldav = DurableAssistants::Caldav::Combined.new(own_caldav, linked_caldavs, read_only_calendar_servers.map(&:caldav))
   def read_only_calendar_servers = calendar_servers.select { it.read_only? && it.usable? }
 
@@ -533,15 +713,50 @@ class Agent < ApplicationRecord
 
   def own_caldav
     if own_calendar_server? then calendar_server.caldav
+    elsif own_mailbox? && install_calendar? then DurableAssistants::Caldav.new(caldav_username, caldav_password, home: caldav_home)
     elsif install_calendar? then DurableAssistants::Caldav.new(caldav_username, caldav_password)
+    end
+  end
+
+  # Her own mailbox on the mail host, whose login is her calendar's (Agent::Mailbox).
+  def own_mailbox? = mailbox_created_at.present?
+
+  # Where a phone finds her calendars with her mailbox's login.
+  def caldav_home = Agent::Mailbox.caldav_home(caldav_username)
+
+  # Her mailbox's password, for her owner to add her calendar to a phone:
+  # given once, then never again.
+  def reveal_caldav_password
+    with_lock do
+      next if caldav_password_revealed_at || caldav_password.blank?
+      update!(caldav_password_revealed_at: Time.current)
+      caldav_password
     end
   end
 
   # Its number as people write it: (647) 555-0123.
   def phone_label = (phone_number && "(#{phone_number[0, 3]}) #{phone_number[3, 3]}-#{phone_number[6, 4]}")
 
-  # Its address, at its workspace's own domain or the install's (docs/email.md).
-  def email_address = ("#{email_name}@#{workspace.agents_mail_domain}" if workspace.agents_mail?)
+  # Its address, at its workspace's own domain or the install's (docs/email.md):
+  # its name and its person's handle, marco.maya@, once they have one; until
+  # then its name alone. Every address it had still reaches it (AgentsMailbox).
+  def email_address = ("#{email_local_part}@#{workspace.agents_mail_domain}" if workspace.agents_mail?)
+
+  # One made with its handle (Agent.email_name_for) is already whole, as is
+  # one the install names to go by its name alone (Email.bare_names).
+  def email_local_part
+    return email_name if email_name.to_s.include?(".") || email_name.to_s.in?(DurableAssistants::Email.bare_names)
+    [ email_name, user&.username ].compact.join(".")
+  end
+
+  # The agent "marco.maya" names: the one called marco, or once marco or
+  # marco.maya, made by the person whose handle is, or was, maya. A handle
+  # has no dot, so the last one splits it off. Nil where no agent is called that.
+  def self.addressed_by_handle(local_part)
+    name, _, handle = local_part.to_s.rpartition(".")
+    return if name.empty? || handle.empty?
+    where(email_name: name).or(once_at(name)).or(once_at(local_part)).includes(:user).find { it.user&.known_as?(handle) } # tenancy-ok: addresses are unique across the install
+  end
 
   # It sends mail through the install's server, or through its own account
   # where it has one it can sign in to.
@@ -601,6 +816,8 @@ class Agent < ApplicationRecord
   # a headless Chromium run as its sandbox user, where the sidecar fills a
   # saved sign-in (agent/fill-socket.mjs). The host's names have no dots.
   def sandbox_browser
+    return if workspace&.self_serve?
+
     mappings = DurableAssistants.config(:pi_durable, :sandbox_browsers).to_s.split(",").filter_map { it.split("=", 2).map(&:strip) if it.include?("=") }
     mine = mappings.select { |agent_id, _| agent_id == id.to_s }
     name = mine.sole.last if mine.one?
@@ -610,16 +827,21 @@ class Agent < ApplicationRecord
   # The name is granted live, not stored in the sidecar definition or offered
   # as a tool argument. Only the agent's existing SSH identity can drive it.
   def sandbox_drive_browser
-    sandbox_browser if computer && !computer.held? && computer.descriptor&.dig(:provider) == "ssh" && !computer.retains_browser?
+    sandbox_browser if computer && !computer.held? && computer.descriptor&.dig(:provider) == "ssh" &&
+      !computer.retains_browser? && !computer.guest_screen_selected?
   end
 
   # Its own browser on the host, for a fill, only where it has no desktop: with
   # one, visit_website and the desktop tool act on the desktop's browser, so
   # every fill goes to the tab visit_website opened there.
-  def browser_without_desktop = (sandbox_browser unless computer&.screen?)
+  def browser_without_desktop = (sandbox_browser unless computer&.screen? || computer&.guest_screen_selected?)
 
-  # Whether it has a browser to sign in on: its computer's screen, or its own on the host.
-  def screen? = computer&.screen? || sandbox_browser.present?
+  # A guest screen opts out of every other browser, even when unavailable.
+  def screen?
+    return false if computer&.guest_screen_selected?
+
+    computer&.screen? || computer&.relays_browser? || sandbox_browser.present?
+  end
 
   # The Campfire its bot is on: its workspace's own, or the install's.
   def campfire = workspace.campfire(as: self)
@@ -676,7 +898,11 @@ class Agent < ApplicationRecord
 
     # A retained browser, or its own on the host, gets what signing in on it
     # needs; the outside link needs no screen and stays with a Sprite's, as before.
-    def saved_sign_ins = computer&.on? && computer.sprites? ? Tool::Catalog::SAVED_SIGN_INS : Tool::Catalog::SAVED_SIGN_INS - [ Tool::AskOutsideForSignIn ]
+    def saved_sign_ins
+      return [ Tool::SignInWithSavedPassword ] if computer&.guest_screen_selected?
+
+      computer&.on? && computer.sprites? ? Tool::Catalog::SAVED_SIGN_INS : Tool::Catalog::SAVED_SIGN_INS - Tool::Catalog::SIGN_IN_LINKS
+    end
 
     def remember_sprites
       @sprites = ([ computer.name, conversations.pluck(:durable_id).compact ] if computer&.sprites?)
@@ -687,7 +913,13 @@ class Agent < ApplicationRecord
     end
 
     def name_email
-      self.email_name = Agent.email_name_for(name) if email_name.blank?
+      self.email_name = Agent.email_name_for(name, user) if email_name.blank?
+    end
+
+    def name_handle
+      base = name.to_s.parameterize.first(40).delete_suffix("-").presence || "assistant"
+      taken = Agent.where(user_id: user_id).where.not(id: id).pluck(:handle) # tenancy-ok: a handle is unique among the agents one person made
+      self.handle = (1..).lazy.map { it == 1 ? base : "#{base}-#{it}" }.find { !taken.include?(it) }
     end
 
     def leave_email_name
@@ -696,14 +928,23 @@ class Agent < ApplicationRecord
 
     def keeps_computer_folder
       return unless email_name_fixed?
-      errors.add(:email_name, "can't change while its computer is install-managed SSH: the computer's folder is named after the address")
+      errors.add(:email_name, "can’t change while its computer is install-managed SSH: the computer’s folder is named after the address")
     end
 
     def mail_goes_one_step
       if mail_to_agent == self || mail_to_agent.workspace_id != workspace_id
         errors.add(:mail_to_agent, "must be another agent of the same workspace")
       elsif mail_to_agent.mail_to_agent_id || mail_from_agents.exists?
-        errors.add(:mail_to_agent, "can't be part of a chain: mail goes one step, to an agent that keeps it")
+        errors.add(:mail_to_agent, "can’t be part of a chain: mail goes one step, to an agent that keeps it")
+      end
+    end
+
+    def within_self_serve_agent_limit
+      limit = DurableAssistants.config(:app, :self_serve_agent_limit)
+      return unless limit && workspace&.self_serve? && workspace.persisted? && !user&.admin?
+      workspace.lock! # two hires at once each wait for the other's count
+      if workspace.agents.count >= limit
+        errors.add(:base, :agent_limit, message: "This workspace has reached its limit of #{limit} #{"agent".pluralize(limit)}. Remove one to make another.")
       end
     end
 
@@ -740,6 +981,24 @@ class Agent < ApplicationRecord
       reach = "find one with tool_search and call it by its name" +
         (codemode? ? ", or from a codemode script find it with searchTools() and call it as tools.<name>(...)" : "")
       "\n\n" + names.map { "#{it}'s tools are looked up now, not among your tools, since they no longer fit beside them: #{reach}." }.join("\n")
+    end
+
+    # Live, 7 Dec 2026: asked "show me your screen" by text, she sent a
+    # screenshot. Said wherever she has screen_link (#available_own_tools),
+    # which is looked up, so its own description is not before her.
+    def screen_note
+      computer&.screen? && !tool_off?("screen_link") ? "\n\nWhen the person who owns you asks to see or watch your screen, send them the link from screen_link, not a screenshot." : ""
+    end
+
+    # Live, 7 Dec 2026: a self-serve assistant told her owner "card 113", a number
+    # the owner never sees. Tool results keep the id, which withdraw_card needs.
+    def card_note
+      workspace.self_serve? ? "\n\nNever tell the owner a card’s number; call it the card on their screen." : ""
+    end
+
+    # On the basic plan, its model and settings are the starter's (running_model): asked to change them, it says so (Agent::BasicPlan.fixed).
+    def basic_plan_note
+      basic_plan? ? "\n\nWhen your owner asks you to change your model or settings, answer exactly: #{Agent::BasicPlan.fixed(workspace, curly: false)}" : ""
     end
 
     # pi's <available_skills> block (system-prompt.ts formatSkillsForPrompt),

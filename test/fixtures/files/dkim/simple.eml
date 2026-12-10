@@ -1,0 +1,16 @@
+DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=agents.example;
+ i=@agents.example; q=dns/txt; s=fixture; t=1796801712; h=from : to :
+ subject : date : message-id;
+ bh=toMSV3skK+dqi5+Bt0gS/AAoRrQ32UUaXDG+OT8IGW4=;
+ b=oXTnhdtivPSnUMdn6BoG8Wh2mS4SzxZUsM1GVNsqUst7YUmDC6sP3BBnjMFu07h9qEhvC
+ MAXYbjcafIkrc+cbaAISfePogyr80j0fN6802THhrnqe3a3Pd6esJTepn6euRm/FkOIWn7O
+ JvG4fvELHBVZ4/eLuEV/VNjbqw/SIiFQmQnNeEVh8iAM5STQ7IHF1SXHzzIVxkKLxms6TTk
+ SsoTjpQrUdMajdZgPVR0NY1IAaGaZEOuNc1/crI5r2e+r+xhXZh7V06Els7hO/LdvGTWFXZ
+ EcgqTGO/PM/wvJ1UvjpDeGQ/kOqvAvmmA/zvX+Bsk0GRYVbvuuxQRFCMJGcw==
+From: owner@agents.example
+To: assistant@agents.example
+Subject: Fixture
+Date: Wed, 09 Dec 2026 07:30:00 +0000
+Message-ID: <fixture@agents.example>
+
+This is the  DKIM fixture.  

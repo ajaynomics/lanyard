@@ -1,0 +1,55 @@
+<% content_for :title, "Your username" %>
+<% content_for :head, stylesheet_link_tag("handle") %>
+<%# One step of signing up, and Settings' way to change it: the username on the right, checked as it is typed, with
+    free ones to tap and how it shows on an invitation. -%>
+<section class="handle">
+  <div class="handle__intro">
+    <h1>Pick your handle.</h1>
+    <p>It’s your name on <%= app_name %>, and how people find you when they invite you. Short and easy to spell works best.</p>
+  </div>
+  <%= form_with model: Current.user, url: username_path, method: :patch, class: "handle__form",
+        data: { controller: "handle", handle_url_value: edit_username_path } do |form| %>
+    <%# Signing up names the starter too (Agent#name_at_sign_up!); outside the frame below, which redraws as the
+        username is typed, so what was typed here stays, as it does when a refused claim comes back. -%>
+    <% if @starter %>
+      <%= label_tag :agent_name, "Your assistant’s name", class: "handle__label" %>
+      <div class="handle__field">
+        <%= text_field_tag "agent[name]", params.dig(:agent, :name) || @starter.name, id: "agent_name", required: true, maxlength: 200, autocomplete: "off",
+              aria: { describedby: "agent_name_hint" } %>
+      </div>
+      <% if (error = @starter.errors.messages_for(:name).first) %>
+        <p class="field__error" role="alert">Your assistant’s name <%= error %></p>
+      <% end %>
+      <p class="handle__hint" id="agent_name_hint">You can change it later.</p>
+    <% end %>
+    <%= form.label :username, "Your username", class: "handle__label" %>
+    <div class="handle__field">
+      <span aria-hidden="true">@</span>
+      <%= form.text_field :username, required: true, maxlength: 30, autocomplete: "username", autocapitalize: "none",
+            spellcheck: false, aria: { describedby: "username_check" }, data: { handle_target: "input", action: "handle#check" } %>
+    </div>
+    <%# Filled in by the browser (handle_controller), for the agent's time zone on the first claim. -%>
+    <%= hidden_field_tag :time_zone, nil, id: nil, data: { handle_target: "zone" } %>
+    <%= turbo_frame_tag "username_check", data: { handle_target: "frame" } do %>
+      <% if (error = Current.user.errors.messages_for(:username).first) %>
+        <p class="handle__status field__error" role="status">@<%= Current.user.username %> <%= error %></p>
+      <% elsif Current.user.username %>
+        <p class="handle__status handle__status--free" role="status">✓ Yours</p>
+      <% end %>
+      <% if (suggestions = (Current.user.username_suggestions - [ Current.user.username ]).first(3)).any? %>
+        <p class="handle__chips">
+          <% suggestions.each do |suggestion| %>
+            <%= link_to "@#{suggestion}", edit_username_path(username: suggestion), class: "handle__chip",
+                  data: { turbo_frame: "_top", action: "handle#pick", handle_username_param: suggestion } %>
+          <% end %>
+        </p>
+      <% end %>
+      <div class="handle__preview">
+        <p class="handle__preview-label">How you’ll appear when someone invites you</p>
+        <p>Invited by <%= Current.user %><%= " (@#{Current.user.username})" if Current.user.username %></p>
+      </div>
+      <%= form.submit "Claim @#{Current.user.username}", class: "handle__claim" %>
+    <% end %>
+  <% end %>
+</section>
+<%= javascript_import_module_tag "settings" %>

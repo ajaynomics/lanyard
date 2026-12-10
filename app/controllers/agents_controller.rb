@@ -25,33 +25,46 @@ class AgentsController < ApplicationController
     redirect_to agent.conversation, status: :see_other
   rescue ActiveRecord::RecordInvalid => invalid
     @agent = invalid.record
+    # Past the self-serve cap, the page says how to get another rather than the form saying no.
+    return render :limit, status: :forbidden if @agent.errors.added?(:base, :agent_limit)
+    # The form shows each field's error at the field; one about the whole agent shows here.
+    if (whole = @agent.errors.full_messages_for(:base)).any?
+      flash.now[:alert] = whole.to_sentence
+    end
     render :new, status: :unprocessable_entity
   rescue DurableAssistants::PiDurable::Client::Error, Conversation::Mismatch
     raise unless @from
     @agent = Agent.new(name: name, title: attributes[:title], email_name: attributes[:email_name])
-    flash.now[:alert] = "#{@from.conversation.agent}'s thread could not be copied just now, so no agent was made. Try again in a moment."
+    flash.now[:alert] = "#{@from.conversation.agent}’s thread could not be copied just now, so no agent was made. Try again in a moment."
     render :new, status: :unprocessable_entity
   end
 
-  # Its settings' General section.
+  # Its settings' General section, at its address under its person's username: an old link, by its id or a
+  # username they left, is sent there for good.
   def show
+    redirect_to agent_page_path(@agent), status: :moved_permanently unless request.path == agent_page_path(@agent)
   end
 
   # `/model` and `/thinking` in a conversation send `command`, and go back to
   # where they were typed, saying so; the settings save as they change, and
   # an error sits at its field.
   def update
+    # On the basic plan its model and thinking are the starter's (Agent#running_model): either command says so.
+    return redirect_back_or_to(@agent, alert: Agent::BasicPlan.fixed(@agent.workspace)) if params[:command] && @agent.basic_plan?
     return choose_model if params[:command] == "model"
 
     attributes = agent_params
     if attributes.key?(:own_instruction_approval) && !Current.admin?
       raise ActiveRecord::RecordNotFound
     end
+    raise ActiveRecord::RecordNotFound if attributes.key?(:ai_assistant_signature) && !@agent.owned_by?(Current.user)
+    # A self-serve owner's page has no model or thinking to choose (agents/show); `/model` and `/thinking` still work.
+    raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? && !params[:command] && attributes.keys.intersect?(%w[ model thinking_level claude_route ])
     if (source = locked_send_switch(attributes))
-      return redirect_to agent_permissions_path(@agent), alert: "Ask before every send is set for #{source}.", status: :see_other
+      return redirect_to (@agent.workspace.self_serve? ? agent_page_path(@agent) : agent_section_path(@agent, :permissions)), alert: "Ask before every send is set for #{source}.", status: :see_other
     end
 
-    if @agent.update(attributes)
+    if save_settings(attributes)
       params[:command] ? redirect_back_or_to(@agent, notice: "Saved. #{@agent.name} uses this from the next message.") : saved(@agent)
     elsif params[:command]
       redirect_back_or_to @agent, alert: @agent.errors.full_messages.to_sentence
@@ -80,7 +93,7 @@ class AgentsController < ApplicationController
     # session cookie.
     def choose_model
       words = params.dig(:agent, :model).to_s.strip
-      matches = ModelCatalog.matching(words)
+      matches = ModelCatalog.matching(words, workspace: @agent.workspace, agent: @agent)
       if matches.one?
         if @agent.update(model: matches.sole.id)
           redirect_back_or_to @agent, notice: "Saved. #{@agent.name} uses #{matches.sole.label} from the next message."
@@ -90,13 +103,13 @@ class AgentsController < ApplicationController
       elsif matches.many?
         redirect_back_or_to @agent, alert: "That could be #{matches.map(&:described).to_sentence(two_words_connector: " or ", last_word_connector: ", or ")}. Type more of the one you want."
       else
-        offered = ModelCatalog.choices.map(&:described).to_sentence(two_words_connector: " or ", last_word_connector: ", or ")
+        offered = ModelCatalog.choices(workspace: @agent.workspace, agent: @agent).map(&:described).to_sentence(two_words_connector: " or ", last_word_connector: ", or ")
         redirect_back_or_to @agent, alert: [ (words.empty? ? "Type a model after /model." : "No model matches that name."), ("You can choose #{offered}." if offered.present?) ].compact.join(" ")
       end
     end
 
     def set_agent
-      @agent = find_in_workspace(:agents, params[:id])
+      @agent = params[:handle] ? find_agent_by_address : find_in_workspace(:agents, params[:id])
     end
 
     # Where a new agent is made: the workspace the person chose, from its group's
@@ -135,9 +148,15 @@ class AgentsController < ApplicationController
       nil
     end
 
+    def save_settings(attributes)
+      return @agent.update(attributes) unless attributes.key?(:asks_every_email)
+
+      Workspace::ApprovalChange.save_agent_settings(@agent, attributes, by: Current.user, email: Current.email)
+    end
+
     def agent_params
       params.expect(agent: [ :name, :title, :instructions, :model, :thinking_level, :claude_route, :time_zone,
-        :asks_every_email, :asks_every_text, :asks_every_imessage, :asks_every_concourse_send, :own_instruction_approval,
+        :asks_every_email, :asks_every_text, :asks_every_imessage, :asks_every_concourse_send, :own_instruction_approval, :ai_assistant_signature,
         tool_names: [], capabilities: [] ]).tap do |attributes|
         %i[ tool_names capabilities ].each { attributes[it] = Array(attributes[it]).compact_blank if attributes.key?(it) }
       end

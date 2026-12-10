@@ -86,7 +86,7 @@ class RecipientAlwaysSystemTest < ApplicationSystemTestCase
 
     visit agent_channels_path(@agent)
     within("#telegram") do
-      assert_text "except to chats you've always allowed"
+      assert_text "except to chats you’ve always allowed"
       within("li", text: /Telegram chat #{GROUP}\s*Sent without asking/) { click_on "Remove" }
     end
     within("dialog#confirm[open]") { click_on "Remove" }

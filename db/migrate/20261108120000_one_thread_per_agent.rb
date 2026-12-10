@@ -51,7 +51,6 @@ class OneThreadPerAgent < ActiveRecord::Migration[8.2]
 
     def insert_returning(table, row)
       row = row.merge("created_at" => row["created_at"] || Time.current, "updated_at" => Time.current)
-      execute "INSERT INTO #{table} (#{row.keys.join(", ")}) VALUES (#{row.values.map { connection.quote(it) }.join(", ")})"
-      select_value("SELECT last_insert_rowid()")
+      select_value("INSERT INTO #{table} (#{row.keys.join(", ")}) VALUES (#{row.values.map { connection.quote(it) }.join(", ")}) RETURNING id")
     end
 end

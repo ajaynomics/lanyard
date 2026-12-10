@@ -18,7 +18,7 @@
               <span class="ui-row__detail">Task <%= task.task_id.first(8) %><% if networks %> · on <%= task.channel&.organization || "a network it has left" %><% end %></span>
             </span>
             <span class="ui-row__value">
-              <%= link_to task.conversation.parent_id ? "Open branch" : "Open thread", conversation_path(task.conversation), class: "button", data: { variant: "ghost", size: "sm" } %>
+              <%= link_to task.conversation.parent_id ? "Open branch" : "Open thread", conversation_page_path(task.conversation), class: "button", data: { variant: "ghost", size: "sm" } %>
             </span>
           </li>
         <% end %>

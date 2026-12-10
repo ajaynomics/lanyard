@@ -205,6 +205,16 @@ test('a message that arrives while the agent works waits its turn and is answere
   assert.deepEqual(entries.filter(e => e.role === 'assistant').map(e => e.content), ['first answer', 'mail answer']);
 });
 
+test('mail that would wait its turn starts one at once when the agent is idle', async t => {
+  const f = await setup(t, [message('answered at once')]);
+  const mail = await f.runtime.submit(f.id, { ...scope, requestId: 'answer', content: '[Concourse mail from a peer] Booked.', whenBusy: 'followUp' });
+  assert.notEqual(mail.status, 'queued');
+  assert.equal((await (await f.runtime.harness.submission(mail.id, ctx)).wait(ctx)).status, 'done');
+  assert.equal(f.provider.faux.state.callCount, 1);
+  const { entries } = await f.runtime.entries(f.id, scope);
+  assert.deepEqual(entries.filter(e => e.role === 'assistant').map(e => e.content), ['answered at once']);
+});
+
 test('a steer joins the turn the agent is in: the model reads it at its next step', async t => {
   let release; const gate = new Promise(resolve => { release = resolve; });
   const seen = [];

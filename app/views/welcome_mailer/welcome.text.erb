@@ -1,0 +1,68 @@
+<% if @code_due -%>
+<% if @code_held -%>
+My phone number is being set up. When it’s ready, I’ll text you a code. Type it on your setup page, and I’ll text you hello. Don’t share it with anyone.
+<% else -%>
+I’ve texted you a code. Type it on your setup page, and I’ll text you hello. Don’t share it with anyone.
+<% end -%>
+Your setup page: <%= @code_page %>
+
+<% end -%>
+Hi <%= @first %>,
+
+<% if @no_cell -%>
+Email me at <%= @agent.email_address %>. That reaches me any time.
+
+<% elsif @agent.phone_label -%>
+Text me at <%= @agent.phone_label %><%= " or email #{@agent.email_address}, whichever is easier" if @agent.email_address %>.
+
+<% elsif @agent.email_address -%>
+Email me at <%= @agent.email_address %>.<%= " Once my number is ready, you can text me too." if @code_held %>
+
+<% end -%>
+<% if @connect_gmail -%>
+First, connect your Gmail so I can work your inbox:
+<%= @connect_gmail %>
+<% else -%>
+First, connect your Gmail and calendar so I can work your inbox and schedule:
+<%= @connect %>
+<% end -%>
+<% if DurableAssistants.config(:app, :google_unverified) -%>
+Google will say it hasn’t verified <%= Brand.install.name %> yet. Tap Advanced, then Go to <%= Brand.install.name %>.
+<% end -%>
+
+<% if @google -%>
+To read and send your Gmail, sign in with Google here: <%= @google %>
+
+<% end -%>
+When I need a password, I’ll text you a secure link to type it in. I never see it.
+
+<%# The approved What happens next: only the lines its real number and address make true. -%>
+<% steps = [] -%>
+<% if @no_cell -%>
+<% steps << "Email me at #{@agent.email_address}. I can only text numbers that start with +1." -%>
+<% steps << "Want to text me? Add a cell that starts with +1 under Settings, then You. Once you confirm it, I’ll text you hello." -%>
+<% else -%>
+<% steps << "I’ll text you hello from #{@agent.phone_label}. Reply to get started." if @agent.phone_label -%>
+<% steps << "To text me any time, reply in that thread or text #{@agent.phone_label}." if @agent.phone_label -%>
+<% end -%>
+<% steps << "To email me, write to #{@agent.email_address}." if @agent.email_address && !@no_cell -%>
+<% if steps.any? -%>
+What happens next
+<% steps.each.with_index(1) do |step, n| -%>
+<%= n %>. <%= step %>
+<% end -%>
+<% if @agent.phone_label && @agent.email_address -%>
+Save my number and address so you’ll know it’s me.
+<% end -%>
+<% if @agent.phone_label && !@no_cell -%>
+No hello text in a few minutes? Write to <%= @support %>.
+<% end -%>
+
+<% end -%>
+I improve as I work. I can add features and fix my own bugs.
+<% if @rep -%>
+
+<%= @rep %>, your account rep, will check in as needed. Reach <%= @rep %> anytime at <%= @support %>.
+<% end -%>
+
+<%= @agent.name %>

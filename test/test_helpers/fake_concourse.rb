@@ -1,7 +1,7 @@
 require "rack"
 
 # A stand-in for Concourse's join (its /connect pages, /connect/token and
-# /connect/revoke), its /api/identity, and Ajent's client_credentials grant,
+# /connect/revoke), its /api/identity, and the provider's client_credentials grant,
 # as one Rack app, built to the contract agreed with Concourse (docs/design.md,
 # "Joining Concourse"). Model and controller tests reach it through WebMock
 # (`stub_request(...).to_rack`); the browser tests boot it on localhost.
@@ -77,7 +77,7 @@ class FakeConcourse
         token_endpoint: token_endpoint || "#{base}/oauth/token", scope: "concourse", resources: { api_and_a2a: base, mcp: "#{base}/mcp" }
     end
 
-    # Ajent's client_credentials grant, for the agents this made.
+    # The provider's client_credentials grant, for the agents this made.
     def grant(request)
       id, secret = Base64.decode64(request.get_header("HTTP_AUTHORIZATION").to_s.delete_prefix("Basic ")).split(":", 2).map { URI.decode_www_form_component(it.to_s) }
       agent = agents.find { it.client_id == id && it.client_secret == secret && it.status != "retired" }

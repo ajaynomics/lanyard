@@ -1,16 +1,16 @@
-# Every page needs a signed-in person unless it says otherwise. The session
-# holds the user id and the verified email that signed in; Ajent proved who
-# they are at sign-in. Nothing else identifies anyone: no header, no address,
-# no origin. The one exception is a Watch's own token (Watch), which opens
+# Every page needs a signed-in person unless it says otherwise. A Session
+# record holds who signed in and the verified email they signed in with; the provider
+# proved who they are at sign-in. The browser keeps only its signed id, and the
+# Rails session only where they were going. Signing out deletes the record, so
+# no copy of a cookie signs anyone in again. Nothing else identifies anyone: no
+# header, no address, no origin. The one exception is a Watch's own token (Watch), which opens
 # only the few JSON actions that name it, and never with a session.
 module Authentication
   extend ActiveSupport::Concern
 
-  NOT_ADMITTED = "That account is not set up here.".freeze
-
   included do
     before_action :require_sign_in
-    helper_method :signed_in?, :phone_session?
+    helper_method :signed_in?, :personal_sign_in?, :phone_session?
     class_attribute :watch_actions, default: []
   end
 
@@ -28,24 +28,22 @@ module Authentication
   private
     def signed_in? = Current.user.present?
 
+    # In alias mode the account is shared, but personal choices still need its owner.
+    def personal_sign_in? = Current.session&.email&.casecmp?(Current.user&.email)
+
     def phone_session? = session[:native_phone] == true
 
     # main_app, because Active Storage's controllers include this too
     # (config/initializers/active_storage.rb) and have no route helpers of ours.
     def require_sign_in
       return authenticate_watch if watch_request?
-      Current.user = User.find_by(id: session[:user_id]) if session[:user_id] # tenancy-ok: the session names the signed-in person
-      # A session naming someone who is gone is ended, or the sign-in page,
-      # seeing it, would send the browser back here, and round again.
-      reset_session if session[:user_id] && !Current.user
-      Current.email = session[:email] || Current.user&.email
-      # Asked on every request, from what was stored at sign-in, so taking
-      # someone off the list ends their session without a call to Ajent.
+      resume_session
+      # Asked on every request, from what was stored at sign-in, so an install
+      # given one owner ends everyone else's session without a call to the provider.
       if Current.user && !Admission.admits?(Current.email)
-        Current.user = nil
-        reset_session
+        end_session
         return head :unauthorized if request.format.json? || hotwire_native_app?
-        return redirect_to main_app.sign_in_path, alert: NOT_ADMITTED, status: :see_other
+        return redirect_to main_app.sign_in_path, status: :see_other
       end
       return enter_workspace if Current.user
       # A native app asking for data is told, not sent to a page it cannot read.
@@ -54,6 +52,22 @@ module Authentication
       return head :unauthorized if request.format.json? || hotwire_native_app?
       session[:return_to] = request.fullpath if request.get? || request.head?
       redirect_to main_app.sign_in_path, status: :see_other
+    end
+
+    # The live session the cookie names, and who it is; a cookie naming none is dropped.
+    def resume_session
+      Current.session = Session.from(request)&.tap(&:visited)
+      Current.user = Current.session&.user
+      Current.email = Current.session&.email
+      cookies.delete(:session_id) if cookies[:session_id] && !Current.session
+    end
+
+    # Ends this browser's session: its record, its cookie, and where it was going.
+    def end_session
+      (Current.session || Session.from(request))&.destroy
+      Current.session = Current.user = nil
+      cookies.delete(:session_id)
+      reset_session
     end
 
     # A Watch's request: a Bearer token, for an action that allows it, as JSON.
@@ -86,6 +100,15 @@ module Authentication
       Current.user.public_send(records).find(id).tap { work_in it.workspace }
     end
 
+    # An agent at its address, /maya/agents/ada (config/routes.rb): only among the agents the person reaches, made by
+    # whoever is known by that username now, or was.
+    def find_agent_by_address
+      agents = Current.user.agents.includes(:user).where(handle: params[:handle])
+      agent = agents.find { it.user.username == params[:username] } || agents.find { it.user.known_as?(params[:username]) }
+      raise ActiveRecord::RecordNotFound unless agent
+      agent.tap { work_in it.workspace }
+    end
+
     # A request works in the workspace its record or its address names; a page the person opens there makes it the
     # one they last used, where New agent starts.
     def work_in(workspace)
@@ -115,26 +138,34 @@ module Authentication
     # so. In the browser sheet of the phone's app (NativeSignIn) it goes back
     # to the app as a one-time code and starts no session in the sheet;
     # anywhere else it starts a session here, in the workspace they were
-    # just invited to, if any.
-    def complete_sign_in(user, email:, workspace: nil)
+    # just invited to, if any. The provider's ID token is kept with it, for
+    # Sign out to end the provider's session too (SessionsController#destroy).
+    def complete_sign_in(user, email:, workspace: nil, id_token: nil)
       pending = session.delete(:native_sign_in)
       if pending.is_a?(Hash) && pending["until"].to_i > Time.current.to_i && NativeSignIn.challenge?(pending["challenge"])
         redirect_to NativeSignIn.return_url(user, email: email, challenge: pending["challenge"]), allow_other_host: true # turbo-ok: identity providers return the browser here by GET
       else
-        start_session_for user, email: email, workspace: workspace
+        start_session_for user, email: email, workspace: workspace, id_token: id_token, claiming_username: user.username.nil? && !hotwire_native_app?
       end
     end
 
-    def start_session_for(user, email:, workspace: nil)
-      return_to = session[:return_to]
-      reset_session
-      session[:user_id] = user.id
-      session[:email] = email
+    # A browser signing in as someone without a username claims one first, then goes on (UsernamesController):
+    # only here, on the way in, so no other request is ever sent to the form. Where the install signs people up on
+    # one card instead (SignUp), someone new goes there, and it gives them a username.
+    def start_session_for(user, email:, workspace: nil, id_token: nil, claiming_username: false)
+      return_to = safe_return_path(session[:return_to])
+      end_session
+      Current.session = user.sessions.create!(email: email)
+      # As the Rails session's cookie is kept (config/initializers/session_store.rb); the record says how long it lasts.
+      cookies.signed.permanent[:session_id] = { value: Current.session.id, **Rails.application.config.session_options.slice(:httponly, :same_site, :secure) }
       session[:workspace_id] = workspace.id if workspace
+      session[:id_token] = id_token if id_token
       ahoy.authenticate(user)
+      session[:return_to] = return_to if claiming_username
+      return redirect_to(SignUp.for?(user) ? edit_sign_up_path : edit_username_path) if claiming_username # turbo-ok: identity providers return the browser here by GET
       # The phone app signs in from its sign-in sheet: Hotwire Native's refresh closes the sheet, and the app starts
       # its tabs afresh, signed in (Phone/SceneController.swift). A browser goes to the page it asked for.
-      refresh_or_redirect_to safe_return_path(return_to) # turbo-ok: identity providers return the browser here by GET
+      refresh_or_redirect_to return_to # turbo-ok: identity providers return the browser here by GET
     end
 
     def safe_return_path(path)

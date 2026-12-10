@@ -5,10 +5,10 @@
 # it does.
 #
 # It lives in the job role's mail worker (config/queue.yml), started and
-# stopped with it (config/initializers/solid_queue.rb). That worker is one
-# process, so an install has exactly one idler, and no new role to deploy. A
-# worker that dies is started again by Solid Queue's supervisor, and the
-# idler with it.
+# stopped with it alone (config/initializers/solid_queue.rb). There is one
+# such worker, in the role's one process (config/job_role.rb), so an install
+# has exactly one idler, and no new role to deploy. A worker that dies is
+# replaced by Solid Queue's supervisor, and the idler starts with it.
 #
 # Nothing here reads a message: a watcher only enqueues the existing fetch
 # (CatchAllFetchJob, MailAccountFetchJob, WorkspaceMailFetchJob), so one box

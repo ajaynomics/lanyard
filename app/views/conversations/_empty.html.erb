@@ -1,15 +1,36 @@
-<%# A new conversation: a greeting and a few things to try, each sent as is. -%>
+<%# A new conversation: the agent speaks first, and offers three things to try, each sent as is. Its words are the
+    page's, not a turn of the model's: nothing is run, or paid for, until the person sends something. -%>
 <%# locals: (conversation:) -%>
 <% agent = conversation.agent %>
-<div class="chat__empty" id="<%= dom_id(conversation, :empty) %>">
-  <h2 class="chat__empty-title">How can <%= agent %> help?</h2>
+<% opening = Conversation::Opening.new(agent) %>
+<% offer = opening.connect_offer %>
+<%# While Gmail or Calendar is still offered, it all stays after the first message (data-connect), until she connects. -%>
+<%= tag.div class: "chat__empty", id: dom_id(conversation, :empty), data: { connect: offer.present? || nil } do %>
+  <%= render "ui/message", align: :start, role: "assistant", avatar: agent do %>
+    <%= render("ui/bubble") { tag.p(opening.greeting, class: "ui-bubble__text") } %>
+  <% end %>
+  <%# Gmail and Calendar first, under the greeting, as primary buttons: what helps most, ahead of the things to try.
+      Each button adds the gallery's connector, as Connectors' own Connect does, and goes to the service's sign-in: no Turbo.
+      It names this thread, which the sign-in comes back to (Connectors::CallbacksController). -%>
+  <% if offer %>
+    <%= render "ui/message", align: :start, role: "assistant", avatar: agent do %>
+      <%= render("ui/bubble") { tag.p(Conversation::Opening::CONNECT_MESSAGE, class: "ui-bubble__text") } %>
+    <% end %>
+    <div class="chat__suggestions" id="<%= dom_id(conversation, :connect) %>">
+      <% offer.each do |name, label| %>
+        <%= button_to label, connectors_path(workspace_id: agent.workspace_id), params: { connector: { name: name, gallery: name }, return_to_conversation_id: conversation.id },
+              class: "button", form_class: "inline", form: { data: { turbo: false } } %>
+      <% end %>
+    </div>
+    <%= render "connectors/google_unverified" if offer.key?(:gmail) %>
+  <% end %>
   <div class="chat__suggestions">
-    <% suggestions = [ "What can you do?", "Remember that my dentist is on Tuesday at 3pm", "What notes do you have?" ] %>
-    <% suggestions << "Visit example.com and tell me what you see" if agent.computer&.on? %>
-    <% suggestions.each do |suggestion| %>
+    <% opening.suggestions.each do |suggestion| %>
       <%= button_to suggestion, conversation_submissions_path(conversation), params: { content: suggestion, request_id: SecureRandom.uuid },
             class: "chat__suggestion", form_class: "inline", form: { data: { echo: true } } %>
     <% end %>
   </div>
-  <p class="muted">Type <kbd>/</kbd> for commands.</p>
-</div>
+  <% if opening.commands_hint? %>
+    <p class="muted">Type <kbd>/</kbd> for commands.</p>
+  <% end %>
+<% end %>

@@ -1,6 +1,18 @@
 class Workspace::ReportingTree
   LIMIT = 3
 
+  def self.with_lock(*workspace_ids)
+    Workspace.transaction do
+      Workspace.uncached do
+        # Even moves with no shared endpoints can change the same branch.
+        # Lock both workspaces in ID order for a transfer. PostgreSQL's weaker
+        # lock allows foreign-key references; SQLite starts an immediate transaction.
+        Workspace.where(id: workspace_ids.compact).order(:id).select(:id).lock("FOR NO KEY UPDATE").load # tenancy-ok: only the workspaces involved in this graph write
+        yield
+      end
+    end
+  end
+
   def self.for(workspace)
     # The workspace association may have been loaded before the write lock.
     new(workspace.agents.order(:id))

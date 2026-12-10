@@ -2,7 +2,7 @@
 <% agent = conversation.agent %>
 <% menu = dom_id(agent, :row_menu) %>
 <%= tag.button type: "button", id: dom_id(agent, :reporting_actions), class: "button tree-control",
-      popovertarget: menu, style: "anchor-name: --#{menu}", data: { variant: "ghost", size: "icon" },
+      popovertarget: menu, style: "anchor-name: --#{menu}", data: { variant: "ghost", size: "icon", action: "native--context-menu#open" },
       aria: { label: "#{agent} actions" } do %>
   <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
 <% end %>
@@ -10,10 +10,11 @@
   <div class="chat__actions-group">
     <% if owner %>
       <%= link_to "Move in reporting tree…", edit_agent_reporting_path(agent), class: "button",
-            data: { variant: "outline", turbo_frame: "reporting_picker", action: "reporting-tree#dismissMenu" } %>
+            data: { variant: "outline", turbo_frame: "reporting_picker", action: "reporting-tree#dismissMenu", native__context_menu_target: "item" } %>
     <% end %>
     <%= button_to(conversation.archived? ? "Unarchive" : "Archive", conversation_archive_path(conversation),
-          method: conversation.archived? ? :delete : :post, class: "button", data: { variant: "outline" }) %>
+          method: conversation.archived? ? :delete : :post, class: "button",
+          data: { variant: "outline", native__context_menu_target: "item", bridge_destructive: !conversation.archived? }) %>
   </div>
   <button type="button" class="button chat__actions-cancel" popovertarget="<%= menu %>" popovertargetaction="hide">Cancel</button>
 <% end %>

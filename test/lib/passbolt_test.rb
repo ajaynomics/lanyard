@@ -13,6 +13,19 @@ class PassboltTest < ActiveSupport::TestCase
     assert_match "ARGS share resource --id 7f0c --type 1 --group g1 --mfaMode none", passbolt_calls
   end
 
+  # The CI host mounts /tmp noexec: the command was there but could not run,
+  # and the save failed with no word of why.
+  test "a command that is there but cannot be run says so" do
+    capture2 = Open3.method(:capture2)
+    Open3.define_singleton_method(:capture2) { |*| raise Errno::EACCES, "passbolt" }
+    begin
+      error = assert_raises(DurableAssistants::Passbolt::Error) { DurableAssistants::Passbolt.sign_ins(nil) }
+    ensure
+      Open3.define_singleton_method(:capture2, capture2)
+    end
+    assert_equal "The password manager's command could not be run.", error.message
+  end
+
   test "list and get still ask for --json and read it; a save reads passbolt-save's" do
     assert_equal [ "Bank" ], DurableAssistants::Passbolt.sign_ins(nil).map(&:name)
     assert_equal PASSWORD, DurableAssistants::Passbolt.sign_in(nil, "7f0c").password

@@ -1,6 +1,6 @@
-# Ajent is the sign-in boundary.
+# The sign-in provider is the sign-in boundary.
 #
-# The app authenticates against Ajent over OIDC and stores no passwords. The
+# The app authenticates against the provider over OIDC and stores no passwords. The
 # redirect URI the provider registers must equal callback_uri, per destination.
 #
 # Another install may point these at any OpenID Connect provider that offers
@@ -8,10 +8,13 @@
 # and email_verified (README.md, "Signing in"). name is the one word the
 # sign-in page uses for it.
 shared:
-  name: <%= (Rails.app.creds.option(:oidc, :name) || "Ajent").to_json %>
+  name: <%= (Rails.app.creds.option(:oidc, :name) || "SSO").to_json %>
   issuer: <%= Rails.app.creds.option(:oidc, :issuer).to_json %>
   client_id: <%= Rails.app.creds.option(:oidc, :client_id).to_json %>
   client_secret: <%= Rails.app.creds.option(:oidc, :client_secret).to_json %>
+  # Optional: one door at the provider (for example "google"), so the person
+  # goes straight there instead of choosing on the provider's own page.
+  connection: <%= Rails.app.creds.option(:oidc, :connection).to_json %>
   callback_uri: <%= (Rails.app.creds.option(:oidc, :callback_uri) || "#{Rails.app.creds.option(:app, :url) || 'http://localhost:3000'}/auth/ajent/callback").to_json %>
 
 test:

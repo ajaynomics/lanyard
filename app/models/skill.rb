@@ -10,6 +10,7 @@
 # to review it, and again whenever its files change.
 class Skill < ApplicationRecord
   include Agent::Part, OnComputer, Review
+  encrypts_content :description, :body
 
   FRONTMATTER = /\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\z)(.*)\z/m
 

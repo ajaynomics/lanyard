@@ -1,8 +1,14 @@
 class Answer < ApplicationRecord
+  encrypts_content :selections, :text
+
   belongs_to :invocation
   belongs_to :decided_by, class_name: "User"
 
   validate :answers_the_question
+
+  # The answer in the person's own words: what they chose, then what they
+  # wrote, as the agent and the thread read it. Never JSON.
+  def to_s = [ Array(selections).join(", "), text ].compact_blank.join("\n\n")
 
   private
     def answers_the_question

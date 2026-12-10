@@ -28,7 +28,7 @@ class ForgedIdentityTest < ActionDispatch::IntegrationTest
     install_sidecar_settings
     # The person the headers claim to be is real, with an agent and a conversation,
     # so a header that were trusted would find something.
-    @person = User.sign_in!(sub: "ajent-maya", email: PERSON, name: "Maya")
+    @person = User.sign_in!(sub: "sub-maya", email: PERSON, name: "Maya")
     @agent = @person.agents.sole
     @agent.create_computer!(provider: "sprites", state: "on")
     @conversation = create_conversation(@agent)
@@ -47,7 +47,7 @@ class ForgedIdentityTest < ActionDispatch::IntegrationTest
       public_send(verb, path, headers: FORGED.merge(extra || {}), env: from_a_sprite)
 
       assert_redirected_to sign_in_path, "#{verb.upcase} #{path} must not know who the headers claim to be"
-      assert_nil session[:user_id], "#{verb.upcase} #{path} started a session"
+      assert_nil signed_in_session, "#{verb.upcase} #{path} started a session"
     end
     assert_equal 1, User.count, "no one was made or found by their headers" # tenancy-ok: proving nobody was created
   end
@@ -57,7 +57,7 @@ class ForgedIdentityTest < ActionDispatch::IntegrationTest
 
     assert_response :success
     assert_select "h1", "Durable Assistants"
-    assert_nil session[:user_id]
+    assert_nil signed_in_session
   end
 
   test "the sidecar's callbacks answer only to their own bearer, whatever else a request claims" do
@@ -78,7 +78,7 @@ class ForgedIdentityTest < ActionDispatch::IntegrationTest
   end
 
   test "the control: the same pages answer a person who really signed in" do
-    sign_in_via_ajent(subject: "ajent-maya", email: PERSON)
+    sign_in_via_ajent(subject: "sub-maya", email: PERSON)
 
     get agent_path(@agent)
     assert_response :success
@@ -115,9 +115,9 @@ class ForgedIdentityTest < ActionDispatch::IntegrationTest
 
     get link, headers: FORGED
     assert_redirected_to sign_in_path
-    assert_nil session[:user_id]
+    assert_nil signed_in_session
 
-    sign_in_via_ajent(subject: "ajent-maya", email: PERSON)
+    sign_in_via_ajent(subject: "sub-maya", email: PERSON)
     get link
     assert_response :redirect
     assert_match %r{/rails/active_storage/disk/}, response.location

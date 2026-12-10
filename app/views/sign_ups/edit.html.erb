@@ -1,0 +1,137 @@
+<% content_for :title, "Shortest hiring process you’ll ever run." %>
+<% content_for :head, stylesheet_link_tag("handle") %>
+<%# Paper whatever the system says (layouts/application). -%>
+<% content_for :light_only, "true" %>
+<%# Every page but this one sends her back here until she signs it (ApplicationController), so Settings would too:
+    her way out is Sign out, at every width. -%>
+<% content_for :header_actions do %>
+  <%= button_to "Sign out", sign_out_path, method: :delete, class: "button", data: { turbo: false, variant: "ghost", size: "sm" }, form_class: "inline" %>
+<% end %>
+<%# Signing up on one card (SignUp), in the username page's place: form NH-1, in the approved words. Her name, theirs, the
+    email, the cell and the street address are required, each refusal said under its own field; the business, its kind, what to take first
+    and day one are optional. The name and email are the account's, shown, not asked again or changed here. -%>
+<%# A field's describedby: its refusal, if any, and any line it shares. -%>
+<% described = ->(field, *others) { [ ("sign_up_#{field}_error" if @sign_up.errors.include?(field)), *others ].compact.join(" ").presence } %>
+<section class="handle handle--offer">
+  <%# The new hire's photo, clipped to the card's corner where the card has room (handle.css). -%>
+  <%= image_tag "/brand/jane-avatar.svg", alt: "", width: 112, height: 112, class: "handle__photo" %>
+  <div class="handle__intro">
+    <p>FORM NH-1 · STEP 2 OF 2</p>
+    <h1>Shortest hiring process you’ll ever run.</h1>
+    <p>No interviews. No references. No awkward “so where do you see yourself in five years.” Fill out one form and she texts you hello.</p>
+  </div>
+  <%= form_with model: @sign_up, scope: :sign_up, url: sign_up_path, method: :patch, class: "handle__form",
+        data: { controller: "handle" } do |form| %>
+    <p class="handle__position">For the position of: your new office assistant.</p>
+
+    <%= form.label :agent_name, "What should we call her?", class: "handle__label" %>
+    <div class="handle__field">
+      <%= form.text_field :agent_name, required: true, maxlength: SignUp::AGENT_NAME_LIMIT, autocomplete: "off",
+            aria: { invalid: @sign_up.errors.include?(:agent_name), describedby: described.(:agent_name, "sign_up_agent_name_hint") } %>
+    </div>
+    <%= render "error", sign_up: @sign_up, field: :agent_name %>
+    <p class="handle__hint" id="sign_up_agent_name_hint">Jane, or any name you like. It’s also how her email address starts.</p>
+
+    <%# The account's name and email, from signing in: shown, not asked again. A name the account lacks is asked for. -%>
+    <% if Current.user.named? %>
+      <p class="handle__label">Your name (the boss)</p>
+      <p class="handle__given" id="sign_up_name"><%= Current.user.name %></p>
+    <% else %>
+      <%= form.label :name, "Your name (the boss)", class: "handle__label" %>
+      <div class="handle__field">
+        <%= form.text_field :name, required: true, maxlength: User::NAME_LIMIT, autocomplete: "name", placeholder: "Marco Rossi",
+              aria: { invalid: @sign_up.errors.include?(:name), describedby: described.(:name) },
+              data: { action: "input->handle#sign" } %>
+      </div>
+      <%= render "error", sign_up: @sign_up, field: :name %>
+    <% end %>
+
+    <%= form.label :business_name, "Business name (optional)", class: "handle__label" %>
+    <div class="handle__field">
+      <%= form.text_field :business_name, maxlength: 100, autocomplete: "organization", placeholder: "Marco Renovations" %>
+    </div>
+
+    <fieldset class="handle__pills">
+      <legend class="handle__label">What kind of business? (optional)</legend>
+      <% SignUp::KINDS.each do |kind| %>
+        <label class="handle__pill"><%= form.radio_button :business_kind, kind %> <%= kind %></label>
+      <% end %>
+    </fieldset>
+
+    <p class="handle__label">Your email</p>
+    <p class="handle__given" id="sign_up_email" aria-describedby="sign_up_reach"><%= Current.user.email %></p>
+    <%= render "error", sign_up: @sign_up, field: :email %>
+
+    <%# The username page's field and words (usernames/edit), filled in from their name (User#username_suggestions). -%>
+    <%= form.label :username, "Your username", class: "handle__label" %>
+    <div class="handle__field">
+      <span aria-hidden="true">@</span>
+      <%= form.text_field :username, required: true, maxlength: 30, autocomplete: "username", autocapitalize: "none", spellcheck: false,
+            aria: { invalid: @sign_up.errors.include?(:username), describedby: described.(:username, "sign_up_username_hint") } %>
+    </div>
+    <%= render "error", sign_up: @sign_up, field: :username %>
+    <p class="handle__hint" id="sign_up_username_hint">It’s your name on <%= app_name %>, and how people find you when they invite you. Short and easy to spell works best.</p>
+
+    <%= form.label :number, "Your cell (#{@sign_up.agent_name.presence || "she"} texts here)", class: "handle__label" %>
+    <div class="handle__field">
+      <%= form.telephone_field :number, required: true, autocomplete: "tel", inputmode: "tel",
+            aria: { invalid: @sign_up.errors.include?(:number), describedby: described.(:number, "sign_up_reach", "sign_up_abroad") },
+            data: { handle_target: "number", action: "input->handle#abroad" } %>
+    </div>
+    <%= render "error", sign_up: @sign_up, field: :number %>
+    <%# Only for a cell outside +1 (SignUp::ABROAD), shown as it is typed (handle_controller). -%>
+    <p class="handle__hint" id="sign_up_abroad" data-handle-target="abroad" <%= "hidden" unless @sign_up.abroad? %>>She can only text numbers that start with +1. Anywhere else, she works with you by email.</p>
+    <p class="handle__hint" id="sign_up_reach">You’ll work with your assistant by text from this cell and by email from this address.</p>
+
+    <%# Where they are: her hours and her number's area code follow from it (SignUp, PhoneNumberOrder::Place.from_address). -%>
+    <%= form.label :address, "Your street address", class: "handle__label" %>
+    <div class="handle__field">
+      <%= form.text_field :address, required: true, maxlength: SignUp::ADDRESS_LIMIT, autocomplete: "street-address",
+            placeholder: "12 Main St, Toronto ON M5V 3L9",
+            aria: { invalid: @sign_up.errors.include?(:address), describedby: described.(:address, "sign_up_address_hint") } %>
+    </div>
+    <%= render "error", sign_up: @sign_up, field: :address %>
+    <p class="handle__hint" id="sign_up_address_hint">She keeps your hours.</p>
+
+    <fieldset class="handle__pills">
+      <legend class="handle__label">What should she take off your plate first? (optional, pick any)</legend>
+      <% SignUp::TAKE_FIRST.each do |job| %>
+        <label class="handle__pill">
+          <%= check_box_tag "sign_up[take_first][]", job, Array(@sign_up.take_first).include?(job), id: nil %> <%= job %>
+        </label>
+      <% end %>
+    </fieldset>
+
+    <%= form.label :day_one, "Anything she should know on day one? (optional)", class: "handle__label" %>
+    <div class="handle__field">
+      <%= form.text_area :day_one, rows: 3, maxlength: 2000, placeholder: "Deposits are 50%. Never book on a Friday. Mrs. H likes a call." %>
+    </div>
+
+    <%# Both required: the browser refuses the card until they are ticked, and SignUp refuses it too. -%>
+    <%# Each box inside its words, so the whole row is the tap target. -%>
+    <%= form.label :emergency_notice, class: "handle__agreement" do %>
+      <%= form.check_box :emergency_notice, required: true, include_hidden: false, class: "handle__ack",
+            aria: { invalid: @sign_up.errors.include?(:emergency_notice), describedby: described.(:emergency_notice) } %>
+      <span>I understand <%= DurableAssistants.config(:app, :name) %> can’t call 911 or other emergency services.</span>
+    <% end %>
+    <%= render "error", sign_up: @sign_up, field: :emergency_notice %>
+    <%= form.label :terms, class: "handle__agreement" do %>
+      <%= form.check_box :terms, required: true, include_hidden: false, class: "handle__ack",
+            aria: { invalid: @sign_up.errors.include?(:terms), describedby: described.(:terms) } %>
+      <span>I agree to the <a href="/terms">Terms</a> and the <a href="/privacy">Privacy Policy</a>, and I’m using <%= DurableAssistants.config(:app, :name) %> for my business.</span>
+    <% end %>
+    <%= render "error", sign_up: @sign_up, field: :terms %>
+
+    <%# Filled in by the browser (handle_controller), for the agents' time zone. -%>
+    <%= hidden_field_tag :time_zone, nil, id: nil, data: { handle_target: "zone" } %>
+    <%# Their name, echoed onto the line as it is typed (handle_controller). Decoration: the field says it already. -%>
+    <div class="handle__signed" aria-hidden="true">
+      <span class="handle__signature" data-handle-target="signature"><%= @sign_up.name %></span>
+      <span class="handle__signed-label">Signed</span>
+    </div>
+    <%= form.submit "Sign the offer", class: "handle__claim" %>
+    <p class="handle__hint">She asks before doing anything new. You can take any job back, any time. No card to start.</p>
+  <% end %>
+</section>
+<p class="handle__under">Hiring for a bigger team? <%= mail_to DurableAssistants.config(:app, :support_address), "Talk to us." %></p>
+<%= javascript_import_module_tag "settings" %>

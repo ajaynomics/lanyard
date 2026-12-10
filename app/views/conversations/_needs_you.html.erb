@@ -6,7 +6,7 @@
 <div id="<%= dom_id(conversation, :needs_you) %>" class="needs-you">
   <% if (card = cards.first) %>
     <%= link_to approval_path(card), class: "needs-you__card" do %>
-      <strong>Needs you</strong> · <span class="needs-you__title"><%= card.card_title.squish.truncate(120) %></span>
+      <strong>Needs you</strong> · <span class="needs-you__title"><%= Invocation::Card.new(card).title.squish.truncate(120) %></span>
       <%= tag.span "and #{cards.size - 1} more", class: "needs-you__more" if cards.size > 1 %>
     <% end %>
   <% end %>

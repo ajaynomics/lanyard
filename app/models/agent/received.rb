@@ -77,9 +77,10 @@ class Agent::Received
         errors.any? || !checks.all?)
     end
 
-    # Messages from others, when each reached the thread.
+    # Messages from others, when each reached the thread. A person's own
+    # carry their id, so words dressed as mail never count.
     def incoming
-      @incoming ||= @agent.conversation.messages.where(role: "user", created_at: @since..).where("content LIKE '[%'").order(:entry_id)
+      @incoming ||= @agent.conversation.messages.where(role: "user", author_id: nil, created_at: @since..).order(:entry_id)
         .filter_map { |message| message.incoming&.then { Said.new(message.id, it.channel, it.sender, message.created_at, !it.trusted, subject(it)) } }
     end
 

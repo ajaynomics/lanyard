@@ -14,7 +14,7 @@ class KeylessInstallConnectorTest < ActionDispatch::IntegrationTest
 
   WIKI = "http://example-wiki:3000/mcp".freeze
   DOCS = "http://example-docs:3000/mcp".freeze
-  KEPT = "The install's key is only for its owner's workspaces".freeze
+  KEPT = "The install’s key is only for its owner’s workspaces".freeze
   NOT_YET = "It works here once this workspace has a key of its own.".freeze
   NO_INSTALL_KEY = "The install has no key for it, so it works here once this workspace has one of its own.".freeze
 
@@ -58,7 +58,7 @@ class KeylessInstallConnectorTest < ActionDispatch::IntegrationTest
     with_setting(:office, :owner_email, "operator@example.com") do
       personal = @member.personal_workspace
       refused = McpServer.turn_on(personal, "harbor_docs")
-      assert_equal [ "harbor_docs needs this workspace's own key: the install has none of its own" ], refused.errors.full_messages
+      assert_equal [ "harbor_docs needs this workspace’s own key: the install has none of its own" ], refused.errors.full_messages
       assert_match "the install's is only for the install owner's workspaces", McpServer.turn_on(personal, "wiki").errors.full_messages.to_sentence
 
       personal.install_connectors.create!(name: "harbor_docs", api_key: "member-docs-key-made-up")
@@ -85,11 +85,11 @@ class KeylessInstallConnectorTest < ActionDispatch::IntegrationTest
       get workspace_path(personal)
       assert_select "#install_connector_harbor_docs", text: /None yet\. #{Regexp.escape(NO_INSTALL_KEY)}/
       assert_select "#install_connector_harbor_docs", text: /#{KEPT}/i, count: 0
-      assert_select "#install_connector_wiki", text: /The install's key/
+      assert_select "#install_connector_wiki", text: /The install’s key/
 
       get edit_workspace_install_connector_path(personal, "harbor_docs")
       assert_select "p", text: /The install has no key of its own for harbor_docs/
-      assert_select "p", text: /they use the install's/, count: 0
+      assert_select "p", text: /they use the install’s/, count: 0
     end
   end
 end

@@ -104,15 +104,11 @@ class SendApprovalsTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "email to an admitted person also waits when its switch is on" do
+  test "email waits with no Always when its switch is on" do
     @agent.update!(asks_every_email: true)
-    with_setting(:access, :emails, [ "robin@example.com" ]) do
-      invocation = receive_send("send_email", "to" => [ "robin@example.com" ], "subject" => "Friday", "body" => "Two nights.")
-      assert invocation.awaiting_person?
-      assert_empty invocation.always_choices
-      @agent.update!(asks_every_email: false)
-      assert receive_send("send_email", invocation.arguments).running?
-    end
+    invocation = receive_send("send_email", "to" => [ "robin@example.com" ], "subject" => "Friday", "body" => "Two nights.")
+    assert invocation.awaiting_person?
+    assert_empty invocation.always_choices
   end
 
   SENDS.merge("concourse_reply" => [ :asks_every_concourse_send, { "task_id" => "task-in", "state" => "working", "text" => "On it." } ]).each do |name, (flag, arguments)|
@@ -163,7 +159,7 @@ class SendApprovalsTest < ActionDispatch::IntegrationTest
     grant = @agent.permissions.create!(tool_name: "send_email", granted_by: @agent.user)
     with_setting(:app, :approve_everything, true) { get agent_permissions_path(@agent) }
     assert_select "#permission_#{grant.id}", /not used: Assistant is set to ask before every email/
-    assert_select "#permissions .ui-group__help", /To change yourself, add routine, send email, sign in with saved password, and ask outside for sign in it still asks every time/
+    assert_select "#permissions .ui-group__help", /To change yourself, disconnect connector, send email, add routine, and ask outside for sign in it still asks every time/
     @agent.update!(asks_every_email: false)
     get agent_permissions_path(@agent)
     assert_select "#permission_#{grant.id}", text: /not used/, count: 0

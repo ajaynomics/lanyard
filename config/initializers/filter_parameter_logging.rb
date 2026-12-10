@@ -8,9 +8,15 @@ Rails.application.config.filter_parameters += [
   /\Astate\z/, /\Aerror_description\z/,
   "agent_setup.authorization", "agent_setup.instructions",
   /\Aphone_number\z/,
+  # Approvals by text: the person's mobile (Settings::ApprovalPhonesController).
+  "approval_phone.number",
+  # A text's words, sender and number in voip.ms's callback (TextWebhooksController).
+  # Whole names: a partial "to" would filter all of a connector's parameters.
+  /\A(?:message|from|to)\z/,
   # A sign-in typed into a form for the vault (SignInLink, Tool::AskForSignIn):
-  # its username and account are as private as its password.
-  "sign_in.username", "sign_in.account",
+  # its username, account, security answers and files are as private as its password.
+  "sign_in.username", "sign_in.account", "sign_in.answers", "sign_in.files",
+  :screenProof, :screenTarget, :saved_sign_in_check, :vault_item_id, :saved_site_origin, :vault_scope,
   # An OAuth app's client ID, in a sign-in's address too: one read from the
   # vault is never kept or logged (McpServer::VaultClient).
   /\Aclient_id\z/,

@@ -7,6 +7,11 @@ class Workspace < ApplicationRecord
   include VaultUser
   include SharedInstructions
   include ToolSwitches
+  include Deletable
+  include Exportable
+
+  # Existing installs continue to create and use accountless workspaces.
+  belongs_to :account, optional: true, inverse_of: :workspaces
 
   has_many :memberships, dependent: :destroy
   has_many :invitations, dependent: :destroy
@@ -22,6 +27,9 @@ class Workspace < ApplicationRecord
   has_many :helpers, through: :conversations
   has_many :workflow_runs, through: :conversations
   has_many :permissions, through: :agents
+  has_many :approval_changes
+  has_many :saved_sign_in_grants, dependent: :delete_all
+  has_many :credentials, as: :owner, dependent: :destroy
   has_many :gmail_inboxes, through: :agents
   # Its connectors: for all its agents, and each conversation's own (Conversation#connectors).
   has_many :mcp_servers, -> { order(:name) }, dependent: :destroy
@@ -41,6 +49,7 @@ class Workspace < ApplicationRecord
   has_many :campfire_rooms, dependent: :delete_all
   # Who answers which outside contact (Workspace::ContactRoute).
   has_many :contact_routes, -> { order(:contact) }, dependent: :delete_all
+  has_many :outbound_contacts, dependent: :delete_all
   # Its own mail domain, server and catch-all box, which the install's
   # operator sets (Workspace::MailDomain); none, the install's.
   has_one :mail_domain, dependent: :delete
@@ -49,11 +58,14 @@ class Workspace < ApplicationRecord
   # is a bridge its owner approves (ConcourseAgent::Bridge). None, as before
   # workspaces had one: every join is ordinary.
   normalizes :concourse_home, with: -> { it.strip.presence }
-  validates :concourse_home, format: { with: /\A[a-zA-Z0-9_-]{1,100}\z/, message: "must be an organization's name on Concourse, such as acme" }, allow_nil: true
+  validates :concourse_home, format: { with: /\A[a-zA-Z0-9_-]{1,100}\z/, message: "must be an organization’s name on Concourse, such as acme" }, allow_nil: true
 
   # Its own Campfire (docs/campfire.md, "A workspace's own Campfire"), and the
   # vault entry its administrator signs in with; none, the install's.
   normalizes :campfire_url, with: -> { it.strip.delete_suffix("/").presence }
+
+  encrypts_content :campfire_url, :instructions
+
   normalizes :campfire_vault_entry, with: -> { it.squish.presence }
   validates :campfire_url, format: { with: %r{\Ahttps?://[^\s/]+(/\S*)?\z}, message: "must be an address like https://chat.example.com" }, allow_nil: true
   validates :campfire_vault_entry, length: { maximum: 200 }
@@ -63,9 +75,16 @@ class Workspace < ApplicationRecord
   normalizes :voipms_vault_entry, with: -> { it.squish.presence }
   validates :voipms_vault_entry, length: { maximum: 200 }
 
+  # The line its agents call from (Tool::PlaceCall): the digits of a number
+  # the voice gateway holds, one workspace's alone. None, no calls: never the
+  # install's line or another workspace's. Only the install's operator sets it.
+  normalizes :phone_line, with: -> { it.gsub(/[\s().-]/, "").delete_prefix("+").presence }
+  validates :phone_line, format: { with: /\A[1-9][0-9]{6,14}\z/ }, uniqueness: true, allow_nil: true
+
   # Its owner's approval policy; none, the install's (Workspace::ApprovalPolicy).
   normalizes :approval_policy, with: -> { it.presence }
-  validates :approval_policy, inclusion: { in: ApprovalPolicy::CHOICES.keys }, allow_nil: true
+  validates :approval_policy, inclusion: { in: ->(workspace) { ApprovalPolicy.choices_for(workspace).keys } }, allow_nil: true,
+    if: :will_save_change_to_approval_policy?
 
   # Its own name, colour and link host (Brand). Its owner sets the name and
   # colour, on its page; the name stays short enough for the header. Only the
@@ -75,8 +94,17 @@ class Workspace < ApplicationRecord
   normalizes :app_name, with: -> { it.squish.presence }
   normalizes :link_host, with: -> { it.strip.downcase.delete_suffix(".").presence }
   validates :app_name, length: { maximum: APP_NAME_LIMIT }
+  # Its model limits only narrow the install's (ModelLimits).
+  validate(if: :will_save_change_to_model_limits?) { errors.add(:model_limits, ModelLimits::INVALID) unless ModelLimits.valid?(model_limits) }
   validates :accent_hue, numericality: { only_integer: true, in: 0..360, message: "must be a hue from 0 to 360" }, allow_nil: true
-  validates :link_host, inclusion: { in: ->(_) { DurableAssistants.public_hosts }, message: "must be a name this install answers on: APP__URL's or one of APP__REDIRECTS" }, allow_nil: true
+  validates :link_host, inclusion: { in: ->(_) { DurableAssistants.public_hosts }, message: "must be a name this install answers on: APP__URL’s or one of APP__REDIRECTS" }, allow_nil: true
+
+  # Put on the AI gateway's models alone, or taken off them, by an admin
+  # (AiGateway): each agent moves to the same model on its new side, as a new
+  # one would start (AiGateway.counterpart), so its next call isn't refused.
+  after_update(if: :saved_change_to_gateway_only?) do
+    agents.find_each { |agent| (model = AiGateway.counterpart(agent.model, self)) && agent.update!(model: model) }
+  end
 
   scope :shared, -> { where(personal: false) }
   # As the agents list groups them: the person's own first, then the shared ones by name.
@@ -86,12 +114,20 @@ class Workspace < ApplicationRecord
   validates :name, presence: true, unless: :personal?
   validates :name, length: { maximum: 100 }
 
+  # A self-serve workspace's model spend this UTC month (ModelUsage#cost, the
+  # catalogue's estimate) at or over APP__SELF_SERVE_MONTHLY_COST_CENTS. Asked
+  # afresh each time, so the new month frees it with nothing stored to undo.
+  def over_monthly_ceiling?
+    return false unless self_serve? && (ceiling = DurableAssistants.config(:app, :self_serve_monthly_cost_cents))
+    model_usages.during(Time.current.utc.beginning_of_month..).sum(:cost) * 100 >= ceiling
+  end
+
   # Its agents' Sprites, unless an agent sets its own (Computer#size).
   sizes_computers cpus: :computer_cpus, memory_mib: :computer_memory_mib, disk_mib: :computer_disk_mib
 
   # A shared workspace, named, which its maker owns: from New workspace, or an agent's make_workspace.
-  def self.make(name:, owner:)
-    new(name: name).tap do |workspace|
+  def self.make(name:, owner:, source: nil)
+    new(name: name, self_serve: source&.self_serve? == true).tap do |workspace|
       workspace.memberships.build(user: owner, role: "owner")
       workspace.save
     end
@@ -104,6 +140,9 @@ class Workspace < ApplicationRecord
 
   def member?(user) = memberships.exists?(user: user)
 
+  # Whether a contact is a member's own address or number (Workspace::Membership#contacts).
+  def member_contact?(contact) = contact.present? && memberships.includes(:user).any? { it.contacts.include?(contact) }
+
   def broadcast_reporting_tree
     Turbo::StreamsChannel.broadcast_update_to [ self, :conversations ],
       target: ActionView::RecordIdentifier.dom_id(self, :tree_revision), partial: "conversations/tree_revision"
@@ -114,19 +153,32 @@ class Workspace < ApplicationRecord
   # Its invite form and the agents list's Invite people… both ask it, so the two
   # never disagree; the list's loaded memberships answer without a query per group.
   def invites_from?(person)
-    !personal? && !Admission.owner && memberships.any? { it.user_id == person.id && it.owner? }
+    !personal? && !Admission.owner && managed_by?(person)
   end
 
-  # Its owner invites an email, from its page or through an agent. An admin's
-  # invitation (`admin`) is approved as it is made; someone the install
-  # already lets in, or an admin's invitee who has signed in before, joins at
-  # once, and the invitation, accepted, is gone.
+  # Whether the person is its owner or one of its admins (Workspace::Membership#manages?).
+  def managed_by?(person) = memberships.any? { it.user_id == person.id && it.manages? }
+
+  # While the install lets anyone in, the invitations one person's own
+  # approval emails out in a day, whichever workspaces they make them from:
+  # past it, an install admin says yes, as on a closed install, so nobody who
+  # signs up can have the install email anyone.
+  OPEN_INVITATIONS_PER_PERSON_PER_DAY = 10
+
+  # Its owner or an admin invites an email, from its page or through an agent.
+  # An install admin's invitation (`admin`), or, while the install lets anyone
+  # in, one of the inviter's first OPEN_INVITATIONS_PER_PERSON_PER_DAY that
+  # day, is approved as it is
+  # made, and emailed; approved, it stays so if the install closes, as an
+  # admin's does (the email has gone), until its managers cancel it. Someone
+  # the install already lets in, or an admin's invitee who has signed in
+  # before, joins at once, and the invitation, accepted, is gone.
   def invite(email, by:, admin: by.admin?)
     invitations.new(email: email, inviter: by).tap do |invitation|
       next unless invitation.save
       if (person = invitation.invitee) && (admin || Admission.admits?(person.email))
         invitation.accept(person)
-      elsif admin
+      elsif admin || approves_while_open?(by)
         invitation.approve(by: by)
       end
     end
@@ -217,6 +269,14 @@ class Workspace < ApplicationRecord
   def saved_name = name_was.presence || owner.to_s
 
   private
+    # Counted where Rails' rate_limit counts (the cache), per inviter and each
+    # time one is approved, so neither another workspace nor cancelling an
+    # invitation gives an email back.
+    def approves_while_open?(inviter)
+      Admission.open_sign_up? &&
+        Rails.cache.increment("users/#{inviter.id}/open_invitations", 1, expires_in: 1.day).to_i <= OPEN_INVITATIONS_PER_PERSON_PER_DAY
+    end
+
     # Read from the vault for each sign-in, never kept. The entry must be saved
     # for this Campfire's host, as a mail account's is for its server, so a
     # sign-in for another site never goes there.

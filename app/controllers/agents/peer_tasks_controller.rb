@@ -4,6 +4,7 @@ module Agents
   # the agent settles its own with its concourse_ tools.
   class PeerTasksController < ApplicationController
     include AgentSettings
+    before_action :go_to_address, only: :index
 
     def index
       @tasks = @agent.current_peer_tasks.open.includes(:conversation, :concourse_agent).order(created_at: :desc).group_by(&:direction)

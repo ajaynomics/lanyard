@@ -46,6 +46,15 @@ check() {
     [ "$push" = production ] \
       || stop "$name is signed with aps-environment=$push; TestFlight needs production. Stop before uploading."
   fi
+  # A priority notice is time-sensitive (#82). Without the entitlement it still
+  # arrives, as active, so this is said, not stopped on. plutil reads a dot as
+  # a nested key, hence the escapes.
+  if [ "$2" = required ]; then
+    sensitive=$(plutil -extract 'com\.apple\.developer\.usernotifications\.time-sensitive' raw -expect bool -o - "$work/entitlements.plist" 2>/dev/null) || sensitive=missing
+    printf '%s: time-sensitive=%s\n' "$name" "$sensitive"
+    [ "$sensitive" = true ] \
+      || printf '%s has no Time Sensitive entitlement: priority notices arrive as active and do not come through a Focus.\n' "$name" >&2
+  fi
 }
 
 root=$(dirname "$app")

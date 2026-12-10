@@ -18,6 +18,8 @@ module DurableAssistants
 
     class Error < StandardError; end
     class NotFound < Error; end
+    class Forbidden < Error; end
+    class InsufficientScope < Forbidden; end
     # Google went quiet, or dropped the connection, once a change was on its
     # way: it may have done what it was asked (a message sent, say).
     class Unanswered < Error; end
@@ -28,35 +30,60 @@ module DurableAssistants
     # renew it with: only a new sign-in helps.
     class GrantRefused < Unauthorized; end
 
+    class RefreshError < Error
+      HTTP_STATUSES = [ 400, 401, 403, 408, 429, 500, 502, 503, 504 ].freeze
+      PROVIDER_CODES = %w[ invalid_request invalid_client unauthorized_client unsupported_grant_type invalid_scope server_error temporarily_unavailable ].freeze
+
+      attr_reader :diagnostic
+
+      def initialize(status, code)
+        @diagnostic = [ ("status=#{status}" if HTTP_STATUSES.include?(status)), ("code=#{code}" if PROVIDER_CODES.include?(code)) ].compact.join(" ").presence
+        super("Google could not renew the sign-in")
+      end
+    end
+
     # A fresh access token for a refresh token, as Google's token endpoint
     # answers: access_token and expires_in (no new refresh token).
     def self.refresh(client, refresh_token)
       response = Net::HTTP.post_form(TOKEN_URL, { grant_type: "refresh_token", refresh_token: refresh_token,
         client_id: client["client_id"], client_secret: client["client_secret"] }.compact)
       answer = JSON.parse(response.body) rescue {}
+      answer = {} unless answer.is_a?(Hash)
       return answer if response.is_a?(Net::HTTPSuccess) && answer["access_token"].present?
       raise GrantRefused, "Google refused to renew the sign-in (#{response.code} #{answer['error']})" if answer["error"] == "invalid_grant"
-      raise Error, "Google could not renew the sign-in (#{response.code} #{answer['error']})".squish
+      raise RefreshError.new(response.code.to_i, answer["error"])
     end
 
     # One call: JSON in and out, or the body as text (raw: true); a file's
     # bytes come through download. Google's own message comes back on
     # a refusal, which tells the model what to fix (a bad query, a missing scope).
-    def self.request(token, method, url, query: nil, body: nil, raw: false)
+    def self.request(token, method, url, query: nil, body: nil, raw: false, content_type: "application/json")
       uri = URI(url)
       uri.query = URI.encode_www_form(query.compact) if query.present?
       request = Net::HTTP.const_get(method.to_s.capitalize).new(uri, "Authorization" => "Bearer #{token}", "Accept" => "application/json")
       if body
-        request["Content-Type"] = "application/json"
-        request.body = body.to_json
+        request["Content-Type"] = content_type
+        request.body = content_type == "application/json" ? body.to_json : body
       end
       response = Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
       raise Unauthorized, "Google needs a new sign-in" if response.is_a?(Net::HTTPUnauthorized)
       return response.body.to_s.dup.force_encoding(Encoding::UTF_8).scrub if raw && response.is_a?(Net::HTTPSuccess)
+      # A multipart refusal can quote the uploaded bytes.
+      if content_type != "application/json" && !response.is_a?(Net::HTTPSuccess)
+        raise Error, "Google refused: #{response.code}"
+      end
       answer = response.body.present? ? (JSON.parse(response.body) rescue {}) : {}
       unless response.is_a?(Net::HTTPSuccess)
-        refusal = response.is_a?(Net::HTTPNotFound) ? NotFound : Error
-        raise refusal, "Google refused: #{answer.dig('error', 'message') || response.code}".truncate(500)
+        problem = answer["error"] if answer.is_a?(Hash)
+        problem = {} unless problem.is_a?(Hash)
+        refusal = if response.is_a?(Net::HTTPNotFound) then NotFound
+        elsif response.is_a?(Net::HTTPForbidden) && Array(problem["details"]).any? {
+          it.is_a?(Hash) && it["domain"] == "googleapis.com" && it["reason"] == "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+        } then InsufficientScope
+        elsif response.is_a?(Net::HTTPForbidden) then Forbidden
+        else Error
+        end
+        raise refusal, "Google refused: #{problem['message'] || response.code}".truncate(500)
       end
       answer
     rescue *MAY_HAVE_GONE => failure
@@ -113,6 +140,11 @@ module DurableAssistants
       HEADERS = %w[ From To Cc Reply-To Subject Date ].freeze
 
       def self.search_threads(token, query:, page_size:, page_token: nil)
+        if page_token == "[masked]"
+          raise Error, "Gmail pagination cursor was masked. Use the original next_page_token within one code mode script, " \
+            "or keep it in code mode with store() and retrieve it in a later script with load(). Don't print the cursor."
+        end
+
         page = Google.request(token, :get, "#{GMAIL}/threads", query: { q: query, maxResults: page_size, pageToken: page_token })
         threads = Array(page["threads"]).map do |thread|
           full = Google.request(token, :get, "#{GMAIL}/threads/#{thread['id']}", query: { format: "metadata", metadataHeaders: HEADERS })
@@ -418,10 +450,11 @@ module DurableAssistants
       def self.escape(id) = ERB::Util.url_encode(id)
     end
 
-    # Files in Drive: found, read as text, shared. Docs are made and edited
-    # through the Docs API (Docs, below).
+    # Drive file operations. Docs are made and edited through the Docs API.
     module Drive
       FIELDS = "id,name,mimeType,modifiedTime,size,owners(emailAddress),webViewLink".freeze
+      MULTIPART_LIMIT = 5_000_000
+      UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files".freeze
       # Bytes of a file's words read into the answer, as JSON (ResultBytes),
       # leaving room under ResultBytes::LIMIT on one result; past them the
       # whole file is saved on the agent's computer instead of cut.
@@ -449,6 +482,55 @@ module DurableAssistants
           # Drive sorts no full-text search; it ranks those by relevance.
           orderBy: ("modifiedTime desc" unless q.include?("fullText")), supportsAllDrives: true, includeItemsFromAllDrives: true })
         { files: Array(page["files"]).map { file(it) }, next_page_token: page["nextPageToken"] }.compact
+      end
+
+      def self.rename_file(token, current_name: nil, new_name: nil)
+        unless [ current_name, new_name ].all? { it.is_a?(String) && it.length.in?(1..500) }
+          raise Error, "Give the exact current name and the new name."
+        end
+
+        matches = exact_matches(token, current_name)
+        raise Error, "No Drive file has that exact name." if matches.empty?
+        if matches.many?
+          return { renamed: false, error: "More than one Drive file has that exact name. None were renamed.", matches: matches }
+        end
+
+        id = matches.sole.fetch(:file_id)
+        file(Google.request(token, :patch, "#{DRIVE}/files/#{escape(id)}", query: { fields: "id,name", supportsAllDrives: true },
+          body: { name: new_name }))
+      rescue Forbidden
+        raise Error, "That file is outside what this connector may change. Do not retry."
+      end
+
+      def self.exact_matches(token, name)
+        escaped = name.gsub(/['\\]/) { "\\#{it}" }
+        q = "trashed = false and name = '#{escaped}'"
+        matches, page_token = [], nil
+        loop do
+          page = Google.request(token, :get, "#{DRIVE}/files", query: { q: q, pageToken: page_token,
+            fields: "nextPageToken,incompleteSearch,files(#{FIELDS})", supportsAllDrives: true, includeItemsFromAllDrives: true })
+          raise Error, "Drive returned an incomplete search. No file was renamed." if page["incompleteSearch"]
+
+          matches.concat(Array(page["files"]).select { it["name"] == name }.map { file(it) })
+          page_token = page["nextPageToken"].presence
+          break unless page_token
+        end
+        matches
+      end
+      private_class_method :exact_matches
+
+      def self.upload_file(token, files:)
+        raise Error, "One file from the computer is required." unless files&.one?
+        name, bytes = files.sole
+        raise Error, "The file is too large for a Drive multipart upload." if bytes.bytesize > MULTIPART_LIMIT
+
+        # Omitting parents and permissions creates a new file in My Drive's root.
+        boundary = SecureRandom.hex(24)
+        metadata = { name: name }.to_json
+        body = "--#{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n#{metadata}\r\n".b
+        body << "--#{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n" << bytes << "\r\n--#{boundary}--\r\n"
+        file(Google.request(token, :post, UPLOAD_URL, query: { uploadType: "multipart", fields: "id,name,mimeType,size,webViewLink" },
+          body: body, content_type: "multipart/related; boundary=#{boundary}"))
       end
 
       # A file and its words: a Doc as Markdown (or plain text), a Sheet's

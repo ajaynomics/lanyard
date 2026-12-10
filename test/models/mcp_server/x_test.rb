@@ -99,7 +99,7 @@ class McpServer::XTest < ActiveSupport::TestCase
   test "a connector needs all four values, and none of them reaches the log" do
     missing = @agent.user.mcp_servers.build(name: "x2", url: API, token: McpServer::X.token(KEYS.except("access_secret")))
     assert_not missing.valid?
-    assert_match "needs X's four values", missing.errors.full_messages.to_sentence
+    assert_match "needs X’s four values", missing.errors.full_messages.to_sentence
 
     stub_request(:get, %r{\A#{API}/tweets\?}).to_return(json(data: [ { id: "9", text: "hi" } ]))
     log = StringIO.new

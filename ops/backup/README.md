@@ -30,7 +30,7 @@ host stopped). The push URL is a credential and lives in a root-only file, never
 in the repository.
 
 `test/backup_test.rb` runs the real scripts against real SQLite files and a real
-tarball, with only `docker` stubbed. `test/standards_test.rb` (S11) fails if a
+tarball, with only `docker` stubbed. It also fails if a
 database is added to `config/database.yml` and not to the backup.
 
 ## The office

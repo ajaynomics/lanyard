@@ -33,7 +33,11 @@
   .tree-summary:not(:has(.tree-waiting:not([hidden]))) { display: none; }
   .tree-waiting { font-weight: 600; }
 
-  .chat-sidebar .tree:not(:has(> .tree-branch--group)) > .tree-branch > .tree-row { grid-template-columns: 0 minmax(0, 1fr) var(--tree-control); }
+  /* With no manager among them, no row has a toggle, so none keeps room for one. */
+  /* Its inset moves from each row to the tree, and the avatar sits close to its standing's track, as in the sidebar. */
+  .page .tree:not(.tree--chart, :has(> .tree-branch--group)) { padding-inline-start: 0.375rem; }
+  .tree:not(:has(> .tree-branch--group)) > .tree-branch > .tree-row { grid-template-columns: 0 minmax(0, 1fr) var(--tree-control); }
+  .page .tree:not(.tree--chart, :has(> .tree-branch--group)) .conversation-row__link { padding-inline-start: 0; column-gap: 0.375rem; }
   .chat-sidebar .tree .tree-row .conversation-row__link { padding-inline: 0; column-gap: 0.375rem; }
   .chat-sidebar .tree-row { border-radius: 0.625rem; }
   .chat-sidebar .tree-branch:has(> .tree-row > .conversation-row > [aria-current="page"]) {

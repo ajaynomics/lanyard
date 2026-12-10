@@ -9,6 +9,7 @@ import { Turbo } from "@hotwired/turbo-rails"
 import { application } from "controllers/application"
 import { controllers } from "@joemasilotti/bridge-components"
 import ApprovalController from "native/approval_controller"
+import ContextMenuController from "native/context_menu_controller"
 import FlashController from "native/flash_controller"
 import LocationRequestController from "native/location_request_controller"
 import PushDeviceController from "native/push_device_controller"
@@ -18,6 +19,7 @@ import TabBadgeController from "native/tab_badge_controller"
 
 application.load(controllers)
 application.register("native--approval", ApprovalController)
+application.register("native--context-menu", ContextMenuController)
 application.register("native--flash", FlashController)
 application.register("bridge--phone-location", LocationRequestController)
 application.register("native--push-device", PushDeviceController)

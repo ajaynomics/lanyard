@@ -115,7 +115,7 @@ class HelpersControllerTest < ActionDispatch::IntegrationTest
 
     post conversation_helper_messages_path(@conversation, helper), params: { text: "Too late." }, headers: { "Referer" => helpers_url }
     assert_redirected_to helpers_url
-    assert_equal "That helper had already finished, so it didn't get your message.", flash[:alert]
+    assert_equal "That helper had already finished, so it didn’t get your message.", flash[:alert]
   end
 
   test "Message and Cancel from a page that follows broadcasts get no page back: the broadcast of the fresh panel shows the change" do
@@ -130,18 +130,17 @@ class HelpersControllerTest < ActionDispatch::IntegrationTest
     assert_response :ok
     assert_equal "text/vnd.turbo-stream.html", response.media_type
     assert_empty response.body
-    assert_includes told.last.to_html, "You told it: “Only ones with a pool.”"
+    assert_includes fetch(told.last).to_html, "You told it: “Only ones with a pool.”"
 
     cancelled = capture_turbo_stream_broadcasts([ @agent, :helpers ]) { delete conversation_helper_path(@conversation, helper), headers: turbo }
     assert_response :ok
     assert_empty response.body
-    assert_equal [ "replace", "helpers_panel", "morph" ], [ cancelled.last["action"], cancelled.last["target"], cancelled.last["method"] ]
-    assert_select Nokogiri::HTML5.fragment(cancelled.last.to_html), "#helpers_recent + ul #helper_#{helper.id} .ui-status", "Cancelled"
+    assert_select fetch(cancelled.last), "#helpers_recent + ul #helper_#{helper.id} .ui-status", "Cancelled"
 
     # Too late: the box keeps its words (a failed submission) and an alert says why.
     post conversation_helper_messages_path(@conversation, helper), params: { text: "Too late." }, headers: turbo
     assert_response :conflict
-    assert_select "turbo-stream[action=update][target=flash] template .flash[role=alert]", "That helper had already finished, so it didn't get your message."
+    assert_select "turbo-stream[action=update][target=flash] template .flash[role=alert]", "That helper had already finished, so it didn’t get your message."
     delete conversation_helper_path(@conversation, helper), headers: turbo
     assert_response :conflict
     assert_select "turbo-stream[target=flash]", "That helper had already finished."
@@ -176,7 +175,7 @@ class HelpersControllerTest < ActionDispatch::IntegrationTest
     assert_response :ok
     assert_equal [ lisbon.call_id ], sent.pluck("callId")
     assert_match(/\] Only near the sea\.\n/, sent.sole["text"])
-    assert_select Nokogiri::HTML5.fragment(told.last.to_html), "#workflow_step_#{run.steps.first.id}_row .ui-row__detail", text: "You told it: “Only near the sea.”"
+    assert_select fetch(told.last), "#workflow_step_#{run.steps.first.id}_row .ui-row__detail", text: "You told it: “Only near the sea.”"
 
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/helper_cancellations").to_return(body: { cancelled: true, count: 0, tools: [] }.to_json)
     run.cancel
@@ -191,8 +190,8 @@ class HelpersControllerTest < ActionDispatch::IntegrationTest
         report(@conversation, "toolu_a", "Find three hotels near the venue.", "running")
       end
     end
-    assert_redraws agent_refreshes, named: false
-    assert_redraws @person_refreshes, named: true
+    assert_redraws agent_refreshes, from: agent_helpers_panel_path(@agent), named: false
+    assert_redraws @person_refreshes, from: workspace_helpers_panel_path(@alice.personal_workspace), named: true
     assert_empty capture_turbo_stream_broadcasts([ bob.personal_workspace, :helpers ])
     assert_empty capture_turbo_stream_broadcasts([ @other_agent, :helpers ])
   end
@@ -272,8 +271,8 @@ class HelpersControllerTest < ActionDispatch::IntegrationTest
     agent_refreshes = capture_turbo_stream_broadcasts([ @agent, :helpers ]) do
       @person_refreshes = capture_turbo_stream_broadcasts([ @alice.personal_workspace, :helpers ]) { run.steps.sole.update!(state: "running") }
     end
-    assert_redraws agent_refreshes, named: false
-    assert_redraws @person_refreshes, named: true
+    assert_redraws agent_refreshes, from: agent_helpers_panel_path(@agent), named: false
+    assert_redraws @person_refreshes, from: workspace_helpers_panel_path(@alice.personal_workspace), named: true
   end
 
   test "Cancel for a workflow from a page that follows broadcasts gets no page back, and the broadcast shows it ended" do
@@ -282,7 +281,7 @@ class HelpersControllerTest < ActionDispatch::IntegrationTest
     shown = capture_turbo_stream_broadcasts([ @alice.personal_workspace, :helpers ]) { delete conversation_workflow_run_path(@conversation, run), headers: turbo }
     assert_response :ok
     assert_empty response.body
-    assert_select Nokogiri::HTML5.fragment(shown.last.to_html), "#workflows_recent + ul #workflow_run_#{run.id} .ui-status", "Cancelled"
+    assert_select fetch(shown.last), "#workflows_recent + ul #workflow_run_#{run.id} .ui-status", "Cancelled"
 
     delete conversation_workflow_run_path(@conversation, run), headers: turbo
     assert_response :conflict
@@ -296,18 +295,66 @@ class HelpersControllerTest < ActionDispatch::IntegrationTest
     assert_equal "1 helper working", line.at("a.status-line__helpers").text
   end
 
+  test "a panel's fetch draws it as its page does, as a stream alone, and another person's is not found" do
+    report(@conversation, "toolu_a", "Find three hotels near the venue.", "running")
+    bob = create_user(name: "Bob")
+    report(create_conversation(bob.agents.sole, durable_id: "20"), "toolu_b", "Bob's secret errand.", "running")
+
+    assert_select fetch({ "src" => agent_helpers_panel_path(@agent), "target" => "helpers_panel" }), "#helpers_working + ul > li", count: 1, text: /\AFind three hotels/
+    panel = fetch({ "src" => workspace_helpers_panel_path(@alice.personal_workspace), "target" => "helpers_panel" })
+    assert_select panel, "#helpers_working + ul > li .ui-row__detail", text: /\APam · Started/
+    assert_no_match(/secret errand/, panel.to_html)
+
+    get agent_helpers_panel_path(@agent)
+    assert_response :not_acceptable, "a page of its own is the panel's page, not this"
+
+    turbo = { "Accept" => "text/vnd.turbo-stream.html" }
+    get agent_helpers_panel_path(bob.agents.sole), headers: turbo
+    assert_response :not_found
+    get workspace_helpers_panel_path(bob.personal_workspace), headers: turbo
+    assert_response :not_found
+  end
+
+  # A page open in another tab fetches its panel whenever it changes; the workspace the person opened last, where
+  # New agent starts, stays the one they opened.
+  test "a panel's fetch leaves the workspace the person last opened as it was" do
+    studio = Workspace.create!(name: "Studio")
+    studio.memberships.create!(user: @alice, role: "owner")
+    studio_agent = @alice.start_agent("Sketcher", workspace: studio)
+    get workspace_helpers_path(@alice.personal_workspace)
+    assert_equal @alice.personal_workspace.id, session[:workspace_id]
+
+    fetch({ "src" => workspace_helpers_panel_path(studio), "target" => "helpers_panel" })
+    fetch({ "src" => agent_helpers_panel_path(studio_agent), "target" => "helpers_panel" })
+    assert_equal @alice.personal_workspace.id, session[:workspace_id]
+
+    get workspace_helpers_path(studio)
+    assert_equal studio.id, session[:workspace_id], "opening its page still makes it the one they work in"
+  end
+
   private
     def report(conversation, call_id, task, state, **data)
       Helper.report(conversation, call_id: call_id, task: task, state: state, **data)
     end
 
-    # Each a morph of the whole panel, the person's naming each row's agent.
-    def assert_redraws(streams, named:)
+    # Each tells the page to fetch its panel, the person's naming each row's agent.
+    def assert_redraws(streams, from:, named:)
       assert_not_empty streams
       streams.each do |stream|
-        assert_equal [ "replace", "helpers_panel", "morph" ], [ stream["action"], stream["target"], stream["method"] ]
-        assert_equal named, stream.at(".ui-row__detail").text.start_with?("Pam ·")
+        assert_equal [ "refetch", "helpers_panel", from ], [ stream["action"], stream["target"], stream["src"] ]
+        assert_equal named, fetch(stream).at(".ui-row__detail").text.start_with?("Pam ·")
       end
+    end
+
+    # What a page following the panel fetches when a broadcast tells it to (the refetch stream action): the panel
+    # as it is now, a morph of the whole of it, as the broadcast was before.
+    def fetch(signal)
+      get signal["src"], headers: { "Accept" => "text/vnd.turbo-stream.html" }
+      assert_response :ok
+      assert_equal "text/vnd.turbo-stream.html", response.media_type
+      stream = Nokogiri::HTML5.fragment(response.body)
+      assert_equal [ [ "replace", signal["target"], "morph" ] ], stream.css("turbo-stream").map { [ it["action"], it["target"], it["method"] ] }
+      stream
     end
 
     def start_workflow(conversation, name, kind, cities)

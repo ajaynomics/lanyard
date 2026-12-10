@@ -1,0 +1,21 @@
+# One separate Release archive, selected only by the protected operator.
+# Per-target settings outrank the inherited project-level automatic setting.
+include:
+  - project.testflight.yml
+name: LanyardManualArchive
+
+targets:
+  LanyardPhone:
+    settings:
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: $(LANYARD_ARCHIVE_IDENTITY)
+          PROVISIONING_PROFILE_SPECIFIER: $(LANYARD_PHONE_PROFILE)
+  LanyardWatch:
+    settings:
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: $(LANYARD_ARCHIVE_IDENTITY)
+          PROVISIONING_PROFILE_SPECIFIER: $(LANYARD_WATCH_PROFILE)

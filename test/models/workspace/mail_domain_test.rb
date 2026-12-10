@@ -40,7 +40,7 @@ class Workspace::MailDomainTest < ActiveSupport::TestCase
   end
 
   test "a notice that its agent needs someone comes from its domain, through its own server, signed in for that message" do
-    mail = AgentMailer.needs_you(@scout.conversation, to: "alice@example.com", title: "Scout needs you", body: "Allow?").deliver_now
+    mail = AgentMailer.needs_you(notice_card(@scout), to: "alice@example.com").deliver_now
 
     assert_equal "Scout <scout@field.example.net>", mail[:from].to_s
     assert_equal({ address: SERVER, port: 587, domain: "field.example.net", user_name: "maya", password: PASSWORD, authentication: :plain,
@@ -49,7 +49,7 @@ class Workspace::MailDomainTest < ActiveSupport::TestCase
   end
 
   test "another workspace's notice goes the install's way, as before" do
-    mail = AgentMailer.needs_you(@own.conversation, to: "alice@example.com", title: "Needs you", body: "Allow?").deliver_now
+    mail = AgentMailer.needs_you(notice_card(@own), to: "alice@example.com").deliver_now
 
     assert_equal [ "#{@own.email_name}@agents.example" ], mail.from
     assert_nil mail.delivery_method.settings[:user_name]
@@ -71,7 +71,7 @@ class Workspace::MailDomainTest < ActiveSupport::TestCase
     install_fake_passbolt(name: "Field mail", uri: "webmail.elsewhere.example")
 
     error = assert_raises(Workspace::MailDomain::SignInError) do
-      AgentMailer.needs_you(@scout.conversation, to: "alice@example.com", title: "Scout needs you", body: "Allow?").deliver_now
+      AgentMailer.needs_you(notice_card(@scout), to: "alice@example.com").deliver_now
     end
     assert_equal "Field mail is saved for webmail.elsewhere.example, not #{SERVER}, so it is not sent there.", error.message
     assert_empty ActionMailer::Base.deliveries
@@ -81,7 +81,7 @@ class Workspace::MailDomainTest < ActiveSupport::TestCase
     remove_fake_passbolt
     install_fake_passbolt(name: "Field mail", uri: SERVER, fail: true)
     clear_enqueued_jobs
-    AgentMailer.needs_you(@scout.conversation, to: "alice@example.com", title: "Scout needs you", body: "Allow?").deliver_later
+    AgentMailer.needs_you(notice_card(@scout), to: "alice@example.com").deliver_later
     job = enqueued_jobs.sole
     clear_enqueued_jobs
 
@@ -97,7 +97,7 @@ class Workspace::MailDomainTest < ActiveSupport::TestCase
     [ "field.example.net", "agents.example", "https://x.example.com", "no-dot" ].each do |domain|
       assert_not other.build_mail_domain(domain: domain, smtp_host: SERVER, vault_entry: "x").valid?, domain
     end
-    assert_equal [ "Smtp host can't be blank", "Vault entry can't be blank" ],
+    assert_equal [ "Smtp host can’t be blank", "Vault entry can’t be blank" ],
       other.build_mail_domain(domain: "other.example.net").tap(&:valid?).errors.full_messages.grep(/Smtp|Vault/)
     assert other.build_mail_domain(domain: "other.example.net", smtp_host: SERVER, vault_entry: "x").valid?
 
@@ -143,4 +143,8 @@ class Workspace::MailDomainTest < ActiveSupport::TestCase
     def invite(workspace) = workspace.invitations.create!(email: "newcomer@example.com", inviter: @alice)
 
     def install_sender = Mail::Address.new(DurableAssistants.config(:app, :mailer_from))
+
+    def notice_card(agent)
+      agent.conversation.invocations.create!(task_id: "7", call_id: "notice", tool_name: "send_email", arguments: {}, digest: "d")
+    end
 end

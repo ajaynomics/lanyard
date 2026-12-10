@@ -12,8 +12,13 @@ Rails.application.routes.draw do
       to: redirect(status: 302) { |_params, request| "#{DurableAssistants.config(:app, :url).to_s.delete_suffix("/")}#{request.fullpath}" }
   end
 
-  # The person's agents, one row each, their threads.
-  root "conversations#index"
+  # The install's own site, where it has one (config/routes/site.rb): its pages, prices, Terms and Privacy.
+  # Its home page comes before root, as it answers "/" for someone signed out.
+  draw(:site) if Rails.root.join("config/routes/site.rb").exist?
+  # The phone app's first tab starts at "/" (PathConfiguration::TABS, and every build before it): there, still the list.
+  get "/", to: "conversations#index", as: nil, constraints: ->(request) { request.user_agent.to_s.match?(/(Turbo|Hotwire) Native/) }
+  # Anyone else signed in: their assistants, a card each. Their threads are /conversations.
+  root "home#show"
 
   get "sign_in", to: "sessions#new", as: :sign_in
   # OmniAuth's middleware answers this POST; the route only names the path.
@@ -23,6 +28,13 @@ Rails.application.routes.draw do
   delete "sign_out", to: "sessions#destroy", as: :sign_out
   # The phone app's sign-in: begun in its browser sheet, finished in its web view (NativeSignIn).
   resource :native_sign_in, only: %i[ new create ]
+  # The person's username: claimed on the way in from sign-in, changed later from Settings (You).
+  resource :username, only: %i[ edit update ]
+  resource :mobile, only: %i[ edit update ]
+  # After signing up (the sign-up card sends people here): their first agent, and Gmail and Calendar to connect.
+  get "setup", to: "setups#show", as: :setup
+  # Where an install has it (APP__SIGN_UP_CARD), signing up on one card instead of the username page.
+  resource :sign_up, only: %i[ edit update ]
   resource :development_session, only: :create if Rails.env.development?
   get "rails/components", to: "components#show", as: :components if Rails.env.local?
 
@@ -45,12 +57,17 @@ Rails.application.routes.draw do
   namespace :workspaces do
     resource :overview, only: :show
   end
-  resources :workspaces, only: %i[ index show new create edit update ] do
+  resources :workspaces, only: %i[ index show new create edit update destroy ] do
     # Its connectors and helpers, from its group's menu in the agents list: the address says whose they are.
     resources :connectors, only: :index
     resources :helpers, only: :index
+    # The Helpers panel alone, which its page fetches when a broadcast says it changed (ListedInHelpersPanel).
+    resource :helpers_panel, only: :show
+    resources :agents, only: [] do
+      resource :notification_preference, only: :update, controller: "agents/notification_preferences"
+    end
     scope module: :workspaces do
-      resources :memberships, only: :destroy do
+      resources :memberships, only: %i[ update destroy ] do
         resource :ownership, only: :create
       end
       resources :invitations, only: %i[ create destroy ]
@@ -87,7 +104,17 @@ Rails.application.routes.draw do
       resources :proposals, only: %i[ create destroy ] do
         resource :acceptance, only: :create, module: :proposals
       end
+      # Its own model sign-ins and keys (Credential), used before the install's, for its owner alone.
+      resources :credentials, only: %i[ index create destroy ]
+      # Its owner's export of its assistants' data (Workspace::Exportable), for her alone.
+      resource :export, only: :create
     end
+  end
+
+  # For the install's admins only: every workspace's agents, newest first, and
+  # one's thread and status, read-only, each opening recorded (Agent::AdminView).
+  namespace :admin do
+    resources :agents, only: %i[ index show ]
   end
 
   resource :settings, only: :show
@@ -106,6 +133,8 @@ Rails.application.routes.draw do
     # Their own Link wallet, for payments by one-time card: connecting starts
     # Link's device sign-in, and updating says the person entered its phrase.
     resource :wallet, only: %i[ show create update destroy ]
+    # The person's mobile for approvals by text: a code to confirm it, and forgetting it.
+    resource :approval_phone, only: %i[ create update destroy ]
   end
   # Notifications on this browser, turned on in Settings (Notifications), and the person's other devices.
   namespace :push do
@@ -137,6 +166,8 @@ Rails.application.routes.draw do
     scope module: "agents" do
       # Paused (create) and resumed (destroy) by the person.
       resource :pause, only: %i[ create destroy ]
+      # Her calendar on home's card, in a frame of its own (Agent::Agenda).
+      resource :calendar, only: :show
       # Moved to another of the person's workspaces, by its workspace's owner (Agent::Movable).
       resource :move, only: %i[ new create ]
       resource :reporting, only: %i[ edit update ], controller: :reporting
@@ -146,6 +177,8 @@ Rails.application.routes.draw do
       end
       # One switch per tool, for this agent alone, by the name it declares.
       resources :tools, only: %i[ index update ], param: :name, constraints: { name: %r{[^/]+} }, format: false
+      # Its own model sign-ins and keys (Credential), used before its workspace's, for its workspace's owner alone.
+      resources :credentials, only: %i[ index create destroy ]
       # One of the person's connectors, core for this agent or looked up, by its id.
       resources :core_connectors, only: :update
       # A skill is a folder: uploaded, or installed from GitHub and pinned to
@@ -162,6 +195,7 @@ Rails.application.routes.draw do
       resources :prompts, except: :show
       resources :routines, only: %i[ index update destroy ]
       resources :permissions, only: %i[ index destroy ]
+      resources :saved_sign_in_grants, only: :destroy
       resource :computer, only: %i[ show update ] do
         # Over SSH: the person's key, and trusting the machine's host key.
         resource :host_key, only: %i[ show create ], module: "computers"
@@ -175,6 +209,9 @@ Rails.application.routes.draw do
       # Its address, changed by its workspace's owner alone.
       resource :email_address, only: :update
       resource :calendar_account, only: :update
+      # Her calendar on her owner's phone: her mailbox's password shown once, and a new feed link.
+      resource :calendar_password, only: :create
+      resource :calendar_feed, only: :update
       resource :linked_calendar, only: %i[ update destroy ]
       # Its own mail account and forced Bcc, for the workspace's owner alone.
       resource :mail_account, only: %i[ update destroy ]
@@ -182,8 +219,6 @@ Rails.application.routes.draw do
       # Mailboxes and calendar servers it only reads, such as a colleague's, for the workspace's owner alone.
       resources :mailboxes, only: %i[ create destroy ]
       resources :read_only_calendars, only: %i[ create destroy ]
-      # When its mail to people outside the install may go, for the workspace's owner alone.
-      resource :sending_hours, only: %i[ update destroy ]
       # Whether its cards are priority notifications, for the workspace's owner alone.
       resource :priority_notifications, only: :update
       # Joining Concourse goes to its page and back to /concourse/callback;
@@ -197,6 +232,8 @@ Rails.application.routes.draw do
       resources :peer_tasks, only: :index, path: "tasks"
       # Its helpers working in the background, then those that ended lately.
       resources :helpers, only: :index
+      # Their panel alone, which its page fetches when a broadcast says it changed (ListedInHelpersPanel).
+      resource :helpers_panel, only: :show
       resource :campfire_bot, only: %i[ create update destroy ] do
         resource :token, only: :create, module: "campfire_bots"
       end
@@ -220,10 +257,9 @@ Rails.application.routes.draw do
     resources :helpers, only: :destroy, module: "conversations" do
       resources :messages, only: :create, module: "helpers"
     end
-    # A person's Cancel for a workflow's run, every step of it.
-    resources :workflow_runs, only: :destroy, module: "conversations"
-    # A person's Cancel for mail held for its agent's sending hours.
-    resources :held_emails, only: :destroy, module: "conversations"
+    # A workflow's run as its line in the thread draws it, which the thread fetches when a broadcast says it
+    # moved (Workflow::Run#show); and a person's Cancel for it, every step of it.
+    resources :workflow_runs, only: %i[ show destroy ], module: "conversations"
     # A person's Revoke for a link an agent made for someone outside (SignInLink).
     resources :sign_in_links, only: :destroy, module: "conversations"
     resources :compactions, only: :create, module: "conversations"
@@ -243,6 +279,8 @@ Rails.application.routes.draw do
       scope module: "documents" do
         resources :versions, only: :index
         resources :restorations, only: :create
+        # The document as it reads, which a page showing it fetches when a new version lands (Document::Version#show).
+        resource :view, only: :show
         resource :download, only: :show
         resource :deletion, only: :create
       end
@@ -253,7 +291,7 @@ Rails.application.routes.draw do
       end
     end
     resources :invocations, only: [], module: "conversations/invocations" do
-      resource :approval, only: :create
+      resource :approval, only: %i[ show create ]
       resource :answer, only: :create
       resource :location_request, only: %i[ create update destroy ]
       resource :sign_in, only: :create
@@ -278,6 +316,9 @@ Rails.application.routes.draw do
       resource :client_secret_setup, only: :create
       resource :google_account_start, only: :create
       resources :gmail_reply_grants, only: %i[ create destroy ]
+      # Google's Picker on a Drive connector: its sign-in for the browser, and the files picked in it.
+      resource :picker, only: :create
+      resources :picked_files, only: :create
       # One switch per tool, for every agent, by the name the server lists it under.
       resources :tools, only: :update, param: :name, constraints: { name: %r{[^/]+} }, format: false
     end
@@ -285,11 +326,23 @@ Rails.application.routes.draw do
   resource :mcp_client_secret_setup, only: %i[ show create ], format: false
   # One of the install's connectors (wiki, CRM) turned on in the workspace, by name.
   resources :office_connectors, only: :create
+  # Her welcome email's link to connect her Gmail, with no sign-in to the app (Agent::GmailConnect).
+  get "connect/google/:token", to: "connect_google_links#show", as: :connect_google_link
+  post "connect/google/:token", to: "connect_google_links#create"
+  # A link an agent sends her owner to connect a service or attach a computer (Tool::LinkToConnect).
+  get "connect/:service/:token", to: "connect_links#show", as: :connect_link, constraints: { service: /[a-z0-9_]+/ }
 
   # Connecting the agents' subscriptions (Claude, ChatGPT), once each, by an
   # admitted person, and the Claude API key beside them
   # (/subscriptions/anthropic-api/key). The Claude-only console's address
   # still leads here.
+  # From the same console, an admin lends the install's Claude sign-in to a
+  # workspace or one agent, and puts a workspace on the AI gateway's models
+  # alone (AiGateway). Before the subscriptions, so neither is read as one.
+  namespace :subscriptions do
+    resource :lending, only: %i[ create destroy ]
+    resources :gateway_workspaces, only: %i[ create destroy ]
+  end
   resources :subscriptions, only: %i[ index destroy ], param: :provider do
     resource :login, only: %i[ create update ], module: "subscriptions"
     resource :key, only: %i[ update destroy ], module: "subscriptions"
@@ -301,6 +354,12 @@ Rails.application.routes.draw do
   # Campfire posts each message for an agent's bot here; the token admits it.
   post "campfire/:token", to: "campfire_webhooks#create", as: :campfire_webhook
   post "telegram/:id", to: "telegram_webhooks#create", as: :telegram_webhook
+  # voip.ms's SMS URL callback, a GET.
+  get "sms/:token", to: "text_webhooks#create", as: :text_webhook
+  # An agent's read-only calendar, for a phone to subscribe to: the link's token is the whole claim.
+  get "calendars/:token.ics", to: "calendar_feeds#show", as: :calendar_feed, format: false
+  # The voice gateway posts a placed call's transcript here, with the call trigger's bearer.
+  post "voice/calls/:key/transcript", to: "voice_call_transcripts#create", as: :voice_call_transcript, format: false
   post "concourse/:id/push", to: "concourse_pushes#create", as: :concourse_push
   post "voice/webhooks", to: "voice_webhooks#create", format: false
 
@@ -315,13 +374,22 @@ Rails.application.routes.draw do
     resources :uploads, only: :create
     resources :helpers, only: :create
     resources :held_posts, only: :create
+    resources :sprite_images, only: :create
   end
 
   # Reveal health status on /up that returns 200 if the app boots with no exceptions, otherwise 500.
   get "up" => "rails/health#show", as: :rails_health_check
+  # An export's link, signed for its workspace's owner for a day: its page, and its Download.
+  resources :exports, only: :show do
+    resource :download, only: :create, module: :exports
+  end
   # A one-time link to a conversation's screen, opened without a sign-in
-  # (ScreenPass), and its visitor's Done.
+  # (ScreenPass): its page, its button's claim, and its visitor's Done.
   resources :screen_passes, only: %i[ show destroy ], param: :token
+  post "screen_passes/:token", to: "screen_passes#claim", as: nil
+  # A link to a conversation's screen its agent sent its owner, for them signed in (Tool::ScreenLink),
+  # at /s/ to be short enough to text. A route, so no username can be "s" (TenantUsername).
+  resources :screen_links, path: "s", only: :show, param: :token
 
   # A one-time link for someone outside to fill one empty saved sign-in,
   # opened without a sign-in (SignInLink): the form, and its one submit.
@@ -340,4 +408,32 @@ Rails.application.routes.draw do
 
   # A Hotwire Native app's path configuration (PathConfiguration): which screens open as a sheet.
   resources :configurations, only: :show, constraints: { id: Regexp.union(PathConfiguration::VERSIONS.keys) }, defaults: { format: :json }
+
+  # An agent's own page at its person's username and its handle (Agent#handle). Last, so no page above is read as a
+  # username; a username is never one of their names (User#username_clear_of_routes).
+  get ":username/agents/:handle", to: "agents#show", as: :user_agent, format: false,
+    constraints: { username: /[a-z0-9-]+/, handle: /[a-z0-9_-]+/ }
+  # Wherever its page is linked: there, or at /agents/:id until its person has a username.
+  direct(:agent_page) { |agent| agent.handle? && agent.user.username ? route_for(:user_agent, agent.user.username, agent.handle) : route_for(:agent, agent) }
+  # Its settings' sections under it, /maya/agents/ada/tools; their forms still post to /agents/:id.
+  scope ":username/agents/:handle", module: :agents, as: :user_agent, format: false,
+    constraints: { username: /[a-z0-9-]+/, handle: /[a-z0-9_-]+/ } do
+    resource :instructions, :computer, :channels, only: :show
+    resources :tools, :skills, :prompts, :routines, :permissions, :credentials, :helpers, only: :index
+    resources :peer_tasks, only: :index, path: "tasks"
+  end
+  # A section's page, agent_section_path(agent, :tools): wherever its agent's page is.
+  direct(:agent_section) do |agent, section, options = {}|
+    agent.handle? && agent.user.username ? route_for(:"user_agent_#{section}", agent.user.username, agent.handle, options) : route_for(:"agent_#{section}", agent, options)
+  end
+  # Its thread at its person's username and its handle, /maya/ada; after its settings, so /maya/agents/ada stays them.
+  get ":username/:handle", to: "conversations#show", as: :user_thread, format: false,
+    constraints: { username: /[a-z0-9-]+/, handle: /[a-z0-9_-]+/ }
+  # Wherever a conversation's page is linked: its agent's thread there, a branch or helper at /conversations/:id.
+  # A hash, not route_for, so a path needs no host (a notice's link, written by a model).
+  direct(:conversation_page) do |conversation, options = {}|
+    agent = conversation.agent unless conversation.parent_id
+    address = agent&.handle? && agent.user.username ? { username: agent.user.username, handle: agent.handle } : { id: conversation.id }
+    { controller: "/conversations", action: "show", **address, **options }
+  end
 end

@@ -1,4 +1,7 @@
-<% content_for :title, "Agents" %>
+<% cards = @list[:lens] == "cards" %>
+<%# One heading in every lens, so switching doesn't move the page; the phone app's bar keeps its tab's name. -%>
+<% heading = hotwire_native_app? ? "Agents" : "Your office" %>
+<% content_for :title, heading %>
 <% content_for :head, stylesheet_link_tag("list") %>
 <% content_for :reporting_picker, "yes" %>
 <%# Back from a thread asks again: a copy kept from before would show it unread, as it was when left. -%>
@@ -6,7 +9,7 @@
 
 <section class="page">
   <header class="page__header agents-header">
-    <h1>Agents</h1>
+    <h1><%= heading %></h1>
     <%= render "conversations/filters", list: @list, search_agents: @search_agents %>
     <div class="page__actions">
       <%= link_to settings_path, class: "button page__settings", data: { variant: "ghost", size: "icon" }, aria: { label: "Settings" }, title: "Settings" do %>
@@ -20,25 +23,30 @@
       <% end %>
     </div>
   </header>
+  <% unless hotwire_native_app? %><p class="agent-directory__intro">Who works for you, and what they need from you.</p><% end %>
 
   <%= turbo_frame_tag "agent_results", target: "_top" do %>
     <% unless hotwire_native_app? %>
       <nav class="agent-lenses" aria-label="Agents view">
-        <% %w[ list chart ].each do |lens| %>
+        <% ConversationsController::LENSES.each do |lens| %>
           <%= link_to lens.capitalize, conversations_path(@list.merge(lens: lens)),
-                aria: { current: ("page" if @list[:lens] == lens) }, data: { turbo_prefetch: false } %>
+                aria: { current: ("page" if @list[:lens] == lens) }, data: { lens: lens, turbo_prefetch: false } %>
         <% end %>
       </nav>
     <% end %>
 
-    <%# Every workspace the person is in, their own first, each with its agents (Workspace::Group): nothing to switch. -%>
-    <% shown = @groups.select(&:shown?) %>
-    <div id="conversations" class="agent-groups" data-controller="list-nav" data-action="keydown->list-nav#move">
-      <%= render partial: "conversations/group", collection: shown, as: :group, locals: { list: @list } %>
-      <% if shown.none? %>
-        <%= render "conversations/empty_list", list: @list %>
-      <% end %>
-    </div>
+    <% if cards %>
+      <%= render "conversations/directory", groups: @groups %>
+    <% else %>
+      <%# Every workspace the person is in, their own first, each with its agents (Workspace::Group): nothing to switch. -%>
+      <% shown = @groups.select(&:shown?) %>
+      <div id="conversations" class="agent-groups" data-controller="list-nav" data-action="keydown->list-nav#move">
+        <%= render partial: "conversations/group", collection: shown, as: :group, locals: { list: @list } %>
+        <% if shown.none? %>
+          <%= render "conversations/empty_list", list: @list %>
+        <% end %>
+      </div>
+    <% end %>
     <% if (older = @message_search&.older) %>
       <p class="agent-groups__more">
         Searched the newest <%= Agent::MessageSearch::BATCH %> messages.
@@ -48,6 +56,6 @@
   <% end %>
   <%# Every workspace at a glance, and a new one. -%>
   <p class="agent-groups__more">
-    <%= link_to "Overview", workspaces_overview_path %> · <%= link_to "New workspace", new_workspace_path %>
+    <%= link_to "Overview", workspaces_overview_path %><% unless Current.workspace.self_serve? %> · <%= link_to "New workspace", new_workspace_path %><% end %>
   </p>
 </section>

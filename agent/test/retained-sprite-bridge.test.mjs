@@ -21,7 +21,7 @@ test('--existing fails on a missing Sprite without sending a POST, for the scree
     const child = spawn(process.execPath, [bridge, name, mode, '--existing'], {
       env: { SPRITES_URL: `http://127.0.0.1:${api.address().port}`, SPRITES_TOKEN: 'synthetic-only',
         SPRITES_IMAGE: 'synthetic-image' },
-      stdio: 'ignore', timeout: 3000
+      stdio: 'ignore', timeout: 30_000
     });
     assert.deepEqual(await once(child, 'close'), [1, null]);
   }

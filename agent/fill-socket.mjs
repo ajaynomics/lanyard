@@ -4,7 +4,9 @@
 // anything DevTools can, so the limit is here: fillOnly() passes only a fill's
 // calls, and in the page only fill.mjs's own fill, exactly as it writes it,
 // with plain JSON arguments; never a navigation, a key, a new tab or a script
-// reading the page back. Chromium wants Host: localhost.
+// reading the page back. Its one other call types text into the box its fill
+// focused (Input.insertText), as fill.mjs types every value: text alone,
+// which reads nothing back. Chromium wants Host: localhost.
 import { readFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { join } from 'node:path';
@@ -14,7 +16,7 @@ import WebSocket from 'ws';
 export const BROWSERS = '/run/agent-browser';
 // As the host names them (/etc/agent-browser/agents.tsv), and Rails (Agent#sandbox_browser).
 export const NAME = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
-const FILL_CALLS = new Set(['Target.setAutoAttach', 'Page.getFrameTree', 'Page.createIsolatedWorld', 'Runtime.evaluate']);
+const FILL_CALLS = new Set(['Target.setAutoAttach', 'Page.getFrameTree', 'Page.createIsolatedWorld', 'Runtime.evaluate', 'Input.insertText']);
 // fill.mjs's functions as its `${fill}` writes them, from its own file: each
 // from `function name(` to the brace that closes it at the start of a line.
 const SOURCE = readFileSync(new URL('./guest/fill.mjs', import.meta.url), 'utf8');
@@ -32,8 +34,9 @@ function fillScript(expression) {
   try { return JSON.parse(`[${values}]`).map(value => JSON.stringify(value)).join(', ') === values; } catch { return false; }
 }
 
+const typing = params => typeof params?.text === 'string' && Object.keys(params).length === 1;
 const fillCall = ({ method, params }) => FILL_CALLS.has(method) &&
-  (method !== 'Runtime.evaluate' || fillScript(String(params?.expression ?? '')));
+  (method === 'Runtime.evaluate' ? fillScript(String(params?.expression ?? '')) : method !== 'Input.insertText' || typing(params));
 
 const listTabs = socketPath => new Promise((resolve, reject) => {
   const asked = request({ socketPath, path: '/json/list', headers: { Host: 'localhost' }, timeout: 5000 }, response => {

@@ -5,15 +5,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { join } from 'node:path';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
+import { LiveDoc } from '@earendil-works/pi-durable';
+import * as sidecar from '../runtime.mjs';
 import { createRuntime, productionModels } from '../runtime.mjs';
 import { createServer } from '../server.mjs';
 import { subscriptionCustody } from '../claude-subscription.mjs';
 import { lendingServer, borrowedCustody, lendPath } from '../subscription-lending.mjs';
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
+import * as claudeRoutes from '../claude-routes.mjs';
 import { claudeRouteList, resetOf, PROBE_MS, LENDER_RETRY_MS } from '../claude-routes.mjs';
 import { digest } from '../state.mjs';
-import { privateDir } from './processes.mjs';
+import { eventually, privateDir } from './processes.mjs';
 
 const SECRET = 'r'.repeat(40);
 // A real response's anthropic-ratelimit-unified-* headers (fixtures/anthropic-unified-headers.json).
@@ -101,7 +104,7 @@ function definition(claudeRoute, { model = 'anthropic/claude-sonnet-5-5', thinki
 }
 
 // own: the agent's own Claude sign-in, which Rails hands with each model request and search (modelCredential).
-async function setup(t, names = ['main', 'spare'], { gone, anthropicApiKey, own } = {}) {
+async function setup(t, names = ['main', 'spare'], { gone, anthropicApiKey, own, compaction } = {}) {
   const clock = { now: Date.now() };
   const { state, paths } = await lenders(t, names, clock, gone);
   const api = anthropic(t);
@@ -109,7 +112,7 @@ async function setup(t, names = ['main', 'spare'], { gone, anthropicApiKey, own 
   t.mock.method(console, 'error', line => { logged.push(String(line)); });
   const cwd = await privateDir('claude-routes-run-');
   const routes = names.map(name => `${name}=${paths[name]}`).join(',');
-  const runtime = await createRuntime({ storePath: join(cwd, 'state.sqlite'), limits: { maxRetries: 0, frameIntervalMs: 5 },
+  const runtime = await createRuntime({ storePath: join(cwd, 'state.sqlite'), limits: { maxRetries: 0, frameIntervalMs: 5 }, ...(compaction ? { compaction } : {}),
     ...(anthropicApiKey ? { anthropicApiKey } : { claudeRoutes: { routes, secret: SECRET } }) }, {
     authorize: async requested => ({ ...requested, allowed: true, cwd, ...(own && 'gateway' in requested ? { modelCredential: { kind: 'claude_sub', key: own } } : {}) }),
     invoke: async () => ({ status: 'done', result: { saved: true } }), frame: async () => {}, now: () => clock.now });
@@ -182,6 +185,26 @@ test('Opus subscription turns send selected effort at the top level, not as a fi
   assert.equal(wires.at(-1).messages.at(-1).output_config.effort, 'medium');
 });
 
+// The summary is asked in the conversation's own request (agent/patches.mjs), so it must be encoded as the turns are:
+// effort at the top level, with the same thinking, system prompt and tools, or it misses the cache.
+test('an Opus subscription summary is encoded as its turns are, so it reads their cache', async t => {
+  const f = await setup(t, ['main'], { compaction: { keepRecentTokens: 1, reserveTokens: 1500, backgroundTokens: 0 } });
+  const wires = [];
+  f.api.inspect = body => { wires.push(body); };
+  const opus = await f.conversation('main', { model: 'anthropic/claude-opus-5-5', thinkingLevel: 'medium' });
+  for (const words of ['first', 'second']) assert.equal((await opus.run(words)).status, 'done');
+  const turn = wires.at(-1);
+  await f.runtime.compact(opus.id, { ...scope, requestId: 'c-1' });
+  await eventually(async () => (await f.runtime.entries(opus.id, scope)).entries.some(entry => entry.role === 'summary'));
+  const summary = wires.at(-1);
+  assert.match(JSON.stringify(summary.messages.at(-1)), /Create a structured context checkpoint summary/);
+  assert.equal(summary.output_config?.effort, 'medium');
+  assert.ok(!summary.messages.some(message => message.output_config), 'no effort marker in the messages');
+  assert.deepEqual(summary.thinking, turn.thinking);
+  assert.deepEqual(summary.system, turn.system);
+  assert.deepEqual(summary.tools, turn.tools);
+});
+
 test('Opus with an API key keeps its existing effort encoding', async t => {
   const f = await setup(t, [], { anthropicApiKey: 'synthetic-api-key' });
   let wire;
@@ -242,6 +265,28 @@ test('a usage limit mid-turn falls back to the next route, and no reply is lost;
   assert.deepEqual(new Set(f.state.asked), new Set(['main', 'spare']), 'only the sockets were asked; no sign-in anywhere');
 });
 
+// Every route at its usage limit is no model failure: the person is told (rate_limited), each capped route is logged
+// once (claude_route_capped), and nothing goes to GlitchTip as a failed model turn (GlitchTip #2601). The failed turn still keeps its class and route for counting.
+test('a usage limit on every route is told and logged once per route, never reported as a failed model turn', async t => {
+  const f = await setup(t);
+  const person = await f.conversation();
+  f.api.limited.set('main', Math.floor((f.clock.now + HOUR) / 1000));
+  f.api.limited.set('spare', Math.floor((f.clock.now + HOUR) / 1000));
+  const failed = /model turn failed/;
+  const capped = name => f.logged.filter(line => new RegExp(`Claude (?:\\S+ )?route ${name} capped \\(HTTP 429\\)`).test(line)).length;
+
+  for (const attempt of [1, 2]) {
+    const turn = await person.run();
+    assert.deepEqual(turn.failure, { reason: 'rate_limited' }, `turn ${attempt}`);
+    assert.equal(f.logged.filter(line => failed.test(line)).length, 0, `turn ${attempt} reported a failed model turn:\n${f.logged.join('\n')}`);
+    assert.equal(capped('main'), 1, `turn ${attempt}: main capped once:\n${f.logged.join('\n')}`);
+    assert.equal(capped('spare'), 1, `turn ${attempt}: spare capped once:\n${f.logged.join('\n')}`);
+  }
+  const turn = (await f.runtime.entries(person.id, scope)).entries.filter(entry => entry.role === 'assistant').at(-1);
+  assert.equal(turn.errorClass, 'rate_limited');
+  assert.match(turn.route, /^anthropic\//);
+});
+
 test('calls stay on the fallback until the first route\'s reset time, then go back to it', async t => {
   const f = await setup(t);
   const person = await f.conversation();
@@ -251,6 +296,12 @@ test('calls stay on the fallback until the first route\'s reset time, then go ba
   f.clock.now += PROBE_MS / 2;
   assert.equal((await person.run()).reply, 'Answered on spare', 'before the reset, main is not asked');
   assert.deepEqual(f.api.calls, ['main', 'spare', 'spare']);
+  // Even past PROBE_MS (15m), a known reset time must not be re-probed until it passes.
+  f.clock.now += PROBE_MS;
+  assert.equal((await person.run()).reply, 'Answered on spare', 'past PROBE_MS but still before reset, main is still skipped');
+  f.clock.now += PROBE_MS;
+  assert.equal((await person.run()).reply, 'Answered on spare', 'two PROBE_MS intervals before reset still skip main');
+  assert.deepEqual(f.api.calls, ['main', 'spare', 'spare', 'spare', 'spare']);
   f.api.limited.delete('main');
   f.clock.now += HOUR;
   assert.equal((await person.run()).reply, 'Answered on main');
@@ -328,7 +379,7 @@ test('a failed fallback is told to the person plainly, not left hanging', async 
   other.state.signedOut.add('spare');
   const signedOut = await someone.run();
   assert.equal(signedOut.status, 'unanswered');
-  assert.deepEqual(signedOut.failure, { reason: 'credential_missing' });
+  assert.deepEqual(signedOut.failure, { reason: 'rate_limited' }, 'every route refused: the limit, never a missing sign-in');
   assert.deepEqual(other.api.calls, ['main'], 'nothing sent without a token, and never on another route\'s');
 });
 
@@ -356,6 +407,51 @@ test('one request goes past a lender whose socket is absent: a 429, then no sock
   assert.doesNotMatch(f.logged.join('\n'), /\.sock/);
 });
 
+// A lent token gone stale (the lender has just issued a new one) is refused with 401. That route is refused for the
+// call, which goes on to the next route, never back to the same one; the stale token isn't kept.
+const unauthorized = () => new Response(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'invalid bearer token' } }),
+  { status: 401, headers: { 'content-type': 'application/json' } });
+
+test('a 401 on a lent route moves the call to the next route, and the route is held', async t => {
+  const f = await setup(t);
+  const person = await f.conversation();
+  f.api.fails.set('main', unauthorized);
+  const turn = await person.run();
+  assert.equal(turn.status, 'done', JSON.stringify([turn, f.api.calls]));
+  assert.equal(turn.reply, 'Answered on spare');
+  assert.deepEqual(f.api.calls, ['main', 'spare'], 'the refused route once, never again for this call');
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.deepEqual(f.api.calls, ['main', 'spare', 'spare'], 'held: the next call goes straight to the spare');
+  assert.ok(f.logged.some(line => line.includes('Claude route main refused (HTTP 401)')), 'the switch is logged');
+
+  // The lender's fresh token: once the hold lapses, main borrows afresh, not the stale token it was refused with.
+  f.api.fails.delete('main');
+  const borrowed = f.state.asked.filter(name => name === 'main').length;
+  f.clock.now += LENDER_RETRY_MS + 1;
+  assert.equal((await person.run()).reply, 'Answered on main');
+  assert.equal(f.state.asked.filter(name => name === 'main').length, borrowed + 1, 'the lender is asked again');
+});
+
+test('a 403 on a lent route moves the call to the next route too', async t => {
+  const f = await setup(t);
+  const person = await f.conversation();
+  f.api.fails.set('main', () => new Response(JSON.stringify({ type: 'error', error: { type: 'permission_error', message: 'not allowed' } }),
+    { status: 403, headers: { 'content-type': 'application/json' } }));
+  const turn = await person.run();
+  assert.equal(turn.reply, 'Answered on spare', JSON.stringify([turn, f.api.calls]));
+  assert.ok(f.logged.some(line => line.includes('Claude route main refused (HTTP 403)')), 'the switch is logged');
+});
+
+test('a 401 on every route fails the call once each, and nothing loops', async t => {
+  const f = await setup(t);
+  const person = await f.conversation();
+  f.api.fails.set('main', unauthorized);
+  f.api.fails.set('spare', unauthorized);
+  const turn = await person.run();
+  assert.equal(turn.status, 'unanswered');
+  assert.deepEqual(f.api.calls, ['main', 'spare'], 'each route once');
+});
+
 test('when every route refuses, the person is told the limit once, and nothing loops', async t => {
   const f = await setup(t, ['main', 'spare', 'third']);
   const person = await f.conversation();
@@ -374,8 +470,37 @@ test('a fallback whose socket nobody answers is told plainly too', async t => {
   f.api.limited.set('main', null);
   const turn = await person.run();
   assert.equal(turn.status, 'unanswered');
-  assert.deepEqual(turn.failure, { reason: 'credential_missing' });
+  assert.deepEqual(turn.failure, { reason: 'rate_limited' });
   assert.deepEqual(f.api.calls, ['main']);
+});
+
+test('every route held at its usage limit, and the soonest one\'s lender then answers 503: the turn ends at the limit, never as not configured', async t => {
+  const f = await setup(t);
+  const person = await f.conversation();
+  f.api.limited.set('main', null);
+  f.api.limited.set('spare', null);
+  assert.deepEqual((await person.run()).failure, { reason: 'rate_limited' });
+  assert.deepEqual(f.api.calls, ['main', 'spare']);
+
+  // Past the borrowed token's keep, still inside both holds: the soonest is asked to lend again.
+  f.clock.now += PROBE_MS / 2;
+  f.state.signedOut.add('main');
+  f.state.asked.length = 0;
+  const turn = await person.run();
+  assert.equal(turn.status, 'unanswered');
+  assert.deepEqual(turn.failure, { reason: 'rate_limited' });
+  assert.deepEqual(f.api.calls, ['main', 'spare'], 'nothing sent with no token');
+  assert.deepEqual(f.state.asked, ['main'], 'only the soonest route\'s lender is asked, once');
+});
+
+test('a last route whose lender has no sign-in at all still ends as a missing credential', async t => {
+  const f = await setup(t);
+  const person = await f.conversation();
+  f.api.limited.set('main', null);
+  f.state.empty.add('spare');
+  const turn = await person.run();
+  assert.equal(turn.status, 'unanswered');
+  assert.deepEqual(turn.failure, { reason: 'credential_missing' });
 });
 
 // With every route held, a call goes where it may soonest answer: never back
@@ -454,13 +579,16 @@ const VAULT_KEY = 'a'.repeat(64);
 const granted = name => new Response(JSON.stringify({ access_token: token(name), refresh_token: `sk-ant-ort01-${name}-padding`,
   expires_in: 36000, token_type: 'Bearer' }), { headers: { 'content-type': 'application/json' } });
 
-async function lendingInstall(t, { order = ['main', 'home'], expiresIn = 36000, server = true } = {}) {
+async function lendingInstall(t, { order = ['main', 'home'], expiresIn = 36000, server = true, holdRefresh = false } = {}) {
   const clock = { now: Date.now() };
   const { state, paths } = await lenders(t, ['main'], clock);
   const cwd = await privateDir('claude-routes-lend-');
   const file = join(cwd, 'claude-subscription.json');
   const api = anthropic(t);
-  const refresh = { count: 0, fails: false };
+  let onStarted, releaseRefresh;
+  const startedRefresh = new Promise(resolve => { onStarted = resolve; });
+  const refreshGate = new Promise(resolve => { releaseRefresh = resolve; });
+  const refresh = { count: 0, fails: false, started: startedRefresh, release: releaseRefresh };
   api.tokens = async body => {
     if (body.grant_type === 'authorization_code') {
       const response = granted('home');
@@ -468,7 +596,7 @@ async function lendingInstall(t, { order = ['main', 'home'], expiresIn = 36000, 
     }
     refresh.count++;
     refresh.refreshed = body.refresh_token;
-    await new Promise(resolve => setTimeout(resolve, 50));
+    if (holdRefresh && refresh.count === 1) { onStarted(); await refreshGate; }
     return refresh.fails ? new Response(JSON.stringify({ error: 'server_error' }), { status: 500, headers: { 'content-type': 'application/json' } })
       : granted('homenew');
   };
@@ -476,7 +604,8 @@ async function lendingInstall(t, { order = ['main', 'home'], expiresIn = 36000, 
   const started = await own.start((await own.status()).version);
   const signInState = new URL(started.data.authorizationUrl).searchParams.get('state');
   await own.finish({ id: started.data.pending.id, code: `c#${signInState}` }, started.data.version);
-  t.mock.method(console, 'error', () => {});
+  const logged = [];
+  t.mock.method(console, 'error', line => { logged.push(String(line)); });
   const lendSocket = join(cwd, 'lend.sock');
   paths.home = lendSocket;
   const config = { storePath: join(cwd, 'state.sqlite'), sidecarToken: 'synthetic-sidecar-token-123', railsToken: 'different-rails-token',
@@ -511,7 +640,7 @@ async function lendingInstall(t, { order = ['main', 'home'], expiresIn = 36000, 
   // Another install borrowing this one's account, asking afresh each time.
   const borrowed = () => borrowedCustody({ socketPath: lendSocket, secret: SECRET }).accessToken();
   const lendAnswer = () => get(lendSocket, lendPath('anthropic'), `Bearer ${SECRET}`);
-  return { clock, state, api, run, conversation, borrowed, lendAnswer, refresh, lendSocket };
+  return { clock, state, api, logged, run, conversation, borrowed, lendAnswer, refresh, lendSocket };
 }
 
 const get = (socketPath, path, authorization) => new Promise((resolve, reject) => {
@@ -560,11 +689,15 @@ test('lending still needs a sign-in of its own, and routes still never go with b
 });
 
 test('one refresher: lends and the install\'s own calls at the token\'s end share one refresh, and all get the new token', async t => {
-  const f = await lendingInstall(t, { order: ['home', 'main'], expiresIn: 120 });
+  const f = await lendingInstall(t, { order: ['home', 'main'], expiresIn: 120, holdRefresh: true });
   const runs = await Promise.all([f.conversation(), f.conversation(), f.conversation()]);
-  const [lent, answered] = await Promise.all([
+  const pending = Promise.all([
     Promise.all(Array.from({ length: 6 }, () => f.borrowed())),
     Promise.all(runs.map(run => run()))]);
+  await f.refresh.started;
+  await new Promise(resolve => setImmediate(resolve));
+  f.refresh.release();
+  const [lent, answered] = await pending;
   assert.equal(f.refresh.count, 1, 'exactly one refresh');
   assert.equal(f.refresh.refreshed, 'sk-ant-ort01-home-padding');
   assert.deepEqual(new Set(lent), new Set([token('homenew')]));
@@ -665,6 +798,13 @@ test('a web search refused at a route\'s usage limit (429) is answered on the ne
   assert.equal((await f.routesView()).find(route => route.name === 'main').state, 'limited');
 });
 
+test('a web search refused with a stale lent token (401) is answered on the next route, and the first is held', async t => {
+  const f = await setup(t, ['main', 'spare']);
+  const result = await searching(f, { search: account => account === 'main' ? unauthorized() : searched(account) });
+  assert.equal(result.content, 'Searched on spare');
+  assert.equal((await f.routesView()).find(route => route.name === 'main').state, 'limited');
+});
+
 test('a web search on a route with no token says nobody is signed in, and is neither sent nor tried on the next route', async t => {
   const f = await setup(t, ['main', 'spare']);
   let before;
@@ -684,4 +824,299 @@ test('a held route that answers a web search is held no longer', async t => {
     search: account => { f.api.fails.set('main', () => new Response('{}', { status: 500 })); return searched(account); } });
   assert.equal(result.content, 'Searched on main');
   assert.notEqual((await f.routesView()).find(route => route.name === 'main').state, 'limited');
+});
+
+test('typed Claude route refusals carry explicit error classes and classify without regex text matching', async t => {
+  const { RouteRefusalError, UsageLimitError, CredentialMissingError, TokenRejectedError,
+    USAGE_LIMIT_REFUSAL, CREDENTIAL_MISSING_REFUSAL, TOKEN_REJECTED_REFUSAL } = claudeRoutes;
+  const { failureReason, summaryFailureReason } = sidecar;
+  assert.equal(typeof RouteRefusalError, 'function');
+  assert.equal(typeof UsageLimitError, 'function');
+  assert.equal(typeof CredentialMissingError, 'function');
+  assert.equal(typeof TokenRejectedError, 'function');
+  assert.equal(typeof summaryFailureReason, 'function');
+
+  const limitErr = new UsageLimitError('main');
+  const missingErr = new CredentialMissingError('spare');
+  const rejectedErr = new TokenRejectedError('spare', 401);
+  assert.ok(limitErr instanceof RouteRefusalError);
+  assert.ok(missingErr instanceof RouteRefusalError);
+  assert.ok(rejectedErr instanceof RouteRefusalError);
+  assert.equal(limitErr.reason, 'rate_limited');
+  assert.equal(missingErr.reason, 'credential_missing');
+  assert.equal(rejectedErr.reason, 'credential_missing');
+  assert.equal(rejectedErr.status, 401);
+
+  // None of the typed refusal markers may rely on legacy error-text regexes.
+  for (const code of [USAGE_LIMIT_REFUSAL, CREDENTIAL_MISSING_REFUSAL, TOKEN_REJECTED_REFUSAL]) {
+    assert.equal(typeof code, 'string');
+    assert.doesNotMatch(code, /\b429\b|rate[_ ]limit/i);
+    assert.doesNotMatch(code, /^Provider is not configured:/);
+  }
+  assert.equal(failureReason({ reason: 'model_error', detail: USAGE_LIMIT_REFUSAL }), 'rate_limited');
+  assert.equal(failureReason({ reason: 'model_error', detail: CREDENTIAL_MISSING_REFUSAL }), 'credential_missing');
+  assert.equal(failureReason({ reason: 'model_error', detail: TOKEN_REJECTED_REFUSAL }), 'credential_missing');
+  assert.equal(summaryFailureReason(`Summarization failed: ${USAGE_LIMIT_REFUSAL}`), 'rate_limited');
+
+  // Every route refused with 429 -> typed USAGE_LIMIT_REFUSAL in LiveDoc, classified as rate_limited.
+  const f = await setup(t);
+  const p1 = await f.conversation();
+  f.api.limited.set('main', null);
+  f.api.limited.set('spare', null);
+  const t1 = await p1.run();
+  assert.deepEqual(t1.failure, { reason: 'rate_limited' });
+  assert.equal((await f.runtime.harness.snapshot(LiveDoc, p1.id, ctx)).runFailure.detail, USAGE_LIMIT_REFUSAL);
+
+  // Last route lender 503 -> typed USAGE_LIMIT_REFUSAL, classified as rate_limited.
+  const g = await setup(t);
+  const p2 = await g.conversation();
+  g.api.limited.set('main', null);
+  g.state.signedOut.add('spare');
+  const t2 = await p2.run();
+  assert.deepEqual(t2.failure, { reason: 'rate_limited' });
+  assert.equal((await g.runtime.harness.snapshot(LiveDoc, p2.id, ctx)).runFailure.detail, USAGE_LIMIT_REFUSAL);
+
+  // Last route lender has no sign-in -> typed CREDENTIAL_MISSING_REFUSAL, classified as credential_missing.
+  const h = await setup(t);
+  const p3 = await h.conversation();
+  h.api.limited.set('main', null);
+  h.state.empty.add('spare');
+  const t3 = await p3.run();
+  assert.deepEqual(t3.failure, { reason: 'credential_missing' });
+  assert.equal((await h.runtime.harness.snapshot(LiveDoc, p3.id, ctx)).runFailure.detail, CREDENTIAL_MISSING_REFUSAL);
+  // Reported as the refusal it is, not the 429 an earlier route saw (guardedModels).
+  assert.match(h.logged.join('\n'), /model turn failed: class=credential_missing status=429 route=anthropic\/claude-sonnet-5-5/);
+
+  // Every route rejects lent token with 401 or 403 -> typed TOKEN_REJECTED_REFUSAL, classified as credential_missing.
+  for (const status of [401, 403]) {
+    const r = await setup(t);
+    const p = await r.conversation();
+    const deny = () => new Response(JSON.stringify({ type: 'error', error: { type: 'auth_error', message: 'denied' } }),
+      { status, headers: { 'content-type': 'application/json' } });
+    r.api.fails.set('main', deny);
+    r.api.fails.set('spare', deny);
+    const turn = await p.run();
+    assert.equal(turn.status, 'unanswered');
+    assert.deepEqual(turn.failure, { reason: 'credential_missing' }, `every route HTTP ${status} ends credential_missing`);
+    assert.equal((await r.runtime.harness.snapshot(LiveDoc, p.id, ctx)).runFailure.detail, TOKEN_REJECTED_REFUSAL);
+    assert.deepEqual(r.api.calls, ['main', 'spare']);
+  }
+});
+
+const forbidden = () => new Response(JSON.stringify({ type: 'error', error: { type: 'permission_error', message: 'not allowed' } }),
+  { status: 403, headers: { 'content-type': 'application/json' } });
+const loudErrors = lines => lines.filter(line => line.startsWith('sidecar: ERROR:'));
+// A route's 429 cap: expected, so logged once per episode but neither loud nor reported (GlitchTip 2538).
+const cappedLines = lines => lines.filter(line => /^sidecar: Claude \w+ route \S+ capped \(HTTP 429\)/.test(line));
+
+test('three consecutive 401 refusals on a borrowed route log once loudly at error level without leaking the token', async t => {
+  const f = await setup(t);
+  const person = await f.conversation();
+  f.api.fails.set('main', unauthorized);
+
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.deepEqual(loudErrors(f.logged), [], 'not loud on 1st refusal');
+
+  f.clock.now += LENDER_RETRY_MS + 1;
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.deepEqual(loudErrors(f.logged), [], 'not loud on 2nd refusal');
+
+  f.clock.now += LENDER_RETRY_MS + 1;
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  const afterThird = loudErrors(f.logged);
+  assert.equal(afterThird.length, 1, `expected 1 loud error after 3rd refusal, got: ${JSON.stringify(f.logged)}`);
+  assert.match(afterThird[0], /sidecar: ERROR:.*borrowed.*main.*HTTP 401/);
+  assert.doesNotMatch(afterThird[0], /sk-ant|\.sock/);
+  assert.ok(!afterThird[0].includes(SECRET));
+
+  f.clock.now += LENDER_RETRY_MS + 1;
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.equal(loudErrors(f.logged).length, 1, 'logged once, not repeated on 4th refusal');
+});
+
+test('three consecutive 403 refusals on a route log once loudly with HTTP 403, while 429s do not', async t => {
+  const f = await setup(t);
+  const person = await f.conversation();
+  f.api.fails.set('main', forbidden);
+
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await person.run()).reply, 'Answered on spare');
+    assert.deepEqual(loudErrors(f.logged), [], `not loud on refusal ${i + 1}`);
+    f.clock.now += LENDER_RETRY_MS + 1;
+  }
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  const afterThird = loudErrors(f.logged);
+  assert.equal(afterThird.length, 1, `expected 1 loud error after 3rd 403, got: ${JSON.stringify(f.logged)}`);
+  assert.match(afterThird[0], /sidecar: ERROR:.*borrowed.*main.*HTTP 403/);
+  assert.doesNotMatch(afterThird[0], /sk-ant|\.sock/);
+  assert.ok(!afterThird[0].includes(SECRET));
+
+  f.clock.now += LENDER_RETRY_MS + 1;
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.equal(loudErrors(f.logged).length, 1, 'logged once, not repeated on 4th 403');
+
+  // Three consecutive 429 usage-limit refusals never emit the repeated 401/403 broken sign-in error,
+  // and log the capped route once per cap episode, never loudly, without leaking tokens or sockets.
+  const g = await setup(t);
+  const someone = await g.conversation();
+  g.api.limited.set('main', null);
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await someone.run()).reply, 'Answered on spare');
+    g.clock.now += PROBE_MS + 1;
+  }
+  assert.deepEqual(loudErrors(g.logged), [], '429s are never loud');
+  const cappedErrors = cappedLines(g.logged);
+  assert.equal(cappedErrors.length, 1, `429s are logged once per cap episode, got: ${JSON.stringify(g.logged)}`);
+  assert.match(cappedErrors[0], /sidecar: Claude borrowed route main capped \(HTTP 429\)/);
+  assert.doesNotMatch(cappedErrors[0], /sign-in may be broken|refused \d+ times in a row|sk-ant|\.sock/);
+  assert.ok(!cappedErrors[0].includes(SECRET));
+});
+
+test('a capped route with a known reset alerts once, skips past PROBE_MS, and alerts again if capped anew after reset', async t => {
+  const f = await setup(t);
+  const person = await f.conversation('main');
+  const reset1 = Math.floor((f.clock.now + 2 * HOUR) / 1000);
+  f.api.limited.set('main', reset1);
+
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.deepEqual(loudErrors(f.logged), [], 'a cap is never loud');
+  const firstAlerts = cappedLines(f.logged);
+  assert.equal(firstAlerts.length, 1, `expected 1 capped line, got: ${JSON.stringify(f.logged)}`);
+  assert.match(firstAlerts[0], new RegExp(`sidecar: Claude borrowed route main capped \\(HTTP 429\\), resets ${new Date(reset1 * 1000).toISOString().replace('.', '\\.')}`));
+  assert.doesNotMatch(firstAlerts[0], /sk-ant|\.sock/);
+  assert.ok(!firstAlerts[0].includes(SECRET));
+
+  // Past PROBE_MS, main is still skipped and no duplicate alert is emitted.
+  f.clock.now += PROBE_MS + 1000;
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.deepEqual(f.api.calls, ['main', 'spare', 'spare']);
+  assert.equal(cappedLines(f.logged).length, 1);
+
+  // After reset passes, settle() clears the cap; a fresh 429 triggers a fresh alert.
+  f.clock.now = reset1 * 1000 + 1000;
+  const reset2 = Math.floor((f.clock.now + HOUR) / 1000);
+  f.api.limited.set('main', reset2);
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.deepEqual(f.api.calls, ['main', 'spare', 'spare', 'main', 'spare']);
+  assert.equal(cappedLines(f.logged).length, 2, 'reset clears cap state so a new cap episode alerts again');
+});
+
+test('a route capped without a reset alerts again only after it answers and is capped anew', async t => {
+  const f = await setup(t);
+  const person = await f.conversation();
+  f.api.limited.set('main', null);
+
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.equal(cappedLines(f.logged).length, 1);
+
+  f.clock.now += PROBE_MS + 1;
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.equal(cappedLines(f.logged).length, 1, 'still capped: no duplicate alert');
+
+  // Route answers again: clears cap state.
+  f.api.limited.delete('main');
+  f.clock.now += PROBE_MS + 1;
+  assert.equal((await person.run()).reply, 'Answered on main');
+  assert.equal(cappedLines(f.logged).length, 1);
+
+  // Fresh cap after recovery alerts once more.
+  f.api.limited.set('main', null);
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.equal(cappedLines(f.logged).length, 2, 'recovery clears cap state so a later 429 alerts again');
+});
+
+test('every route held with known resets: the next call picks the route whose reset is soonest', async t => {
+  const f = await setup(t, ['main', 'spare']);
+  const person = await f.conversation();
+  f.api.limited.set('main', Math.floor((f.clock.now + 5 * HOUR) / 1000));
+  f.api.limited.set('spare', Math.floor((f.clock.now + HOUR) / 1000));
+  assert.deepEqual((await person.run()).failure, { reason: 'rate_limited' });
+  assert.deepEqual(f.api.calls, ['main', 'spare']);
+
+  f.clock.now += 1000;
+  assert.deepEqual((await person.run()).failure, { reason: 'rate_limited' });
+  assert.deepEqual(f.api.calls.slice(2), ['spare'], 'spare resets in 1h vs main in 5h, so spare is tried first');
+});
+
+test('three consecutive 401/403 refusals on the install\'s own route log once loudly naming own and status', async t => {
+  for (const [status, responder] of [[401, unauthorized], [403, forbidden]]) {
+    const f = await lendingInstall(t, { order: ['home', 'main'] });
+    f.api.fails.set('home', responder);
+
+    assert.equal((await f.run()).reply, 'Answered on main');
+    assert.deepEqual(loudErrors(f.logged), [], `own HTTP ${status}: not loud on 1st`);
+
+    f.clock.now += LENDER_RETRY_MS + 1;
+    assert.equal((await f.run()).reply, 'Answered on main');
+    assert.deepEqual(loudErrors(f.logged), [], `own HTTP ${status}: not loud on 2nd`);
+
+    f.clock.now += LENDER_RETRY_MS + 1;
+    assert.equal((await f.run()).reply, 'Answered on main');
+    const afterThird = loudErrors(f.logged);
+    assert.equal(afterThird.length, 1, `own HTTP ${status}: expected 1 loud error on 3rd, got: ${JSON.stringify(f.logged)}`);
+    assert.match(afterThird[0], new RegExp(`sidecar: ERROR:.*own.*home.*HTTP ${status}`));
+    assert.doesNotMatch(afterThird[0], /sk-ant|\.sock/);
+    assert.ok(!afterThird[0].includes(SECRET));
+
+    f.clock.now += LENDER_RETRY_MS + 1;
+    assert.equal((await f.run()).reply, 'Answered on main');
+    assert.equal(loudErrors(f.logged).length, 1, `own HTTP ${status}: logged once, not repeated on 4th`);
+  }
+});
+
+test('a success on a route resets its consecutive 401/403 refusal count', async t => {
+  const f = await setup(t);
+  const person = await f.conversation();
+  f.api.fails.set('main', unauthorized);
+
+  // Two refusals, then a success: count resets before reaching 3.
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  f.clock.now += LENDER_RETRY_MS + 1;
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.deepEqual(loudErrors(f.logged), []);
+
+  f.api.fails.delete('main');
+  f.clock.now += LENDER_RETRY_MS + 1;
+  assert.equal((await person.run()).reply, 'Answered on main');
+
+  // Two more refusals (401 then 403): still below 3 because the success reset the streak.
+  f.api.fails.set('main', unauthorized);
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  f.clock.now += LENDER_RETRY_MS + 1;
+  f.api.fails.set('main', forbidden);
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.deepEqual(loudErrors(f.logged), [], 'two refusals after a reset must not log loudly');
+
+  // Third consecutive refusal after the reset triggers once, naming HTTP 403.
+  f.clock.now += LENDER_RETRY_MS + 1;
+  assert.equal((await person.run()).reply, 'Answered on spare');
+  assert.equal(loudErrors(f.logged).length, 1);
+  assert.match(loudErrors(f.logged)[0], /sidecar: ERROR:.*borrowed.*main.*HTTP 403/);
+
+  // Another success resets again, so a fresh streak of 3 logs loudly once more.
+  f.api.fails.delete('main');
+  f.clock.now += LENDER_RETRY_MS + 1;
+  assert.equal((await person.run()).reply, 'Answered on main');
+
+  f.api.fails.set('main', unauthorized);
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await person.run()).reply, 'Answered on spare');
+    f.clock.now += LENDER_RETRY_MS + 1;
+  }
+  assert.equal(loudErrors(f.logged).length, 2, 'fresh streak of 3 after reset logs once again');
+  assert.match(loudErrors(f.logged)[1], /sidecar: ERROR:.*borrowed.*main.*HTTP 401/);
+});
+
+// Only Claude goes by route: any other provider's call is the models' own,
+// untouched, and no route is looked up for it.
+test('a model of another provider is called as it is, with no route looked up', async () => {
+  const router = claudeRoutes.claudeRouter([{ name: 'primary', socketPath: '/tmp/fictional-own.sock' }], { secret: 's'.repeat(40), log: () => {} });
+  const answer = { kind: 'the models\' own stream' }, called = [];
+  let looked = false;
+  const wrapped = router.wrap({ stream: (...args) => { called.push(args); return answer; }, streamSimple: () => answer },
+    async () => { looked = true; return 'primary'; });
+  const model = { provider: 'openai', api: 'openai-responses', id: 'gpt-fictional' };
+  assert.equal(wrapped.stream(model, { messages: [] }, { sessionId: 'conv-1' }), answer);
+  assert.deepEqual(called, [[model, { messages: [] }, { sessionId: 'conv-1' }]]);
+  assert.equal(looked, false);
 });

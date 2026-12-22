@@ -18,6 +18,8 @@ require "rack"
 class FakeOauthMcp
   attr_reader :registrations, :token_requests, :tools_listed
   attr_accessor :token_endpoint
+  # Advertises RFC 9207's `iss` in its answers, as Google does.
+  attr_accessor :iss_supported
 
   def initialize(tools: [ { name: "echo", description: "Says it back.", annotations: { readOnlyHint: true },
                             inputSchema: { type: "object", properties: { text: { type: "string" } } } } ], expires_in: 3600, open_listing: false, client_documents: nil, token_endpoint: nil)
@@ -42,7 +44,7 @@ class FakeOauthMcp
       json issuer: base, authorization_endpoint: "#{base}/authorize", token_endpoint: token_endpoint || "#{base}/token",
         registration_endpoint: "#{base}/register", code_challenge_methods_supported: %w[ S256 ],
         grant_types_supported: %w[ authorization_code refresh_token ], response_types_supported: %w[ code ],
-        client_id_metadata_document_supported: @client_documents.present?
+        client_id_metadata_document_supported: @client_documents.present?, authorization_response_iss_parameter_supported: !!iss_supported
     in [ "POST", "/register" ] then register(JSON.parse(request.body.read))
     in [ "GET", "/authorize" ] then authorize(request.params, base)
     in [ "POST", path ] if path == URI(token_endpoint || "/token").path then token(request.POST)

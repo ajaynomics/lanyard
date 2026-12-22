@@ -18,10 +18,13 @@
 # the service's metadata names. Offered only where the vault is set up; one
 # with "own_client" as well asks for a pasted app elsewhere.
 # "self_serve_description" is what a self-serve owner reads instead, on
-# Google's three, the only ones she connects (McpServer::SelfServe::CONNECTS).
+# the only ones she connects (McpServer::SelfServe::CONNECTS).
 # "rotating_refresh" means its refresh token works once and a new one comes
 # with each renewal, so a renewal claims it first and never sends it twice
 # (McpServer::Renewal). Leave it off a service whose refresh tokens last.
+#
+# Gmail's scope is fixed at gmail.modify, which reads, drafts, sends, labels,
+# archives and moves to Trash. No tool deletes mail for good.
 #
 # internal_hosts: hosts inside the install that a workspace's own address
 # for an office connector may name over plain http (McpServer::InternalHosts),
@@ -32,9 +35,9 @@ shared:
     google:
       client_id: <%= Rails.app.creds.option(:connectors, :google__client_id).to_json %>
       client_secret: <%= Rails.app.creds.option(:connectors, :google__client_secret).to_json %>
-      # A browser API key in the same Google project, for the Drive connector's
-      # Picker (McpServer#picker). Blank, the Picker is not offered.
-      picker_api_key: <%= Rails.app.creds.option(:connectors, :google__picker_api_key).to_json %>
+    slack:
+      client_id: <%= Rails.app.creds.option(:connectors, :slack__client_id).to_json %>
+      client_secret: <%= Rails.app.creds.option(:connectors, :slack__client_secret).to_json %>
   gallery:
     linear:
       label: Linear
@@ -47,10 +50,10 @@ shared:
     gmail:
       label: Gmail
       url: https://gmailmcp.googleapis.com/mcp/v1
-      description: Search and read your mail, draft replies and send.
-      self_serve_description: She reads your mail and drafts replies for you to send.
+      description: Reads your email, drafts replies for you to send, and keeps your inbox tidy.
+      self_serve_description: Reads your email, drafts replies for you to send, and keeps your inbox tidy.
       app: google
-      scope: https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose
+      scope: https://www.googleapis.com/auth/gmail.modify
     calendar:
       label: Google Calendar
       url: https://calendarmcp.googleapis.com/mcp/v1
@@ -61,15 +64,17 @@ shared:
     drive:
       label: Google Drive and Docs
       url: https://drivemcp.googleapis.com/mcp/v1
-      description: Make Google Docs, and find, read, edit and share the files it made or you gave it.
-      self_serve_description: She finds and reads the Drive files you pick for her, and sees who they’re shared with.
+      description: Finds and reads your files, writes and edits Google Docs, and saves files to your Drive.
+      self_serve_description: Finds and reads your files, writes and edits Google Docs, and saves files to your Drive.
       app: google
-      scope: https://www.googleapis.com/auth/drive.file
+      scope: https://www.googleapis.com/auth/drive
     chat:
       label: Google Chat
       url: https://chatmcp.googleapis.com/mcp/v1
-      description: Read your Chat spaces, group chats and direct messages, and post and react in them.
-      app: google
+      description: Read your Chat spaces, group chats and direct messages, and post and react in them. Needs your own Google OAuth app.
+      own_client: true
+      vault: true
+      vault_host: oauth2.googleapis.com
       scope: https://www.googleapis.com/auth/chat.spaces.readonly https://www.googleapis.com/auth/chat.messages.readonly https://www.googleapis.com/auth/chat.messages.create https://www.googleapis.com/auth/chat.messages.reactions.create
     clio:
       label: Clio Manage
@@ -89,7 +94,8 @@ shared:
     slack:
       label: Slack
       url: https://mcp.slack.com/mcp
-      description: Search and send messages in your Slack workspace. Needs your own Slack app.
+      description: Search and send messages in any Slack workspace.
+      app: slack
       own_client: true
       vault: true
       vault_host: slack.com

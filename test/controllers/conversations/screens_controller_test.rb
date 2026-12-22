@@ -67,6 +67,20 @@ class Conversations::ScreensControllerTest < ActionDispatch::IntegrationTest
     assert_response :not_found
   end
 
+  test "a boxd machine's screen opens for its owner, with no guest passes and no cold-storage question" do
+    with_setting(:pi_durable, :computers, %w[ sprites boxd ]) do
+      @agent.computer.update!(provider: "boxd")
+
+      get conversation_screen_path(@conversation)
+
+      assert_response :success
+      assert_select "[data-controller=screen] [data-screen-target=display]"
+      assert_select "[data-screen-target=status]", text: "Waking the computer…"
+      assert_select "#screen_share", count: 0
+      assert_not_requested :get, %r{\A#{SIDECAR}/v1/conversations/12/computer}
+    end
+  end
+
   test "while an operator holds the computer the page says so and its websocket is refused before the sidecar is asked" do
     reached = []
     original = Conversation.instance_method(:screen)

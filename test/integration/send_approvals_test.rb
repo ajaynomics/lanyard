@@ -28,6 +28,7 @@ class SendApprovalsTest < ActionDispatch::IntegrationTest
     sign_in_via_ajent
     @agent = User.find_by!(oidc_sub: "42").agents.sole # tenancy-ok: the signed-in person's agent
     @agent.update!(phone_number: "6475550123", tool_names: @agent.tool_names | %w[ imessage_send ])
+    member_contact!(@agent.workspace, "4165550199")
     @conversation = create_conversation(@agent)
     create_concourse_agent(@agent)
     @next_call = 0
@@ -63,7 +64,7 @@ class SendApprovalsTest < ActionDispatch::IntegrationTest
   test "one send switch forces only its tool to ask under both permissive install policies" do
     SENDS.each do |name, (flag, arguments)|
       @agent.update!(flag => true)
-      with_setting(:app, :approve_everything, true) do
+      with_setting(:app, :approvals, "everything") do
         invocation = receive_send(name, arguments)
         assert invocation.awaiting_person?, name
         assert_empty invocation.always_choices
@@ -77,7 +78,7 @@ class SendApprovalsTest < ActionDispatch::IntegrationTest
         assert receive_send(name, arguments).awaiting_person?, name
       end
       @agent.update!(flag => false)
-      with_setting(:app, :approve_everything, true) do
+      with_setting(:app, :approvals, "everything") do
         assert receive_send(name, arguments).running?, "off restores #{name}'s install policy"
       end
     end
@@ -157,9 +158,9 @@ class SendApprovalsTest < ActionDispatch::IntegrationTest
   test "a paused Always is marked, and the page names enabled sends under approve everything" do
     @agent.update!(asks_every_email: true)
     grant = @agent.permissions.create!(tool_name: "send_email", granted_by: @agent.user)
-    with_setting(:app, :approve_everything, true) { get agent_permissions_path(@agent) }
+    with_setting(:app, :approvals, "everything") { get agent_permissions_path(@agent) }
     assert_select "#permission_#{grant.id}", /not used: Assistant is set to ask before every email/
-    assert_select "#permissions .ui-group__help", /To change yourself, disconnect connector, send email, add routine, and ask outside for sign in it still asks every time/
+    assert_select "#permissions .ui-group__help", /To change yourself, send email, and ask outside for sign in it still asks every time/
     @agent.update!(asks_every_email: false)
     get agent_permissions_path(@agent)
     assert_select "#permission_#{grant.id}", text: /not used/, count: 0

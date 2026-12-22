@@ -37,3 +37,32 @@ test('with no window in time, the screenshot is taken anyway and says the browse
   assert.ok(polls() >= 10, `polled ${polls()} times`);
   assert.match(reply.result, /the browser is still starting/);
 });
+
+test('browserWindow check error logs once per screenshot wait, and setViewOnly revert errors log cleanly', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+
+  const { reply, polls } = await desk(t, () => Promise.reject(new Error('xwin_boom')));
+  assert.equal(reply.ok, true);
+  assert.ok(polls() >= 2);
+  assert.equal(errors.filter(line => line.includes('pi-desktop: browserWindow check failed: Error: xwin_boom')).length, 1, errors.join('\n'));
+
+  errors.length = 0;
+  let calls = 0;
+  const server = createServer(buildHandler({
+    token: 't',
+    backend: { geometry: async () => '1280 800', run: async () => ({ stdout: '', stderr: '' }), capture: async () => { throw new Error('cap_fail'); } },
+    control: {
+      status: () => ({ state: 'running', view_only: true }),
+      setViewOnly: async () => { calls += 1; if (calls === 3) throw new Error('vnc_revert_boom'); }
+    }
+  }));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}/control`;
+  const post = body => fetch(url, { method: 'POST', headers: { Authorization: 'Bearer t', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await post({ owner: 'operator' })).status, 200);
+  const response = await post({ owner: 'agent', capture: true });
+  assert.equal(response.status, 500);
+  assert.ok(errors.some(line => /pi-desktop: failed to revert VNC view-only mode: Error: vnc_revert_boom/.test(line)), errors.join('\n'));
+});

@@ -2,6 +2,7 @@
 // surfaced to Rails. Scripted model and local fixtures only.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { writeFile, access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
@@ -35,7 +36,10 @@ async function setup(t, responses, config = {}, options = {}) {
   };
   return { cwd, runtime, id, provider, run };
 }
-const exists = async path => { try { await access(path); return true; } catch { return false; } };
+const exists = async path => {
+  try { await access(path); return true; }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+};
 
 // ---- item 5: no silent truncation ---------------------------------------------------------------
 
@@ -135,14 +139,21 @@ async function processSetup(extra = {}) {
 }
 async function crashDuringModelRequest(t, limits) {
   const config = await processSetup({ limits, responses: [{ fixtureHang: true }] });
-  const owner = await launch(config, config.cwd, '-hang'); t.after(() => owner.stop());
+  const owner = await launch(config, config.cwd, '-hang'); t.after(() => owner.stop('SIGKILL'));
   const api = client(owner, config);
   const { body: conversation } = await api('/v1/conversations', { requestId: 'create' });
   const path = `/v1/conversations/${conversation.id}`;
   await api(`${path}/submissions`, { requestId: 'hang', content: 'answer slowly' });
   await eventually(() => exists(join(config.cwd, 'model-started')));
-  // Past persistWithinMs, so the running attempt is stored before the crash.
-  await new Promise(resolve => setTimeout(resolve, 500));
+  // Wait until the running generation attempt has actually been persisted to SQLite before crashing.
+  await eventually(() => {
+    const db = new DatabaseSync(config.storePath, { readOnly: true });
+    try {
+      return Boolean(db.prepare(
+        "SELECT 1 FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = 'pi.live' AND r.content LIKE '%\"generation\"%' LIMIT 1"
+      ).get());
+    } finally { db.close(); }
+  }, 5000);
   await owner.stop('SIGKILL');
   const resumed = await launch({ ...config, responses: [message('answered after the crash')] }, config.cwd, '-resumed');
   t.after(() => resumed.stop());
@@ -260,6 +271,26 @@ test('a steer to an agent between turns wakes it, as any message does', async t 
   assert.equal((await (await f.runtime.harness.submission(mail.id, ctx)).wait(ctx)).status, 'done');
   const { entries } = await f.runtime.entries(f.id, scope);
   assert.deepEqual(entries.filter(e => e.role === 'assistant').map(e => e.content), ['first answer', 'mail answer']);
+});
+
+// A message waiting behind a stuck run is no move of the run's.
+// Its frame says moved: false, so Rails' quiet clock keeps its start
+// (Conversation#receive_frame); a frame where the run itself changed says true.
+test('a frame that only changes the waiting list says the run did not move', async t => {
+  let release; const gate = new Promise(resolve => { release = resolve; });
+  const frames = [];
+  const f = await setup(t, [async () => { await gate; return message('done'); }, message('still here')],
+    { limits: { frameIntervalMs: 20 } }, { deps: { frame: async data => { frames.push(data); } } });
+  const first = await f.runtime.submit(f.id, { ...scope, requestId: 'first', content: 'book Paris' });
+  await eventually(() => frames.some(frame => frame.busy));
+  assert.equal(frames.find(frame => frame.busy).moved, true, 'the run starting moved it');
+  await f.runtime.submit(f.id, { ...scope, requestId: 'later', content: 'Are you there?', whenBusy: 'followUp' });
+  await eventually(() => frames.some(frame => frame.queued?.length === 1));
+  assert.equal(frames.find(frame => frame.queued?.length === 1).moved, false, 'a message waiting is no move of the run');
+  release();
+  assert.equal((await (await f.runtime.harness.submission(first.id, ctx)).wait(ctx)).status, 'done');
+  await eventually(() => frames.some(frame => frame.busy === false));
+  assert.equal(frames.find(frame => frame.busy === false).moved, true, 'the run ending moved it');
 });
 
 test('a waiting message shows as queued, and can become a steer before the agent takes it in', async t => {

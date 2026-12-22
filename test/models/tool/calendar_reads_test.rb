@@ -66,10 +66,15 @@ class Tool::CalendarReadsTest < ActiveSupport::TestCase
     assert_equal "Edited while the calendar waits", @person.reload.name
   ensure
     release << true
-    reader&.join(10)
-    writer&.join(10)
-    reader&.value
-    writer&.value
+    [ [ "reader", reader ], [ "writer", writer ] ].each do |role, thread|
+      next unless thread
+      unless thread.join(10)
+        thread.kill
+        raise "#{role} thread did not finish after 10s" unless $!
+      end
+    end
+    reader&.value unless $!
+    writer&.value unless $!
   end
 
   private

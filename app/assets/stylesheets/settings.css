@@ -37,6 +37,12 @@
   .ui-row__label { flex: 1 1 5rem; display: grid; min-width: 0; font-size: var(--text-base); overflow-wrap: anywhere; }
   /* A form that is one row's control: the row lays out its label and value as for any other. */
   .ui-row__form { display: contents; }
+  /* A tick box inside its words (shared/texts_box), the whole row's width: the words are the tap target. */
+  .ui-row__check {
+    flex-basis: 100%; display: flex; align-items: start; gap: var(--space-2); font-size: var(--text-sm);
+    & input { flex: none; margin-top: .2rem; inline-size: 1.1rem; block-size: 1.1rem; }
+    & a { color: inherit; }
+  }
   .ui-row__detail { display: block; font-size: var(--text-sm); font-weight: 400; color: var(--muted-foreground); }
   .ui-row__value {
     flex: 0 1 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2);
@@ -66,7 +72,6 @@
     width: min(14rem, 100%); padding: var(--space-1) var(--space-2); border: 1px solid var(--input); border-radius: var(--radius-sm); background: var(--background);
     &[aria-invalid="true"] { border-color: var(--destructive); }
   }
-  .ui-row__affix { display: flex; align-items: center; gap: var(--space-1); max-width: 100%; & .ui-row__input { width: min(10rem, 100%); } }
   @media (pointer: coarse) { .ui-row__select, .ui-row__input { min-height: 2.75rem; } }
   /* A row with a menu or a field keeps one line, as iOS Settings does: the
      label on the left, the value on the right, shrinking to an ellipsis
@@ -76,13 +81,10 @@
     & > .ui-row__label { flex: 0 1 auto; max-width: 60%; overflow-wrap: normal; }
     & > .ui-row__value { flex: 1 1 0; }
     & .ui-row__value > form { display: flex; justify-content: flex-end; min-width: 0; max-width: 100%; }
-    & :is(.ui-row__select, .ui-row__input, .ui-row__affix) { flex: 0 1 auto; min-width: 0; }
+    & :is(.ui-row__select, .ui-row__input) { flex: 0 1 auto; min-width: 0; }
     & .ui-row__select { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    & .ui-row__affix .ui-row__input { flex: 1 1 5rem; min-width: 3rem; }
-    & .ui-row__affix > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   }
   /* A gallery row is one form: its fields for a client of one's own fold under it. */
-  .ui-row__form { display: contents; }
   .ui-row__more { flex-basis: 100%; display: grid; gap: var(--space-2); }
 
   /* On or off (shadcn: Switch): a native checkbox. Its row's label is the
@@ -150,7 +152,8 @@
   }
   .settings__header .agent-face { border-radius: 999px; }
   .settings__header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); & h1 { margin: 0; flex: 1; } }
-  .settings__empty { margin: var(--space-12) 0 0; text-align: center; color: var(--muted-foreground); }
+  .settings__empty { display: grid; justify-items: start; gap: var(--space-3); padding: var(--space-4); color: var(--muted-foreground); }
+  p.settings__empty { margin: var(--space-12) 0 0; justify-items: center; text-align: center; background: none; }
   /* A choice's warning (Move), marked as the cache miss is: the warning colour is too pale for the words themselves. */
   .choice__warning { display: block; color: var(--foreground); &::before { content: "● " / ""; color: var(--warning); } }
   /* A change here would start the agent's warm prompt cache over (agents/_cache_warning). */
@@ -167,7 +170,6 @@
     & > span { animation: saved 4s forwards; }
     & > span::before { content: "✓ "; color: var(--success); }
   }
-  .settings__empty { display: grid; justify-items: start; gap: var(--space-3); padding: var(--space-4); }
   /* In a group, the box follows its title as rows do, with the group's gap and no margin of its own. */
   .ui-group > .settings__empty { margin: 0; }
   .settings__problem {
@@ -178,6 +180,7 @@
   .settings__advanced > :not(summary) { margin-top: var(--space-2); }
   .settings__text { min-height: 24rem; resize: vertical; }
   .settings__search { display: grid; gap: var(--space-5); }
+  .settings__tabs { display: flex; flex-wrap: wrap; gap: var(--space-2); padding-inline: var(--space-4); }
 
   /* A skill's files (agents/skills/show) and an update's changes: one
      collapsible block each, its contents highlighted and scrolled within. */
@@ -273,7 +276,7 @@
     .settings { grid-template-columns: 16rem minmax(0, 1fr); }
     .settings__nav {
       position: sticky; top: var(--header-height); height: calc(100dvh - var(--header-height)); overflow-y: auto;
-      border-right: 1px solid var(--border); background: var(--sidebar); backdrop-filter: blur(24px) saturate(1.6);
+      border-right: 1px solid var(--border); background: var(--sidebar);
     }
     .settings__pane { padding-top: var(--space-6); }
     .settings-nav__out { margin-bottom: var(--space-2); color: var(--muted-foreground); }
@@ -282,7 +285,7 @@
   /* Narrow: one level at a time, as iOS Settings, the list drawn as grouped rows. */
   @media (max-width: 959px) {
     .settings[data-index="true"] .settings__pane, .settings[data-index="false"] .settings__nav, .settings-nav__out { display: none; }
-    .settings__nav { padding: var(--space-4) max(var(--space-4), env(safe-area-inset-right)) var(--space-12) max(var(--space-4), env(safe-area-inset-left)); }
+    .settings__nav { padding: var(--space-4) max(var(--space-4), env(safe-area-inset-right)) max(var(--space-12), env(safe-area-inset-bottom)) max(var(--space-4), env(safe-area-inset-left)); }
     .settings-nav { gap: 0; border-radius: var(--radius); background: var(--group); overflow: hidden; }
     .settings-nav > li + li { border-top: 1px solid var(--border); }
     .settings-nav__title { margin-inline: var(--space-4); }
@@ -303,7 +306,7 @@
     .settings__pane { padding-top: 0; }
     .settings__header h1 { font-size: 1.75rem; font-weight: 700; letter-spacing: 0; }
     .settings__saved {
-      position: fixed; z-index: 11; top: 0; right: max(var(--space-4), env(safe-area-inset-right)); display: flex; align-items: center;
+      position: fixed; z-index: 11; top: env(safe-area-inset-top); right: max(var(--space-4), env(safe-area-inset-right)); display: flex; align-items: center;
       height: var(--header-height); margin: 0; font-size: var(--text-sm);
     }
     .ui-group__title { font-size: 0.8125rem; font-weight: 400; text-transform: uppercase; letter-spacing: 0.02em; & .ui-status { text-transform: none; } }
@@ -337,7 +340,7 @@
 :root.paperwork:has(.settings) { --group: var(--card); }
 @media (max-width: 959px) and (prefers-color-scheme: light) {
   :root:not(.paperwork):has(.settings) {
-    --background: oklch(0.962 0.004 286); --muted: oklch(0.925 0.004 286); --accent: var(--muted); --secondary: var(--muted);
+    --background: oklch(0.962 0.004 286); --muted: oklch(0.925 0.004 286); --accent: var(--muted);
     --muted-foreground: oklch(0.49 0.016 285.9); --border: oklch(0.9 0.004 286.3);
   }
 }

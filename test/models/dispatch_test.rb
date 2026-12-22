@@ -103,6 +103,41 @@ class DispatchTest < ActiveSupport::TestCase
     assert_not Dispatch.new(state: :sent).not_sent?
   end
 
+  # A failed lookup is asked again by the checks (CHECK_AFTER, backing off), so it is not an error until they give up:
+  # reported once, as it settles unknown a day on (GlitchTip 2408, 2527 fired on every retry).
+  test "a lookup that fails within the call, or on a check within the day, reports nothing, and the check comes again" do
+    stub_request(:post, /voip\.ms/).to_raise(Net::OpenTimeout)
+    dispatch = lost_mid_send("Secret body text")
+    assert_enqueued_with(job: DispatchCheckJob, args: [ dispatch ])
+
+    assert_empty capture_error_reports { assert_nil dispatch.look_up }
+    assert dispatch.reload.pending?
+
+    travel(Dispatch::CHECK_AFTER + 1.second) do
+      clear_enqueued_jobs
+      assert_empty capture_error_reports { dispatch.check }
+      assert_enqueued_with(job: DispatchCheckJob, args: [ dispatch ])
+    end
+    assert dispatch.reload.pending?
+  end
+
+  test "a lookup still failing a day on is reported exactly once, with IDs only, as whether it went settles unknown" do
+    stub_request(:post, /voip\.ms/).to_raise(Net::OpenTimeout)
+    dispatch = lost_mid_send("Secret body text")
+
+    reports = travel(Dispatch::CHECK_FOR + 1.hour) { capture_error_reports { dispatch.check } }
+    assert_equal 1, reports.size
+    report = reports.sole
+    assert report.handled
+    assert_equal "Dispatch lookup failed (Dispatch::LookupFailed)", report.error.message
+    assert_equal({ dispatch_id: dispatch.id, agent_id: @agent.id }, report.context.except(:rails, :controller, :job))
+    refute_includes report.error.message, "Secret body text"
+    refute_includes report.error.message, "4165550199"
+    assert dispatch.reload.unknown?
+
+    assert_empty travel(Dispatch::CHECK_FOR + 3.hours) { capture_error_reports { dispatch.check } }, "settled: asked no more"
+  end
+
   private
     # A send recorded, whose call was then lost (Invocation::LOST).
     def lost_mid_send(body)

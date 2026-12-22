@@ -16,6 +16,22 @@ class PassboltSignInTest < ActiveSupport::TestCase
     assert_nil host("bank example")
   end
 
+  test "an unreadable address reports URI::InvalidURIError without quoting the address or password" do
+    report = assert_error_reported(URI::InvalidURIError) do
+      assert_nil host("https://bad host/canary-addr")
+    end
+    assert report.handled
+    assert_nil report.error.cause
+    assert_not_includes report.inspect, "canary-addr"
+    assert_not_includes report.inspect, "secret"
+
+    assert_no_error_reported do
+      assert_nil host("")
+      assert_nil host("https://")
+      assert_equal "bank.example", host("bank.example")
+    end
+  end
+
   test "security questions are custom fields: the question in the metadata, the answer in the secret, joined by id" do
     entry = { "metadata" => { "custom_fields" => [
                 { "id" => "a", "type" => "text", "metadata_key" => "First pet?" },

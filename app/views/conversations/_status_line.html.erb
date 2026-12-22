@@ -5,7 +5,8 @@
 <% status = Conversation::StatusLine.new(conversation) %>
 <div class="status-line">
   <%= render "conversations/status_summary", status: status %>
-  <details class="status-line__details">
+  <%# Details are work: a person with Show assistant work off sees the line alone. -%>
+  <details class="status-line__details work">
     <summary>Details</summary>
     <%= render "conversations/status_details", status: status %>
   </details>

@@ -125,7 +125,7 @@ would want to read it:
   the shared code.
 - (The four lines above are adapted from Ponytail, MIT, commit ebd8654c.)
 
-- **durable-assistants** is the project: a multi-tenant Rails template in which
+- **Lanyard** is the project: a multi-tenant Rails template in which
   people define, configure and run their own agents (assistants), each
   conversation with its own computer, screen and connectors. It ships as an
   image; each deployment is an install that runs it with its own

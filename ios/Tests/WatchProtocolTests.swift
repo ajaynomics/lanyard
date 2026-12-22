@@ -51,8 +51,24 @@ final class WatchProtocolTests: XCTestCase {
         XCTAssertNil(TokenHandoff(["token": ""]))
         XCTAssertNil(TokenHandoff(["list": true]))
         XCTAssertEqual(TokenHandoff.token("t0k").kind, "token")
-        XCTAssertEqual(TokenHandoff(TokenHandoff.signedOut.userInfo), .signedOut)
+        XCTAssertEqual(TokenHandoff(TokenHandoff.signedOut(sentAt: nil).userInfo), .signedOut(sentAt: nil))
+        let sent = Date(timeIntervalSince1970: 1_800_000_000.5)
+        XCTAssertEqual(TokenHandoff(TokenHandoff.signedOut(sentAt: sent).userInfo), .signedOut(sentAt: sent))
+        XCTAssertEqual(TokenHandoff(["signedOut": true]), .signedOut(sentAt: nil), "an older phone's")
         XCTAssertNil(TokenHandoff(["signedOut": false]))
+    }
+
+    /// A sign-out sent before the Watch got its token is about an older one:
+    /// forgetting the new token would mint yet another. Without a time (an
+    /// older phone) or a token from this run, it signs out, as before.
+    func testASignOutSentBeforeTheTokenCameKeepsIt() {
+        let sent = Date(timeIntervalSince1970: 1_800_000_000)
+        let signedOut = TokenHandoff.signedOut(sentAt: sent)
+        XCTAssertFalse(signedOut.signsOut(tokenReceivedAt: sent.addingTimeInterval(5)))
+        XCTAssertTrue(signedOut.signsOut(tokenReceivedAt: sent.addingTimeInterval(-5)))
+        XCTAssertTrue(signedOut.signsOut(tokenReceivedAt: nil))
+        XCTAssertTrue(TokenHandoff.signedOut(sentAt: nil).signsOut(tokenReceivedAt: sent))
+        XCTAssertFalse(TokenHandoff.token("t0k").signsOut(tokenReceivedAt: nil))
     }
 
     func testADecisionIsConfirmedOnlyByRailsSayingThatDecision() {
@@ -76,6 +92,25 @@ final class WatchProtocolTests: XCTestCase {
         XCTAssertEqual(DecisionOutcome(.answered(status: 503, body: Data()), asked: .approve), .unconfirmed("The server failed (503)."))
         XCTAssertEqual(DecisionOutcome(.notSent(reason: "away"), asked: .approve), .failed("away"))
         XCTAssertEqual(DecisionOutcome(.unconfirmed(reason: "lost"), asked: .deny), .unconfirmed("lost"))
+    }
+
+    /// A member's Watch offered Allow once on a card only the owner may allow,
+    /// and Rails' refusal read as "The server answered 403."
+    func testACardSaysWhatThisPersonMayDoAndNotTheApproverIsARefusal() throws {
+        let owners = card.replacingOccurrences(of: #""small":true"#, with: #""small":true,"approvable":false,"declinable":true"#)
+        let shown = try WatchCoding.rails.decode(Card.self, from: Data(owners.utf8))
+        XCTAssertFalse(shown.mayAllow)
+        XCTAssertTrue(shown.mayDecline)
+        let older = try WatchCoding.rails.decode(Card.self, from: Data(card.utf8))
+        XCTAssertTrue(older.mayAllow, "an older Rails: as small says")
+        XCTAssertTrue(older.mayDecline)
+
+        let refused = owners.replacingOccurrences(of: #""declinable":true"#, with: #""declinable":true,"error":"not_the_approver""#)
+        guard case .refused(.notTheApprover, let current) = DecisionOutcome(.answered(status: 403, body: Data(refused.utf8)), asked: .approve) else {
+            return XCTFail("expected not the approver")
+        }
+        XCTAssertFalse(current.mayAllow)
+        XCTAssertEqual(DecisionOutcome(.answered(status: 403, body: Data()), asked: .approve), .failed("The server refused it."))
     }
 
     func testAMessageIsAcceptedOnlyUnderItsOwnId() {
@@ -123,10 +158,34 @@ final class WatchProtocolTests: XCTestCase {
         XCTAssertNil(ListOutcome.signedOut.listing)
     }
 
+    /// A recipient that is not words (a null, a number) is skipped, not the
+    /// whole list lost to one odd card.
+    func testOneOddRecipientLosesNoCard() throws {
+        let odd = card.replacingOccurrences(of: #""recipients":[]"#, with: #""recipients":[null,15555550123,"+15555550123",{"a":1},[2],true]"#)
+        let listing = try WatchCoding.rails.decode(Listing.self, from: Data(#"{"agents":[],"approvals":[\#(odd)]}"#.utf8))
+        XCTAssertEqual(listing.approvals.first?.recipients, ["+15555550123"])
+        let none = try WatchCoding.rails.decode(Card.self, from: Data(card.utf8))
+        XCTAssertEqual(none.recipients, [])
+    }
+
     func testRequestIdsAreNewEachTimeAndRailsShaped() {
         let id = newRequestId()
         XCTAssertNotEqual(id, newRequestId())
         XCTAssertNotNil(id.range(of: #"^[\w.:-]{1,128}$"#, options: .regularExpression))
+    }
+
+    /// A refresh asked for while the list loads (a token arriving at launch,
+    /// a card answered) was dropped; now it runs once more after that load.
+    func testARefreshAskedForDuringALoadRunsOnceMoreAfterIt() {
+        var loads = SerialLoads()
+        XCTAssertTrue(loads.ask(), "nothing running: load now")
+        XCTAssertTrue(loads.running)
+        XCTAssertFalse(loads.ask(), "one running: not a second at once")
+        XCTAssertFalse(loads.ask(), "asked twice: still one more, not two")
+        XCTAssertTrue(loads.finished(), "asked during the load: once more")
+        XCTAssertFalse(loads.finished(), "nothing asked since: done")
+        XCTAssertFalse(loads.running)
+        XCTAssertTrue(loads.ask(), "the next ask loads again")
     }
 
     func testTheListFailsClosed() {
@@ -135,6 +194,34 @@ final class WatchProtocolTests: XCTestCase {
         XCTAssertEqual(ListOutcome(.answered(status: 401, body: Data())), .signedOut)
         XCTAssertEqual(ListOutcome(.answered(status: 200, body: Data("<html>".utf8))), .failed("The answer could not be read."))
         XCTAssertEqual(ListOutcome(.notSent(reason: "away")), .failed("away"))
+    }
+
+    /// A cancelled load said "The answer was lost on the way." in place of a
+    /// good list, and any failure emptied it, so every card tapped as new after.
+    func testACancelledOrFailedLoadKeepsTheLastGoodList() throws {
+        XCTAssertEqual(ListOutcome(.cancelled), .cancelled)
+        XCTAssertEqual(ThreadOutcome(.cancelled), .cancelled)
+        XCTAssertEqual(DecisionOutcome(.cancelled, asked: .deny), .unconfirmed("The answer was lost on the way."), "a change may have arrived")
+
+        let one = try WatchCoding.rails.decode(Listing.self, from: Data(#"{"agents":[],"approvals":[\#(card)]}"#.utf8))
+        var shown = Shown<ListOutcome>()
+        shown.take(.cancelled)
+        XCTAssertNil(shown.outcome, "nothing to keep yet")
+        shown.take(.failed("away"))
+        XCTAssertEqual(shown.outcome, .failed("away"), "no list yet: the failure is all there is")
+        shown.take(.loaded(one))
+        XCTAssertEqual(shown.outcome, .loaded(one))
+        XCTAssertNil(shown.problem)
+        shown.take(.cancelled)
+        XCTAssertEqual(shown.outcome, .loaded(one))
+        XCTAssertNil(shown.problem, "cancelled is not a failure to show")
+        shown.take(.failed("away"))
+        XCTAssertEqual(shown.outcome, .loaded(one), "the good list stays")
+        XCTAssertEqual(shown.problem, "away", "said above it")
+        shown.take(.loaded(one))
+        XCTAssertNil(shown.problem)
+        shown.take(.signedOut)
+        XCTAssertEqual(shown.outcome, .signedOut, "signed out hides the list")
     }
 
     func testAThreadIsReadWithTheTokenAndEarlierPagesByTheirEntry() {

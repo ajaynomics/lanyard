@@ -13,4 +13,7 @@ module NativeAppHelper
       safe_join([ content_for(:title), app_name ].compact_blank.uniq, " · ")
     end
   end
+
+  # The app's version and build, "0.1 (12)", from its user agent (AppDelegate: "Lanyard/0.1(12)").
+  def native_app_version = request.user_agent.to_s[%r{\bLanyard/([^\s;]+)}, 1]&.sub("(", " (")
 end

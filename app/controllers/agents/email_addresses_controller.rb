@@ -9,7 +9,8 @@ module Agents
     before_action { head :not_found unless @agent.owned_by?(Current.user) }
 
     def update
-      if @agent.update(params.expect(agent: %i[ email_name ]))
+      # The field is its own part, beside the fixed .handle@ where its address is under the handle (Agent#email_name_from).
+      if @agent.update(email_name: @agent.email_name_from(params.expect(agent: %i[ email_name ])[:email_name]))
         saved @agent
       else
         # The error sits at the field, which keeps what was typed; the rest of

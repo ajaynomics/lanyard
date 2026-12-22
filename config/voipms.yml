@@ -12,7 +12,10 @@ shared:
   # spends money, so it is off, and the install holds at most order_cap
   # numbers through ordering. A new number rings `order_routing` ("account:<sub
   # account>") through the server `order_pop`; without both, nothing is ordered.
-  order: <%= Rails.app.creds.option(:voipms, :order).to_s == "true" %>
+  order: <%= DurableAssistants.bool_setting("VOIPMS__ORDER", Rails.app.creds.option(:voipms, :order)) %>
   order_cap: <%= Rails.app.creds.option(:voipms, :order_cap).to_i %>
   order_routing: <%= Rails.app.creds.option(:voipms, :order_routing).to_json %>
   order_pop: <%= Rails.app.creds.option(:voipms, :order_pop).to_json %>
+  # Optional call routing for a number given by hand (Agent#take_number_by_hand):
+  # sys:noservice or vm:<digits>. Blank leaves the number's routing untouched.
+  hand_routing: <%= Rails.app.creds.option(:voipms, :hand_routing).to_json %>

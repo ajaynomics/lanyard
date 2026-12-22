@@ -6,9 +6,10 @@ module SkillsHelper
   def skill_state(skill)
     kind, words = if skill.needs_review? then [ "attention", "Waiting for your review" ]
     elsif skill.rejected? then [ "error", "Rejected" ]
+    elsif skill.archived? then [ "off", "Archived by #{skill.agent}" ]
     else [ "connected", "Ready" ]
     end
-    tag.span(tag.span(class: "ui-status__dot") + words, class: "ui-status", data: { kind: kind })
+    render "ui/status", text: words, kind: kind
   end
 
   # A file's contents, highlighted as its extension or shebang says, through
@@ -16,8 +17,7 @@ module SkillsHelper
   def skill_file_contents(path, content)
     return tag.p("Not text, so it isn’t shown.", class: "muted") unless Skill::Folder.text?(content)
     text = content.dup.force_encoding(Encoding::UTF_8)
-    fence = "`" * [ 3, text.scan(/`+/).map(&:size).max.to_i + 1 ].max
-    tag.div(markdown("#{fence}#{skill_file_language(path, text)}\n#{text.chomp}\n#{fence}"), class: "ui-markdown skill-file__contents")
+    tag.div(fenced_code(text.chomp, skill_file_language(path, text)), class: "ui-markdown skill-file__contents")
   end
 
   def skill_file_language(path, text)

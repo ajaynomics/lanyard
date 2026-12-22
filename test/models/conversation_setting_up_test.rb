@@ -64,6 +64,52 @@ class ConversationSettingUpTest < ActiveSupport::TestCase
     assert_nil later.reload.setting_up_texted_at
   end
 
+  test "the setting-up text is kept in the thread it answers, as her agent's, once, and starts no turn" do
+    @agent.update!(phone_number: "6475550123")
+    forms = stub_voipms
+    kept = []
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/sent-texts").to_return { |request| kept << JSON.parse(request.body); { body: "{}" } }
+    stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/12/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
+    runs = stub_request(:post, %r{\A#{SIDECAR}/v1/conversations/12/(submissions|continuations)})
+
+    2.times { @conversation.text_setting_up(to: "6045550199") }
+
+    assert_equal [ Conversation::SETTING_UP ], texts_in(forms)
+    assert_equal 1, kept.size
+    assert_equal Conversation::SETTING_UP, kept.sole["content"].split("\n\n", 2).last
+    assert_match(/\A\[Text you sent to 6045550199\./, kept.sole["content"])
+    assert_equal({ "sender" => @agent.name }, kept.sole["author"])
+    assert_not_requested runs
+  end
+
+  # Nothing in a text the app sent is masked, a code or a key. The approval
+  # code's digits never reach the thread: ApprovalPhoneCodeJob sends ApprovalPhone#code_text_masked.
+  test "a text the app sent is kept in its thread whole, a code and a key in it too" do
+    kept = []
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/sent-texts").to_return { |request| kept << JSON.parse(request.body); { body: "{}" } }
+    stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/12/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
+    words = "Your code is 482913. API_KEY=fakefakefake01"
+
+    @conversation.record_sent_text(words, to: "6045550199", request_id: "whole")
+
+    assert_equal words, kept.sole["content"].split("\n\n", 2).last
+  end
+
+  test "a setting-up text any carrier refused or may have sent is reported, never raised, and kept nowhere" do
+    @agent.update!(phone_number: "6475550123")
+    kept = stub_request(:post, "#{SIDECAR}/v1/conversations/12/sent-texts")
+    send_text = DurableAssistants::Voipms.method(:send_text)
+    [ DurableAssistants::Carrier::Error.new("Telnyx refused it.", reason: :refused),
+      DurableAssistants::Carrier::Unconfirmed.new(attempt: DurableAssistants::Carrier::Error.new("Telnyx timed out.", reason: :read_timeout)) ].each do |refusal|
+      @conversation.update_column(:setting_up_texted_at, nil)
+      DurableAssistants::Voipms.define_singleton_method(:send_text) { |**| raise refusal }
+      assert_error_reported(refusal.class) { @conversation.text_setting_up(to: "6045550199") }
+    end
+    assert_not_requested kept
+  ensure
+    DurableAssistants::Voipms.define_singleton_method(:send_text, send_text) if send_text
+  end
+
   test "an agent without a Sprite, or whose computer is held or off, is never getting set up" do
     @agent.computer.update_columns(provider: "local")
     assert_not @conversation.reload.setting_up?

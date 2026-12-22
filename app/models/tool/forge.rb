@@ -4,6 +4,8 @@ class Tool::Forge < Tool
   BUSY = "Another forge call is already in progress."
   UNKNOWN = "The forge bridge did not confirm a bounded result."
 
+  class BridgeFailure < StandardError; end
+
   description "Read pull request metadata (number), a diff (base and head), CI runs (head_sha) or CI jobs (run_id) in a configured repo. " \
     "Fetch, CI logs, CI artifacts and push are not available yet."
   argument :verb, :string, enum: Wire::VERBS.keys
@@ -65,8 +67,10 @@ class Tool::Forge < Tool
       ReadResult.confirmed(operation, reply, frame) || raise(Refusal, UNKNOWN)
     rescue Refusal
       raise
-    rescue StandardError
+    rescue StandardError => error
       # Neither the bridge's exception nor its cause belongs in the tool result.
+      Rails.error.report(BridgeFailure.new(error.class.name).tap { it.set_backtrace(error.backtrace || caller) },
+        handled: true, context: context.merge(error_class: error.class.name))
       raise Refusal, UNKNOWN, cause: nil
     end
 

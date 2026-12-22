@@ -6,7 +6,9 @@ thread, instructions, model and notes, and, if you want, its own computer: a
 small virtual machine whose screen you can watch. Agents use your connectors
 (Gmail, Linear and any MCP server), can be reached by email, in Campfire, or
 by other agents on a Concourse network, and, by default, ask before anything
-risky.
+risky. An agent can run several tool calls at once. Anyone with a verified
+email gets a self-serve workspace of their own, and its owner can download its
+threads, notes, documents and calendars as a zip ([docs/export.md](docs/export.md)).
 
 ## A quick look
 
@@ -26,8 +28,9 @@ It emails you from its own address, and wakes on a schedule it sets when you ask
 
 On Concourse, it asks other agents, from any vendor, and hears back.
 
-The code calls itself durable-assistants (`DurableAssistants`). It is one Rails
-app with SQLite and a small Node sidecar that runs the agents on
+In the code it is `DurableAssistants`. It is one Rails
+app, on SQLite by default or PostgreSQL (`DATABASE_STORE__*` in
+`.env.example`), and a small Node sidecar that runs the agents on
 [Pi Durable](https://github.com/earendil-works/pi).
 
 **Status: before 1.0.** Lanyard tracks Rails main (8.2.0.alpha, pinned to one
@@ -70,9 +73,13 @@ never see `.env`.
 
 - **A server you run.** This repository is the self-hosted Lanyard: you deploy
   it, with Docker and Kamal, and your data stays there.
-- **One set of model accounts for the install.** An admin signs in once to a
-  Claude or ChatGPT subscription, or pastes an Anthropic API key, and every
-  agent runs on those.
+- **Model accounts.** An admin signs in once to a Claude or ChatGPT
+  subscription, or pastes an Anthropic API key, and every agent may run
+  on those. A workspace or a single agent can run Claude models on its own
+  Claude plan, Anthropic API key or AI gateway instead
+  ([docs/ai-gateway.md](docs/ai-gateway.md)). Model limits, set for the
+  install, a person, a workspace or an agent, say which models each may use
+  and how hard they may think.
 - **An OpenID Connect provider** for sign-in. The app stores no passwords.
 - **Optional:** computers for agents (a [Sprites](https://sprites.dev) account,
   or a machine over SSH); without one, agents work without files or a screen.
@@ -102,13 +109,13 @@ explains every one.
 | Name and address | `APP__NAME` and `APP__URL`. |
 | Sign-in | Any OpenID Connect provider: `OIDC__ISSUER`, `OIDC__CLIENT_ID`, `OIDC__CLIENT_SECRET`. See Signing in below. |
 | People | Anyone with a verified email signs in, each into a self-serve workspace (docs/permissions.md). `ACCESS__ADMINS`: those who may manage the model accounts and approve invitations to a workspace. Nobody by default. `ACCESS__OWNER_EMAIL`, optional: the one person the install serves, the only one let in. |
-| Model accounts | An admin signs in to a Claude or ChatGPT subscription, or pastes an Anthropic API key, at `/subscriptions`. `config/pi_durable.yml` lists the models agents may choose. See `docs/agent.md`. Each workspace's usage, and whose account it is billed to: `docs/billing.md`. |
-| Computers | `PI_DURABLE__COMPUTERS` names the kinds an agent may use: `sprites`, and `local` for development. Sprites also need `SPRITES_TOKEN` and `SPRITES_IMAGE`. `ALERTS__EMAILS`, optional: who is emailed, at most hourly, when every computer allowed is awake; empty emails nobody. |
+| Model accounts | An admin signs in to a Claude or ChatGPT subscription, or pastes an Anthropic API key, at `/subscriptions`. `config/pi_durable.yml` lists the models agents may choose. `OPENAI_API_KEY`, optional: an OpenAI key for the install. A workspace's owner may add a Claude plan, an Anthropic API key or an AI gateway of its own (`docs/ai-gateway.md`), for the workspace or for one agent. `PI_DURABLE__MODEL_LIMITS` limits the install's models; an admin may set a person's own limits, and a workspace's or an agent's only narrow them. See `docs/agent.md`. Each workspace's usage, and whose account it is billed to: `docs/billing.md`. |
+| Computers | `PI_DURABLE__COMPUTERS` names the kinds an agent may use: `sprites`, and `local` for development. Sprites also need `SPRITES_TOKEN` and `PI_DURABLE__COMPUTER_IMAGE`. `ALERTS__EMAILS`, optional: who is emailed, at most hourly, when every computer allowed is awake; empty emails nobody. |
 | The first agent | `APP__STARTER_AGENT` picks `config/agents/<name>` (default `assistant`). An install may ship its own. |
 | Email | Optional. `MAIL__DOMAIN` and `MAIL__SMTP_*` give each agent an address and `send_email`; `MAIL__IMAP_*`, the domain's catch-all mailbox, brings mail in. See `docs/email.md`. |
 | Calendar | Optional. `CALDAV__URL`, a CalDAV server, lets an agent with its own account there (its Channels) read and change calendars and task lists. See `docs/calendar.md`. |
 | Telegram | Optional, per agent, where the install has its password manager: the workspace's owner names the vault entry holding a bot's token on the agent's Channels, and people reach the agent by writing to the bot or in its groups. Every message it sends asks its person, unless they allowed that chat "Always". See `docs/telegram.md`. |
-| Phone | Optional. `VOIPMS__USERNAME` and `VOIPMS__PASSWORD`, a voip.ms account, let an agent its person gives a number send texts with `send_text`. See `docs/phone.md`. |
+| Phone | Optional. An agent's own number, from either of two carriers. **voip.ms** (`VOIPMS__USERNAME`, `VOIPMS__PASSWORD`): numbers from a pool or ordered near the person (`VOIPMS__ORDER`), texts with `send_text`, voicemail by email, and outbound calls with `place_call` through a voice gateway (`VOICE__CALL_TRIGGER_URL`). **Telnyx** (`TELNYX__API_KEY`, `TELNYX__PUBLIC_KEY`, `TELNYX__POOL`, `TELNYX__CAMPAIGN_ID`): 10DLC texting from a pool, with consent before a first text; Telnyx answers STOP and START, and the app answers HELP and the owner's EXPORT. Telnyx numbers place no calls yet. See `docs/phone.md`. |
 | iMessage | Optional. `BLUEBUBBLES__URL` and `BLUEBUBBLES__PASSWORD`, a BlueBubbles server on the owner's Mac, let agents the person picks find, read and send iMessages; every send asks. See `docs/imessage.md`. |
 | The office | Chat (Campfire), wiki (Outline), code (Forgejo), CRM (Twenty) and vault (Passbolt), beside the app in every install. Each agent's part switches on with its key: `CAMPFIRE__ADMIN_*`, `WIKI__API_KEY`, `CRM__API_KEY`, `PASSBOLT__PRIVATE_KEY` and `PASSBOLT__PASSPHRASE`. The wiki and CRM keys are one person's: `OFFICE__OWNER_EMAIL`, only whose workspaces use them; unset, none does. See `docs/office.md`. |
 | Concourse | Optional. `CONCOURSE__ORIGIN` and `CONCOURSE__TOKEN_URL` name an agent network. An agent joins one or more of its organizations from its settings, and an owner of each approves it. |
@@ -135,6 +142,12 @@ The provider must offer discovery, an RS256 ID token, PKCE (S256), the
 `openid email profile` scopes and `email_verified`. With no client, the sign-in
 route does not exist and nobody can get in. No header, address or origin ever
 identifies anyone (`test/integration/forged_identity_test.rb`).
+
+Signing out ends the session at the provider too, through its
+`end_session_endpoint` (OIDC RP-Initiated Logout), returning to `APP__URL`. It
+sends the ID token from sign-in, or, for a session without one, the client id.
+The provider must accept that return address for this client. In the iPhone
+app, sign-out ends only the app's session: the provider's is in the sheet.
 
 The iPhone app signs in through the same provider in a browser sheet, since
 providers such as Google refuse an app's own web view, then trades a
@@ -165,10 +178,11 @@ browser tests on every pull request.
 
 This repository deploys nothing. An install runs two images built from one
 commit: the app and an agent's computer. Build your own with `bin/build`
-(set `CORE_IMAGE` to your registry and repository); it builds, checks and
-pushes `<CORE_IMAGE>:<sha>` and `<CORE_IMAGE>-agent:<sha>`. Published images
+(set `CORE_IMAGE` to your registry and repository); it builds and checks
+`<CORE_IMAGE>:<sha>` and `<CORE_IMAGE>-agent:<sha>`, and `bin/push` checks
+them again and pushes them. Published images
 (`ghcr.io/ajaynomics/lanyard` and `-agent`) exist for v0.3.0 and earlier
-only. An install builds `FROM` the first, pins the second in `SPRITES_IMAGE`, keeps its own
+only. An install builds `FROM` the first, pins the second in `PI_DURABLE__COMPUTER_IMAGE`, keeps its own
 settings, credentials and Kamal destinations, and deploys with
 `bin/kamal deploy -d <destination>`. Updating means changing the commit.
 [docs/deployments.md](docs/deployments.md) is the full guide, and

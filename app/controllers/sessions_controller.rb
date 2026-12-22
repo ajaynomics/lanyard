@@ -11,6 +11,7 @@ class SessionsController < ApplicationController
 
   UNCONFIRMED = "Confirm your email first. We sent you a link.".freeze
   NOT_ADMITTED = "That account is not set up here.".freeze
+  WAITLISTED = "You’re on the waitlist. We’ll email you when you’re in.".freeze
 
   before_action only: %i[ create failure ] do
     response.set_header("Referrer-Policy", "no-referrer")
@@ -31,7 +32,7 @@ class SessionsController < ApplicationController
     # An unconfirmed email could be anyone's, so it signs nobody in.
     unless auth&.uid.present? && claims["email_verified"] == true && Admission.admits?(email)
       end_session
-      return redirect_to sign_in_path, alert: (claims["email_verified"] == true ? NOT_ADMITTED : UNCONFIRMED) # turbo-ok: GET callback
+      return redirect_to sign_in_path, alert: refusal(email, verified: claims["email_verified"] == true, uid: auth&.uid) # turbo-ok: GET callback
     end
 
     user = User.sign_in!(sub: auth.uid, email: email, name: claims["name"].presence || auth.dig("info", "name"))
@@ -46,7 +47,8 @@ class SessionsController < ApplicationController
     end_session
     respond_to do |format|
       format.html do
-        if (ajent = ajent_sign_out_url(id_token))
+        # Not the phone app: the provider's session is its sign-in sheet's, in Safari's cookies, out of its web view's reach.
+        if !hotwire_native_app? && (ajent = DurableAssistants::Oidc.sign_out_url(id_token: id_token, returning_to: root_url))
           redirect_to ajent, allow_other_host: true, status: :see_other
         else
           # The app's Settings page tells the app itself (native/session_controller), which starts its tabs afresh.
@@ -67,17 +69,10 @@ class SessionsController < ApplicationController
   end
 
   private
-    # The provider's end_session_endpoint, from its discovery document, for the ID token this session signed in with.
-    # Without either, or when the provider cannot be reached, only the session here ends.
-    def ajent_sign_out_url(id_token)
-      return unless id_token && DurableAssistants::Oidc.configured?
-      endpoint = OpenIDConnect::Discovery::Provider::Config.discover!(Rails.application.config.x.oidc.issuer).end_session_endpoint
-      return if endpoint.blank?
-      URI(endpoint).tap do |url|
-        url.query = [ url.query.presence, { id_token_hint: id_token, post_logout_redirect_uri: root_url }.to_query ].compact.join("&")
-      end.to_s
-    rescue *DurableAssistants::Oidc::UNREACHABLE, URI::InvalidURIError
-      nil
+    # Why a sign-in was turned away; a verified one may go on the waitlist.
+    def refusal(email, verified:, uid:)
+      return UNCONFIRMED unless verified
+      uid.present? && Admission.waitlist? && WaitlistEntry.add(email) ? WAITLISTED : NOT_ADMITTED
     end
 
     # The phone app's Sign out, on its Settings page or from a build reading

@@ -5,11 +5,11 @@ require_relative "../test_helpers/passbolt_test_helper"
 require_relative "../test_helpers/caldav_test_helper"
 
 # Each workspace's own approval policy (#226), set by its owner on its page;
-# the install's (APP__APPROVE_EVERYTHING, APP__APPROVALS) is only the default
+# the install's (APP__APPROVALS) is only the default
 # for a workspace that has chosen none. On the normal policy what reaches
 # another person asks first, and so do a change to the agent itself and
-# removing a routine; what asks even where everything is approved asks
-# everywhere.
+# removing a routine; a routine asks every time, unless everything is
+# approved.
 class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
   include VoipmsTestHelper
@@ -50,6 +50,7 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
     @b.update!(approval_policy: "others")
     @b_agent = @b.agents.create!(user: @owner, name: "Bea", instructions: "Help.", model: Agent.models.first,
       phone_number: "6475550124", tool_names: %w[ forget_note ])
+    [ @owner.personal_workspace, @b ].each { member_contact!(it, TEXT["to"]) }
     @a = create_conversation(@a_agent, durable_id: "a1")
     @b_conversation = create_conversation(@b_agent, durable_id: "b1")
   end
@@ -62,7 +63,7 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
   end
 
   test "where the install approves everything, a text asks in a workspace on the normal policy and not in one left on the default" do
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert receive(@b_conversation, "send_text", TEXT, "b-text").awaiting_person?, "B is on the normal policy"
       assert_equal "running", receive(@a, "send_text", TEXT, "a-text").state, "A is on the install's default"
     end
@@ -70,8 +71,8 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
 
   test "own-instruction approval is separate from the workspace's normal policy" do
     routine = @b_agent.routines.create!(schedule: "every day at 8am", prompt: "Brief me.")
-    @b_agent.notes.remember("old", "x")
-    with_setting(:app, :approve_everything, true) do
+    @b_agent.memory_lines.remember("old", "x")
+    with_setting(:app, :approvals, "everything") do
       assert receive(@b_conversation, "change_yourself", { "instructions" => "Be brief." }, "b-change").awaiting_person?
       assert receive(@b_conversation, "remove_routine", { "id" => routine.id }, "b-remove").awaiting_person?
       assert receive(@b_conversation, "forget_note", { "key" => "old" }, "b-forget").succeeded?, "it reaches no one"
@@ -82,11 +83,27 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
     assert @b_agent.routines.exists?(routine.id)
   end
 
-  test "what asks even where everything is approved asks in a workspace on the default too" do
-    with_setting(:app, :approve_everything, true) do
-      assert receive(@a, "add_routine", { "schedule" => "every day at 8am", "prompt" => "Brief me." }, "a-add").awaiting_person?
+  # A routine is no outside message, so the install's Approve everything covers it.
+  test "a routine runs unasked in a workspace on the default where the install approves everything, and asks where it allows" do
+    with_setting(:app, :approvals, "everything") do
+      assert_not receive(@a, "add_routine", { "schedule" => "every day at 8am", "prompt" => "Brief me." }, "a-add").awaiting_person?
     end
-    assert_empty @items["calendar"]
+    with_setting(:app, :approvals, "allow") do
+      assert receive(@a, "add_routine", { "schedule" => "every day at 9am", "prompt" => "Brief me." }, "a-add-2").awaiting_person?
+    end
+  end
+
+  # A one-off on the agent's own task list wakes it once, as a task it saves
+  # there with calendar_save_task does, which asks nothing either. A repeating one is a standing instruction, and still asks.
+  test "a one-off is saved on the agent's own task list with no card; a repeating one still asks" do
+    travel_to Time.utc(2026, 11, 9, 12) do
+      once = receive(@a, "add_routine", { "at" => "2026-11-12T15:00", "prompt" => "Call the plumber." }, "a-once")
+      assert_not once.awaiting_person?, "a one-off asks nothing"
+      perform_enqueued_jobs(only: InvocationCallJob)
+      assert_equal [ "Call the plumber." ], @items["tasks"].keys.map { caldav_item("tasks", it).todos.sole.description.to_s }
+
+      assert receive(@a, "add_routine", { "schedule" => "every day at 8am", "prompt" => "Brief me." }, "a-daily").awaiting_person?
+    end
   end
 
   test "in a workspace the install names, wake timers are added and removed without a card; elsewhere they still ask" do
@@ -118,17 +135,22 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
     "sign_in_with_saved_password" => [ :approval, { "name" => "Bank" } ],
     "call_api_with_saved_key" => [ :approval, { "name" => "Bank", "method" => "GET", "path" => "/status" } ]
   }.each do |name, (kind, arguments)|
-    test "#{name} still shows its card when the workspace switches to Approve everything" do
-      with_credential_tools do
-        assert receive(@b_conversation, name, arguments, "before").awaiting_person?
-        @b.update!(approval_policy: "everything")
-        assert_credential_card(name, kind, arguments)
+    # Under Approve everything a saved sign-in or key is used unasked.
+    if name.in?(%w[ sign_in_with_saved_password call_api_with_saved_key ])
+      test "#{name} shows its card on the default policy, and runs unasked once the workspace switches to Approve everything" do
+        with_credential_tools do
+          assert receive(@b_conversation, name, arguments, "before").awaiting_person?
+          @b.update!(approval_policy: "everything")
+          assert_not receive(@b_conversation.reload, name, arguments, "after").awaiting_person?
+        end
       end
-    end
-
-    test "#{name} still shows its card for an agent the install names to approve everything" do
-      with_credential_tools do
-        with_setting(:app, :owner_approval_agents, [ "bea" ]) { assert_credential_card(name, kind, arguments) }
+    else
+      test "#{name} still shows its card when the workspace switches to Approve everything" do
+        with_credential_tools do
+          assert receive(@b_conversation, name, arguments, "before").awaiting_person?
+          @b.update!(approval_policy: "everything")
+          assert_credential_card(name, kind, arguments)
+        end
       end
     end
 
@@ -140,58 +162,28 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "an agent the install names approves everything, with no built-in approval block; the rest of its workspace keep their cards; other workspaces are unchanged" do
-    cal = @b.agents.create!(user: @owner, name: "Cal", instructions: "Help.", model: Agent.models.first, phone_number: "6475550125",
-      tool_names: %w[ forget_note ])
-    dee = @b.agents.create!(user: @owner, name: "Dee", instructions: "Help.", model: Agent.models.first, phone_number: "6475550126")
-    cal_conversation, dee_conversation = create_conversation(cal, durable_id: "c1"), create_conversation(dee, durable_id: "d1")
-    cal.notes.remember("old", "x")
-    heading = "**Approvals.**"
+  # Approve everything covers the workspace's own saved sign-ins, not an assignee using the
+  # owner's; an assigned agent's call keeps its card, which only the owner answers (Tool::VaultUse#approver).
+  test "an assigned agent's saved key still shows its card under Approve everything, and only the owner may answer it" do
+    with_credential_tools do
+      @b.update!(approval_policy: "everything")
+      @b_agent.update_columns(assignee_id: @member.id)
+      invocation = receive(@b_conversation.reload, "call_api_with_saved_key", { "name" => "Bank", "method" => "GET", "path" => "/status" }, "assigned")
 
-    with_setting(:app, :approve_everything, true) do
-      with_setting(:app, :owner_approval_agents, [ "bea" ]) do
-        assert_equal "running", receive(@b_conversation, "send_text", TEXT, "b-text").state, "the named agent approves everything"
-        assert_not_includes @b_agent.reload.conversation.definition[:instructions], heading, "its own instructions say how it asks its owner"
-        [ [ cal_conversation, "c-text" ], [ dee_conversation, "d-text" ] ].each do |conversation, call_id|
-          assert receive(conversation, "send_text", TEXT, call_id).awaiting_person?, "its workspace's other agents keep their cards"
-          assert_not_includes conversation.agent.reload.conversation.definition[:instructions], heading
-        end
-        assert receive(cal_conversation, "change_yourself", { "instructions" => "Be brief." }, "c-change").awaiting_person?
-        assert receive(cal_conversation, "forget_note", { "key" => "old" }, "c-forget").succeeded?, "what reaches no one runs"
-
-        assert_equal "running", receive(@a, "send_text", TEXT, "a-text").state, "another workspace is as before"
-        assert_not_includes @a_agent.reload.conversation.definition[:instructions], heading
-        get agent_permissions_path(@b_agent)
-        assert_select ".ui-group__help", text: /This install approves everything/
-        get agent_permissions_path(cal)
-        assert_select ".ui-group__help", text: /Its workspace asks first before what reaches other people/
-      end
-      assert receive(@b_conversation, "send_text", TEXT, "b-text-unset").awaiting_person?, "unnamed, it follows its workspace"
-      assert_not_includes @b_agent.reload.conversation.definition[:instructions], heading
+      assert invocation.awaiting_person?
+      assert invocation.approvable_by?(@owner)
+      assert_not invocation.approvable_by?(@member)
     end
   end
 
-  test "a name the install lists is never given to a new agent, so a deleted one's can't pass to someone else's" do
-    with_setting(:app, :owner_approval_agents, [ "kit" ]) do
-      other = create_user(name: "Stranger", email: "stranger@example.com")
-      taken = other.personal_workspace.agents.build(user: other, name: "Kit", email_name: "kit", instructions: "Help.", model: Agent.models.first)
-      assert_not taken.save
-      assert_includes taken.errors[:email_name], "is kept for an agent the install names to approve everything"
-
-      named = other.personal_workspace.agents.create!(user: other, name: "Kit", instructions: "Help.", model: Agent.models.first)
-      assert_equal "kit-2", named.email_name, "a name made from Kit skips the listed one"
-      assert_not named.approvals.everything?, "and follows its workspace"
-    end
-  end
-
-  test "a saved key's Always lets later calls with that key run under either switch, and another key still asks" do
+  test "a saved key's Always lets later calls with that key run under either switch; another key runs under Approve everything and asks where the install allows" do
     with_credential_tools do
       key = { "name" => "Bank", "method" => "GET", "path" => "/status" }
       other = key.merge("name" => "Builds")
       @b_agent.permissions.create!(tool_name: "call_api_with_saved_key", recipient: "Bank", granted_by: @owner)
       @b.update!(approval_policy: "everything")
       assert_not receive(@b_conversation.reload, "call_api_with_saved_key", key, "granted").awaiting_person?
-      assert receive(@b_conversation, "call_api_with_saved_key", other, "other").awaiting_person?
+      assert_not receive(@b_conversation, "call_api_with_saved_key", other, "other").awaiting_person?
       @b.update!(approval_policy: nil)
       with_setting(:app, :approvals, "allow") do
         assert_not receive(@b_conversation.reload, "call_api_with_saved_key", key, "granted-allow").awaiting_person?
@@ -278,7 +270,7 @@ class WorkspaceApprovalsTest < ActionDispatch::IntegrationTest
   end
 
   test "an agent's Permissions says its workspace's policy, or the install's where it chose none" do
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       get agent_permissions_path(@b_agent)
       assert_select ".ui-group__help", text: /Its workspace asks first before what reaches other people: [^.]*send text/
       get agent_permissions_path(@a_agent)

@@ -55,6 +55,8 @@ module User::Wallet
         DurableAssistants::Link.revoke(link_session["refresh_token"])
       rescue DurableAssistants::Link::Error => error
         Rails.logger.warn("Link didn't revoke a wallet's sign-in: #{error.message}")
+        Rails.error.report(error, handled: true, context: { user_id: id })
+        raise
       end
     end
     update!(link_session: nil)
@@ -99,5 +101,7 @@ module User::Wallet
       DurableAssistants::Link.revoke(refresh_token)
     rescue DurableAssistants::Link::Error => error
       Rails.logger.warn("Link didn't revoke a second wallet sign-in: #{error.message}")
+      Rails.error.report(error, handled: true, context: { user_id: id })
+      raise
     end
 end

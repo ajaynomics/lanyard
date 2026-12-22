@@ -1,0 +1,7 @@
+<%# Renders a delete approval card's preview fields or plain couldn't-read notice. -%>
+<%# locals: (invocation:) -%>
+<% if (message = invocation.preview&.dig("unavailable")) %>
+  <p class="muted" role="status"><%= message %></p>
+<% else %>
+  <%= render "ui/fields", values: invocation.details %>
+<% end %>

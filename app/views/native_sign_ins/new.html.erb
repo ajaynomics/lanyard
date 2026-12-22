@@ -1,4 +1,6 @@
 <% content_for :title, "Sign in" %>
+<% content_for :head, stylesheet_link_tag("sign_in") %>
+<%= javascript_import_module_tag "auto_submit" unless Rails.env.development? %>
 
 <section class="sign-in">
   <img src="/icons/app.svg" alt="" class="sign-in__mark" width="64" height="64">

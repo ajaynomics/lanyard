@@ -9,13 +9,7 @@ class RefusalToastTest < ApplicationSystemTestCase
   include AgentTestHelper
   include McpTestHelper
 
-  driven_by :selenium, using: :headless_chrome, screen_size: [ 390, 844 ], options: { name: :phone } do |options|
-    chromium = ENV.fetch("CHROME_BIN") { %w[/usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome /usr/bin/google-chrome-stable].find { |path| File.executable?(path) } }
-    options.binary = chromium if chromium
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_emulation(device_metrics: { width: 390, height: 844, pixelRatio: 3, touch: true })
-  end
+  emulate_phone
 
   DOCS = "http://example-docs:3000/mcp".freeze
 
@@ -34,7 +28,7 @@ class RefusalToastTest < ApplicationSystemTestCase
 
   test "neither at a phone's width nor a desktop's does the refusal's toast cover the page's heading" do
     visit connectors_path
-    assert_selector "h1", text: "Connectors"
+    assert_selector "h1", text: "Connections"
     within("#office_connector_harbor_docs") do
       assert_button "Turn on"
       # Leave a stale button on purpose. A refresh would hide it before the test can press it.
@@ -43,7 +37,7 @@ class RefusalToastTest < ApplicationSystemTestCase
     end
 
     assert_selector ".toasts .flash[data-kind='alert']", text: "needs this workspace’s own key"
-    assert_selector "h1", text: "Connectors"
+    assert_selector "h1", text: "Connections"
     assert_toast_clears_heading
 
     # The same toast at a desktop's width, where Settings has no bar and the toast lay on the heading's left (#241).

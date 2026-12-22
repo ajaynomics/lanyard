@@ -5,9 +5,9 @@ require_relative "../test_helpers/caldav_test_helper"
 
 # A self-serve owner's cards in her words, at a phone's width and a laptop's:
 # Needs you shows her assistant's face and each card's title; an email card
-# says whose address it goes from and that nothing goes before she answers; a
-# one-off says when in words and in her assistant's zone. An ordinary
-# owner's cards keep their words.
+# omits "What it does" and internal fields; a routine's asks to set a reminder.
+# An ordinary owner's cards keep their words.
+# (A one-off asks nothing, so has no card.)
 class SelfServeCardWordsTest < ApplicationSystemTestCase
   include AgentTestHelper
   include EmailTestHelper
@@ -25,6 +25,7 @@ class SelfServeCardWordsTest < ApplicationSystemTestCase
     @agent = User.find_by!(oidc_sub: "42").agents.sole # tenancy-ok: the test reads the person it signed in
     @agent.update!(name: "Jane", asks_every_email: false, time_zone: PACIFIC, caldav_username: "agent-1", caldav_password: "app-password")
     @agent.workspace.update!(self_serve: true)
+    @agent.user.update!(username: "owner")
     @conversation = create_conversation(@agent)
     stub_request(:get, "#{SIDECAR}/v1/models").to_return(status: 503, body: { error: "not_ready" }.to_json)
     stub_request(:get, "#{SIDECAR}/v1/conversations/12").with(query: hash_including({}))
@@ -34,10 +35,8 @@ class SelfServeCardWordsTest < ApplicationSystemTestCase
       .to_return(body: { entries: [ { id: "1", entryId: 1, role: "assistant", content: "",
         toolCalls: [ { id: "c1", name: "send_email" }, { id: "c2", name: "add_routine" } ] } ], cursor: 1, more: false }.to_json)
     @conversation.sync!
-    @at = 2.days.from_now.in_time_zone(PACIFIC).change(hour: 4, min: 57)
-    @when = @at.strftime(@at.year == Time.current.in_time_zone(PACIFIC).year ? "%a %-d %b at 4:57 am" : "%a %-d %b %Y at 4:57 am")
     receive("send_email", { "to" => [ "robin@example.com" ], "subject" => "Friday", "body" => "Two nights.", "in_reply_to" => "abc123@mail.example" }, "c1")
-    receive("add_routine", { "at" => @at.strftime("%Y-%m-%dT%H:%M"), "prompt" => "Remind me to call the vet." }, "c2")
+    receive("add_routine", { "schedule" => "every weekday at 8am", "prompt" => "Remind me to call the vet." }, "c2")
   end
 
   teardown do
@@ -58,15 +57,15 @@ class SelfServeCardWordsTest < ApplicationSystemTestCase
         assert_selector "img.agent-face", count: 2
         assert_no_selector ".ui-avatar"
         assert_text "Send this email?"
-        assert_text "Do this once, #{@when} Pacific time?"
+        assert_text "Set a reminder?"
       end
 
       visit approval_path(card("c1"))
       assert_text "Send this email?"
       assert_no_text "In reply to"
       assert_no_text "abc123@mail.example"
-      find("summary", text: "What it does").click
-      assert_text "Jane sends this from her own address. Nothing goes until you answer."
+      assert_no_selector "summary", text: "What it does"
+      assert_no_text "What it does"
       assert_button "Yes, this once", exact: true
       assert_button "No", exact: true
       assert_button "Always, for Jane", exact: true
@@ -76,11 +75,9 @@ class SelfServeCardWordsTest < ApplicationSystemTestCase
       assert_link "Open Jane’s conversation"
 
       visit approval_path(card("c2"))
-      assert_text "Do this once, #{@when} Pacific time?"
-      assert_no_selector "dt", text: /\AAt\z/
-      assert_selector "dt", text: "What she’ll do"
+      assert_text "Set a reminder?"
+      assert_selector "dd", text: "every weekday at 8am"
       assert_selector "dd", text: "Remind me to call the vet."
-      assert_text "In Jane’s time zone, Pacific time. It happens once."
       assert_button "Yes, this once", exact: true
       assert_button "No", exact: true
       assert_link "Open Jane’s conversation"
@@ -103,10 +100,9 @@ class SelfServeCardWordsTest < ApplicationSystemTestCase
     assert_link "Open Jane's thread"
 
     visit approval_path(card("c2"))
-    assert_text "Wake Jane once,"
-    assert_selector "dt", text: "At"
+    assert_text "Allow add routine?"
+    assert_selector "dt", text: "Schedule"
     assert_selector "dt", text: "Prompt"
-    assert_text "It runs once, then is gone."
     assert_button "Allow once"
     assert_button "Deny"
   end

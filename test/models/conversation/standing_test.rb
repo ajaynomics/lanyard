@@ -93,6 +93,20 @@ class Conversation::StandingTest < ActiveSupport::TestCase
     assert_empty capture_turbo_stream_broadcasts([ @user.personal_workspace, :conversations ]) { branch.update!(status: "running") }
   end
 
+  test "a row drawn alone asks for its newest card each time it is drawn" do
+    # Another copy of the thread, as a job or another request holds, changes its cards.
+    elsewhere = Conversation.find(@conversation.id) # tenancy-ok: the same thread, loaded again
+    ask = ->(question) { elsewhere.invocations.create!(task_id: "7", call_id: "toolu_#{question.hash.abs}", tool_name: "ask_person",
+      arguments: { "question" => question }, digest: question, state: "awaiting_person", expires_at: 1.day.from_now) }
+
+    ask.("Lunch?")
+    assert_equal "Lunch?", @conversation.waiting_for
+    ask.("Dinner?")
+    assert_equal "Dinner?", @conversation.waiting_for
+    elsewhere.invocations.update_all(state: "succeeded")
+    assert_nil @conversation.waiting_for
+  end
+
   test "the row says what the agent needs, why it stopped, and what it is doing" do
     payload = invocation_payload(@conversation, tool: "ask_person", arguments: { "question" => "Tea or coffee?", "options" => %w[ Tea Coffee ] }, call_id: "c1")
     Invocation.receive(@conversation, task_id: 7, call_id: "c1", tool: "ask_person", arguments: payload[:arguments], digest: payload[:digest])

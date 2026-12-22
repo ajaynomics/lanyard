@@ -15,10 +15,7 @@ class SelfInstructionPermissionsTest < ActionDispatch::IntegrationTest
 
   teardown { remove_sidecar_settings }
 
-  test "an old opt-out under broad install approval still needs a card until explicitly enabled" do
-    @agent.class.with_connection do |connection|
-      connection.update("UPDATE agents SET asks_every_instruction_change = #{connection.quote(false)} WHERE id = #{@agent.id}")
-    end
+  test "under broad install approval an instruction change still needs a card until explicitly enabled" do
     with_setting(:app, :approvals, "allow") do
       assert change("Help the gardener.").awaiting_person?
     end

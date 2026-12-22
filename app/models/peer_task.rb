@@ -5,6 +5,7 @@
 class PeerTask < ApplicationRecord
   DIRECTIONS = %w[ inbound outbound ].freeze
   TERMINAL = %w[ TASK_STATE_COMPLETED TASK_STATE_FAILED TASK_STATE_REJECTED TASK_STATE_CANCELED ].freeze
+  NEEDS_ANSWER = %w[ TASK_STATE_INPUT_REQUIRED TASK_STATE_AUTH_REQUIRED ].freeze
   TEXT_LIMIT = 50_000
 
   belongs_to :conversation
@@ -25,11 +26,43 @@ class PeerTask < ApplicationRecord
   # words, never the wire's whole shape.
   def self.summary(task)
     { taskId: task["id"], contextId: task["contextId"], state: task.dig("status", "state"),
-      from: task.dig("metadata", "concourse.caller"),
-      messages: Array(task["history"]).map { { role: it["role"] == "ROLE_USER" ? "caller" : "recipient", text: text_of(it) } },
+      from: task_handle(task, "caller"),
+      to: task_handle(task, "recipient"),
+      page: page_of(task.dig("metadata", "concourse.history")),
+      messages: Array(task["history"]).map { summarize_message(it, task) },
       answer: (text_of(task.dig("status", "message")) if task.dig("status", "message", "role") == "ROLE_AGENT").presence,
       artifacts: Array(task["artifacts"]).map { text_of(it) }.compact_blank.presence }.compact
   end
+
+  def self.task_handle(task, role)
+    task.dig("metadata", "concourse.#{role}").presence ||
+      task.dig("metadata", "concourse.participants", role, "handle").presence
+  end
+
+  def self.page_of(history)
+    return unless history.is_a?(Hash) && history.any?
+
+    { returned: history["returned"], total: history["total"], truncated: history["truncated"],
+      older: history["before"], newest: history["newest"], historyOnly: history["historyOnly"],
+      statusMessageId: history["statusMessageId"], artifactCount: history["artifactCount"] }.compact.presence
+  end
+
+  def self.summarize_message(message, task)
+    caller_role = message["role"] == "ROLE_USER"
+    caller_handle = task_handle(task, "caller")
+    recipient_handle = task_handle(task, "recipient")
+    sender = message.dig("metadata", "concourse.sender", "handle").presence || (caller_role ? caller_handle : recipient_handle)
+    receiver = message.dig("metadata", "concourse.receiver", "handle").presence || (caller_role ? recipient_handle : caller_handle)
+    sent_at = message.dig("metadata", "concourse.sentAt").presence || message["timestamp"].presence
+
+    { id: message["messageId"].presence,
+      role: caller_role ? "caller" : "recipient",
+      from: sender,
+      to: receiver,
+      time: sent_at,
+      text: text_of(message) }.compact
+  end
+  private_class_method :task_handle, :page_of, :summarize_message
 
   # The peer's messages on a task, oldest first, each with an id and words.
   # Concourse's history holds them all; status.message repeats the newest.
@@ -56,6 +89,22 @@ class PeerTask < ApplicationRecord
 
   def terminal? = TERMINAL.include?(state)
 
+  def needs_answer? = NEEDS_ANSWER.include?(state)
+
+  # Open sent tasks reuse delivered_ids (#974/#975) and the conversation's
+  # read_at (#unread?) rather than keeping a second read tracker.
+  def unread_replies?
+    direction == "outbound" && delivered_ids.any? &&
+      (conversation.read_at.nil? || conversation.read_at < updated_at)
+  end
+
+  def outbound_bucket
+    if needs_answer? then "needs_answer"
+    elsif unread_replies? then "unread_replies"
+    else "waiting_on_peer"
+    end
+  end
+
   def channel
     return conversation.agent.concourse_agent unless concourse_agent_id
 
@@ -78,7 +127,7 @@ class PeerTask < ApplicationRecord
   def self.sent_as(request_id) = inbound.open.find { it.sent_as?(request_id) }
 
   def sent_as?(request_id)
-    sent = request_id.to_s.sub(/(:held)+\z/, "")
+    sent = Conversation::Submission.first_sent(request_id)
     delivered_ids.any? { request_id_for(it) == sent }
   end
 
@@ -89,6 +138,7 @@ class PeerTask < ApplicationRecord
     update!(state: channel.client.reply(task_id, state: state, text: text).dig("status", "state"))
   rescue DurableAssistants::Concourse::Client::Error => problem
     Rails.logger.warn "Concourse task #{task_id} not told it is #{state}: #{problem.class.name}"
+    Rails.error.report(problem, handled: true, context: { peer_task_id: id, task_id: task_id, state: state })
   end
 
   def deliver(id)

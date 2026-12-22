@@ -40,17 +40,33 @@ class ModelLimits
     most && LEVELS.index(level).to_i > LEVELS.index(most) ? most : level
   end
 
+  # Nearest gateway credential across the paying agent, workspace, and workspace owner,
+  # sharing one owner-scoped query with `own_credential?` and `ModelCatalog`.
+  def gateway_credential
+    owned_credentials.find(&:gateway?)
+  end
+
+  def owned_credentials
+    @owned_credentials ||= if @paying
+      owners = [ @paying, @paying.workspace, @paying.workspace&.owner, (@paying.workspace&.owner&.personal_workspace if @paying.taken_at) ].uniq
+      Credential.for_owners(owners)
+    else
+      []
+    end
+  end
+
   private
     # The install's "off" spares its own account. A model run on the agent's
     # own sign-in or key (Agent#thinking_credential_for), Claude or GPT, isn't
     # held to it; the install's thinking caps still are.
     def install_for(id)
-      return @install unless Credential.kinds_for(id).any? && own_credential?(id)
+      return @install unless top_in(@install, id) == "off" && Credential.kinds_for(id).any? && own_credential?(id)
       @install.to_h.select { |_, most| LEVELS.include?(most) && most != "off" }
     end
 
     def own_credential?(id)
-      (@own_credential ||= {}).fetch(id) { @own_credential[id] = @paying&.thinking_credential_for(id).present? }
+      kinds = Credential.kinds_for(id)
+      owned_credentials.any? { kinds.include?(it.kind) && it.serves_gateway_model?(id) }
     end
 
     # A value that is no level, set by hand in the install's JSON, counts as off.

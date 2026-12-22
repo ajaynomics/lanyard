@@ -5,6 +5,8 @@
 # voip.ms refuses, or an area code with nothing free, counts as empty, so the
 # search moves on; nothing is bought here.
 class PhoneNumberOrder::Search
+  attr_reader :last_error
+
   def initialize(voipms, place, random)
     @voipms, @place, @random = voipms, place || PhoneNumberOrder::Place.new, random
   end
@@ -31,6 +33,7 @@ class PhoneNumberOrder::Search
     def listing(where)
       yield
     rescue DurableAssistants::Voipms::Error => error
+      @last_error = error
       Rails.logger.warn("No numbers listed for #{where}: #{error.message}; looking elsewhere")
       []
     end

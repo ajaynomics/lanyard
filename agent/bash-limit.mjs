@@ -10,10 +10,19 @@
 // SSH (the pi-env daemon, which kills the group with SIGKILL). So a pipeline
 // and what it sent to the background end with it.
 import { num, obj, opt, str } from '@earendil-works/pi-schema';
-import { defineExtension, wrapTool } from '@earendil-works/pi-durable';
+import { boundOutput } from '@earendil-works/chord/output';
+import { defineExtension, hook, ToolTask, wrapTool } from '@earendil-works/pi-durable';
+
+// Direct bash's own retained-tail cap (DEFAULT_MAX_BYTES and DEFAULT_MAX_LINES
+// in pi-durable/dist/truncate.js:11-12, not exported by @earendil-works/pi-durable).
+const BASH_OUTPUT_LIMITS = Object.freeze({ maxBytes: 50 * 1024, maxLines: 2000, retain: 'tail' });
 
 export const BASH_DEFAULT_TIMEOUT_SECONDS = 600;
-export const BASH_TIMEOUT_CAP_SECONDS = 3600;
+// The cap is the default: longer work goes to a background helper, whose bash
+// has the same cap (subagent.mjs helperExtensions), or runs under nohup and is checked
+// (an agent, not a helper, may also run it with background: true, bash-tasks.mjs);
+// the run's quiet limit is 12 min (Conversation::QUIET_LIMIT).
+export const BASH_TIMEOUT_CAP_SECONDS = 600;
 
 // A longer timeout is cut to the cap rather than refused: a refusal costs the
 // model a turn, and one that retries without a timeout gets less time, not more.
@@ -39,22 +48,45 @@ export function bashLimit({ defaultSeconds = BASH_DEFAULT_TIMEOUT_SECONDS } = {}
     description: `${bash.description.replace(/ ?Optionally provide a timeout in seconds\.$/, '')} ${limitsSaid(defaultSeconds)}`,
     parameters: obj({
       command: str({ description: 'Bash command to execute' }),
-      timeout: opt(num({ description: `Timeout in seconds (optional; default ${defaultSeconds}, at most ${BASH_TIMEOUT_CAP_SECONDS})` }))
+      timeout: opt(num({ description: `Timeout in seconds (optional; default ${defaultSeconds}, at most ${BASH_TIMEOUT_CAP_SECONDS})` })),
+      // Shown to the person in place of the command (Rails' call_title); the shell never sees it.
+      summary: opt(str({ description: 'What the command is for, in 2 to 6 words for the person watching, e.g. "Check git status" (optional)' }))
     }, { open: true }),
-    async execute(args, api, context) {
+    async execute({ summary: _summary, background, ...args }, api, context) {
+      // Where background commands are on, bash-tasks.mjs takes this first; here, it is not run at all.
+      if (background === true) return { isError: true, diagnostics: [{ severity: 'error', code: 'refused',
+        message: 'Background commands are not available here. Run it without background, or with nohup and & and check on it.' }] };
       const timeout = bashTimeout(args.timeout, defaultSeconds);
       try {
         return await bash.execute({ ...args, timeout }, api, context);
       } catch (error) {
         // Pi Durable throws this text for its timeout and nothing else.
         if (error?.message !== `Command timed out after ${timeout} seconds`) throw error;
-        const given = args.timeout === undefined ? 'the limit when no timeout is given' :
-          timeout === args.timeout ? 'the timeout it was given' : `the most a command may run (it asked for ${duration(args.timeout)})`;
-        // No output here: the result keeps what the command printed so far.
-        return { isError: true, diagnostics: [{ severity: 'error', code: 'timeout',
-          message: `bash stopped this command after ${duration(timeout)}, ${given}, and ended everything it started. ` +
-            `Narrow the command, or give a timeout of up to ${duration(BASH_TIMEOUT_CAP_SECONDS)}.` }] };
+        const retained = api.retainedOutput?.().text;
+        // Never a silent end: plain words, and the way to run longer work. No
+        // output here: the result keeps what the command printed so far.
+        const result = { isError: true, diagnostics: [{ severity: 'error', code: 'timeout',
+          message: `bash timed out after ${duration(timeout)}. Run long commands in the background: if you have helpers, ` +
+            'start one with subagent, background: true, in a call of its own. Its commands have the same limit, so it splits the work ' +
+            'or runs it with nohup and &. Its answer comes back to you as a message, so you need not check on it. ' +
+            'Without helpers, use nohup and & and check on them.' }] };
+        return retained ? { ...result, details: { timedOutOutput: retained } } : result;
       }
     }
-  }))] });
+  }))], hooks: [hook(ToolTask, {
+    // Nested calls (codemode) drop result.output in nestedResult(), so carry the
+    // retained tail on the timeout diagnostic while keeping the call rejecting.
+    afterTool: async (call, result) => {
+      if (call.name !== 'bash' || !result.details || !Object.hasOwn(result.details, 'timedOutOutput')) return undefined;
+      const { timedOutOutput: raw, ...rest } = result.details;
+      const details = Object.keys(rest).length ? rest : undefined;
+      if (!call.parent || !result.isError || !raw) return { ...result, details };
+      const index = (result.diagnostics ?? []).findIndex(d => d.severity === 'error' && d.code === 'timeout');
+      if (index < 0) return { ...result, details };
+      const { text } = boundOutput(raw, BASH_OUTPUT_LIMITS);
+      if (!text) return { ...result, details };
+      const diagnostics = result.diagnostics.map((d, i) => i === index ? { ...d, message: `${d.message}\n\n${text}` } : d);
+      return { ...result, details, diagnostics };
+    }
+  })] });
 }

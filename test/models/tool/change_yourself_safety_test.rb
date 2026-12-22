@@ -17,8 +17,8 @@ class Tool::ChangeYourselfSafetyTest < ActiveSupport::TestCase
       target = store(scope, "Write short replies.")
       @agent.permissions.create!(tool_name: "change_yourself", granted_by: @owner)
       args = { "edits" => [ { "find" => "short", "replace" => "direct" } ] }
-      [ [ :approvals, "allow" ], [ :approve_everything, true ] ].each do |setting, value|
-        with_setting(:app, setting, value) { assert_approval_required(target, scope, args, setting.to_s) }
+      [ [ :approvals, "allow" ], [ :approvals, "everything" ] ].each do |setting, value|
+        with_setting(:app, setting, value) { assert_approval_required(target, scope, args, "#{setting}=#{value}") }
       end
       @workspace.update!(approval_policy: "everything")
       assert_approval_required(target, scope, args, "workspace-default")

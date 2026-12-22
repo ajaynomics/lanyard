@@ -1,0 +1,20 @@
+<%# Her one step left, by where her assistant stands: still getting her number, with her address until then
+    once her mailbox is there; or her number ready, the code to type. Confirmed, there is no step (HomeController). -%>
+<%# locals: (phone:) -%>
+<% agent = phone.agent %>
+<div class="home__step">
+  <% if agent.phone_number.nil? %>
+    <p><%= agent.name %> is getting her phone number. When it’s ready, she’ll text <%= phone.label %> a code. Type it in here to finish.</p>
+    <% if agent.mailbox_created_at && agent.email_address %>
+      <p>Until then, email her at <%= mail_to agent.email_address %>.</p>
+    <% end %>
+  <% else %>
+    <p>One step left: type the code <%= agent.name %> texted to <%= phone.label %>.</p>
+    <%= link_to "Enter the code", setup_path, class: "button" %>
+    <%# Her number came while her code was held, by a way that never texted it: she sends it herself, as on /setup. -%>
+    <% if phone.held? %>
+      <%= button_to "Didn’t get it? Send a new code", settings_approval_phone_path, params: { approval_phone: { number: phone.number }, setup: 1 },
+            class: "button", data: { variant: "link" }, form_class: "inline" %>
+    <% end %>
+  <% end %>
+</div>

@@ -16,6 +16,7 @@ class ScreenPassesController < ApplicationController
   before_action :set_pass
 
   def show
+    return over(:unknown) unless @pass
     if websocket?
       return head :not_found unless @pass.live? && @pass.viewer?(viewer_key)
       return head :service_unavailable if held?
@@ -25,7 +26,7 @@ class ScreenPassesController < ApplicationController
 
     return over(@pass.why_over) unless @pass.live?
     unless @pass.viewer?(viewer_key)
-      return over(:elsewhere) if @pass.opened_at
+      return elsewhere if @pass.opened_at
       return render :claim
     end
     @held = held?
@@ -37,7 +38,7 @@ class ScreenPassesController < ApplicationController
   def claim
     return over(@pass.why_over) unless @pass.live?
     unless @pass.viewer?(viewer_key)
-      key = @pass.open! or return over(:elsewhere)
+      key = @pass.open! or return elsewhere
       cookies.encrypted[cookie_name] = { value: key, expires: @pass.expires_at, httponly: true, same_site: :strict, secure: request.ssl? }
     end
     redirect_to screen_pass_path(params[:token]), status: :see_other
@@ -50,9 +51,11 @@ class ScreenPassesController < ApplicationController
   end
 
   private
+    # A token no pass has is not found, but for its page, which reads as an ended link's (#show).
     def set_pass
-      @pass = ScreenPass.find_by_token(params[:token]) or raise ActiveRecord::RecordNotFound # tenancy-ok: the token is the visitor's whole claim, to one pass
-      @conversation = @pass.conversation
+      @pass = ScreenPass.find_by_token(params[:token]) # tenancy-ok: the token is the visitor's whole claim, to one pass
+      raise ActiveRecord::RecordNotFound unless @pass || (action_name == "show" && !websocket?)
+      @conversation = @pass&.conversation
     end
 
     def held? = @conversation.agent.computer&.held? || !@conversation.shareable_screen?
@@ -61,8 +64,14 @@ class ScreenPassesController < ApplicationController
 
     def viewer_key = cookies.encrypted[cookie_name]
 
+    # Over, by time, by Done or by its owner, or never a link: one page, the same for each, naming no one. Its
+    # page answers 200, to a GET or a link checker's HEAD, as a carrier's reviewer opens a filed sample link
+    # (Telnyx::CampaignPayload); the button, pressed late, is refused.
     def over(why)
       @why = why
-      render :over, status: :gone
+      render :over, status: request.get? || request.head? ? :ok : :gone
     end
+
+    # Opened already, on another device.
+    def elsewhere = render(:elsewhere, status: :gone)
 end

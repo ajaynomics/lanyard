@@ -3,13 +3,13 @@ source "https://rubygems.org"
 # Edge Rails, one pinned commit for every app. Upgrade the
 # ref in the template and in all apps together.
 # Lanyard temporarily ahead of the shared pin for the 4 Nov security fixes; re-align by 2026-11-24
-gem "rails", github: "rails/rails", ref: "6782df4a5e14aeea04a5a66cb4f3628b34f88f86"
+gem "rails", github: "rails/rails", ref: "769a5e1a1b5752bc68a3422d0f5e0148d0525dbc"
 # The modern asset pipeline for Rails [https://github.com/rails/propshaft]
 gem "propshaft"
 # Use sqlite3 as the database for Active Record
 gem "sqlite3", ">= 2.1"
 # Optional PostgreSQL adapter for the four Rails stores.
-gem "pg", "1.7.0", require: false
+gem "pg", "1.7.1", require: false
 # Fiber-per-request server. Replaces Puma and Thruster.
 gem "falcon", ">= 0.57.0"
 # Load the release vault in Rails without passing secrets to another process.
@@ -51,12 +51,12 @@ gem "json_schemer", "~> 2.4"
 # Outside tools: Rails is the client of an agent's remote MCP servers (app/models/mcp_server.rb).
 # The SDK loads Faraday and the SSE parser on demand without declaring either.
 # Exact: McpServer::HttpTransport overrides a private method of it (no public hook).
-gem "mcp", "1.10.0"
+gem "mcp", "1.14.0"
 gem "faraday", "~> 2.0"
 gem "event_stream_parser"
 
 # Renders the assistant's committed Markdown; the result is sanitized (ui/_markdown).
-gem "commonmarker", "~> 2.0"
+gem "commonmarker", "~> 3.0"
 
 # Reads a skill uploaded as a zip, each entry only up to its limit (Skill::Folder).
 gem "rubyzip", "~> 3.0"
@@ -65,12 +65,15 @@ gem "rubyzip", "~> 3.0"
 gem "async-websocket", "~> 0.30.2"
 
 # Calendar events and tasks, read and written over CalDAV (lib/durable_assistants/caldav.rb).
-gem "icalendar", "~> 2.13"
+gem "icalendar", "~> 2.14"
 # Repeats the server leaves unexpanded, a task's, for its alarms (Agent::Alarm); icalendar already needs it.
-gem "ice_cube", "~> 0.17"
+gem "ice_cube", "~> 0.18"
 
 # Notifications to the person's devices, encrypted to each browser (app/models/push/subscription.rb).
 gem "web-push", "~> 3.1"
+
+# Telnyx signs its text events with ed25519 (DurableAssistants::Telnyx.verified_event).
+gem "ed25519", "~> 1.4"
 
 # Errors to the shared GlitchTip. Inert without a DSN.
 gem "sentry-rails"

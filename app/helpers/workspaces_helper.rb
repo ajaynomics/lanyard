@@ -21,4 +21,15 @@ module WorkspacesHelper
   end
 
   def accent_hue_name(hue) = ACCENT_HUES.fetch(hue) { "Hue #{hue}" }
+
+  # A self-serve owner's home card asks her to connect Google Calendar, as the
+  # chips name a connector, until one is: never "checking" or "nothing coming up"
+  # for a calendar she hasn't connected.
+  def connect_google_calendar?(workspace)
+    workspace.self_serve? && workspace.mcp_servers.global.none? { it.google == :calendar && it.status == "ok" }
+  end
+
+  def connect_google_calendar_line(workspace)
+    tag.p(link_to("Connect Google Calendar to see her week here.", workspace_connectors_path(workspace)), class: "home-calendar__none")
+  end
 end

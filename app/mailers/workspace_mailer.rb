@@ -12,6 +12,14 @@ class WorkspaceMailer < ApplicationMailer
       **{ from: domain&.app_from, delivery_method_options: domain&.delivery_options }.compact
   end
 
+  # To one install admin, an invitation waiting for one (Workspace::Invitation#ask_admins): who invited whom, and the way to
+  # Settings > Invitations, where Approve is. From the install: who comes in is the install's to decide.
+  def invitation_waiting(invitation, to:)
+    @invitation = invitation
+    @url = settings_invitations_url
+    mail to: to, subject: "Approve #{invitation.inviter}’s invitation to #{invitation.workspace}"
+  end
+
   # To its owner, the link to her export (WorkspaceExportJob), signed for her
   # alone, for a day.
   def export_ready(workspace)
@@ -20,5 +28,21 @@ class WorkspaceMailer < ApplicationMailer
     domain = workspace.mail_domain
     mail to: workspace.owner.email, subject: "Your export of #{workspace} is ready",
       **{ from: domain&.app_from, delivery_method_options: domain&.delivery_options }.compact
+  end
+
+  # To its owner, an agent's connect link (Tool::LinkToConnect), from the install, never from the agent's own mailbox.
+  # Her onboarding follow-up, for an owner with no confirmed cell (Agent::Onboarding#nudge!).
+  def onboarding_nudge(workspace, subject:, body:)
+    domain = workspace.mail_domain
+    mail(to: workspace.owner.email, subject: subject, **{ from: domain&.app_from, delivery_method_options: domain&.delivery_options }.compact) do
+      it.text { render plain: "#{body}\n" }
+    end
+  end
+
+  def connect_link(workspace, link, subject:)
+    domain = workspace.mail_domain
+    mail(to: workspace.owner.email, subject: subject, **{ from: domain&.app_from, delivery_method_options: domain&.delivery_options }.compact) do
+      it.text { render plain: "#{link}\n" }
+    end
   end
 end

@@ -2,6 +2,7 @@ require "test_helper"
 require_relative "../../test_helpers/agent_test_helper"
 require_relative "../../test_helpers/email_test_helper"
 require_relative "../../test_helpers/push_test_helper"
+require_relative "../../test_helpers/voipms_test_helper"
 
 # What a person hears about while away: an agent that needs them (a card
 # starts waiting) and an agent that finished a reply. Nothing else, nothing
@@ -10,6 +11,7 @@ class Conversation::NotifiableTest < ActiveSupport::TestCase
   include AgentTestHelper
   include EmailTestHelper
   include PushTestHelper
+  include VoipmsTestHelper
   include ActiveJob::TestHelper
 
   setup do
@@ -94,6 +96,169 @@ class Conversation::NotifiableTest < ActiveSupport::TestCase
     ActionMailer::Base.deliveries.clear
     perform_enqueued_jobs(only: MailDeliveryJob) { send_email("c2") }
     assert_no_match(/hotel@acme|Two nights/, ActionMailer::Base.deliveries.sole.body.to_s)
+  end
+
+  # Headless first: an approval must reach its owner off the app, and a notice
+  # can go unseen. With a device, an approval is mailed too only where the agent
+  # is headless (Delivery): one with no confirmed cell, or one whose cell the card is too
+  # big to text on an agent that texts cards. The mail links to the card
+  # through the sign-in; a question or sign-in stays the device's.
+  test "with a device, a headless owner is notified of an approval and mailed it with the sign-in link; a question only notified" do
+    with_texting_agent do
+      perform_enqueued_jobs(only: MailDeliveryJob) { send_email("c1") }
+      assert_equal "needs_you", sole_notice[:kind]
+      assert_equal [ [ @robin.email ] ], ActionMailer::Base.deliveries.map(&:to), "mailed too"
+      body = ActionMailer::Base.deliveries.sole.body.decoded
+      assert_includes body, "Answer here: #{approval_link(@conversation.invocations.sole)}"
+      assert_no_match %r{approval_links}, body
+
+      clear_enqueued_jobs
+      ActionMailer::Base.deliveries.clear
+      perform_enqueued_jobs(only: MailDeliveryJob) { receive("ask_person", { "question" => "Tea or coffee?" }, call_id: "c2") }
+      assert_equal "needs_you", sole_notice[:kind]
+      assert_empty ActionMailer::Base.deliveries
+    end
+  end
+
+  # If I miss something (users.when_missed): Then text me texts what fits and mails what doesn't; App only keeps it in the app.
+  test "with a device and a confirmed cell: on Then text me a card too big to text is mailed and a texted one isn't; on App only, it stays in the app" do
+    with_texting_agent do
+      ApprovalPhone.create!(user: @robin, agent: @agent, number: "6045550199", confirmed_at: Time.current, texts_agreed_at: Time.current)
+      @robin.reload
+      assert_no_enqueued_jobs(only: MailDeliveryJob) { send_email("small") }
+
+      long = "Two nights at the Larch. " * 60
+      perform_enqueued_jobs(only: MailDeliveryJob) { send_email("long", body: long) }
+      assert_not Invocation::Card.new(@conversation.invocations.find_by!(call_id: "long")).small?
+      assert_equal 1, ActionMailer::Base.deliveries.size, "too big to text, so mailed"
+
+      @robin.update!(when_missed: "app")
+      assert_no_enqueued_jobs(only: MailDeliveryJob) { send_email("long_no_texts", body: long) }
+    end
+  end
+
+  # What she sees is the card in her inbox, with its way in, and no text.
+  test "with a device and a confirmed cell, Then email me mails an approval, even one small enough to text, and texts none" do
+    with_texting_agent do
+      ApprovalPhone.create!(user: @robin, agent: @agent, number: "6045550199", confirmed_at: Time.current, texts_agreed_at: Time.current)
+      @robin.update!(when_missed: "email")
+      @agent.update_column(:texts_approvals, true)
+      @conversation.agent.reload
+      perform_enqueued_jobs(only: MailDeliveryJob) { send_email("small") }
+      card = @conversation.invocations.find_by!(call_id: "small")
+      assert Invocation::Card.new(card).small?, "small enough to text"
+      mail = ActionMailer::Base.deliveries.sole
+      assert_equal [ @robin.email ], mail.to
+      assert_equal "Iris: #{card.card_title}", mail.subject
+      assert_includes mail.body.decoded, "Answer here: #{approval_link(card)}"
+      assert_empty ApprovalText.all, "and no text, whatever the agent's old switch"
+      assert_equal "needs_you", sole_notice[:kind], "the app's notice first"
+    end
+  end
+
+  # With no device signed in, App only still emails, said under it (Settings, Notifications).
+  test "App only keeps an approval in the app while a device is notified, and mails it once none can be" do
+    with_texting_agent do
+      @robin.update!(when_missed: "app")
+      assert_no_enqueued_jobs(only: MailDeliveryJob) { send_email("c1") }
+
+      @robin.push_subscriptions.delete_all
+      assert_enqueued_jobs(1, only: MailDeliveryJob) { send_email("c2") }
+    end
+  end
+
+  test "with a device and no confirmed cell, an approval is mailed on Then text me, whatever the agent's old switch" do
+    with_texting_agent do
+      @agent.update_column(:texts_approvals, false)
+      @conversation.agent.reload
+      assert_nil @robin.approval_phone
+      assert_enqueued_jobs(1, only: MailDeliveryJob) { send_email("c1") }
+    end
+  end
+
+  test "with a device and a confirmed cell that agreed to no texts, an approval is mailed on Then text me, as with no cell" do
+    with_texting_agent do
+      @agent.update_column(:texts_approvals, false)
+      @conversation.agent.reload
+      ApprovalPhone.create!(user: @robin, agent: @agent, number: "6045550199", confirmed_at: Time.current)
+      @robin.reload
+      assert_enqueued_jobs(1, only: MailDeliveryJob) { send_email("c1") }
+      assert_equal "needs_you", sole_notice[:kind], "the app's notice too"
+    end
+  end
+
+  # Headless is the agent's Delivery, not its number. An agent
+  # that isn't headless gives a card to her device alone: If I miss something sends it on only once no device gets it.
+  test "with a device, an agent with a number that isn't headless keeps an approval in the app on Then email me: the notice, no mail, no text" do
+    with_texting_agent(headless: false) do
+      ApprovalPhone.create!(user: @robin, agent: @agent, number: "6045550199", confirmed_at: Time.current, texts_agreed_at: Time.current)
+      @robin.update!(when_missed: "email")
+      assert @agent.texts?
+      assert_no_enqueued_jobs(only: MailDeliveryJob) { send_email("small") }
+      assert_no_enqueued_jobs(only: MailDeliveryJob) { send_email("long", body: "Two nights at the Larch. " * 60) }
+      assert_equal 2, notices_of_kind("needs_you").size, "the app's notice, for each"
+      assert_empty ApprovalText.all
+    end
+  end
+
+  test "with a device, an agent with a number that isn't headless texts no card on Then text me, and mails none" do
+    with_texting_agent(headless: false) do
+      ApprovalPhone.create!(user: @robin, agent: @agent, number: "6045550199", confirmed_at: Time.current, texts_agreed_at: Time.current)
+      @robin.reload
+      assert_no_enqueued_jobs(only: MailDeliveryJob) { send_email("small") }
+      card = @conversation.invocations.find_by!(call_id: "small")
+      assert Invocation::Card.new(card).small?, "small enough to text"
+      assert_not ApprovalText.offered?(card, @robin)
+      assert_empty ApprovalText.all, "no text to her cell"
+      assert_no_enqueued_jobs(only: MailDeliveryJob) { receive("ask_person", { "question" => "Tea or coffee?" }, call_id: "q") }
+      assert_empty ApprovalText.all, "nor a question"
+    end
+  end
+
+  test "with no device, an agent that isn't headless sends a card on as If I miss something says: texted on Then text me, mailed on Then email me" do
+    with_texting_agent(headless: false) do
+      @robin.push_subscriptions.delete_all
+      ApprovalPhone.create!(user: @robin, agent: @agent, number: "6045550199", confirmed_at: Time.current, texts_agreed_at: Time.current)
+      @robin.reload
+      send_email("texted")
+      assert ApprovalText.exists?(invocation: @conversation.invocations.find_by!(call_id: "texted"), user: @robin), "texted"
+
+      @robin.update!(when_missed: "email")
+      assert_enqueued_jobs(1, only: MailDeliveryJob) { send_email("mailed") }
+      assert_not ApprovalText.exists?(invocation: @conversation.invocations.find_by!(call_id: "mailed")), "and not texted"
+    end
+  end
+
+  # What is sent goes by the devices she has as it's sent, not as it was queued (Delivery.sends_on?).
+  test "a card queued while she had no device isn't sent once one gets notifications: neither its text nor its mail" do
+    with_texting_agent(headless: false) do
+      @robin.push_subscriptions.delete_all
+      ApprovalPhone.create!(user: @robin, agent: @agent, number: "6045550199", confirmed_at: Time.current, texts_agreed_at: Time.current)
+      @robin.reload
+      forms = stub_voipms
+
+      send_email("before")
+      perform_enqueued_jobs(only: [ ApprovalTextJob, MailDeliveryJob ])
+      assert_equal 1, texts_in(forms).size, "with no device, texted"
+      assert_equal [ [ @robin.email ] ], ActionMailer::Base.deliveries.map(&:to), "and mailed"
+      ActionMailer::Base.deliveries.clear
+
+      send_email("queued")
+      assert ApprovalText.exists?(invocation: @conversation.invocations.find_by!(call_id: "queued")), "queued with no device"
+      subscribe(@robin)
+      perform_enqueued_jobs(only: [ ApprovalTextJob, MailDeliveryJob ])
+      assert_equal 1, texts_in(forms).size, "not texted once a device gets notifications"
+      assert_empty ActionMailer::Base.deliveries, "nor mailed"
+
+      ApprovalTextJob.perform_now(ApprovalText.find_by!(invocation: @conversation.invocations.find_by!(call_id: "before")), "yes")
+      assert_equal [ "Got it. Iris is going ahead." ], texts_in(forms).drop(1), "a reply to her own text still goes"
+    end
+  end
+
+  test "with a device, an agent with no number keeps its approvals in the app" do
+    assert_not @agent.texts?
+    assert_no_enqueued_jobs(only: MailDeliveryJob) { send_email("c1") }
+    assert_equal "needs_you", sole_notice[:kind]
   end
 
   test "a person with no device is mailed the card itself: what it asks, that it waits, and the way to it" do
@@ -192,6 +357,21 @@ class Conversation::NotifiableTest < ActiveSupport::TestCase
                    url: "/conversations/#{@conversation.id}", tag: "conversation-#{@conversation.id}", conversation_id: @conversation.id, badge: 0 }, sole_notice)
   end
 
+  test "an error's notice is each member's own line: the owner's to the owner, a member's to a member" do
+    club = Workspace.create!(name: "Book club").tap { it.memberships.create!(user: @robin, role: "owner") }
+    sam = create_user(name: "Sam").tap { club.memberships.create!(user: it, role: "member") }
+    subscribe(sam, endpoint: "#{PushTestHelper::ENDPOINT}-sam")
+    conversation = create_conversation(@robin.start_agent("Wren", workspace: club), durable_id: "13")
+    conversation.update!(status: "running", execution_status: "running", failure: "credential_missing")
+    I18n.backend.store_translations(:en, failure: { credential_missing: { owner: "the owner’s words.", member: "a member’s words." } })
+    conversation.settle(execution: "error")
+
+    told = notices.map { ActiveJob::Arguments.deserialize(it["arguments"]).then { |user, payload| [ user, payload[:body] ] } }
+    assert_equal [ [ @robin, "Stopped: the owner’s words." ], [ sam, "Stopped: a member’s words." ] ].sort_by { it.first.id }, told.sort_by { it.first.id }
+  ensure
+    I18n.reload!
+  end
+
   # A flaky model fails, something starts another run, and it fails again:
   # one notice until a run ends well or the person writes.
   test "an error is told once until something goes right: again only after a good run, or the person's own message" do
@@ -215,6 +395,32 @@ class Conversation::NotifiableTest < ActiveSupport::TestCase
     @conversation.submit("Try again", request_id: "m-1")
     @conversation.settle(execution: "error")
     assert_equal 3, notices.size, "the person wrote, then an error: told again"
+  ensure
+    remove_sidecar_settings
+  end
+
+  # The owner texts her assistant, the turn fails, she texts again and it fails again: she hears both. Only her own
+  # words start a new telling; someone else's mail or text between failures doesn't.
+  test "a repeat failure in the same thread still reaches the owner, when her own text or mail starts the turn" do
+    install_sidecar_settings
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 202, body: { id: 1 }.to_json)
+    stub_request(:get, "#{SIDECAR}/v1/conversations/12/entries").with(query: hash_including({})).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
+    @conversation.update!(failure: "rate_limited")
+    @conversation.settle(execution: "running")
+    @conversation.settle(execution: "error")
+    assert_equal 1, notices.size, "the first failure is told"
+
+    @conversation.receive("Still there?", from: "+15550100", via: "Text", request_id: "t-1", from_person: true)
+    @conversation.settle(execution: "error")
+    assert_equal 2, notices.size, "her text failed again, and she is told again"
+
+    @conversation.receive("Any news?", from: "dana@example.com", via: "Email", request_id: "e-2")
+    @conversation.settle(execution: "error")
+    assert_equal 2, notices.size, "someone else's mail between failures is not hers"
+
+    @conversation.receive("Try once more", from: "maya@example.com", via: "Email", request_id: "e-3", owners_own: true)
+    @conversation.settle(execution: "error")
+    assert_equal 3, notices.size, "her own mail, verified as hers, failed again: told again"
   ensure
     remove_sidecar_settings
   end
@@ -304,5 +510,22 @@ class Conversation::NotifiableTest < ActiveSupport::TestCase
 
     def approval_link(card) = "http://example.com/approvals/#{card.id}"
 
-    def send_email(call_id) = receive("send_email", { "to" => [ "hotel@acme.example" ], "subject" => "Friday", "body" => "Two nights." }, call_id: call_id)
+    def send_email(call_id, body: "Two nights.") = receive("send_email", { "to" => [ "hotel@acme.example" ], "subject" => "Friday", "body" => body }, call_id: call_id)
+
+    def notices_of_kind(kind)
+      enqueued_jobs.select { it["job_class"] == "Push::DeliveryJob" }.map { ActiveJob::Arguments.deserialize(it["arguments"]).last }
+        .select { it[:kind] == kind }
+    end
+
+    # An agent with a number on the install's voip.ms account, headless (Delivery) unless said otherwise.
+    def with_texting_agent(headless: true)
+      install_voipms_settings
+      @agent.update_columns(phone_number: "6475550123", delivery: (Delivery::HEADLESS if headless))
+      @robin.update!(when_missed: "text")
+      @conversation.agent.reload
+      ActionMailer::Base.deliveries.clear
+      yield
+    ensure
+      remove_voipms_settings
+    end
 end

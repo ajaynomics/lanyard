@@ -34,6 +34,20 @@ module Tool::Inviting
   # read, who would be mailed is unknown, so it asks rather than slipping past.
   def asks = (guests_known? && recipients.empty?) ? nil : super
 
+  # Where the workspace approves everything, a call that will mail a guest
+  # outside it still asks, as an outside message does; an Always with that
+  # guest covers it (Agent#allows_always?, read here: a calendar tool is no
+  # always_with_recipients one, so Agent#allows? never reaches it first; Train #44).
+  # Mail to its members alone runs unasked. Guests that
+  # can't be read may be outside ones, so then it asks too, whatever was granted,
+  # as #asks does. Every other policy decides as before.
+  def even_approving_everything? = mails_outside? || super
+
+  def mails_outside?
+    return false unless agent.approvals.everything?
+    !guests_known? || (recipients.any? { !agent.workspace.member_contact?(it) } && !agent.allows_always?(self))
+  end
+
   private
     # A tool that names people to invite says so; a delete names nobody.
     def invitees = []
@@ -58,9 +72,15 @@ module Tool::Inviting
         _, calendar = caldav.item(arguments["list"], arguments["id"])
         event = calendar.events.find { it.recurrence_id.nil? }
         event if event && CalendarInvite.organised_by?(event, own_address)
+      rescue DurableAssistants::Caldav::Unlisted
+        nil # The call itself refuses the list, so no one is mailed.
+      rescue DurableAssistants::Caldav::NotFound
+        nil # Nothing is there to mail about.
       rescue DurableAssistants::Caldav::Error => error
-        # Nothing is there to mail about; anything else leaves its guests unknown.
-        UNREADABLE unless error.status == 404
+        # Anything else leaves its guests unknown.
+        Rails.error.report(RuntimeError.new("Calendar event read failed (#{error.class.name})"),
+          handled: true, context: { agent_id: agent.id })
+        UNREADABLE
       end
     end
 
@@ -78,8 +98,8 @@ module Tool::Inviting
         (stored_event.summary.to_s.squish.presence if stored_event.is_a?(Icalendar::Event)) || "the event"
     end
 
-    def guests_in_words = recipients.any? ? recipients.to_sentence : "its guests"
-    def guests_take = recipients.one? ? "gets" : "get"
+    def guests_in_words(list = recipients) = list.any? ? list.to_sentence : "its guests"
+    def guests_take(list = recipients) = list.one? ? "gets" : "get"
 
     # An invitation is mail, so it counts against a self-serve workspace's daily new recipients (Workspace::OutboundContact).
     def invitation(invite)
@@ -97,6 +117,8 @@ module Tool::Inviting
       AgentMailer.invitation(agent, invite, message_id: message_id).deliver_now
     rescue *Tool::SendsMailOnce::MAY_HAVE_GONE => problem
       raise Tool::SendsMailOnce::Unanswered, problem.class.name
+    rescue Net::SMTPFatalError => error
+      raise Tool::Refusal, smtp_refusal(error, what: "no invitation was emailed")
     rescue Agent::MailAccount::SignInError, Agent::MailAccount::ReadOnly => problem
       raise Tool::Refusal, "#{problem.message.delete_suffix(".")}, so no invitation was emailed."
     end

@@ -21,14 +21,28 @@ module SettingsHelper
         ([ "all_agents", "All assistants", admin_agents_path ] if Current.admin?),
         ([ "workspaces", "Workspaces", workspaces_path ] unless self_serve),
         # The workspace's the person used last, which each page names; a group's menu in the agents list opens another's.
-        [ "connectors", self_serve ? "Connections" : "Connectors", workspace_connectors_path(Current.workspace) ],
+        [ "connectors", "Connections", workspace_connectors_path(Current.workspace) ],
         ([ "workspaces", "Your account", workspace_path(Current.workspace) ] if self_serve),
         ([ "helpers", "Helpers", workspace_helpers_path(Current.workspace) ] unless self_serve),
         ([ "usage", "Usage", workspace_usage_path(Current.workspace) ] unless self_serve),
         ([ "wallet", "Wallet", settings_wallet_path ] if DurableAssistants::Link.configured?)
       ].compact ],
-      [ self_serve ? "Your assistant" : "Agents", Current.workspace.agents.includes(:user).order(:name, :id).map { [ "agent", it.name, agent_page_path(it) ] } ]
+      [ self_serve ? "Your assistant" : "Agents", settings_workspace_agents.map { [ "agent", it.name, agent_page_path(it) ] } ]
     ]
+  end
+
+  def settings_workspace_agents
+    @settings_workspace_agents ||= Current.workspace.agents.includes(:user).order(:name, :id).to_a
+  end
+
+  # Where the current person connects a subscription, API key or gateway for
+  # this agent's workspace (matching the Models entry in settings_groups).
+  def model_setup_path(agent)
+    if Current.admin?
+      subscriptions_path
+    elsif agent.workspace.owner == Current.user
+      workspace_credentials_path(agent.workspace)
+    end
   end
 
   # Notifications on this phone as its page says them (settings/notifications),
@@ -64,9 +78,6 @@ module SettingsHelper
     id == "notifications" && notifications_status == "Off" ? "app-settings:" : path
   end
 
-  # The app's version and build, "0.1 (12)", from its user agent (AppDelegate: "Lanyard/0.1(12)").
-  def native_app_version = request.user_agent.to_s[%r{\bLanyard/([^\s;]+)}, 1]&.sub("(", " (")
-
   # An agent's sections, in the order its settings list them. Computer and
   # Channels only where the install offers one; Helpers where the agent has
   # them, or had. No Tools in a self-serve workspace (Agents::ToolsController). A self-serve owner's assistant
@@ -77,7 +88,7 @@ module SettingsHelper
     [
       [ "General", agent_page_path(agent) ],
       [ "Instructions", agent_section_path(agent, :instructions) ],
-      ([ "Tools", agent_section_path(agent, :tools) ] unless agent.workspace.self_serve?),
+      [ "Tools", agent_section_path(agent, :tools) ],
       [ "Skills", agent_section_path(agent, :skills) ],
       [ "Commands", agent_section_path(agent, :prompts) ],
       [ "Routines", agent_section_path(agent, :routines) ],
@@ -91,8 +102,14 @@ module SettingsHelper
     ].compact
   end
 
-  def channels?(agent) = agent.workspace.agents_mail? || DurableAssistants::Voipms.configured?(agent.voipms_account) || DurableAssistants::Caldav.configured? ||
+  def channels?(agent) = agent.workspace.agents_mail? || agent.carrier_configured? || DurableAssistants::Caldav.configured? ||
     DurableAssistants::Passbolt.configured?(agent) || DurableAssistants::Concourse.configured? || agent.campfire.configured? || gmail_inbox_settings?(agent)
+
+  # The sections shown on a self-serve "How to reach her" page, joined with "and" and no serial comma; nil if none.
+  def self_serve_channels_summary(email:, phone:, calendar:)
+    shown = [ ("email address" if email), ("phone number" if phone), ("calendar" if calendar) ].compact
+    "Her #{shown.to_sentence(two_words_connector: " and ", last_word_connector: " and ")}." if shown.any?
+  end
 
   def gmail_inbox_settings?(agent) = Agent::GmailInbox.owner_at_sign_in?(agent, Current.user, Current.session&.email)
 
@@ -132,29 +149,6 @@ module SettingsHelper
   # Out of the settings: to the open agent's thread, or the agents.
   def settings_out_path = @agent&.conversation ? conversation_page_path(@agent.conversation) : conversations_path
 
-  # A connector's status (McpServer#status) as a word and a colour.
-  CONNECTOR_STATUSES = { "ok" => [ "Connected", "connected" ], "needs_sign_in" => [ "Needs sign-in", "attention" ],
-    "failing" => [ "Error", "error" ], "off" => [ "Off", "off" ], "listing" => [ "Listing tools…", "off" ],
-    "no_computer" => [ "No computer", "attention" ] }.freeze
-
-  def connector_status(connector, conversation = nil)
-    word, kind = CONNECTOR_STATUSES.fetch(connector.status(conversation))
-    render "ui/status", text: word, kind: kind
-  end
-
-  # A connector added from the gallery shows as its service, with its own
-  # name beside when that is not the service's: "Gmail · gmail_work".
-  def connector_title(connector)
-    key, entry = connector.gallery
-    return connector.name unless entry
-    connector.name == key.to_s ? entry[:label] : "#{entry[:label]} · #{connector.name}"
-  end
-
-  def connector_logo(connector) = connector_tile(connector.gallery&.last&.dig(:label) || connector.name)
-
-  # A name for another account of a gallery service, free among the person's: gmail_2, gmail_3.
-  def free_connector_name(key, taken) = (2..).lazy.map { "#{key}_#{it}" }.find { !taken.include?(it) }
-
   private
     def settings_up
       case controller_path
@@ -165,7 +159,7 @@ module SettingsHelper
       when "agents/prompts" then action_name == "index" ? [ @agent.name, agent_page_path(@agent) ] : [ "Commands", agent_section_path(@agent, :prompts) ]
       when "conversations/connectors" then @agent.workspace.self_serve? ? [ @agent.name, agent_page_path(@agent) ] : [ "Tools", agent_section_path(@agent, :tools) ]
       when %r{\Aagents/} then [ @agent.name, agent_page_path(@agent) ]
-      when "connectors" then action_name == "show" ? [ Current.workspace.self_serve? ? "Connections" : "Connectors", workspace_connectors_path(Current.workspace) ] : [ "Settings", settings_path ]
+      when "connectors" then action_name == "show" ? [ "Connections", workspace_connectors_path(Current.workspace) ] : [ "Settings", settings_path ]
       else [ "Settings", settings_path ]
       end
     end

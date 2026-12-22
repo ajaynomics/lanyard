@@ -199,8 +199,12 @@ class Agents::ConcourseJoinsControllerTest < ActionDispatch::IntegrationTest
     callback = approve_on_concourse
     state = URI.decode_www_form(URI(callback).query).to_h["state"]
 
-    get concourse_callback_path(code: "code-99", state: state)
+    report = assert_error_reported(RuntimeError) { get concourse_callback_path(code: "code-99", state: state) }
 
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Concourse::Client::Error"
+    assert_equal({ agent_id: @agent.id, reason: "invalid_grant" }, report.context.slice(:agent_id, :reason))
+    assert_not_includes report.inspect, "code-99"
     assert_equal "Concourse refused the join (invalid_grant). Start again.", flash[:alert]
     assert_nil @agent.reload.concourse_agent
   end

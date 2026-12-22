@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
@@ -18,7 +18,7 @@ const ANSWER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', 'guest
 const QUESTION = 'What was the name of your first school?';
 const ANSWER = 'lighthouse-meadow-4410';
 const OTHER = 'harbour-willow-9182';
-const PASSWORD = 'correct-horse-battery-staple-7731';
+const PASSWORD = 'example-test-pass';
 const CALL = { actorId: '1', workspaceId: '2', conversationId: '3', taskId: 7, callId: 'toolu_1', tool: 'sign_in_with_saved_password', arguments: { name: 'Bank' } };
 const text = result => result.output.map(part => part.text).join('');
 
@@ -177,28 +177,38 @@ test('a security question is answered by a command whose environment alone has t
   const answers = [{ question: QUESTION, answer: ANSWER }];
   const step = { signIn: 'Bank', step: 'security_question' };
   const { runs, api } = sprite({ ok: true, url: 'https://bank.example/verify', sent: true });
-  const result = await fillSignIn(async () => ({ host: 'bank.example', answers }), CALL, step, api, {});
+  const result = await fillSignIn(async () => ({ site: SITE, answers }), CALL, step, api, {});
 
   assert.equal(text(result), 'Answered, and sent.');
   assert.deepEqual(runs[0].argv.slice(0, 3), ['node', '--input-type=module', '-e']);
-  assert.match(runs[0].argv[3], /function read\(sameSite, host\)/, 'the script travels with the call');
-  assert.deepEqual(JSON.parse(runs[0].env.AGENT_SIGN_IN), { host: 'bank.example', answers });
+  assert.match(runs[0].argv[3], /function read\(sameSite, origin\)/, 'the script travels with the call');
+  // Only the saved address's exact HTTPS origin goes with the answers: never a host, which a subdomain or another port would match.
+  assert.deepEqual(JSON.parse(runs[0].env.AGENT_SIGN_IN), { origin: 'https://bank.example', answers });
   assert.equal(JSON.stringify(runs[0].argv).includes(ANSWER), false);
 
-  const unknown = await fillSignIn(async () => ({ host: 'bank.example', answers }), CALL, step, sprite({ ok: false, question: 'Your favourite colour?' }).api, {});
+  const unknown = await fillSignIn(async () => ({ site: SITE, answers }), CALL, step, sprite({ ok: false, question: 'Your favourite colour?' }).api, {});
   assert.equal(unknown.isError, true);
   assert.match(text(unknown), /^No stored answer for: Your favourite colour\?\. Nothing was filled; ask the person/);
 
-  const noField = await fillSignIn(async () => ({ host: 'bank.example', answers }), CALL, step, sprite({ ok: false, error: 'No answer field was found on the page, so nothing was filled.' }).api, {});
+  const noField = await fillSignIn(async () => ({ site: SITE, answers }), CALL, step, sprite({ ok: false, error: 'No answer field was found on the page, so nothing was filled.' }).api, {});
   assert.match(text(noField), /No answer field/);
   for (const each of [result, unknown, noField]) assert.equal(JSON.stringify(each).includes(ANSWER), false);
+
+  // A saved address with no HTTPS origin answers nothing, and nothing runs.
+  for (const site of ['http://bank.example/login', 'https://reader@bank.example/login', '', undefined]) {
+    const none = sprite({ ok: true, url: 'https://bank.example/verify', sent: true });
+    const unsure = await fillSignIn(async () => ({ site, answers }), CALL, step, none.api, {});
+    assert.equal(unsure.isError, true, String(site));
+    assert.match(text(unsure), /^The saved sign-in has no site/, String(site));
+    assert.deepEqual(none.runs, [], `${site}: nothing runs`);
+  }
 });
 
 const answerOn = (home, cdp, signIn) => new Promise(resolve => {
   execFile(process.execPath, [ANSWER_SCRIPT], { env: { PATH: '/usr/bin:/bin', HOME: home, AGENT_CDP: cdp, AGENT_SIGN_IN: JSON.stringify(signIn) } },
     (error, stdout, stderr) => resolve({ code: error?.code ?? 0, reply: stdout ? JSON.parse(stdout) : null, stdout, stderr }));
 });
-const SAVED = { host: 'bank.example', answers: [{ question: 'Your first pet?', answer: OTHER }, { question: QUESTION, answer: ANSWER }] };
+const SAVED = { origin: 'https://bank.example', answers: [{ question: 'Your first pet?', answer: OTHER }, { question: QUESTION, answer: ANSWER }] };
 // The page reads as `shown`, then answers the fill with `{sent: true}`.
 const pageShowing = shown => (_expression, count) => (count === 1 ? {
   url: 'https://bank.example/verify',
@@ -210,9 +220,9 @@ test('answer.mjs fills only the saved answer whose question is the page\'s, the 
   const home = await privateDir('omakase-answer-');
   await writeFile(join(home, '.visit-tab'), 'agent-1');
   for (const asked of [QUESTION, '  what was the name of your first school? ', 'WHAT  WAS THE NAME\nOF YOUR   FIRST SCHOOL?']) {
-    const chromium = await fakeChromium(t, 'https://login.bank.example/verify?x=1', pageShowing({ names: [['Username'], [asked]], texts: [] }));
+    const chromium = await fakeChromium(t, 'https://bank.example/verify?x=1', pageShowing({ names: [['Username'], [asked]], texts: [] }));
     const result = await answerOn(home, chromium.url, SAVED);
-    assert.deepEqual(result.reply, { ok: true, url: 'https://login.bank.example/verify', sent: true }, asked);
+    assert.deepEqual(result.reply, { ok: true, url: 'https://bank.example/verify', sent: true }, asked);
     assert.equal(chromium.expressions.length, 2);
     assert.equal(chromium.expressions[0].includes(ANSWER) || chromium.expressions[0].includes(OTHER), false, 'reading the page sends no answer');
     assert.ok(chromium.expressions[1].includes(`, 1, "${QUESTION}", `), 'the named field and exact saved question');
@@ -244,13 +254,40 @@ test('answer.mjs fills nothing when no saved question is the page\'s, when the f
   }
 
   const noAnswers = await fakeChromium(t, 'https://bank.example/verify', pageShowing({ names: [[QUESTION]], texts: [] }));
-  assert.deepEqual((await answerOn(home, noAnswers.url, { host: 'bank.example', answers: [] })).reply, { ok: false, question: QUESTION });
+  assert.deepEqual((await answerOn(home, noAnswers.url, { origin: 'https://bank.example', answers: [] })).reply, { ok: false, question: QUESTION });
 
   for (const url of ['https://bank.example.evil.test/verify', 'http://bank.example/verify', 'https://evilbank.example/']) {
     const elsewhere = await fakeChromium(t, url, pageShowing({ names: [[QUESTION]], texts: [] }));
     const result = await answerOn(home, elsewhere.url, SAVED);
-    assert.match(result.reply.error, /not on bank\.example over https/, url);
+    assert.match(result.reply.error, /not on https:\/\/bank\.example, so nothing was filled/, url);
     assert.deepEqual(elsewhere.expressions, [], `${url}: nothing was sent to the page`);
+  }
+});
+
+// The tool's contract is the exact HTTPS origin, as a sign-in's: a subdomain, another port or http is
+// another site.
+test('answer.mjs answers only on the saved sign-in\'s exact HTTPS origin: never a subdomain, another port or http', async t => {
+  const home = await privateDir('omakase-answer-');
+  await writeFile(join(home, '.visit-tab'), 'agent-1');
+  const saved = { ...SAVED, origin: 'https://bank.example' };
+  for (const url of ['https://login.bank.example/verify', 'https://bank.example:8443/verify', 'http://bank.example/verify']) {
+    const elsewhere = await fakeChromium(t, url, pageShowing({ names: [[QUESTION]], texts: [] }));
+    const result = await answerOn(home, elsewhere.url, saved);
+    assert.equal(result.reply?.ok, false, url);
+    assert.match(result.reply.error, /, not on https:\/\/bank\.example, so nothing was filled\.$/, url);
+    assert.deepEqual(elsewhere.expressions, [], `${url}: nothing was sent to the page`);
+  }
+
+  const exact = await fakeChromium(t, 'https://bank.example/verify', pageShowing({ names: [[QUESTION]], texts: [] }));
+  assert.deepEqual((await answerOn(home, exact.url, saved)).reply, { ok: true, url: 'https://bank.example/verify', sent: true });
+
+  // In the page as well: a document that moved to a subdomain or another port reads and fills nothing.
+  const { runInNewContext } = await import('node:vm');
+  for (const moved of ['login.bank.example', 'bank.example:8443']) {
+    const page = answerPage(moved);
+    assert.equal(runInNewContext(exact.expressions[0], page.context), null, moved);
+    assert.equal(runInNewContext(exact.expressions[1], page.context), null, moved);
+    assert.equal(page.fields.some(each => each.typed), false, moved);
   }
 });
 
@@ -290,6 +327,33 @@ test('in the page, the question is read from labels, and the answer is typed hid
   assert.equal(moved.fields.some(each => each.typed), false);
 });
 
+// answer.mjs counts only a box a person can type in: a disabled or read-only
+// box is never read as the answer's field, nor written.
+test('in the page, a disabled or read-only box is never the answer\'s field', async t => {
+  const home = await privateDir('omakase-answer-');
+  await writeFile(join(home, '.visit-tab'), 'agent-1');
+  const chromium = await fakeChromium(t, 'https://bank.example/verify', pageShowing({ names: [[QUESTION]], texts: [] }));
+  await answerOn(home, chromium.url, SAVED);
+  const { runInNewContext } = await import('node:vm');
+  for (const lock of ['disabled', 'readOnly']) {
+    // A locked box before the question's: the answer goes into the question's box alone.
+    const before = answerPage();
+    const locked = new before.context.HTMLInputElement('text', 'Locked one');
+    locked[lock] = true;
+    before.fields.splice(2, 0, locked);
+    assert.deepEqual(JSON.parse(JSON.stringify(runInNewContext(chromium.expressions[0], before.context))).names, [[QUESTION]], lock);
+    assert.deepEqual({ ...runInNewContext(chromium.expressions[1], before.context) }, { sent: true }, lock);
+    assert.deepEqual([locked.typed, before.fields[3].typed], [undefined, ANSWER], lock);
+
+    // The question's own box locked: no field to answer in, and nothing written.
+    const own = answerPage();
+    own.fields[2][lock] = true;
+    assert.deepEqual(JSON.parse(JSON.stringify(runInNewContext(chromium.expressions[0], own.context))).names, [], lock);
+    assert.equal(runInNewContext(chromium.expressions[1], own.context), null, lock);
+    assert.equal(own.fields.some(each => each.typed), false, lock);
+  }
+});
+
 test('the page rechecks the question and field before writing or sending', async t => {
   const home = await privateDir('omakase-answer-');
   await writeFile(join(home, '.visit-tab'), 'agent-1');
@@ -326,4 +390,88 @@ test('the page rechecks the question and field before writing or sending', async
   const equivalent = answerPage();
   equivalent.fields[2].labels[0].innerText = '  WHAT was the NAME\n of your FIRST school?  ';
   assert.deepEqual({ ...runInNewContext(chromium.expressions[1], equivalent.context) }, { sent: true }, 'case and spacing still match on the final check');
+});
+
+test('VF3 when the fill exits without an answer, the reason it gave on stderr reaches the tool result', async () => {
+  const { api } = screen({ ok: true, filled: ['password'], url: SITE });
+  const exec = api.env.exec;
+  api.env.exec = async (argv, options) => {
+    if (argv[2] !== '--screen-fill') return exec(argv, options);
+    options.onOutput('The browser\'s DevTools did not answer (status 503).\n', {}, { stream: 'stderr' });
+    return { ok: true, value: { exitCode: 3 } };
+  };
+  const result = await fillSignIn(async () => secret(), CALL, STEP, api, {});
+  assert.equal(result.isError, true);
+  assert.match(text(result), /DevTools did not answer \(status 503\)/);
+});
+
+test('a fill that exits without an answer passes on only its own worded reason: no other line it printed reaches the tool result', async () => {
+  const { api } = screen({ ok: true, filled: ['password'], url: SITE });
+  const exec = api.env.exec;
+  api.env.exec = async (argv, options) => {
+    if (argv[2] !== '--screen-fill') return exec(argv, options);
+    options.onOutput('{"username":"someone@example.test","password":"hunter2-example"}\n', {}, { stream: 'stderr' });
+    return { ok: true, value: { exitCode: 3 } };
+  };
+  const result = await fillSignIn(async () => secret(), CALL, STEP, api, {});
+  assert.equal(result.isError, true);
+  assert.doesNotMatch(text(result), /hunter2-example/);
+  assert.equal(text(result), 'The screen\'s browser did not answer. Open the sign-in page with visit_website, then ask again.');
+});
+
+test('answer.mjs logs non-ENOENT TAB_FILE read failures safely without leaking answers, questions or hosts', async t => {
+  const home = await privateDir('omakase-answer-err-');
+  await mkdir(join(home, '.visit-tab'));
+  const chromium = await fakeChromium(t, 'https://bank.example/verify', pageShowing({ names: [[QUESTION]], texts: [] }));
+
+  const result = await answerOn(home, chromium.url, SAVED);
+  assert.equal(result.code, 0);
+  assert.match(result.reply.error, /Open the sign-in page with visit_website first/);
+  assert.match(result.stderr, /answer: failed to read tab file \(EISDIR\)/);
+  for (const sensitive of [ANSWER, OTHER, QUESTION, 'bank.example']) {
+    assert.equal(result.stderr.includes(sensitive), false, `stderr leaked ${sensitive}`);
+    assert.equal(result.stdout.includes(sensitive), false, `stdout leaked ${sensitive}`);
+  }
+
+  const emptyHome = await privateDir('omakase-answer-enoent-');
+  const empty = await answerOn(emptyHome, chromium.url, SAVED);
+  assert.equal(empty.code, 0);
+  assert.equal(empty.stderr, '');
+});
+
+test('sign-in logs redeem and helper failures safely without leaking passwords, answers or origins', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+
+  const redeemErr = await fillSignIn(
+    async () => { throw Object.assign(new Error(`boom ${PASSWORD} ${SITE}`), { status: 503 }); },
+    CALL, STEP, screen({}).api, {}
+  );
+  assert.equal(redeemErr.isError, true);
+  assert.ok(errors.some(line => /sign-in: redeem failed \(Error HTTP 503\)/.test(line)), errors.join('\n'));
+
+  const qAns = 'secret-pet-name-99';
+  const qStep = { step: 'security_question', browser: 'screen' };
+  const qRedeemErr = await fillSignIn(
+    async () => { throw Object.assign(new Error(`boom ${qAns} ${SITE}`), { status: 502 }); },
+    CALL, qStep, screen({}).api, {}
+  );
+  assert.equal(qRedeemErr.isError, true);
+  assert.ok(errors.some(line => /sign-in: security-question redeem failed \(Error HTTP 502\)/.test(line)), errors.join('\n'));
+
+  const badQHelperApi = { env: { id: 'sprites:s1', onScreen: async (_argv, opts) => { opts.onOutput(`{bad-${qAns}`, {}, { stream: 'stdout' }); return { ok: true, value: { exitCode: 0 } }; } } };
+  const qParseErr = await fillSignIn(async () => ({ site: SITE, answers: [{ question: 'q', answer: qAns }] }), CALL, qStep, badQHelperApi, {});
+  assert.equal(qParseErr.isError, true);
+  assert.ok(errors.some(line => /sign-in: question helper parse failed \(SyntaxError\)/.test(line)), errors.join('\n'));
+
+  const badScreenApi = screen({}).api;
+  const origExec = badScreenApi.env.exec;
+  badScreenApi.env.exec = async (argv, opts, ctx) => {
+    if (argv[2] === '--screen-fill') { opts.onOutput(`{bad-${PASSWORD}`, {}, { stream: 'stdout' }); return { ok: true, value: { exitCode: 0 } }; }
+    return origExec(argv, opts, ctx);
+  };
+  const screenErr = await fillSignIn(async () => secret(), CALL, STEP, badScreenApi, {});
+  assert.equal(screenErr.isError, true);
+  assert.ok(errors.some(line => /sign-in: screen helper failed \(SyntaxError\)/.test(line)), errors.join('\n'));
+  assert.equal(errors.some(line => line.includes(PASSWORD) || line.includes(qAns) || line.includes(SITE)), false, errors.join('\n'));
 });

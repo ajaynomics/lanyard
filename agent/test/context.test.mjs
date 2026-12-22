@@ -6,13 +6,16 @@ import test from 'node:test';
 import { join } from 'node:path';
 import { writeFile, symlink, mkdir } from 'node:fs/promises';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
+import { AssistantMessageEventStream } from '@earendil-works/pi-ai';
+import { createModels, createProvider } from '@earendil-works/pi-ai/models';
 import { LiveDoc } from '@earendil-works/pi-durable';
-import { createRuntime, compactionOverride, compactAtOf, failureReason, entryView, DEFAULT_COMPACTION, COMPACT_AT_TOKENS } from '../runtime.mjs';
+import { createRuntime, compactionOverride, compactAtOf, compactAtTokens, failureReason, entryView, DEFAULT_COMPACTION, COMPACT_AT_TOKENS } from '../runtime.mjs';
 import { createServer } from '../server.mjs';
 import { sessionFile } from '../session-file.mjs';
 import { scriptedProvider, fauxAssistantMessage as message, fauxToolCall } from './scripted-provider.mjs';
 import { railsStandIn, definition } from './rails-stand-in.mjs';
 import { eventually, privateDir } from './processes.mjs';
+import { countConfigures } from './count-configures.mjs';
 
 const scope = { actorId: 'alice', workspaceId: 'one' };
 const SUMMARISER = 'context summarization assistant';
@@ -53,6 +56,10 @@ test('a large window blocks at 180,000 tokens; a background summary starts about
   assert.deepEqual([1048576, 400000, 200000, 128000].map(window => compactAtOf(window, DEFAULT_COMPACTION)), [180000, 180000, 180000, 111616]);
   assert.equal(compactAtOf(1048576, { ...DEFAULT_COMPACTION, enabled: false }), null);
   assert.equal(compactAtOf(1048576, DEFAULT_COMPACTION, 100000), 100000);
+  assert.equal(compactAtTokens('google-ai-ultra/gemini-4-neon'), 458752);
+  assert.equal(compactAtTokens({ provider: 'google-ai-ultra', modelId: 'gemini-4-neon' }), 458752);
+  assert.equal(compactAtTokens('anthropic/claude-opus-5-5'), 180000);
+  assert.equal(compactAtTokens('google-ai-ultra/gemini-4-neon', 100000), 100000);
 });
 
 test('the harness runs each route\'s override, and GET /v1/models says where each model summarises', async t => {
@@ -94,7 +101,8 @@ test('a thread past 180,000 tokens is summarised before its next request, which 
 test('every Claude route the sidecar serves, subscription and API key alike, blocks at 180,000', async t => {
   const cwd = await privateDir('omakase-context-routes-');
   const server = await createServer({ storePath: join(cwd, 'state.sqlite'), sidecarToken: 'synthetic-sidecar-token-123', railsToken: 'different-rails-token',
-    claudeSubscription: { file: join(cwd, 'claude.json'), vaultKey: 'a'.repeat(64), environment: 'test' } },
+    claudeSubscription: { file: join(cwd, 'claude.json'), vaultKey: 'a'.repeat(64), environment: 'test' },
+    googleAiUltraClientId: 'made-up-client.example.test', googleAiUltraClientSecret: 'made-up-client-secret' },
   { authorize: async requested => ({ ...requested, allowed: true, cwd }), invoke: async () => ({ status: 'done', result: {} }) });
   t.after(() => server.close());
   const { modelOverrides } = server.runtime.compaction;
@@ -106,6 +114,54 @@ test('every Claude route the sidecar serves, subscription and API key alike, blo
   const views = Object.fromEntries(server.runtime.catalogue().models.map(model => [model.id, model.compactAt]));
   assert.equal(views['anthropic-api/claude-opus-5-5'], 180000);
   assert.equal(views['anthropic/claude-haiku-4-5'], 180000);
+  assert.deepEqual(modelOverrides['google-ai-ultra/gemini-4-neon'], { reserveTokens: 589824 });
+  assert.equal(views['google-ai-ultra/gemini-4-neon'], 458752);
+  assert.deepEqual(modelOverrides['google-ai-ultra/gemini-4-hydrogen'], { reserveTokens: 868576 });
+  assert.equal(views['google-ai-ultra/gemini-4-hydrogen'], 180000);
+});
+
+test('gemini-4-neon auto-compacts at 458,752 tokens (not 180,000 or 458,751), while Anthropic stays at 180,000 (not 179,999)', async t => {
+  const cases = [
+    { provider: 'google-ai-ultra', modelId: 'gemini-4-neon', contextWindow: 1048576, tokens: 180000, compacted: false },
+    { provider: 'google-ai-ultra', modelId: 'gemini-4-neon', contextWindow: 1048576, tokens: 458751, compacted: false },
+    { provider: 'google-ai-ultra', modelId: 'gemini-4-neon', contextWindow: 1048576, tokens: 458752, compacted: true },
+    { provider: 'anthropic', modelId: 'claude-opus-5-5', contextWindow: 1000000, tokens: 179999, compacted: false },
+    { provider: 'anthropic', modelId: 'claude-opus-5-5', contextWindow: 1000000, tokens: 180000, compacted: true },
+  ];
+  for (const { provider, modelId, contextWindow, tokens, compacted } of cases) {
+    const cwd = await privateDir('omakase-context-model-');
+    const seen = [];
+    const dispatch = (model, context) => {
+      const stream = new AssistantMessageEventStream();
+      queueMicrotask(() => {
+        seen.push(context);
+        const base = summarising(context) ? message('SUMMARY: earlier') : message(seen.length === 1 ? 'first reply' : seen.length === 2 ? 'second reply' : 'done');
+        const usage = seen.length === 2 ? { input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: tokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } : base.usage;
+        const reply = { ...base, api: `fixture-${provider}`, provider, model: model.id, usage, timestamp: Date.now() };
+        stream.push({ type: 'start', partial: reply });
+        stream.push({ type: 'done', reason: 'stop', message: reply });
+        stream.end(reply);
+      });
+      return stream;
+    };
+    const api = { id: `fixture-${provider}`, stream: dispatch, streamSimple: dispatch };
+    const models = createModels();
+    models.setProvider(createProvider({ id: provider, name: provider, baseUrl: 'http://127.0.0.1:9', api, auth: { apiKey: { resolve: () => ({ auth: {}, source: 'fixture' }) } },
+      models: [{ id: modelId, name: modelId, provider, api: api.id, reasoning: true, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: 8192 }] }));
+    const runtime = await createRuntime(
+      { storePath: join(cwd, 'state.sqlite'), limits: { maxRetries: 0, frameIntervalMs: 5 }, compaction: { backgroundTokens: 0, keepRecentTokens: 1 } },
+      { models, model: { provider, modelId }, authorize: async requested => ({ ...requested, allowed: true, cwd }), invoke: async () => ({ status: 'done', result: {} }) });
+    t.after(() => runtime.close());
+    const { id } = await runtime.create({ ...scope, requestId: 'create' });
+    const run = async (requestId, content) => (await runtime.harness.submission((await runtime.submit(id, { ...scope, requestId, content })).id, ctx)).wait(ctx);
+    assert.equal((await run('turn-1', 'first question')).status, 'done');
+    assert.equal((await run('turn-2', 'second question')).status, 'done');
+    const label = `${provider}/${modelId} at ${tokens}`;
+    const measured = (await (await runtime.harness.conversation(id, ctx)).context(ctx)).messages.at(-1).usage.totalTokens;
+    assert.equal(measured, tokens, `${label}: exact measured context`);
+    assert.equal((await run('turn-3', 'x')).status, 'done');
+    assert.equal(seen.some(summarising), compacted, `${label}: compacted`);
+  }
 });
 
 test('/compact is repeatable by request id, refuses changed or overlong instructions, and passes the instructions to the summary', async t => {
@@ -135,7 +191,8 @@ test('/compact asked twice at once, as a retry after a timeout would, makes one 
   const [first, again] = await Promise.all([f.runtime.compact(f.id, input), f.runtime.compact(f.id, input)]);
   assert.deepEqual(again, first);
   await eventually(async () => (await f.runtime.entries(f.id, scope)).entries.some(entry => entry.role === 'summary'));
-  await new Promise(resolve => setTimeout(resolve, 200));
+  await eventually(async () => (await f.runtime.harness.inspect(ctx)).tasks.length === 0 &&
+    (await f.runtime.snapshot(f.id, scope)).compaction === null);
   assert.equal(seen.length, 1);
 });
 
@@ -194,6 +251,27 @@ test('a reply says when its request began and which model ran it, for telling a 
   assert.equal(reply.usage.cacheRead, 9000);
   const [person] = entryView({ id: 8, kind: 'pi.user', model: [{ role: 'user', content: 'Hello', timestamp: 1730000001000 }] });
   assert.equal(person.at, undefined);
+});
+
+test('only a reply that ended properly is marked finished: one stopped, cut off or failed, or that calls a tool, is not', () => {
+  const view = stopReason => entryView({ id: 11, kind: 'pi.assistant', model: [{ role: 'assistant', content: [{ type: 'text', text: 'Your chequing' }], ...(stopReason ? { stopReason } : {}) }] })[0];
+  assert.equal(view('stop').finished, true);
+  for (const why of ['aborted', 'length', 'deferred', 'error', 'toolUse', undefined]) assert.equal('finished' in view(why), false, why);
+  assert.equal('finished' in entryView({ id: 12, kind: 'pi.user', model: [{ role: 'user', content: 'Hello' }] })[0], false);
+});
+
+test('a failed reply carries why: the kind of failure, as the run is classed, and a short message', () => {
+  const failed = errorMessage => entryView({ id: 9, kind: 'pi.assistant', model: [{ role: 'assistant', content: [],
+    provider: 'anthropic', model: 'claude-haiku-5-5', stopReason: 'error', errorMessage, timestamp: 1730000000000 }] })[0];
+  const dry = failed('429 rate_limit_error: usage limit reached');
+  assert.equal(dry.isError, true);
+  assert.equal(dry.content, '');
+  assert.equal(dry.failure, failureReason({ reason: 'model_error', detail: '429 rate_limit_error: usage limit reached' }));
+  assert.equal(dry.failure, 'rate_limited');
+  assert.equal(dry.errorMessage, '429 rate_limit_error: usage limit reached');
+  assert.equal(failed('x'.repeat(5000)).errorMessage.length, 200, 'a provider\'s long words are cut short');
+  const [reply] = entryView({ id: 10, kind: 'pi.assistant', model: [{ role: 'assistant', content: [{ type: 'text', text: 'Hi' }], stopReason: 'stop' }] });
+  assert.equal('failure' in reply || 'errorMessage' in reply, false, 'a reply that answered carries neither');
 });
 
 // ---- 16: the history as pi's session file ---------------------------------------------------------
@@ -302,18 +380,6 @@ async function notesSetup(t, { notesFile = true, deps = {} } = {}) {
   await mkdir(home, { recursive: true });
   return { ...f, home, agentDefinition, instructions, say: (requestId, extra = {}) => f.run(requestId, requestId, { definition: agentDefinition, ...extra }) };
 }
-// Counts the times a conversation is configured.
-function countConfigures(runtime) {
-  const counter = { count: 0 };
-  const open = runtime.harness.conversation.bind(runtime.harness);
-  runtime.harness.conversation = async (...args) => {
-    const conversation = await open(...args);
-    const configure = conversation?.configure.bind(conversation);
-    if (conversation) conversation.configure = async (...rest) => { counter.count++; return configure(...rest); };
-    return conversation;
-  };
-  return counter;
-}
 
 test('the notes file is read when a run starts, and an unchanged file does not reconfigure the conversation', async t => {
   const f = await notesSetup(t);
@@ -329,7 +395,7 @@ test('the notes file is read when a run starts, and an unchanged file does not r
 
   await writeFile(join(f.home, 'AGENTS.md'), 'Maya likes aisle seats now.\n');
   assert.equal((await f.say('three')).status, 'done');
-  assert.equal(configures.count, 2, 'once for the definition, once for its tools in the order the conversation has them');
+  assert.equal(configures.count, 1, 'once for the definition; its tools are already in the order the conversation has them');
   assert.match(await f.instructions(), /aisle seats/);
   assert.deepEqual((await f.runtime.snapshot(f.id, scope)).notesFile, { bytes: 28 });
 });

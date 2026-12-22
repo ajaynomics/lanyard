@@ -21,7 +21,7 @@ module HelpersHelper
   # A finished helper's or step's answer as one plain line: its Markdown read as text, cut short.
   def answer_line(work)
     return "It finished without an answer." if work.answer.blank?
-    Nokogiri::HTML5.fragment(markdown(work.answer.first(2_000))).text.squish.truncate(200).presence || "It finished without an answer."
+    Message.plain_text(work.answer.first(2_000)).truncate(200).presence || "It finished without an answer."
   end
 
   # Where a workflow's run stands, in a line: its steps done and what works now, or how it ended. A pipeline's

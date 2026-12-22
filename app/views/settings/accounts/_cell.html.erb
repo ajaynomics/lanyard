@@ -5,11 +5,13 @@
   <li class="ui-row">
     <%= form_with model: ApprovalPhone.new, url: settings_approval_phone_path, method: :post, class: "ui-row__form" do |form| %>
       <%# The sign-up card's label for the cell (sign_ups/edit). -%>
-      <%= form.label :number, "Your cell (#{agent.name} texts here)", class: "ui-row__label" %>
+      <%= form.label :number, "Your cell", class: "ui-row__label" %>
       <span class="ui-row__value">
         <%= form.telephone_field :number, value: phone&.label, class: "ui-row__input", autocomplete: "tel", inputmode: "tel" %>
         <%= form.submit "Text me a code", class: "button" %>
       </span>
+      <%= render "shared/texts_box", name: "text_consent", id: "cell_text_consent", label_class: "ui-row__check", input_class: nil,
+            hint_class: "ui-group__help" %>
     <% end %>
   </li>
   <% if phone %>

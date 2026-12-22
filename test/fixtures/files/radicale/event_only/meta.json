@@ -1,0 +1,12 @@
+{
+  "radicale_version": "3.8.0.0",
+  "report_etag": "\"837a5ded46fdc24000b20a5ec35414cac89b3b069364daa387c5f2bb00723262\"",
+  "fresh_etag": "\"adc484fb2a27f133afe62bfe3df65fd105d9c0eb343dbe8609471bb814d66d31\"",
+  "updated_etag": "\"d6c691fb82663ad70d0f603c5eeefb4fa717f57f818a0ce71a79ba69b55760d4\"",
+  "competing_put_status": 204,
+  "stale_put_status": 412,
+  "save_put_status": 204,
+  "stale_delete_status": 412,
+  "delete_status": 200,
+  "gone_status": 404
+}

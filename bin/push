@@ -1,0 +1,27 @@
+#!/bin/sh
+# Checks and pushes both Core images bin/build made for one commit on main,
+# then prints the pins an install takes: each image by tag and by the digest
+# just pushed.
+#   CORE_IMAGE=<registry>/<owner>/durable-assistants bin/push <full sha>
+# It may run on another machine than bin/build (docker save, then load), so it
+# redoes bin/build's checks: the commit is on main, and bin/check-core-images
+# passes on the very images it pushes, which keeps install and licensed
+# material out of shared images.
+set -eu
+sha=${1:?usage: CORE_IMAGE=<registry>/<owner>/durable-assistants bin/push <full sha>}
+image=${CORE_IMAGE:?set CORE_IMAGE to <registry>/<owner>/durable-assistants}
+git fetch --quiet origin main
+git merge-base --is-ancestor "$sha" origin/main || { echo "$sha is not on origin/main" >&2; exit 1; }
+dir=$(mktemp -d)
+trap 'git worktree remove --force "$dir"' EXIT
+git worktree add --quiet --detach "$dir" "$sha"
+"$dir/bin/check-core-images" "$image:$sha" "$image-agent:$sha"
+for name in "$image" "$image-agent"; do
+  docker push "$name:$sha"
+done
+for name in "$image" "$image-agent"; do
+  digests=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$name:$sha")
+  digest=$(printf '%s\n' "$digests" | sed -n "s|^$name@||p" | head -n 1)
+  [ -n "$digest" ] || { echo "no $name@ digest for $sha" >&2; exit 1; }
+  echo "$name:$sha@$digest"
+done

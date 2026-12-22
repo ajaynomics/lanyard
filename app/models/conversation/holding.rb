@@ -11,6 +11,17 @@ module Conversation::Holding
 
   PAUSED = "Agent paused: your message is held until its owner resumes it.".freeze
 
+  # The sidecar refused for good to show or give back what waits (REFUSED_FOR_GOOD):
+  # asked again, it refuses again, so ConversationHoldingJob does not try again.
+  class PullBackRefused < StandardError
+    attr_reader :status, :category
+
+    def initialize(error)
+      @status, @category = error.status, error.category
+      super("The sidecar refused for good to give back what waits (HTTP #{status})")
+    end
+  end
+
   # A copy is dated at the pause (Submission#held_copy), so it goes before
   # whatever was held after it, as it was sent before.
   def held
@@ -32,7 +43,8 @@ module Conversation::Holding
   # pause: then the run it started was refused at its first step, so it is
   # held again, and the agent reads it twice. Once resumed, only what was sent
   # before the resume: what the resume sends is not taken back. An unreachable
-  # sidecar raises, for the job to try again.
+  # sidecar raises, for the job to try again; a refusal for good is said and
+  # raises PullBackRefused, which is not tried again. What is held stays held.
   def hold_queued
     return unless durable_id && (since = holding_since)
     sent = submissions.where(compacted_at: nil).where.not(accepted_at: nil)
@@ -43,7 +55,15 @@ module Conversation::Holding
       original = sent.find { it.receipt.to_h["id"].to_s == item["id"] }
       next unless original
       copy = original.held_copy(when_busy: item["mode"])
-      if client.withdraw_queued(access, durable_id, item["id"])["withdrawn"] == true
+      withdrawn = begin
+        client.withdraw_queued(access, durable_id, item["id"])["withdrawn"] == true
+      rescue DurableAssistants::PiDurable::Client::Error => error
+        # Refused for good, the original still waits in the sidecar: its copy must not stay held, or the resume
+        # would send it again. Any other error keeps the copy, for the next pull-back to withdraw.
+        copy.destroy! if refused_for_good?(error)
+        raise
+      end
+      if withdrawn
         hold_again(original)
       else
         copy.destroy!
@@ -55,6 +75,12 @@ module Conversation::Holding
       hold_again(original)
     end
     broadcast_held
+  rescue DurableAssistants::PiDurable::Client::Error => error
+    raise unless refused_for_good?(error)
+    broadcast_held_problem pull_back_refused_words
+    # No cause: ActiveJob's retry_on looks through an error's cause, so a Client::Error
+    # cause would put the job back on ConversationHoldingJob's retry each minute forever.
+    raise PullBackRefused, error, cause: nil
   end
 
   # Resumed: each held message goes as a retry of its own envelope would, in
@@ -62,10 +88,12 @@ module Conversation::Holding
   # the same transaction as that last look, the agent stops holding. One the
   # sidecar refuses for good is logged, set aside unsent and said beside the
   # list. Any other error is said too, and raises: ConversationHoldingJob
-  # goes on a minute later, still holding.
-  def deliver_held
+  # goes on a minute later, still holding. A pull-back just refused for good
+  # (`pull_back_refused`, said by #hold_queued) stays said once all has gone,
+  # unless a later problem replaces it.
+  def deliver_held(pull_back_refused: false)
     return unless agent.reload.resuming?
-    refused, said = [], nil
+    refused, said = [], (pull_back_refused_words if pull_back_refused)
     while agent.reload.resuming?
       if (submission = held.where.not(id: refused).first)
         begin
@@ -74,7 +102,7 @@ module Conversation::Holding
           raise unless refused_for_good?(refusal)
           Rails.logger.warn "Held message #{submission.id} not delivered: #{refusal.class.name} #{refusal.try(:category)}"
           refused << submission.id
-          said = "A held message wasn't sent: #{refusal_words(refusal)}"
+          said = "A held message wasn’t sent: #{refusal_words(refusal)}"
         end
       else
         agent.with_lock { agent.update!(paused_at: nil, resumed_at: nil) unless held.where.not(id: refused).exists? }
@@ -85,7 +113,9 @@ module Conversation::Holding
     broadcast_held
     broadcast_row
   rescue => error
-    broadcast_held_problem "Not everything held has gone yet: #{error.is_a?(DurableAssistants::PiDurable::Client::Error) ? "the agent is not reachable" : "something went wrong"}. Trying again in a minute."
+    broadcast_held_problem error.is_a?(DurableAssistants::PiDurable::Client::Error) ?
+      Conversation::Failure.said(:held, agent) :
+      Conversation::Failure.said(:snag, agent)
     raise
   end
 
@@ -93,7 +123,8 @@ module Conversation::Holding
   # the sidecar can't say, rather than a list that may be wrong.
   def broadcast_held
     durable_id ? broadcast_queued : broadcast_queued([])
-  rescue DurableAssistants::PiDurable::Client::Error
+  rescue DurableAssistants::PiDurable::Client::Error => error
+    Rails.error.report(error, handled: true, context: { conversation_id: id })
     nil
   end
 
@@ -116,10 +147,17 @@ module Conversation::Holding
 
     def refusal_words(refusal)
       case refusal
-      when DurableAssistants::PiDurable::Client::Error then Conversation::Failure.refusal(refusal.category, agent.workspace) || "the agent's server refused it."
+      when DurableAssistants::PiDurable::Client::Error then Conversation::Failure.refusal(refusal.category, agent.workspace, agent:, starts: false) || "the agent's server refused it."
       when Conversation::Mismatch then "it was meant for an earlier thread."
       else refusal.message
       end
+    end
+
+    # The approved words (config/locales/en.yml holding.pull_back_refused): the support address only where one is set.
+    def pull_back_refused_words
+      name = agent&.name.presence || "your assistant"
+      support = Conversation::AnswerBack.support_address
+      support ? I18n.t("holding.pull_back_refused.status", name:, support:) : I18n.t("holding.pull_back_refused.status_no_support", name:)
     end
 
     # Beside the waiting list, live only: the last problem a resume met, or nothing.

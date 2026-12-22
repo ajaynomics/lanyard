@@ -1,0 +1,21 @@
+<% content_for :title, "How opting in to texts works" %>
+<% content_for :head, stylesheet_link_tag("sign_in") + stylesheet_link_tag("handle") %>
+<%# The texting box (10DLC) as everyone who gives a cell sees it: the one partial the cell forms render,
+    here in no form, so it sends nothing. -%>
+
+<% content_for :signed_out_header, render("header") %>
+
+<article class="page legal">
+  <section id="sms_consent">
+    <h1>How opting in to texts works</h1>
+    <p>Apart from codes you ask for and answers to texts you send, we text you only if you tick this box. It appears at sign-up, in Settings and on the mobile page.</p>
+    <%# The cell the box is for, as sign-up asks for it (sign_ups/edit): the carrier wants the two
+        together. In no form too, so it sends nothing. -%>
+    <label class="handle__label" for="sms_cell">Your cell</label>
+    <div class="handle__field">
+      <%= telephone_field_tag "cell", nil, id: "sms_cell", autocomplete: "tel", inputmode: "tel", aria: { describedby: "sms_reach" } %>
+    </div>
+    <p class="handle__hint" id="sms_reach">Required. We’ll text you a code to confirm it’s yours. US and Canadian cells only for now.</p>
+    <%= render "shared/texts_box", name: "texts", id: "sms_texts", label_class: "handle__agreement", input_class: "handle__ack", hint_class: "handle__hint" %>
+  </section>
+</article>

@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+
+# Test stand-in for `passbolt` and `passbolt-save`. Captures its own kernel
+# /proc/$$/cmdline, /proc/$$/environ (the process's own /proc/self/*) and
+# standard input into a numbered folder beside the script so tests can verify
+# secrets stay off argv and env stays within the unsetenv_others allowlist.
+dir=$(dirname "$0")
+name=$(basename "$0")
+seq=1
+while ! mkdir "$dir/call-$seq" 2>/dev/null; do
+  seq=$((seq + 1))
+done
+
+printf '%s' "$name" > "$dir/call-$seq/command"
+cat "/proc/$$/cmdline" > "$dir/call-$seq/cmdline"
+cat "/proc/$$/environ" > "$dir/call-$seq/environ"
+cat > "$dir/call-$seq/stdin"
+
+case "$name" in
+  passbolt-save)
+    if [ "${1:-}" = "fill" ] || [ "${1:-}" = "update" ]; then
+      printf '{"id":"7f0c"}\n'
+    else
+      printf '{"id":"9a1"}\n'
+    fi
+    ;;
+  passbolt)
+    case "${1:-} ${2:-}" in
+      "list resource")
+        printf '[{"id":"7f0c","name":"Bank","uri":"https://bank.example/login"}]\n'
+        ;;
+      "get resource")
+        printf '{"id":"7f0c","name":"Bank","uri":"https://bank.example/login","username":"maya","password":"stored-entry-password","description":"","metadata":{"custom_fields":[]},"secret":{"password":"stored-entry-password","custom_fields":[]}}\n'
+        ;;
+      *)
+        printf 'unexpected passbolt command: %s\n' "$*" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    printf 'unexpected command name: %s\n' "$name" >&2
+    exit 1
+    ;;
+esac

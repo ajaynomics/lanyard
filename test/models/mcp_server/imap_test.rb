@@ -1,4 +1,5 @@
 require "test_helper"
+require "socket"
 require_relative "../../test_helpers/agent_test_helper"
 
 # An IMAP connector reads headers and nothing else (McpServer::Imap), against
@@ -98,6 +99,37 @@ class McpServer::ImapTest < ActiveSupport::TestCase
     McpServer::Address.resolver = resolver
   end
 
+  test "a connect that times out fails loudly naming IMAP, not the address, with cause cleared" do
+    host = "imap.example.test"
+    port = 993
+    connector = @agent.user.mcp_servers.create!(name: "hung_mail",
+      url: McpServer::Imap.address(host: host, port: port, username: "maya@example.test"), token: PASSWORD)
+
+    original = Socket.method(:tcp)
+    timeouts = []
+    Socket.define_singleton_method(:tcp) do |target, target_port, *rest, **options|
+      if target == host
+        timeouts << options[:connect_timeout]
+        raise Errno::ETIMEDOUT
+      end
+      original.call(target, target_port, *rest, **options)
+    end
+
+    connector.refresh
+    assert_match(/\bIMAP\b/, connector.reload.refresh_error)
+    assert_not_includes connector.refresh_error, host
+    assert_not_includes connector.refresh_error, port.to_s
+
+    failure = assert_raises(McpServer::Unreachable) { connector.call_tool("list_mailboxes", {}) }
+    assert_match(/\bIMAP\b/, failure.message)
+    assert_not_includes failure.message, host
+    assert_not_includes failure.message, port.to_s
+    assert_nil failure.cause
+    assert_equal [ McpServer::Imap::TIMEOUT, McpServer::Imap::TIMEOUT ], timeouts
+  ensure
+    Socket.define_singleton_method(:tcp, original) if original
+  end
+
   private
     def call(name, **arguments)
       result = @connector.call_tool(name, arguments)
@@ -139,7 +171,13 @@ class FakeImap
     @tcp = TCPServer.new("127.0.0.1", 0)
     @port = @tcp.addr[1]
     @server = OpenSSL::SSL::SSLServer.new(@tcp, context)
-    @thread = Thread.new { loop { serve(@server.accept) rescue OpenSSL::SSL::SSLError } }
+    @thread = Thread.new do
+      loop do
+        serve(@server.accept)
+      rescue OpenSSL::SSL::SSLError
+        nil
+      end
+    end
   end
 
   def stop

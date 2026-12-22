@@ -1,4 +1,6 @@
 require "active_support/core_ext/integer/time"
+# Environment config runs before autoloading: a lib constant it calls is required here.
+require_relative "../../lib/durable_assistants/email"
 
 Rails.application.configure do
   # Settings specified here will take precedence over those in config/application.rb.
@@ -67,8 +69,8 @@ Rails.application.configure do
   # Mail arrives by IMAP (EmailFetchJob): no Action Mailbox ingress is set, so its routes answer 404.
   if (smtp = config.x.mail)[:smtp_address].present?
     config.action_mailer.delivery_method = :smtp
-    config.action_mailer.smtp_settings = { address: smtp[:smtp_address], port: smtp[:smtp_port], user_name: smtp[:smtp_user_name],
-                                           password: smtp[:smtp_password], authentication: :plain, enable_starttls: true }
+    # HELO as the install's mail domain, as its Message-IDs are (ApplicationMailer), not the host's name.
+    config.action_mailer.smtp_settings = DurableAssistants::Email.smtp_settings(smtp)
   end
 
   # Enable locale fallbacks for I18n (makes lookups for any locale fall back to

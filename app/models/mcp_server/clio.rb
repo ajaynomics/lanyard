@@ -26,7 +26,8 @@ class McpServer::Clio
     custom_field: "id,name,parent_type,field_type,displayed,required,picklist_options{id,option}",
     document: "id,name,content_type,size,created_at,updated_at,matter{id,display_number},parent{id,name}",
     calendar: "id,name,type,permission,visible",
-    calendar_entry: "id,summary,description,location,start_at,end_at,all_day,calendar_owner{id,name},matter{id,display_number}"
+    calendar_entry: "id,summary,description,location,start_at,end_at,all_day,calendar_owner{id,name},matter{id,display_number}," \
+      "attendees{id,type,name},conference_meeting{join_url}"
   }.then do |fields|
     values = "custom_field_values{id,field_name,value}"
     fields.merge(matter_detail: "#{fields[:matter]},#{values}",
@@ -70,7 +71,12 @@ class McpServer::Clio
       schema(%w[ calendar_id summary start_at end_at ], calendar_id: id("The calendar, from list_calendars."),
         summary: string("Its title.", minLength: 1, maxLength: 255), start_at: string("When it starts. #{TIME}", maxLength: 40),
         end_at: string("When it ends. #{TIME}", maxLength: 40), all_day: { "type" => "boolean", "description" => "A whole-day entry." },
-        description: string("Notes.", maxLength: 8_000), location: string("Where.", maxLength: 1_000), matter_id: id("The matter it is for.")) ]
+        description: string("Notes.", maxLength: 8_000), location: string("Where.", maxLength: 1_000), matter_id: id("The matter it is for."),
+        attendees: { "type" => "array", "maxItems" => 50, "description" => "Who is invited; Clio emails each one the invite. A contact by its id " \
+          "from search_contacts, or a Clio user by their calendar's id from list_calendars.",
+          "items" => schema(%w[ id type ], id: id("The contact's or calendar's id."), type: string("Which it is.", enum: %w[ Contact Calendar ]),
+            name: string("Their name, to show the person when it asks.", maxLength: 255)) },
+        zoom: { "type" => "boolean", "description" => "Add a Zoom meeting; its join link comes back when Clio adds one." }) ]
   ].map { |name, annotations, description, input|
     { "name" => name, "description" => description, "input_schema" => input, "annotations" => annotations, "asks_every_time" => EVERY_TIME.include?(name) }
   }.freeze
@@ -86,7 +92,8 @@ class McpServer::Clio
   def sign_in_url
     client_id = client["client_id"]
     state = SecureRandom.urlsafe_base64(32)
-    @server.update!(oauth_tokens: nil, oauth_state: state, oauth_pending: { "created_at" => Time.current.to_i })
+    # A sign-in that works is kept until this one finishes: one left unfinished costs nothing.
+    @server.update!(oauth_state: state, oauth_pending: { "created_at" => Time.current.to_i })
     Api.authorize_url(client_id: client_id, redirect_uri: McpServer.redirect_uri, state: state)
   end
 
@@ -104,7 +111,7 @@ class McpServer::Clio
     raise McpServer::Unreachable, "Clio did not let #{@server} in (#{params["error"].to_s.first(100)})." if params["error"].present?
     raise McpServer::Unreachable, "Clio sent no code. Start again." if params["code"].blank?
     tokens = Api.exchange(client, code: params["code"].to_s, redirect_uri: McpServer.redirect_uri)
-    authorization.save_tokens(tokens.slice("access_token", "refresh_token", "token_type", "expires_in"))
+    authorization.save_tokens(tokens.slice("access_token", "refresh_token", "token_type", "expires_in"), signed_in_now: true)
   rescue Api::Error => problem
     raise McpServer::Unreachable, "Could not sign in to #{@server}: #{problem.message}"
   end
@@ -126,6 +133,7 @@ class McpServer::Clio
   # a new one is saved only if Clio sends it.
   # Logs what Clio answered (its status and error code), never a token or the secret.
   def renew
+    @server.refuse_while_held
     @renewed = true
     refresh_token = @server.oauth_tokens["refresh_token"] or raise Api::GrantRefused, "Clio gave no refresh token at sign-in"
     fresh = Api.refresh(client, refresh_token)
@@ -150,7 +158,7 @@ class McpServer::Clio
       when "list_calendar_entries"
         page(token, "calendar_entries", :calendar_entry, args, from: args["from"], to: args["to"], calendar_id: args["calendar_id"],
           matter_id: args["matter_id"], query: args["query"], expanded: "true")
-      when "create_calendar_entry" then { calendar_entry: create_calendar_entry(token, args) }
+      when "create_calendar_entry" then create_calendar_entry(token, args)
       else raise Api::Error, "#{@server} has no tool #{name}."
       end
     end
@@ -166,10 +174,24 @@ class McpServer::Clio
 
     def id!(args, key) = Integer(args[key].to_s, exception: false)&.then { it.positive? ? it : nil } || raise(Api::Error, "#{key} must be a number.")
 
+    # Attendees are invited by Clio, which emails them; a Zoom meeting it could not add comes back null, and is said so.
     def create_calendar_entry(token, args)
+      attendees = attendees!(args["attendees"])
       entry = args.slice("summary", "start_at", "end_at", "all_day", "description", "location")
-        .merge("calendar_owner" => { "id" => id!(args, "calendar_id") }, "matter" => (args["matter_id"].present? ? { "id" => id!(args, "matter_id") } : nil)).compact
-      Api.request(token, :post, "calendar_entries", query: { fields: FIELDS[:calendar_entry] }, body: { data: entry })["data"]
+        .merge("calendar_owner" => { "id" => id!(args, "calendar_id") }, "matter" => (args["matter_id"].present? ? { "id" => id!(args, "matter_id") } : nil),
+          "attendees" => attendees, "send_email_notification" => (true if attendees),
+          "conference_meeting" => ({ "type" => "zoom" } if args["zoom"] == true)).compact
+      created = Api.request(token, :post, "calendar_entries", query: { fields: FIELDS[:calendar_entry] }, body: { data: entry })["data"]
+      { calendar_entry: created, zoom: ("Clio added no Zoom meeting (this Clio account can't add one)." if args["zoom"] == true && created&.dig("conference_meeting", "join_url").blank?) }.compact
+    end
+
+    def attendees!(given)
+      return if given.blank?
+      Array(given).map do |attendee|
+        id = Integer(attendee["id"].to_s, exception: false) if attendee.is_a?(Hash)
+        raise Api::Error, "Each attendee is a Contact or a Calendar, with its id." unless id&.positive? && attendee["type"].in?(%w[ Contact Calendar ])
+        { "id" => id, "type" => attendee["type"] }
+      end
     end
 
     # The app's client ID and secret, read from the vault for this one use.

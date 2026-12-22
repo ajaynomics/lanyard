@@ -15,9 +15,12 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
 
   TOKEN = "s" * 40
   MOBILE = "6045550199"
-  GSM7 = /\A[A-Za-z0-9 .,'!?é]+\z/ # plain GSM-7: no curly quotes, no ê
+  GSM7 = /\A[A-Za-z0-9 .,'!?é:@&]+\z/ # plain GSM-7: no curly quotes, no ê
 
   setup do
+    @cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new # the test's own is a null store, which keeps nothing
+    # A short name, as an install's is: the HELP for anyone fills one SMS with a name of up to 8 or so.
+    @app_name, Rails.application.config.x.app[:name] = Rails.application.config.x.app[:name], "Office"
     install_sidecar_settings
     install_voipms_settings
     Rails.application.config.x.voipms.merge!(sms_token: TOKEN)
@@ -40,20 +43,21 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
   end
 
   teardown do
+    Rails.cache = @cache
+    Rails.application.config.x.app[:name] = @app_name
     remove_push_settings
     remove_voipms_settings
     remove_sidecar_settings
   end
 
-  ENGLISH_STOP = "No more texts from this number. Reply START to get them again."
-  FRENCH_STOP = "Plus de textos de ce numéro. Répondez START pour les réactiver."
-  STARTED = [ "Texts from this number are back on. Reply STOP to end them.",
-    "Les textos de ce numéro reprennent. Répondez ARRET pour y mettre fin." ].freeze
+  # The approved words (13 Dec), the install's name and support address in them.
+  ENGLISH_STOP = "Office: you won't get more texts from this number. Reply START to get them again. Help: support@example.com"
+  # The French STOP and the English START, named and with help, as the English STOP.
+  FRENCH_STOP = "Office: plus de textos de ce numéro. Répondez START pour les réactiver. Aide : support@example.com"
+  STARTED = [ "Office: texts from this number are back on. Msg frequency varies. Msg & data rates may apply. Reply HELP for help, STOP to opt out." ].freeze
 
-  test "the STOP and START confirmations are the approved words, each text one SMS of plain GSM-7 within 70" do
+  test "the STOP and START confirmations are the approved words, each text one SMS of plain GSM-7" do
     [ ENGLISH_STOP, FRENCH_STOP, *STARTED ].each do |words|
-      assert_operator words.length, :<=, DurableAssistants::Voipms::SMS_LIMIT, words
-      assert_equal [ words ], DurableAssistants::Voipms.parts(words), "one part: #{words}"
       assert_match GSM7, words
       assert DurableAssistants::Voipms.sms?(words), "one SMS: #{words}"
     end
@@ -69,11 +73,106 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
     assert_match "use send_text to #{MOBILE}", content, "the agent is told how to answer"
   end
 
+  # A text's words reach the agent whole, codes and passwords too, from
+  # anyone. Nothing is masked.
+  test "a code in a text reaches the thread whole" do
+    text "Your verification code is 482913. 551204 is your backup code."
+
+    content = words(@submissions.sole["content"])
+    assert_match "Your verification code is 482913. 551204 is your backup code.", content
+    assert_no_match "[masked]", content
+  end
+
+  test "a password in a text from anyone reaches the thread whole" do
+    text "my bank password is Hunter2!x9 and the code is 771020", from: "2125550100"
+
+    assert_match "my bank password is Hunter2!x9 and the code is 771020", words(@submissions.sole["content"])
+  end
+
+  test "a code in an email reaches the thread whole" do
+    @conversation.receive("Your code 482913 is below.", from: "robin@example.com", via: "Email", request_id: "email:#{@agent.id}:m1")
+
+    assert_match "Your code 482913 is below.", words(@submissions.sole["content"])
+  end
+
+  test "digits with no code word beside them are left" do
+    text "Meet at 1530 in room 2041, the 2027 fair."
+
+    assert_match "Meet at 1530 in room 2041, the 2027 fair.", words(@submissions.sole["content"])
+  end
+
   test "each text reaches the thread once: its callback again is the same message" do
     text "Running late", id: 700
     2.times { callback 700 }
 
     assert_equal 1, @submissions.map { it.slice("requestId", "content") }.uniq.size, "one message, by one request id"
+  end
+
+  # A carrier may hand one text over twice, each time under an id of its own: voip.ms did, a second
+  # apart, and she answered twice. The same words from the same number to
+  # hers within ReceivedText::COPY_WINDOW, ten seconds, with no text of hers to that number between, are one text.
+  test "one text a carrier hands over twice, a second apart under two ids, reaches her thread once" do
+    assert_equal 10.seconds, ReceivedText::COPY_WINDOW
+    text "Running late", id: 710
+    travel 1.second
+    text "Running late", id: 711
+
+    assert_equal 1, @submissions.size
+    assert_equal "text:#{@agent.id}:710", @agent.conversation.submissions.sole.request_id, "the first one's"
+  end
+
+  test "a HELP a carrier hands over twice under two ids gets one reply" do
+    sent = texts_back
+    text "HELP", id: 905
+    travel 1.second
+    text "HELP", id: 906
+
+    assert_equal 1, sent.count { it["method"] == "sendSMS" }
+  end
+
+  # "Yes" to one question, her answer texted back, then "Yes" to the next: two answers, however soon.
+  test "the same words again after she texted that number back are a text of their own, however soon" do
+    texts_back
+    text "Yes", id: 740
+    run_ends(740, "Shall I book Friday too?")
+    travel 1.second
+    text "Yes", id: 741
+
+    assert_equal %w[ 740 741 ], @agent.conversation.submissions.order(:id).map { it.request_id.split(":").last }
+  end
+
+  # A text of hers to someone else is no answer to this one: its copy still goes nowhere.
+  test "the same words after a text of hers to another number are still a copy" do
+    texts_back
+    text "Running late", id: 745
+    texted_before(@agent, "4155550177") # it texted her first, so hers needs no consent (Agent::FirstTextConsent)
+    @agent.text(to: "4155550177", body: "Hello")
+    travel 1.second
+    text "Running late", id: 746
+
+    assert_equal 1, @submissions.size
+  end
+
+  test "other words within the window, the same words from another number, and the same words after it each reach her thread" do
+    text "Running late", id: 720
+    text "Running later", id: 721
+    text "Running late", from: "4155550177", id: 722
+    travel ReceivedText::COPY_WINDOW + 1.second
+    text "Running late", id: 723
+
+    assert_equal %w[ 720 721 722 723 ], @agent.conversation.submissions.order(:id).map { it.request_id.split(":").last }
+  end
+
+  test "a text her server couldn't take is tried again and still reaches her thread: a failed try is no copy of its retry" do
+    tries = 0
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
+      next { status: 503, body: "{}" } if (tries += 1) == 1
+      @submissions << JSON.parse(request.body)
+      { status: 202, body: { id: 1, status: "queued" }.to_json } }
+    text "Running late", id: 730
+
+    assert_operator tries, :>=, 2
+    assert_equal 1, @submissions.size
   end
 
   test "anyone can text the agent: another number, an unconfirmed phone, or a confirmed one of someone outside the workspace reaches the thread as that number, untrusted" do
@@ -195,6 +294,16 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
       confirmations.group_by { it["dst"] }.transform_values { it.map { it["message"] } }, "one each, not again for a second stop")
   end
 
+  # START after ARRET sends one compliant Code 611 confirmation naming the install with HELP, STOP, frequency and rates.
+  test "START after ARRET sends one compliant confirmation text naming the install" do
+    sent = texts_back
+    text "ARRET"
+    text "START"
+    started = sent.select { it["method"] == "sendSMS" }.map { it["message"] }.last
+    assert_equal STARTED.sole, started
+    assert_no_match(/\u00a0/, started)
+  end
+
   test "after STOP her answers to that number aren't texted back, and she's told not to text it; START turns texts back on" do
     sent = texts_back
     text "STOP"
@@ -205,7 +314,7 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
 
     text " Start"
     assert_not @agent.reload.texts_stopped?(MOBILE)
-    assert_equal [ ENGLISH_STOP, *STARTED ], sent.select { it["method"] == "sendSMS" }.map { it["message"] }, "two texts, English first"
+    assert_equal [ ENGLISH_STOP, *STARTED ], sent.select { it["method"] == "sendSMS" }.map { it["message"] }, "one compliant confirmation text"
     assert_equal 1, @submissions.size, "START asks nothing of her either"
 
     text "And Saturday?", id: 802
@@ -289,8 +398,8 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
 
 
   test "HELP, INFO and AIDE are answered in one GSM-7 SMS, in the word's language, with the support address" do
-    Agent::IncomingText::HELPED.each_value do |words|
-      reply = format(words, app: DurableAssistants.config(:app, :name), name: "Robin", support: "support@example.com")
+    [ *Agent::IncomingText::HELPED.values, Agent::IncomingText::OWNERS_HELPED ].each do |words|
+      reply = Agent::IncomingText.fill(words, name: "Robin")
       assert reply.each_char.all? { DurableAssistants::Voipms::GSM7.include?(it) }, "plain GSM-7: #{reply}"
       assert DurableAssistants::Voipms.sms?(reply), "one SMS: #{reply}"
     end
@@ -304,8 +413,28 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
     end
 
     english, french = sent.select { it["method"] == "sendSMS" }.map { it["message"] }
-    assert_match(/\AOffice Helper: This is /, english)
+    assert_match(/\AOffice Helper: texts from an assistant at /, english)
     assert_match(/\AOffice Helper : Ici /, french)
+  end
+
+  test "HELP from the confirmed phone of someone she works for says she is their assistant, and how often she texts" do
+    sent = texts_back
+    text "Help"
+
+    assert_equal [ "Office: texts from your assistant at localhost. Help: support@example.com. " \
+      "Msg frequency varies. Msg & data rates may apply. Reply STOP to opt out." ], sent.select { it["method"] == "sendSMS" }.map { it["message"] }
+    assert_empty @submissions
+
+    text "Aide", id: 802
+    assert_match(/\AOffice : Ici /, sent.select { it["method"] == "sendSMS" }.last["message"], "AIDE stays in French")
+  end
+
+  test "HELP from anyone else says she is someone's assistant, without how often" do
+    sent = texts_back
+    text "HELP", from: "2125550100"
+
+    assert_equal [ "Office: texts from an assistant at localhost, for someone you deal with. " \
+      "Help: support@example.com. Msg & data rates may apply. Reply STOP to opt out." ], sent.select { it["method"] == "sendSMS" }.map { it["message"] }
   end
 
   %w[ HELP INFO AIDE ].each do |word|
@@ -314,8 +443,7 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
       text "#{word.downcase}?", from: "2125550100"
 
       helped = sent.select { it["method"] == "sendSMS" }.map { it["message"] }
-      assert_equal [ format(Agent::IncomingText::HELPED.fetch(word), app: DurableAssistants.config(:app, :name), name: @agent.name,
-        support: "support@example.com") ], helped
+      assert_equal [ Agent::IncomingText.fill(Agent::IncomingText::HELPED.fetch(word), name: @agent.name) ], helped
       assert_match "support@example.com", helped.sole
       assert_empty @submissions
       assert_not @agent.reload.texts_stopped?("2125550100")
@@ -361,9 +489,10 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
     assert_equal %w[ 6475550123 6475550124 ], sent.select { it["method"] == "sendSMS" }.map { it["did"] }.sort
   end
 
-  test "two HELP texts from one number, each its own text, get a reply each" do
+  test "two HELP texts from one number, each its own text a minute apart, get a reply each" do
     sent = texts_back
     text "HELP", id: 901
+    travel ReceivedText::COPY_WINDOW + 1.second
     text "HELP", id: 902
 
     assert_equal 2, sent.count { it["method"] == "sendSMS" }
@@ -373,6 +502,24 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
     text "help me with my calendar"
 
     assert_equal 1, @submissions.size
+  end
+
+  # Only voip.ms's own listing vouches for the sender (Conversation#owners_text): a callback's words could name any number.
+  test "EXPORT from the owner's cell starts her export once voip.ms lists it; in a callback's words alone it is a text for her thread" do
+    sent = texts_back
+    perform_enqueued_jobs(only: [ ApprovalTextReplyJob, TextReceiveJob ]) do
+      get text_webhook_path(TOKEN, id: 9101, message: "EXPORT", from: MOBILE, to: @agent.phone_number)
+    end
+
+    assert_empty enqueued_jobs.select { it["job_class"] == "WorkspaceExportJob" }
+    assert_equal 1, @submissions.size, "not read back: her thread's"
+
+    travel ReceivedText::COPY_WINDOW + 1.second # its own text, not a copy of the first
+    text "EXPORT"
+
+    assert_equal 1, enqueued_jobs.count { it["job_class"] == "WorkspaceExportJob" }
+    assert_equal 1, @submissions.size, "read back: her export, not a message"
+    assert_equal 1, sent.count { it["method"] == "sendSMS" && it["message"].include?("your export is on its way") }
   end
 
   test "UNSTOP from a stopped number turns texts back on, as START does" do
@@ -391,10 +538,49 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
     assert_equal 1, @submissions.size
   end
 
-  test "a text to a number no agent has goes nowhere" do
-    text "Hello?", to: "4165550000"
+  test "a text to a number no agent has reports an error, logs a warning without numbers or body, and sends nothing back" do
+    sent = texts_back
+    reported = []
+    subscriber = Struct.new(:events) do
+      def report(error, handled:, severity:, context:, source: nil)
+        events << { error: error, handled: handled, severity: severity, context: context }
+      end
+    end.new(reported)
+    log = StringIO.new
+    capture = ActiveSupport::Logger.new(log)
+    capture.formatter = ->(severity, _, _, msg) { "#{severity}: #{msg}\n" }
+
+    Rails.error.subscribe(subscriber)
+    Rails.logger.broadcast_to(capture)
+
+    spare = "4165550188"
+    sender = "2125550177"
+    secret_body = "Private message about passport 994411"
+    text secret_body, from: sender, to: spare, id: 7123
+    # A job's own line names its random id, and one once ended in the sender's last four: that is no leak.
+    Rails.logger.info("Performing TextReceiveJob (Job ID: 13372bf1-0ec2-4205-b850-3185e8620177) from Test")
 
     assert_empty @submissions
+    assert_empty sent.select { it["method"].in?(%w[ sendSMS sendMMS ]) }, "nothing is texted back to the sender"
+
+    assert_equal 1, reported.size, "expected one error report for a spare number"
+    entry = reported.sole
+    assert_kind_of Agent::IncomingText::UnassignedNumber, entry[:error]
+    assert_equal true, entry[:handled]
+    assert_equal :warning, entry[:severity]
+    assert_equal({ sms_id: "7123", to_last_four: "0188" }, entry[:context].except(:rails, :controller, :job))
+
+    warn_lines = log.string.lines.grep(/\AWARN: .*7123/)
+    assert_equal 1, warn_lines.size, "expected one warn-level log line, got:\n#{log.string}"
+    assert_includes warn_lines.sole, "0188"
+
+    emitted = without_uuids([ entry[:error].message, entry[:context].except(:rails, :controller, :job).inspect, log.string ].join("\n"))
+    [ spare, "416555", sender, "212555", "0177", "Private", "passport", "994411" ].each do |leaked|
+      refute_includes emitted, leaked, "must not leak #{leaked.inspect} into error event or log"
+    end
+  ensure
+    Rails.error.unsubscribe(subscriber) if subscriber
+    Rails.logger.stop_broadcasting_to(capture) if capture
   end
 
   test "a callback with the text's words lands them as they came" do
@@ -431,13 +617,11 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
 
     texted = sent.select { it["method"].in?(%w[ sendSMS sendMMS ]) }
     assert_equal [ [ @agent.phone_number, MOBILE ] ], texted.map { it.values_at("did", "dst") }.uniq, "from her number, to the person"
-    assert_equal DurableAssistants::Voipms.parts(Message.plain_text(answer), reply: true).map { [ "sendSMS", it ] }, texted.map { it.values_at("method", "message") },
+    assert_equal [ [ "sendSMS", Message.plain_text(answer) ] ], texted.map { it.values_at("method", "message") },
       "once, however often the run's end is replayed"
   end
 
-  # Live: a 200-character answer went as four numbered SMS, and only two arrived;
-  # in December 2026 voip.ms dropped numbered 160-character parts. Each part is one standalone SMS.
-  test "an answer past one SMS is texted back as standalone SMS, each one SMS, unnumbered" do
+  test "an answer past one SMS is texted back whole as one MMS" do
     sent = texts_back
     text "Can you move my dentist to Friday?", id: 811
     answer = "Done: your dentist is now Friday at 10, and I put it on your calendar with a reminder the night before. " \
@@ -446,9 +630,8 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
     run_ends(811, answer)
 
     texted = sent.select { it["method"].start_with?("send") }
-    assert_equal [ "sendSMS" ] * 2, texted.map { it["method"] }
-    assert texted.all? { it["message"].length <= 160 && !it["message"].match?(%r{\A\d+/\d+ }) }, texted.map { it["message"] }.inspect
-    assert_equal DurableAssistants::Voipms.parts(answer, reply: true), texts_in(sent)
+    assert_equal [ "sendMMS" ], texted.map { it["method"] }
+    assert_equal [ answer ], texts_in(sent)
   end
 
   test "an answer back voip.ms refuses is sent again, until it takes it" do
@@ -580,6 +763,24 @@ class TextsToAgentTest < ActionDispatch::IntegrationTest
     callback 1500
 
     assert_empty notices
+  end
+
+  test "a callback with words whose readback times out across every try reports to Rails.error before falling back" do
+    forms = stub_voipms { raise Net::ReadTimeout }
+    report = assert_error_reported(DurableAssistants::Voipms::TimedOut) do
+      perform_enqueued_jobs(only: [ ApprovalTextReplyJob, TextReceiveJob ]) do
+        get text_webhook_path(TOKEN, id: 1600, from: MOBILE, to: @agent.phone_number, message: "Still arrives")
+      end
+    end
+
+    reported_context = report.context.except(:rails, :controller, :job)
+    assert report.handled
+    assert_equal({ text_message_id: 1600 }, reported_context)
+    refute_includes reported_context.inspect, "Still arrives"
+    refute_includes reported_context.inspect, MOBILE
+    refute_includes reported_context.inspect, @agent.phone_number
+    assert_equal 5, forms.count { it["method"] == "getSMS" && it["sms"] == "1600" }
+    assert_match "Still arrives", words(@submissions.sole["content"])
   end
 
   private

@@ -1,5 +1,6 @@
-# Who is emailed when something on the install needs a person (today: the cap
-# on awake computers is reached, Conversation::Notifiable#tell_computers_full).
+# Who is emailed when something on the install needs a person (the cap on
+# awake computers is reached, Conversation::Notifiable#tell_computers_full; an
+# agent's run got stuck, Conversation#end_stalled; and the like).
 # Only an address list: it grants no powers, unlike ACCESS__ADMINS.
 # Comma-separated; empty emails nobody.
 <% list = ->(value) { (value || "").split(",").map { it.strip.downcase }.compact_blank } %>

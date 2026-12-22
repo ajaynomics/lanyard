@@ -21,7 +21,7 @@ module DurableAssistants
     end
 
     def perform
-      response = Net::HTTP.start(host, 443, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
+      response = Net::HTTP.start(host, 443, nil, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
       { status: response.code.to_i, body: hidden(response.body.to_s.byteslice(0, MAX_BODY).scrub) }
     rescue Timeout::Error, SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError, Net::HTTPBadResponse
       raise Error, "#{host} could not be reached."

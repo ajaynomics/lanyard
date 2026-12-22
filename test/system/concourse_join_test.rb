@@ -42,10 +42,8 @@ class ConcourseJoinTest < ApplicationSystemTestCase
     # One click, four requests in a row: the join, Concourse, the callback
     # (which trades the code with Concourse, server to server) and this page
     # again. On a busy machine they took two seconds, Capybara's whole wait
-    # (#61), so the test waits for the page they land on. Its notice comes with
-    # it and closes itself after six seconds (layouts/flash), so it is read
-    # first, in that same wait, then the status that stays.
-    assert_text "Assistant asked to join acme as acme/assistant.", wait: 10
+    # (#61), so the test waits for the page they land on.
+    assert_text "Assistant asked to join acme as acme/assistant."
     assert_selector "#concourse .ui-status", text: "Waiting for approval"
     assert_selector "#concourse", text: "Waiting for an owner of acme to approve acme/assistant."
     assert_equal "Assistant", @concourse.authorizations.sole["name"]
@@ -73,13 +71,7 @@ end
 class ConcourseJoinPhoneTest < ApplicationSystemTestCase
   include ConcourseJoinSetup
 
-  driven_by :selenium, using: :headless_chrome, screen_size: [ 390, 844 ], options: { name: :phone } do |options|
-    chromium = ENV.fetch("CHROME_BIN") { %w[/usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome /usr/bin/google-chrome-stable].find { |path| File.executable?(path) } }
-    options.binary = chromium if chromium
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_emulation(device_metrics: { width: 390, height: 844, pixelRatio: 3, touch: true })
-  end
+  emulate_phone
 
   test "on a phone, Concourse and Campfire stack, and Join is thumb-sized" do
     visit agent_channels_path(@agent)

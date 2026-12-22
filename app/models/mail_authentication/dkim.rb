@@ -17,12 +17,13 @@ class MailAuthentication::Dkim
   def verified?
     domain = from_domain or return false
     dmarc?(domain) && signatures.any? { verifies?(it, domain) }
-  rescue StandardError
+  rescue StandardError => error
+    Rails.error.report(RuntimeError.new("DKIM verification failed (#{error.class.name})"), handled: true)
     false
   end
 
   private
-    def raw = @raw ||= @mail.raw_source.to_s.gsub(/\r?\n/, "\r\n")
+    def raw = @raw ||= @mail.raw_source.to_s.b.gsub(/\r?\n/, "\r\n")
     def header_block = raw.split("\r\n\r\n", 2).first.to_s
     def body = raw.split("\r\n\r\n", 2)[1].to_s
     def fields = @fields ||= header_block.split(FIELD_END).map { it.split(":", 2) }.select { it.size == 2 }

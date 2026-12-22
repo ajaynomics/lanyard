@@ -32,8 +32,25 @@ class Push::Audience
     choice.nil? ? (fallback || user.public_send(account_choice)) : choice
   end
 
-  def fallback_mail?
-    allows?("needs_you", fallback: true) && agent.workspace.agents_mail? &&
-      @membership.hears_from?(agent) && !Push.reaches?(user)
+  # A card waiting on this person by email, linking to it through the
+  # sign-in: with no device to notify, any card; with one, an approval too
+  # while they are headless, as a notice can go unseen.
+  def mails?(invocation)
+    allows?("needs_you", fallback: true) && agent.workspace.agents_mail? && @membership.hears_from?(agent) &&
+      (!Push.reaches?(user) || (invocation.asks == :approval && headless_for?(invocation)))
   end
+
+  private
+    # With a device, an approval goes on only from a headless agent (Delivery), by If I miss
+    # something (users.when_missed): Then email me, always; Then text me, when this card isn't texted to her
+    # (ApprovalText.offered?: too big, or no textable cell), so it isn't lost; App only, never.
+    def headless_for?(invocation)
+      return false unless Delivery.for(agent.workspace, agent).headless?
+
+      case user.when_missed
+      when "email" then true
+      when "text" then !ApprovalText.offered?(invocation, user)
+      else false
+      end
+    end
 end

@@ -6,5 +6,6 @@ class Agents::AddressesController < ApplicationController
   def show
     @name = params[:name].to_s.squish
     @email_name = params[:email_name].presence
+    @workspace = params[:workspace_id].present? ? Current.user.workspaces.find(params[:workspace_id]) : Current.workspace
   end
 end

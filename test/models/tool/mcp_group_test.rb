@@ -47,6 +47,29 @@ class Tool::McpGroupTest < ActiveSupport::TestCase
     assert_requested personal, times: 1
   end
 
+  # A call claimed for an account that is then removed finds no connector to
+  # go to (Tool::Mcp::Group::Gone) when its job runs: it fails as no longer
+  # available, which says it didn't happen, and Google is never asked.
+  test "a call whose account is removed after it was claimed is no longer available, and nothing runs" do
+    connector("gmail", "personal", "access-1")
+    work = connector("gmail", "work", "access-2")
+    connector("gmail", "travel", "access-3")
+    gmail = stub_request(:any, /gmail\.googleapis\.com/)
+    payload = invocation_payload(@conversation, tool: "mcp__gmail__search_threads", arguments: { "query" => "from:sam", "account" => "work" }, call_id: "toolu_gone")
+    with_google_app do
+      Invocation.receive(@conversation, task_id: payload[:taskId], call_id: "toolu_gone", tool: "mcp__gmail__search_threads",
+        arguments: payload[:arguments], digest: payload[:digest])
+    end
+
+    work.destroy!
+    with_google_app { perform_enqueued_jobs(only: InvocationCallJob) }
+
+    call = @conversation.invocations.find_by!(call_id: "toolu_gone")
+    assert call.failed?
+    assert_equal "mcp__gmail__search_threads is no longer available.", call.error
+    assert_not_requested gmail
+  end
+
   test "a Calendar ID does not switch accounts, and access belongs to the selected account" do
     connector("calendar", "office", "access-office")
     connector("calendar", "home", "access-home")

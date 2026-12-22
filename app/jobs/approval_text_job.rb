@@ -9,12 +9,17 @@ class ApprovalTextJob < ApplicationJob
 
   def perform(approval_text, kind)
     phone = approval_text.user.approval_phone
-    return unless phone&.confirmed? && approval_text.agent.texts? && !approval_text.agent.texts_stopped?(phone.number)
+    # Card texts, every kind, only to a person on Then text me (ApprovalText.offered?): a text queued before she chose otherwise stays unsent.
+    return unless approval_text.user.when_missed_text? && phone&.confirmed? && approval_text.agent.texts? && !approval_text.agent.texts_stopped?(phone.number)
+    # An ask goes by the devices she has as it's sent, not as it was queued (Delivery.sends_on?). A reply
+    # answers her own text.
+    return if kind == "ask" && !Delivery.sends_on?(approval_text.user, approval_text.agent)
 
     bodies = kind == "ask" ? approval_text.ask : [ approval_text.body(kind) ]
-    # One run of parts, each SMS five seconds after the one before (Voipms.send_text).
-    approval_text.agent.text(to: phone.number, body: bodies)
-  rescue DurableAssistants::Voipms::Error, DurableAssistants::Voipms::Unconfirmed => error
+    # Distinct texts (ask and screen link) go PART_GAP apart (Voipms.send_text). Every kind but the ask
+    # answers her text (ApprovalText::Reply).
+    approval_text.agent.text(to: phone.number, body: bodies, because: (:reply unless kind == "ask"))
+  rescue DurableAssistants::Carrier::Error, DurableAssistants::Carrier::Unconfirmed, Agent::TextsNotAgreed => error
     Rails.error.report(error, handled: true)
   end
 end

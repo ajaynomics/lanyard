@@ -5,7 +5,7 @@
 // network is up (#1058); the offline page tries again by itself once the
 // browser is back online. Live updates (Action Cable) and forms never touch this.
 const OFFLINE = new Response(
-  "<!doctype html><meta name=viewport content='width=device-width'><title>Offline</title>" +
+  "<!doctype html><meta name=viewport content='width=device-width'><meta name=color-scheme content='light dark'><title>Offline</title>" +
   "<body style='font-family:system-ui;padding:2rem'><h1>You are offline</h1><p>This app needs a connection. Try again when you are back online.</p>" +
   '<p><a href="">Try again</a></p><script>addEventListener("online", () => location.reload())</script>',
   { headers: { "Content-Type": "text/html; charset=utf-8" } }
@@ -15,7 +15,7 @@ self.addEventListener("install", () => self.skipWaiting())
 self.addEventListener("activate", event => event.waitUntil(self.clients.claim()))
 
 self.addEventListener("fetch", event => {
-  if (event.request.mode !== "navigate") return
+  if (event.request.mode !== "navigate" || (event.request.method && event.request.method !== "GET")) return
   event.respondWith(fetch(event.request).catch(() => fetch(event.request)).catch(() => OFFLINE.clone()))
 })
 
@@ -39,11 +39,13 @@ function read(data) {
   try {
     const notice = data?.json()
     if (notice?.title) return notice
-  } catch {}
+  } catch (error) {
+    console.error("Push payload could not be parsed", error)
+  }
   return { title: "New activity", url: "/" }
 }
 
-<% ak = DurableAssistants.config(:app, :web_push_icon) == "ak" %>
+<% ak = Icon.ak? %>
 
 self.addEventListener("push", event => {
   event.waitUntil((async () => {
@@ -60,7 +62,7 @@ self.addEventListener("push", event => {
       badge: <%= raw asset_path(ak ? "notifications/push-ak-badge.png" : "notifications/push-badge.png").to_json %>,
       silent: quiet || notice.level === "regular"
     })
-    if (quiet) (await self.registration.getNotifications({ tag: notice.tag })).forEach(shown => shown.close())
+    if (quiet && notice.tag) (await self.registration.getNotifications({ tag: notice.tag })).forEach(shown => shown.close())
   })())
 })
 
@@ -74,7 +76,11 @@ self.addEventListener("notificationclick", event => {
     const open = windows.find(client => new URL(client.url).pathname === url.pathname)
     if (open) return open.focus()
     const other = windows.find(client => "navigate" in client)
-    if (other) return (await other.focus()).navigate(url.href)
+    if (other) {
+      try {
+        return await (await other.focus()).navigate(url.href)
+      } catch {}
+    }
     return self.clients.openWindow(url.href)
   })())
 })

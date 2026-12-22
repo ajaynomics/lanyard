@@ -45,6 +45,7 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     logout = URI(response.location)
     assert_equal "https://www.example.com/oauth/logout", "#{logout.scheme}://#{logout.host}#{logout.path}"
     params = Rack::Utils.parse_query(logout.query)
+    assert_equal %w[ id_token_hint post_logout_redirect_uri ], params.keys.sort
     assert_equal root_url, params["post_logout_redirect_uri"]
     hint = JSON::JWT.decode(params["id_token_hint"], :skip_verification)
     assert_equal [ Rails.application.config.x.oidc.issuer, Rails.application.config.x.oidc.client_id ], hint.values_at(:iss, :aud)
@@ -53,11 +54,65 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     assert_redirected_to sign_in_path
   end
 
-  test "when the provider cannot be reached at sign-out, only the session here ends" do
-    sign_in_through @ajent
-    stub_request(:get, %r{/\.well-known/openid-configuration\z}).to_timeout
+  # A session kept from before sign-in stored the ID token, or one started without it, still ends the provider's:
+  # this app's client names who is asking, which the provider checks against its registered return address.
+  test "a session without an ID token signs out at the provider by naming this app's client" do
+    stub_request(:any, FakeAjent::URLS).to_rack(@ajent)
+    sign_in_via_ajent
+    assert_nil session[:id_token]
     delete sign_out_path
 
+    assert_response :see_other
+    logout = URI(response.location)
+    assert_equal "https://www.example.com/oauth/logout", "#{logout.scheme}://#{logout.host}#{logout.path}"
+    assert_equal({ "client_id" => Rails.application.config.x.oidc.client_id, "post_logout_redirect_uri" => root_url },
+      Rack::Utils.parse_query(logout.query))
+
+    get root_path
+    assert_redirected_to sign_in_path
+  end
+
+  test "a sign-out address with its own query keeps it, beside what this app adds" do
+    stub_request(:any, FakeAjent::URLS).to_rack(@ajent)
+    stub_ajent_discovery(end_session_endpoint: "#{Rails.application.config.x.oidc.issuer}/oauth/logout?tenant=household")
+    sign_in_via_ajent
+    delete sign_out_path
+
+    assert_equal({ "tenant" => "household", "client_id" => Rails.application.config.x.oidc.client_id, "post_logout_redirect_uri" => root_url },
+      Rack::Utils.parse_query(URI(response.location).query))
+  end
+
+  test "a provider with no sign-out address, or none set up here, ends only the session here, and nothing is reported" do
+    stub_request(:any, FakeAjent::URLS).to_rack(@ajent)
+    stub_ajent_discovery(end_session_endpoint: nil)
+    sign_in_via_ajent
+    assert_no_error_reported { delete sign_out_path }
+    assert_redirected_to sign_in_path
+
+    stub_ajent_discovery(end_session_endpoint: "#{Rails.application.config.x.oidc.issuer}/oauth/logout")
+    sign_in_via_ajent
+    config = Rails.application.config.x.oidc
+    secret, config.client_secret = config.client_secret, nil
+    WebMock::RequestRegistry.instance.reset!
+    begin
+      delete sign_out_path
+    ensure
+      config.client_secret = secret
+    end
+    assert_redirected_to sign_in_path
+    assert_not_requested :get, %r{/\.well-known/openid-configuration\z}
+  end
+
+  test "when the provider cannot be reached at sign-out, only the session here ends" do
+    sign_in_through @ajent
+    id_token = session[:id_token]
+    assert id_token.present?, "signing in keeps the id token, so its absence from the report below is checked"
+    stub_request(:get, %r{/\.well-known/openid-configuration\z}).to_timeout
+    report = assert_error_reported(RuntimeError) { delete sign_out_path }
+
+    assert report.handled
+    assert_includes report.error.message, "OIDC sign-out discovery failed"
+    assert_not_includes report.inspect, id_token
     assert_redirected_to sign_in_path
     get root_path
     assert_redirected_to sign_in_path
@@ -135,6 +190,21 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     assert_equal 0, User.count # tenancy-ok: proving nobody was created
   end
 
+  test "a nonce in the callback's address cannot stand in for the one this browser's sign-in kept" do
+    stub_request(:any, FakeAjent::URLS).to_rack(@ajent)
+    @ajent.token_nonce = "nonce-of-another-sign-in"
+    post ajent_auth_path
+    callback = @ajent.approve(response.location)
+
+    get "#{callback}&nonce=nonce-of-another-sign-in"
+    follow_redirect! while response.redirect?
+
+    assert_select ".flash", "Sign-in did not complete."
+    get root_path
+    assert_redirected_to sign_in_path
+    assert_equal 0, User.count # tenancy-ok: proving nobody was created
+  end
+
   test "a provider that cannot be reached admits nobody, and says so" do
     [ :to_timeout, [ :to_return, { status: 503 } ], [ :to_raise, SocketError ] ].each do |outage|
       stub = stub_request(:any, FakeAjent::URLS)
@@ -180,8 +250,8 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
     get sign_in_path
     assert_select "button", "Continue with SSO"
 
-    with_setting(:oidc, :name, "Example") { get sign_in_path }
-    assert_select "button", "Continue with Example"
+    with_setting(:oidc, :name, "Acorn") { get sign_in_path }
+    assert_select "button", "Continue with Acorn"
   end
 
   # The sign-in page sends a session onwards to the agents, and the agents
@@ -266,5 +336,53 @@ class AjentSignInTest < ActionDispatch::IntegrationTest
       assert_select "button", false
       assert_select "p", /not set up here/
     end
+  end
+
+  test "sign-in failures report to Rails.error with strategy and error type without tokens or params, except access_denied" do
+    reported = []
+    subscriber = Struct.new(:events) do
+      def report(error, handled:, severity:, context:, source: nil)
+        events << { error: error, handled: handled, severity: severity, context: context }
+      end
+    end.new(reported)
+    Rails.error.subscribe(subscriber)
+
+    stub_request(:any, FakeAjent::URLS).to_rack(@ajent)
+
+    post ajent_auth_path
+    get @ajent.deny(response.location)
+    assert_empty reported, "person cancelling at the provider must not report"
+
+    post ajent_auth_path
+    callback = @ajent.approve(response.location)
+    get callback.sub(/state=[^&]+/, "state=forged")
+    assert_equal 1, reported.size
+    entry = reported.sole
+    assert_equal true, entry[:handled]
+    assert_equal({ strategy: "ajent", error_type: "csrf_detected" }, entry[:context].except(:rails))
+
+    reported.clear
+    OmniAuth.config.on_failure.call(
+      "omniauth.error" => RuntimeError.new("access_denied"),
+      "omniauth.error.type" => :invalid_credentials,
+      "omniauth.error.strategy" => Struct.new(:name).new(:ajent),
+      "QUERY_STRING" => "code=secret-code&state=secret-state"
+    )
+    assert_equal 1, reported.size
+    entry = reported.sole
+    assert_equal true, entry[:handled]
+    assert_equal({ strategy: "ajent", error_type: "invalid_credentials" }, entry[:context].except(:rails))
+
+    reported.clear
+    post ajent_auth_path
+    token_callback = @ajent.approve(response.location)
+    stub_request(:post, "https://www.example.com/oidc/token").to_return(status: 502)
+    get token_callback
+    assert_equal 1, reported.size
+    entry = reported.sole
+    assert_equal true, entry[:handled]
+    assert_equal({ strategy: "ajent", error_type: "unreachable" }, entry[:context].except(:rails))
+  ensure
+    Rails.error.unsubscribe(subscriber) if subscriber
   end
 end

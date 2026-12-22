@@ -22,7 +22,6 @@ class PromptCacheTest < ActiveSupport::TestCase
     second = reply(read: 20_000, write: 400, at: 1.minute)
 
     assert_nil second.cache_miss
-    assert_in_delta 0.98, second.cache_hit_rate, 0.01
   end
 
   test "after the cache lapses, a reply misses, and says how long it had been and how long the cache keeps" do

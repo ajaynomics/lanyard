@@ -17,6 +17,7 @@ class Workspace::SelfServeSendsTest < ActiveSupport::TestCase
     @owner = create_user
     @workspace = @owner.personal_workspace
     @workspace.update!(self_serve: true)
+    @owner.update!(username: "alice")
     @agent = @workspace.agents.sole
     @other_agent = @owner.start_agent("The other agent")
     @other_agent.update_column(:phone_number, "6475550123") # as the install's pool gives one; by hand is refused here
@@ -30,6 +31,7 @@ class Workspace::SelfServeSendsTest < ActiveSupport::TestCase
 
   test "text and email share a daily allowance across agents, and known numbers still reach the carrier at the cap" do
     travel_to Time.utc(2026, 12, 7, 18)
+    texted_before(@other_agent, "4165550199")
     with_setting(:app, :self_serve_daily_new_recipients, 1) do
       assert_equal "done", text("first", "4165550199")[:status]
       assert_limited email("blocked", "alice@example.com")
@@ -105,7 +107,7 @@ class Workspace::SelfServeSendsTest < ActiveSupport::TestCase
       conversation = agent.reload.conversation
       payload = invocation_payload(conversation, tool:, arguments:, call_id: id)
       send_call = -> { Invocation.receive(conversation, task_id: payload[:taskId], call_id: id, tool:, arguments:, digest: payload[:digest]) }
-      with_setting(:app, :approve_everything, true) do
+      with_setting(:app, :approvals, "everything") do
         send_call.call
         perform_enqueued_jobs(only: InvocationCallJob)
         send_call.call.deep_symbolize_keys

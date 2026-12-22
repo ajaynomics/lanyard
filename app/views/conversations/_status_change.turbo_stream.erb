@@ -1,0 +1,3 @@
+<%# locals: (conversation:) -%>
+<%= turbo_stream.replace dom_id(conversation, :status), partial: "conversations/status", locals: { conversation: conversation } %>
+<%= turbo_stream.remove_all ".chat__live > .ui-message:has(.ui-typing)" unless conversation.live_reply? %>

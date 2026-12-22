@@ -186,15 +186,17 @@ class Integration(unittest.TestCase):
     def test_rolling_rate_limit_and_reset(self):
         clock = [1000]
         self.s = self.service(admission=Admission(clock=lambda: clock[0]))
-        for _ in range(60):
-            self.assertEqual(exchange(self.s, PR)[0]['status'], 'ok')
+        for i in range(60):
+            reply = exchange(self.s, PR)[0]
+            self.assertEqual(reply['status'], 'ok', f'call {i}: reason={reply.get("reason")!r} reply={reply!r}')
         expected = len(self.forge.calls)
         self.negative(PR, 'refused', 'rate')
         clock[0] += 599
         self.negative(PR, 'refused', 'rate')
         self.assertEqual(len(self.forge.calls), expected)
         clock[0] += 1
-        self.assertEqual(exchange(self.s, PR)[0]['status'], 'ok')
+        reply = exchange(self.s, PR)[0]
+        self.assertEqual(reply['status'], 'ok', f'after reset: reason={reply.get("reason")!r} reply={reply!r}')
 
     def test_api_and_git_cannot_follow_redirects(self):
         f = self.forge

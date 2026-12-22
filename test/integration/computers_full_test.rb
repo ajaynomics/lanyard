@@ -33,13 +33,10 @@ class ComputersFullTest < ActionDispatch::IntegrationTest
     stub_request(:get, %r{#{SIDECAR}/v1/conversations/12/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
     stub_request(:get, "#{SIDECAR}/v1/conversations/12").with(query: hash_including({}))
       .to_return(body: { status: "error", failure: { reason: "computers_busy" } }.to_json)
-    @delivers = ApplicationMailer.method(:delivers?)
-    ApplicationMailer.define_singleton_method(:delivers?) { true }
     ActionMailer::Base.deliveries.clear
   end
 
   teardown do
-    ApplicationMailer.define_singleton_method(:delivers?, @delivers)
     remove_voipms_settings
     remove_email_settings
     remove_sidecar_settings
@@ -72,7 +69,7 @@ class ComputersFullTest < ActionDispatch::IntegrationTest
     at_the_cap do
       back = Conversation::AnswerBack.to(@agent, "Email", @owner.email, subject: "Plan", message_id: "<plan@example.com>")
       @conversation.receive("Plan my week", from: "Owner", via: "Email", request_id: "email:#{@agent.id}:1", answer_back: back)
-      perform_enqueued_jobs(only: MailDeliveryJob) { full }
+      perform_enqueued_jobs(only: [ MailDeliveryJob, AnswerDeliveryJob ]) { full }
 
       assert_equal [ *ALERTS, @owner.email ].sort, ActionMailer::Base.deliveries.flat_map(&:to).sort
       mail = ActionMailer::Base.deliveries.find { it.to == [ @owner.email ] }

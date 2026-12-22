@@ -5,20 +5,26 @@ import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-code
 import { CLAUDE_CODE_VERSION, shapePayload } from './claude-subscription.mjs';
 import { CHATGPT_PROVIDER } from './chatgpt-subscription.mjs';
 import { API_KEY_PROVIDER } from './claude-api-key.mjs';
+import { GOOGLE_AI_ULTRA_PROVIDER, googleAiUltraSubscriptionProvider } from './google-ai-ultra-subscription.mjs';
 import { accountId } from './openai-codex-oauth.mjs';
+import { formatError } from './error-code.mjs';
 
 // Web search: the provider's own search tool, through the
 // credential the conversation's model already uses, which lives only in this
-// sidecar. The request shapes are pi-web-search's (anthropic.ts, openai.ts):
-// Anthropic Messages with `web_search_20250305` on a small fast model, as
-// Claude Code (the subscription's identity, and our billing block), and the
-// ChatGPT subscription's Codex Responses with `web_search`. On the pasted
-// Anthropic API key, the same Anthropic search as plain API traffic. The answer comes
-// back with its sources as links. Each search reserves a request in the run's
-// bound and reports what it used.
+// sidecar. Anthropic Messages uses `web_search_20250305` on a small fast model,
+// as Claude Code (the subscription's identity, and our billing block); ChatGPT
+// uses Codex Responses with `web_search`; Google AI Ultra uses the Interactions
+// API with `google_search` on a small fast model. On the pasted Anthropic API
+// key, the same Anthropic search as plain API traffic. The answer comes back
+// with its sources as links. Each search reserves a request in the run's bound
+// and reports what it used.
 export const WEB_SEARCH_EXTENSION = 'omakase.web-search';
 export const SEARCH_MODEL = 'claude-haiku-5-5';
+export const GOOGLE_SEARCH_MODEL = 'gemini-3.5-flash-lite';
 const CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude.";
+const GROUNDING_REDIRECT_HOST = 'vertexaisearch.cloud.google.com';
+const GROUNDING_REDIRECT_PREFIX = '/grounding-api-redirect/';
+const REDIRECT_TIMEOUT_MS = 3000;
 const MAX_SEARCHES = 5;
 const SOURCES = 8;
 const prompt = query => `Search the web for: ${query}\n\nAnswer concisely from what you find, and cite your sources.`;
@@ -127,6 +133,69 @@ export async function searchCodex({ query, token, modelId, fetch = globalThis.fe
   return { text, sources: cited.length ? cited : found, usage: usageOf(usage, model) };
 }
 
+// Google grounding citations use vertexaisearch redirect URLs; resolve only those,
+// via manual-redirect HEAD with a tight timeout, accepting only http(s) targets.
+async function resolveGroundingRedirect(rawUrl, fetch, signal, timeoutSignal = AbortSignal.timeout) {
+  let parsed;
+  try { parsed = new URL(rawUrl); } catch { return rawUrl; }
+  if (parsed.protocol !== 'https:' || parsed.hostname !== GROUNDING_REDIRECT_HOST || !parsed.pathname.startsWith(GROUNDING_REDIRECT_PREFIX)) return rawUrl;
+  const timeout = timeoutSignal(REDIRECT_TIMEOUT_MS);
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  try {
+    const response = await fetch(parsed.href, { method: 'HEAD', redirect: 'manual', signal: combined });
+    const location = response.headers?.get?.('location');
+    if (!location) return rawUrl;
+    const target = new URL(location, parsed);
+    return target.protocol === 'http:' || target.protocol === 'https:' ? target.href : rawUrl;
+  } catch (error) {
+    if (!signal?.aborted) {
+      console.error(`web-search: grounding redirect check failed: ${formatError(error)}`);
+    }
+    return rawUrl;
+  }
+}
+
+export async function searchGoogleAiUltra({ query, token, fetch = globalThis.fetch, signal, timeoutSignal = AbortSignal.timeout }) {
+  const provider = googleAiUltraSubscriptionProvider();
+  const model = provider.getModels().find(candidate => candidate.id === GOOGLE_SEARCH_MODEL);
+  const baseUrl = (model?.baseUrl ?? provider.baseUrl).replace(/\/+$/u, '');
+  const headers = { 'content-type': 'application/json', accept: 'text/event-stream', authorization: `Bearer ${token}` };
+  const response = await post(fetch, `${baseUrl}/interactions:createPerUserQuota`, headers, {
+    model: GOOGLE_SEARCH_MODEL, store: false, stream: true,
+    generation_config: { thinking_level: 'low', max_output_tokens: 2048 },
+    tools: [{ type: 'google_search' }],
+    input: [{ type: 'user_input', content: [{ type: 'text', text: prompt(query) }] }],
+  }, signal);
+  let text = '', usage = {};
+  const cited = [];
+  for await (const event of events(response)) {
+    if (event.event_type === 'error') throw new SearchError('Web search failed while the provider was answering.');
+    if (event.event_type === 'step.delta') {
+      if (event.delta?.type === 'text') text += event.delta.text ?? '';
+      else if (event.delta?.type === 'text_annotation_delta') {
+        for (const annotation of event.delta.annotations ?? []) if (annotation?.type === 'url_citation') cited.push(annotation);
+      }
+    } else if (event.event_type === 'interaction.completed') {
+      if (event.interaction?.status === 'failed') throw new SearchError('Web search failed while the provider was answering.');
+      const raw = event.interaction?.usage ?? {};
+      const cacheRead = raw.total_cached_tokens ?? 0;
+      const thought = raw.total_thought_tokens ?? 0;
+      usage = { input: (raw.total_input_tokens ?? 0) - cacheRead, output: (raw.total_output_tokens ?? 0) + thought, cacheRead };
+      break;
+    }
+  }
+  const unique = [];
+  const seen = new Set();
+  for (const source of cited) {
+    if (typeof source?.url !== 'string' || seen.has(source.url)) continue;
+    seen.add(source.url);
+    unique.push(source);
+    if (unique.length >= SOURCES) break;
+  }
+  const sources = await Promise.all(unique.map(async source => ({ ...source, url: await resolveGroundingRedirect(source.url, fetch, signal, timeoutSignal) })));
+  return { text, sources, usage: usageOf(usage, model) };
+}
+
 // The answer, then its sources once each, as Markdown links.
 export function answerWithSources({ text, sources }) {
   const links = new Map();
@@ -154,22 +223,28 @@ export function webSearchExtension({ credential, reserve, timeoutMs, fetch, clau
       const fail = text => ({ output: [{ type: 'text', text }], isError: true });
       const route = (await api.agent(ctx)).model;
       const search = route?.provider === 'anthropic' || route?.provider === API_KEY_PROVIDER ? searchAnthropic
-        : route?.provider === CHATGPT_PROVIDER ? searchCodex : undefined;
+        : route?.provider === CHATGPT_PROVIDER ? searchCodex
+        : route?.provider === GOOGLE_AI_ULTRA_PROVIDER ? searchGoogleAiUltra : undefined;
       if (!search) return fail("Web search is not available for this agent's model.");
       let permission;
       try {
         permission = await reserve(api.conversationId, route);
       } catch (error) {
+        if (error?.message !== 'request_limit') {
+          console.error(`web-search: permission reserve failed: ${formatError(error)}`);
+        }
         return fail(error.message === 'request_limit' ? 'This turn has made all the requests it may make.' : 'Web search is not allowed now.');
       }
       // The agent's own sign-in or key when Rails handed one, never then the install's.
       const own = permission?.modelCredential;
       // The install's Claude subscription on its routes: the token its model calls would take.
       const routed = !own && route.provider === 'anthropic' && claudeRoutes;
-      const token = own ? own.key : routed ? undefined : (await credential(route.provider))?.key;
+      // A gateway's key goes only to its gateway, which has no search: refused, never sent to the provider.
+      const token = own ? (own.kind !== 'gateway' ? own.key : undefined) : routed ? undefined : (await credential(route.provider))?.key;
       const missing = own ? 'Web search can\'t use this agent\'s own sign-in or key.' :
         route.provider === 'anthropic' ? 'Web search needs the Claude subscription; it is not signed in.' :
         route.provider === API_KEY_PROVIDER ? 'Web search needs the Claude API key; it is not set.' :
+        route.provider === GOOGLE_AI_ULTRA_PROVIDER ? 'Web search needs the Google AI Ultra plan; it is not signed in.' :
         'Web search needs the ChatGPT subscription; it is not signed in.';
       if (!routed && !token) return fail(missing);
       // A stalled stream would otherwise hold the turn for good.
@@ -185,8 +260,17 @@ export function webSearchExtension({ credential, reserve, timeoutMs, fetch, clau
         return { output: [{ type: 'text', text: answerWithSources(found) }], usage: found.usage };
       } catch (error) {
         if (ctx.abortSignal?.aborted) throw error;
-        if (timeout.aborted) return fail('Web search took too long, so it stopped.');
-        if (error?.code === 'lender_unreachable') return fail('Web search failed: the credential lender is unreachable on every Claude route.');
+        if (timeout.aborted) {
+          console.error('web-search: provider search timed out');
+          return fail('Web search took too long, so it stopped.');
+        }
+        if (error?.code === 'lender_unreachable') {
+          console.error('web-search: credential lender unreachable');
+          return fail('Web search failed: the credential lender is unreachable on every Claude route.');
+        }
+        if (!(error instanceof SearchError)) {
+          console.error(`web-search: provider search failed: ${formatError(error)}`);
+        }
         return fail(error instanceof SearchError ? error.message : 'Web search could not reach the provider.');
       }
     }

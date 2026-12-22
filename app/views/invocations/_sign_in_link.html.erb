@@ -2,9 +2,9 @@
     is open. Never what was typed. -%>
 <%# locals: (link:) -%>
 <% zone = link.agent.time_zone %>
-<% local = ->(time) { time_in_zone(time, zone, "%a %-d %b, %-l:%M %p") } %>
+<% local = ->(time) { time_in_zone(time, zone, date: "%a %-d %b, ") } %>
 <%= render "ui/card", title: "Sign-in link for #{link.name}", class: "sign-in-link" do %>
-  <% status = if link.open? then "Open until #{local.(link.expires_at)}, for one use. #{link.agent} sends it on."
+  <% status = if link.open? then "Works once, until #{local.(link.expires_at)}. #{link.agent} sends it on."
        else
          case link.outcome
          when "filled" then "Filled #{local.(link.updated_at)}."

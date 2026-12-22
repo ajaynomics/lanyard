@@ -24,8 +24,8 @@ module Tool::AsksEverySend
     self.class.try(:approval_title, arguments) || "Allow #{self.class.tool_name.humanize(capitalize: false)} as #{agent}?"
   end
 
-  def approval_note(_arguments)
-    return unless asks_every_send?
+  def approval_note(arguments)
+    return (super if defined?(super)) unless asks_every_send?
     "#{agent} is set to #{TOOL_SETTINGS.fetch(self.class.tool_name).last.downcase_first}, so this asks every time."
   end
 end

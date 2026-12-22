@@ -6,6 +6,10 @@ require_relative "../test_helpers/agent_test_helper"
 class ConnectOfferTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
 
+  # Name-free, so it can never name the wrong app.
+  UNVERIFIED_LINE = "During early access, Google will warn that it hasn’t checked us yet. " \
+    "Tap “Advanced”, then the link that starts with “Go to”."
+
   test "with Google's app, the first message offers Gmail and Calendar, each a Connect from the gallery" do
     with_google_app do
       sign_in_via_ajent
@@ -97,7 +101,7 @@ class ConnectOfferTest < ActionDispatch::IntegrationTest
     query = Rack::Utils.parse_query(consent.query)
     assert_equal "install-client.apps.example.test", query["client_id"]
     assert_equal "https://agents.example.test/connectors/callback", query["redirect_uri"]
-    assert_match(/gmail\.readonly/, query["scope"])
+    assert_equal "https://www.googleapis.com/auth/gmail.modify", query["scope"]
     assert_not_includes response.location, "install-secret"
   end
 
@@ -112,7 +116,7 @@ class ConnectOfferTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "in a self-serve workspace, Connect Gmail asks Google only to read and draft, never gmail.modify" do
+  test "in a self-serve workspace, Connect Gmail asks Google for the gallery's Gmail value" do
     serve_google
     with_setting(:app, :url, "https://agents.example.test") do
       with_setting(:connectors, :apps, { google: { client_id: "install-client.apps.example.test", client_secret: "install-secret" } }) do
@@ -124,7 +128,7 @@ class ConnectOfferTest < ActionDispatch::IntegrationTest
 
     assert_equal "accounts.google.com", URI(response.location).host
     scope = Rack::Utils.parse_query(URI(response.location).query)["scope"]
-    assert_equal %w[ gmail.compose gmail.readonly ].map { "https://www.googleapis.com/auth/#{it}" }, scope.split.sort
+    assert_equal [ "https://www.googleapis.com/auth/gmail.modify" ], scope.split
   end
 
   test "once the workspace has Calendar, only Gmail is offered" do
@@ -161,13 +165,17 @@ class ConnectOfferTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "a Gmail signed in is not offered" do
+  test "a Gmail signed in at the gallery's value is not offered; one signed in before gmail.modify is offered again" do
     with_google_app do
       sign_in_via_ajent
-      starter.workspace.mcp_servers.create!(McpServer.gallery_attributes(:gmail).merge(user: person, name: "gmail", oauth_tokens: { "access_token" => "made-up" }))
+      gmail = starter.workspace.mcp_servers.create!(McpServer.gallery_attributes(:gmail).merge(user: person, name: "gmail",
+        oauth_tokens: { "access_token" => "made-up", "scope" => "https://www.googleapis.com/auth/gmail.modify" }))
       get conversation_path(starter.conversation)
-
       assert_select "input[name='connector[gallery]'][value=gmail]", count: 0
+
+      gmail.update!(oauth_tokens: { "access_token" => "made-up", "scope" => "https://www.googleapis.com/auth/gmail.readonly" })
+      get conversation_path(starter.conversation)
+      assert_select "input[name='connector[gallery]'][value=gmail]", count: 1
     end
   end
 
@@ -199,13 +207,13 @@ class ConnectOfferTest < ActionDispatch::IntegrationTest
     with_google_app do
       with_setting(:app, :google_unverified, true) do
         sign_in_via_ajent
-        line = unverified_line(Brand.install.name)
+        line = UNVERIFIED_LINE
 
         get conversation_path(starter.conversation)
         assert_select ".chat__empty", text: /#{Regexp.escape(line)}/
         get connectors_path(workspace_id: starter.workspace_id)
         assert_select "#gallery_gmail", text: /#{Regexp.escape(line)}/
-        assert_select "#gallery_calendar", text: /Tap Advanced/, count: 0
+        assert_select "#gallery_calendar", text: /Tap “Advanced”/, count: 0
 
         starter.update_column(:phone_number, "4165550123")
         assert_includes WelcomeMailer.welcome(person, starter).body.to_s, line
@@ -217,12 +225,12 @@ class ConnectOfferTest < ActionDispatch::IntegrationTest
     with_google_app do
       sign_in_via_ajent
       get conversation_path(starter.conversation)
-      assert_no_match(/Tap Advanced/, response.body)
+      assert_no_match(/Tap “Advanced”/, response.body)
       get connectors_path(workspace_id: starter.workspace_id)
-      assert_no_match(/Tap Advanced/, response.body)
+      assert_no_match(/Tap “Advanced”/, response.body)
 
       starter.update_column(:phone_number, "4165550123")
-      assert_no_match(/Tap Advanced/, WelcomeMailer.welcome(person, starter).body.to_s)
+      assert_no_match(/Tap “Advanced”/, WelcomeMailer.welcome(person, starter).body.to_s)
     end
   end
 
@@ -295,6 +303,4 @@ class ConnectOfferTest < ActionDispatch::IntegrationTest
     end
 
     def with_google_app(&) = with_setting(:connectors, :apps, { google: { client_id: "made-up-client.apps.example.test" } }, &)
-
-    def unverified_line(app) = "Google will say it hasn’t verified #{app} yet. Tap Advanced, then Go to #{app}."
 end

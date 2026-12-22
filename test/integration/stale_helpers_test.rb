@@ -7,7 +7,7 @@ require_relative "../test_helpers/agent_test_helper"
 # sidecar no longer runs it, or once it has been quiet too long; never one the
 # sidecar still runs and that has reported lately.
 class StaleHelpersTest < ActionDispatch::IntegrationTest
-  include AgentTestHelper
+  include AgentTestHelper, ActiveJob::TestHelper
 
   STATUS = %r{\A#{SIDECAR}/v1/conversations/12/helpers\?}
 
@@ -21,6 +21,7 @@ class StaleHelpersTest < ActionDispatch::IntegrationTest
     @asked = []
     @sidecar = {}
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
+      next { status: 503, body: { error: "unavailable" }.to_json } if @refusing == true || @refusing == JSON.parse(request.body)["requestId"]
       @submissions << JSON.parse(request.body)
       { status: 202, body: { id: @submissions.size, status: "queued" }.to_json } }
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/helper_cancellations").to_return { |request|
@@ -57,16 +58,25 @@ class StaleHelpersTest < ActionDispatch::IntegrationTest
     assert_settled_as_lost
   end
 
-  test "one the sidecar still runs stays working, and one it can't be asked about waits for the next minute" do
+  test "one the sidecar still runs stays working, and one it can't be asked about waits for the next minute; sustained outage reports once" do
     replay_helper_95
     ConversationRecoveryJob.perform_now
     assert_predicate @lost.reload, :running?
 
     @sidecar["toolu_95"] = 503
-    ConversationRecoveryJob.perform_now
-    assert_predicate @lost.reload, :running?
-    assert_equal 2, Conversation::StatusLine.new(@conversation).helpers_working
-    assert_empty @cancels
+    previous, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    freeze_time do
+      assert_no_error_reported { ConversationRecoveryJob.perform_now }
+      assert_predicate @lost.reload, :running?
+      assert_equal 2, Conversation::StatusLine.new(@conversation).helpers_working
+      assert_empty @cancels
+
+      travel PollingOutage::FOR
+      assert_error_reported(DurableAssistants::PiDurable::Client::Error) { ConversationRecoveryJob.perform_now }
+      assert_no_error_reported { ConversationRecoveryJob.perform_now }
+    end
+  ensure
+    Rails.cache = previous if defined?(previous) && previous
   end
 
   test "one quiet longer than any real helper is stopped and settled, though the sidecar says it runs" do
@@ -86,6 +96,74 @@ class StaleHelpersTest < ActionDispatch::IntegrationTest
     assert_equal "quiet", quiet.reason
     assert_match(/The helper stopped without an answer: it sent no word for three days\./, words(@submissions.sole["content"]))
     assert_equal 0, Conversation::StatusLine.new(@conversation).helpers_working
+  end
+
+  test "one that finished, whose answer couldn't be handed in, is handed in by the minute's sweep, once" do
+    freeze_time
+    undelivered = finished_undelivered("toolu_u")
+    sweep
+    assert_empty @submissions, "its own report is still being tried"
+
+    @refusing = false
+    travel 2.minutes
+    3.times { sweep }
+
+    assert_match "Rooms at the Alder.", words(@submissions.sole["content"])
+    assert_equal "helper:toolu_u", @submissions.sole["requestId"]
+    assert undelivered.reload.delivered_at
+  end
+
+  test "one still not handed in an hour after it finished is reported once, then handed in when it can be" do
+    previous, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    freeze_time
+    undelivered = finished_undelivered("toolu_u")
+    travel 59.minutes
+    assert_empty reported { sweep }
+    travel 1.minute
+    assert_equal [ undelivered.id ], reported { sweep }
+    travel 1.day
+    assert_empty reported { sweep }
+    assert_nil undelivered.reload.delivered_at
+
+    @refusing = false
+    sweep
+    assert undelivered.reload.delivered_at
+    assert_equal 1, @submissions.size
+  ensure
+    Rails.cache = previous if previous
+  end
+
+  test "one that can't be handed in doesn't hold up another, and a paused agent's waits for it" do
+    freeze_time
+    stuck, other = finished_undelivered("toolu_u"), finished_undelivered("toolu_v")
+    @refusing = "helper:toolu_u"
+    travel 3.hours # past where the recovery sweep sends a send again itself (Submission.left_behind)
+    @agent.update_columns(paused_at: Time.current)
+    sweep
+    assert_empty @submissions
+
+    @agent.update_columns(paused_at: nil)
+    sweep
+    assert_equal [ "helper:toolu_v" ], @submissions.pluck("requestId")
+    assert_equal [ nil, true ], [ stuck.reload.delivered_at, other.reload.delivered_at.present? ]
+  end
+
+  # Its workers gone without a word, whatever it was doing: closed, so it holds up no one (Conversation::TheirsAlone).
+  test "one that died without finishing is settled and handed in, though its report couldn't be at first" do
+    freeze_time
+    report "toolu_d", state: "running"
+    died = @conversation.helpers.find_by!(call_id: "toolu_d")
+    @sidecar["toolu_d"] = 404
+    @refusing = true
+    travel Helper::ASK_AFTER + 1.minute
+    sweep
+    assert_equal [ "failed", "lost", nil ], died.reload.values_at(:state, :reason, :delivered_at)
+
+    @refusing = false
+    travel 2.minutes
+    sweep
+    assert_match "The helper stopped without an answer", words(@submissions.sole["content"])
+    assert died.reload.delivered_at
   end
 
   test "the footer's count is a link to the agent's Helpers panel" do
@@ -134,9 +212,25 @@ class StaleHelpersTest < ActionDispatch::IntegrationTest
       assert_equal 1, @submissions.size, "settled once"
     end
 
+    def sweep = perform_enqueued_jobs { ConversationRecoveryJob.perform_now }
+
+    # The helpers reported as not handed in: its send's own outage is told apart (ConversationRecoveryJob).
+    def reported(&) = capture_error_reports(DurableAssistants::PiDurable::Client::Error, &).filter_map { it.context[:helper_id] }
+
+    # Its end came while the agent's server took nothing.
+    def finished_undelivered(call_id)
+      report call_id, state: "running"
+      @refusing = true
+      assert_raises(DurableAssistants::PiDurable::Client::Error) { report call_id, state: "done", answer: "Rooms at the Alder." }
+      @conversation.helpers.find_by!(call_id: call_id).tap { assert_equal [ "done", nil ], it.values_at(:state, :delivered_at) }
+    end
+
+    def report_params(call_id, **data)
+      { actorId: @alice.id.to_s, workspaceId: @agent.id.to_s, conversationId: "12", callId: call_id, task: "Look into #{call_id}.", tools: [], count: 0 }.merge(data)
+    end
+
     def report(call_id, **data)
-      post "/agent/helpers", params: { actorId: @alice.id.to_s, workspaceId: @agent.id.to_s, conversationId: "12", callId: call_id,
-        task: "Look into #{call_id}.", tools: [], count: 0 }.merge(data), headers: rails_bearer, as: :json
+      post "/agent/helpers", params: report_params(call_id, **data), headers: rails_bearer, as: :json
       assert_response :no_content
     end
 

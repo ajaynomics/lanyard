@@ -124,7 +124,7 @@ class Tool::ImessageTest < ActiveSupport::TestCase
 
   test "where the install approves everything, a send goes at once, and its record still says what went" do
     sends = stub_bluebubbles
-    outcome = with_setting(:app, :approve_everything, true) { run_call("imessage_send", "c1", { "chat" => MAYA, "bubbles" => [ "On my way" ] }) }
+    outcome = with_setting(:app, :approvals, "everything") { run_call("imessage_send", "c1", { "chat" => MAYA, "bubbles" => [ "On my way" ] }) }
     assert_equal [ "On my way" ], sends.pluck("message")
     invocation = @conversation.invocations.find_by!(call_id: "c1")
     assert invocation.succeeded?
@@ -224,14 +224,123 @@ class Tool::ImessageTest < ActiveSupport::TestCase
     assert_match(/Sent once already, so not sent again/, invocation.reload.result["note"], "found in the chat")
   end
 
-  test "a chat that isn't there is refused before anything goes" do
-    sends = stub_bluebubbles
-    outcome = approved_send("c1", [ "Hi" ], chat: "iMessage;-;+19055550100")
-    assert_match(/There is no chat iMessage;-;\+19055550100/, outcome[:result][:error])
-    assert_empty sends
+  test "new DM via chat/new" do
+    g, sends, reqs, n = ->(id, c, *b) { approved_send(id, b, chat: c) }, stub_bluebubbles, stub_chat_new, "+155501"
+    assert_not g.call("c1", "iMessage;-;#{n}", "Hi", "2nd")[:isError]
+    assert_equal [ [ n ], "Hi", "apple-script", "iMessage" ], reqs.sole.values_at("addresses", "message", "method", "service")
+    assert_equal [ "iMessage;-;#{n}", "2nd", "apple-script" ], sends.sole.values_at("chatGuid", "message", "method")
+    assert_equal [ "sent", "sent-1" ], @conversation.invocations.sole.reload_dispatch.values_at(:state, :provider_id)
+    reqs.clear; sends.clear
+    assert_not g.call("c2", "iMessage;-;a@example.test", "Hi")[:isError]
+    assert_equal [ [ "a@example.test" ], "iMessage", [] ], [ reqs.sole["addresses"], reqs.sole["service"], sends ]
+    reqs.clear; assert_not g.call("c3", MAYA, "Still")[:isError]
+    assert_equal [ [], [ "Still" ] ], [ reqs, sends.pluck("message") ]
+    %w[ iMessage;+;grp RCS;-;+155507 ].each_with_index { |c, i| assert_match(/no chat/, g.call("b#{i}", c, "Hi")[:result][:error]) }
+    assert_empty reqs
+  end
+
+  test "any falls back to SMS once" do
+    g, sends = ->(id, c, *b) { approved_send(id, b, chat: c) }, stub_bluebubbles
+    reqs = stub_chat_new(->(b) { send_error("execution error: (-1728)") if b["service"] == "iMessage" })
+    ok = g.call("c4", "any;-;+155501", "SMS", "2nd")
+    assert_equal [ false, %w[ iMessage SMS ], "SMS;-;+155501", [ "SMS;-;+155501" ] ], [ ok[:isError], reqs.pluck("service"), ok[:result][:chat], sends.pluck("chatGuid") ]
+    reqs = stub_chat_new(send_error("execution error: (-1700)"))
+    assert g.call("c6", "iMessage;-;+155503", "Exp")[:isError]; assert_equal %w[ iMessage ], reqs.pluck("service")
+    reqs = stub_chat_new(->(_) { raise Net::ReadTimeout })
+    assert_equal [ "unknown", %w[ iMessage ] ], [ g.call("c7", "any;-;+155504", "TO")[:result][:bubbles].sole[:status], reqs.pluck("service") ]
+  end
+
+  test "second failure raises" do
+    stub_bluebubbles; r = stub_chat_new(send_error("execution error: (-1700)"))
+    out = approved_send("c5", [ "Hi" ], chat: "any;-;+155502")
+    assert_equal [ %w[ iMessage SMS ], "not_sent" ], [ r.pluck("service"), @conversation.invocations.sole.reload_dispatch.state ]
+    assert_match(/can't send.*not sent/, out[:result][:error])
+  end
+
+  test "approval on a new chat" do
+    with_setting(:app, :approvals, "allow") { assert_equal "waiting", receive("imessage_send", { "chat" => "any;-;+155506", "bubbles" => [ "Hi" ] }, call_id: "c9")[:status] }
+    inv = @conversation.invocations.sole
+    assert_empty inv.always_choices; assert_equal "Send an iMessage to +155506?", Tool::ImessageSend.approval_title(inv.arguments)
+  end
+
+  test "alarm turn never sends" do
+    s, r = stub_bluebubbles, stub_chat_new
+    @conversation.submissions.create!(request_id: "a1", input_digest: "d", payload_digest: "d", definition_digest: "d", context: { "owners_reminder" => true })
+    with_setting(:app, :approvals, "allow") { assert_equal "waiting", receive("imessage_send", { "chat" => "iMessage;-;a@example.test", "bubbles" => [ "Hi" ] }, call_id: "c10")[:status] }
+    assert @conversation.invocations.sole.awaiting_person?; assert_equal [ [], [] ], [ r, s ]
+  end
+
+  test "past the chat limit" do
+    stub_bluebubbles(chats: 1000.times.map { { guid: "iMessage;-;+1555#{it}" } })
+    r, logs, prev = stub_chat_new, StringIO.new, Rails.logger; Rails.logger = ActiveSupport::Logger.new(logs)
+    assert_not approved_send("c11", [ "Old" ], chat: "SMS;-;+155599")[:isError]
+    assert_equal [ "SMS" ], r.pluck("service"); assert_includes logs.string, "past_chat_limit"; assert_no_match(/\+155599|Old/, logs.string)
+  ensure
+    Rails.logger = prev if prev
+  end
+
+  test "readable Private-API-off error" do
+    stub_bluebubbles; r = stub_chat_new(status: 500, body: { error: { message: "Private API is not enabled!" } }.to_json)
+    out = approved_send("c8", [ "Hi" ], chat: "any;-;+155505")
+    assert_equal [ %w[ iMessage ], "not_sent" ], [ r.pluck("service"), @conversation.invocations.sole.reload_dispatch.state ]
+    assert_match(/Private API.*not sent/, out[:result][:error])
+  end
+
+  test "imessage_send reports BlueBubbles lookup errors in in_chat and delivered without leaking numbers or message text" do
+    secret_text = "Confidential pickup code 918273"
+    stub_bluebubbles(send: ->(_) { raise Net::ReadTimeout })
+    stub_request(:post, "#{BLUEBUBBLES}/api/v1/message/query").with(query: { password: "synthetic-mac-password" })
+      .to_return(status: 500, body: { status: 500, message: "lookup failed +14165550199 #{secret_text}" }.to_json)
+
+    reported = capture_errors { approved_send("c-inchat", [ secret_text ], chat: MAYA) }
+    invocation = @conversation.invocations.find_by!(call_id: "c-inchat")
+    dispatch = invocation.reload_dispatch
+    in_chat_entries = reported.select { it[:error].is_a?(RuntimeError) && it[:error].message.include?("DurableAssistants::Bluebubbles::Error") }
+    assert_equal 1, in_chat_entries.size, "expected 1 RuntimeError report with class name, got #{reported.inspect}"
+    entry = in_chat_entries.sole
+    assert_equal true, entry[:handled]
+    assert_equal :warning, entry[:severity]
+    assert_equal({ agent_id: @agent.id, invocation_id: invocation.id, dispatch_id: dispatch.id }, entry[:context].except(:rails, :job))
+    [ MAYA, "+14165550199", secret_text ].each do |secret|
+      assert_not_includes entry[:error].message + "\n" + entry[:context].except(:rails, :job).inspect, secret
+    end
+
+    secret_text_two = "Another private phrase 445566"
+    stub_bluebubbles(send: { guid: "sent-undelivered", isFromMe: true, error: 0, isDelivered: false })
+    stub_request(:post, "#{BLUEBUBBLES}/api/v1/message/query").with(query: { password: "synthetic-mac-password" })
+      .to_return(status: 500, body: { status: 500, message: "poll failed +14165550199 #{secret_text_two}" }.to_json)
+
+    delivered_reports = capture_errors do
+      outcome = approved_send("c-delivered", [ secret_text_two ], chat: MAYA)
+      assert_equal "sent", outcome[:result][:bubbles].sole[:status]
+      assert_nil outcome[:result][:bubbles].sole[:guid]
+    end
+    delivered_invocation = @conversation.invocations.find_by!(call_id: "c-delivered")
+    delivered_entries = delivered_reports.select { it[:error].is_a?(RuntimeError) && it[:error].message.include?("DurableAssistants::Bluebubbles::Error") }
+    assert_equal 1, delivered_entries.size, "expected 1 RuntimeError report with class name, got #{delivered_reports.inspect}"
+    delivered_entry = delivered_entries.sole
+    assert_equal true, delivered_entry[:handled]
+    assert_equal :warning, delivered_entry[:severity]
+    assert_equal({ agent_id: @agent.id, invocation_id: delivered_invocation.id }, delivered_entry[:context].except(:rails, :job))
+    [ MAYA, "+14165550199", secret_text_two ].each do |secret|
+      assert_not_includes delivered_entry[:error].message + "\n" + delivered_entry[:context].except(:rails, :job).inspect, secret
+    end
   end
 
   private
+    def capture_errors
+      reported = []
+      subscriber = Struct.new(:events) do
+        def report(error, handled:, severity:, context:, source: nil)
+          events << { error: error, handled: handled, severity: severity, context: context }
+        end
+      end.new(reported)
+      Rails.error.subscribe(subscriber)
+      yield
+      reported
+    ensure
+      Rails.error.unsubscribe(subscriber) if subscriber
+    end
     def imessage_names(group) = @agent.reload.conversation.definition.fetch(group).pluck(:name).grep(/imessage/)
 
     def receive(tool, arguments, call_id:)

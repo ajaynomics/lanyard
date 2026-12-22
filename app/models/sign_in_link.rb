@@ -94,15 +94,14 @@ class SignInLink < ApplicationRecord
     if entry_id
       DurableAssistants::Passbolt.fill(agent, entry_id, username:, password:, account:, answers:)
     else
-      DurableAssistants::Passbolt.save(agent, name:, address:, username:, password:, account:, answers:)
+      DurableAssistants::Passbolt.save(agent, name:, address:, username:, password:, account:, answers:, report: false)
     end
     self.files = files.map { sealed(it) }.presence
     finish("filled")
-  rescue DurableAssistants::Passbolt::Error
-    finish("failed")
   rescue => error
     # Reported by its class alone: its message might quote what was typed.
-    Rails.error.report(RuntimeError.new("A sign-in link's write failed (#{error.class})"), context: { sign_in_link_id: id })
+    context = { sign_in_link_id: id }.merge(error.is_a?(DurableAssistants::Passbolt::Error) ? error.report_context.to_h : {})
+    Rails.error.report(RuntimeError.new("A sign-in link's write failed (#{error.class})"), handled: true, context:)
     finish("failed")
   end
 

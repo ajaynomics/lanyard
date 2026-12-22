@@ -42,6 +42,20 @@ class AgentScreenToolsTest < ActiveSupport::TestCase
     end
   end
 
+  # Its owner can watch a boxd machine (Computer#watchable?), but no card or saved sign-in goes to it yet.
+  test "a boxd machine has screen_link and none of the screen tools: no card and no saved sign-in" do
+    settings do
+      with_setting(:pi_durable, :computers, %w[ sprites boxd ]) do
+        @agent.create_computer!(provider: "boxd", state: "on")
+        assert_screen_tools false, "a boxd machine"
+        names = @agent.reload.available_own_tools.map(&:tool_name)
+        assert_includes names, "screen_link"
+        assert_not_includes names, "pay_by_card"
+        assert_empty names & %w[ list_saved_sign_ins sign_in_with_saved_password ask_for_sign_in ask_outside_for_sign_in ]
+      end
+    end
+  end
+
   test "a retained browser has what signing in needs, not the outside link, which needs no screen" do
     settings do
       @agent.create_computer!(provider: "configured_ssh", state: "on")

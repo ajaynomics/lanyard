@@ -7,6 +7,7 @@ class Connectors::GoogleAccountStartsController < ApplicationController
     no_store
     response.set_header("Referrer-Policy", "no-referrer")
     connector = find_in_workspace(:connectors, params[:connector_id])
+    raise ActiveRecord::RecordNotFound if connector.held?
     @agent_bound = params.key?(:agent_id)
     @link = GoogleAccountStart.url(connector, by: Current.user, issued_email: Current.email, expected_email: params[:expected_email],
       agent_id: (params[:agent_id].to_s if @agent_bound))
@@ -14,28 +15,28 @@ class Connectors::GoogleAccountStartsController < ApplicationController
     render :create, status: status
   rescue GoogleAccountStart::InvalidAddress
     render plain: "Enter the expected Google email address.", status: :unprocessable_content
+  rescue GoogleAccountStart::Unavailable => unavailable
+    render plain: unavailable.message, status: :service_unavailable
   end
 
   private
     def text_link(connector)
-      workspace = connector.workspace
-      agent = connector.conversation.agent
-      membership = workspace.memberships.find_by(user: Current.user)
-      from = agent.phone_number
-      to = membership&.phone_number
-      account = agent.voipms_account
-      unless account && Agent::PHONE_NUMBER.match?(from) && Agent::PHONE_NUMBER.match?(to) && !workspace.barred_member(agent, [ to ]) && !agent.texts_stopped?(to)
+      unless (to = GoogleAccountStart.text_to(connector, by: Current.user))
         @text_status = "Texting is not available for this link. You can copy it below."
         return :unprocessable_content
       end
 
-      if agent.text(to:, body: @link).present?
+      if connector.conversation.agent.text(to:, body: @link).present?
         @text_status = "Text sent to your number on file."
         :created
       else
         text_unconfirmed
       end
-    rescue DurableAssistants::Voipms::Error, DurableAssistants::Voipms::Unconfirmed
+    rescue Agent::TextsNotAgreed # her cell's texting box isn't ticked (Agent#text): the link stays to copy
+      @text_status = "Texting is not available for this link. You can copy it below."
+      :unprocessable_content
+    rescue DurableAssistants::Carrier::Error, DurableAssistants::Carrier::Unconfirmed => error
+      Rails.error.report(RuntimeError.new("Google start link text failed (#{error.class.name})"), handled: true, context: { mcp_server_id: connector.id })
       text_unconfirmed
     end
 

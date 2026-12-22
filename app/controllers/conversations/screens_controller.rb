@@ -1,5 +1,6 @@
 # Watch and type on a conversation's screen through noVNC and the private
-# sidecar relay. Only a conversation's ordinary Sprite can be shared by link.
+# sidecar relay. Only a conversation's ordinary Sprite can be shared by link;
+# a boxd machine's screen is its owner's alone (Conversation#own_screen_for?).
 class Conversations::ScreensController < ApplicationController
   include ScreenRelay
 
@@ -8,7 +9,7 @@ class Conversations::ScreensController < ApplicationController
     person = Current.user
     ssh_screen = @conversation.ssh_screen_for(person)
     retained = @conversation.retained_browser_for?(person)
-    @private_screen = retained || ssh_screen.present?
+    @private_screen = retained || ssh_screen.present? || @conversation.own_screen_for?(person)
     raise ActiveRecord::RecordNotFound unless @private_screen || @conversation.shareable_screen?
 
     computer = @conversation.agent.computer

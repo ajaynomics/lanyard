@@ -44,7 +44,7 @@ class Invocation::SavedSignIn
   end
 
   def pinned_card? = @invocation.answerable? && check&.key?("targetDigest")
-  def offer? = pinned_card? && !@invocation.agent.computer&.guest_screen_selected? && scope(check).present?
+  def offer? = pinned_card? && !@invocation.agent.assignee && !@invocation.agent.computer&.guest_screen_selected? && scope(check).present?
   def origin = check&.fetch("targetOrigin", nil)
   def item_name = check&.dig("candidate", "signIn")
 
@@ -58,8 +58,9 @@ class Invocation::SavedSignIn
     current_route = nil
     begin
       read_metadata(bound) { |current| current_route = current }
-    rescue VAULT::Error
+    rescue VAULT::Error => problem
       # This card cannot grant an item we cannot confirm is still shared.
+      report_vault("grant metadata", problem)
     end
     stale = false
     @invocation.with_lock(requires_new: true) do
@@ -116,7 +117,8 @@ class Invocation::SavedSignIn
       @invocation.update!(result: @invocation.result.merge("filled" => true))
     end
     secret
-  rescue VAULT::MissingVaultUser
+  rescue VAULT::MissingVaultUser => problem
+    report_vault("redeem", problem)
     nil
   end
 
@@ -144,6 +146,7 @@ class Invocation::SavedSignIn
       end
       @invocation.pending? ? challenge(check) : @invocation.outcome
     rescue VAULT::Error => error
+      report_vault("prepare", error)
       refuse_pending(started, error.message)
     end
 
@@ -166,7 +169,7 @@ class Invocation::SavedSignIn
           if @invocation.expires_at&.future? && current_route && usable?(agent, bound) && current_route.call(agent)
             grant = matching_grant(agent, bound)
             @invocation.saved_sign_in_check = grant ? bind_grant(bound, grant) : bound
-            grant ? finish : @invocation.update!(state: :awaiting_person, expires_at: Invocation::WAIT.from_now)
+            grant || unasked?(agent) ? finish : @invocation.update!(state: :awaiting_person, expires_at: Invocation::WAIT.from_now)
           else
             fail_call
           end
@@ -174,6 +177,7 @@ class Invocation::SavedSignIn
       end
       reply({})
     rescue VAULT::Error => error
+      report_vault("verify", error)
       refuse_pending(started, error.message)
     end
 
@@ -201,11 +205,16 @@ class Invocation::SavedSignIn
       return false unless bound["clearedAt"] && Time.iso8601(bound["clearedAt"]).after?(TOOL::FILL_WITHIN.ago) && asked.after?(TOOL::FETCH_WITHIN.ago)
       agent = @invocation.agent
       return false unless usable?(agent, bound)
-      return @invocation.approval&.decision == "approve" unless bound["grant"]
+      return @invocation.approval ? @invocation.approval.decision == "approve" : unasked?(agent) unless bound["grant"]
 
       grant = matching_grant(agent, bound)
       grant && grant.id == bound["grant"] && grant.grantor_id == bound["grantor"]
     end
+
+    # Its workspace approves everything (Agent#allows?), read again now: no flag is kept, so a policy changed since
+    # the call clears nothing. An assigned agent's fill keeps the
+    # owner's card (Tool::VaultUse).
+    def unasked?(agent) = !agent.assignee && @invocation.allowed_unasked?
 
     def bind_grant(bound, grant) = bound.merge("grant" => grant.id, "grantor" => grant.grantor_id)
 
@@ -218,6 +227,7 @@ class Invocation::SavedSignIn
     end
 
     def matching_grant(agent, bound)
+      return if agent.assignee
       grant_scope = scope(bound)
       return unless grant_scope
 
@@ -243,7 +253,8 @@ class Invocation::SavedSignIn
       agent.workspace_id == bound["workspace"] && screen_identity(agent) == bound["screen"] &&
         !agent.reserved_sign_in?(@invocation.call_arguments["name"]) && @invocation.tool_class == TOOL &&
         VAULT.screen_sign_in_route(agent) == bound.dig("candidate", "vaultScope")
-    rescue VAULT::MissingVaultUser
+    rescue VAULT::MissingVaultUser => problem
+      report_vault("route check", problem, agent_id: agent.id)
       false
     end
 
@@ -279,5 +290,14 @@ class Invocation::SavedSignIn
       "https://#{uri.host.downcase}#{":#{uri.port}" unless uri.port == 443}"
     rescue URI::Error
       nil
+    end
+
+    def report_vault(step, problem, agent_id: @invocation.agent.id)
+      Rails.error.report(
+        RuntimeError.new("Saved sign-in #{step} failed (#{problem.class.name})"),
+        handled: true,
+        severity: :warning,
+        context: { invocation_id: @invocation.id, agent_id: agent_id }
+      )
     end
 end

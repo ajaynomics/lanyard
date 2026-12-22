@@ -13,9 +13,16 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
 
   EMAIL = "Marco.Smith+x@example.com"
   EMERGENCY = "I understand Durable Assistants can’t call 911 or other emergency services."
-  TERMS = "I agree to the Terms and the Privacy Policy, and I’m using Durable Assistants for my business."
-  LINE = "You’ll work with your assistant by text from this cell and by email from this address."
-  ABROAD = "She can only text numbers that start with +1. Anywhere else, she works with you by email."
+  TERMS = "I choose the English version of the Terms. I agree to them and to the Privacy Policy, and I’m using Durable Assistants for my business."
+  LINE = "Required. We’ll text you a code to confirm it’s yours. US and Canadian cells only for now."
+  # The approved words for 10DLC, and the hint: optional and unticked.
+  TEXTS = "Yes, Durable Assistants may text me: approval requests, account notices and messages from my assistant at localhost. " \
+    "Message frequency varies. Message and data rates may apply. Reply STOP to opt out, HELP for help. " \
+    "We don’t share cell numbers with third parties for marketing. Terms · Privacy"
+  TEXTS_HINT = "Optional. Tick it and she’ll text you when she needs your yes, plus account notices. Reply STOP any time to end them. " \
+    "Leave it unticked and we’ll only text you the code you ask for and answers to texts you send."
+  # /setup's line for a person with no cell kept (setups/show).
+  ABROAD = "She can text only US and Canadian cells. Until you add one, she works with you by email."
 
   setup do
     install_sidecar_settings
@@ -34,7 +41,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       end
 
       assert_select "label", text: "I understand Office Helper can’t call 911 or other emergency services."
-      assert_select "label", text: "I agree to the Terms and the Privacy Policy, and I’m using Office Helper for my business."
+      assert_select "label", text: "I choose the English version of the Terms. I agree to them and to the Privacy Policy, and I’m using Office Helper for my business."
       assert_select "a[href='mailto:help@office.example']", "Talk to us."
     end
   end
@@ -45,14 +52,15 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
 
       assert_equal edit_sign_up_path, path
       assert_select "h1", "Shortest hiring process you’ll ever run."
-      assert_select "form input:not([type=hidden]):not([type=checkbox]):not([type=submit])", count: 10
+      assert_select "form input:not([type=hidden]):not([type=checkbox]):not([type=submit])", count: 9
       # The name and email are the account's: shown, not asked again.
       assert_select "#sign_up_name.handle__given", "Marco Example"
       assert_select "#sign_up_email.handle__given", "marco.smith+x@example.com"
       assert_select "input[name='sign_up[name]'], input[name='sign_up[email]']", count: 0
-      assert_select "label[for=sign_up_number]", "Your cell (#{signed_in.starter.name} texts here)"
+      assert_select "label[for=sign_up_number]", "Your cell"
       assert_select "input[type=tel][name='sign_up[number]'][required]"
       assert_select "input[type=checkbox][required]", count: 2
+      assert_select "input[type=checkbox][name='sign_up[texts]']:not([required])", count: 1
       assert_select "input[type=checkbox][checked]", count: 0
       assert_select "label", text: EMERGENCY
       assert_select "label", text: TERMS
@@ -169,12 +177,82 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
     refused card(agent_name: "R" * 31), :agent_name, "Keep it to 30 characters or less."
   end
 
-  test "the line about text and email shows once, and the old hint is gone" do
+  test "under the cell, its hint says it is required, why, and that only US and Canadian cells are texted, once; the old hints are gone" do
     card_on do
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
 
+      assert_select "p#sign_up_reach.handle__hint", LINE
       assert_equal 1, css_select("body").text.scan(LINE).size
-      assert_no_match(/Your assistant texts you here/, response.body)
+      assert_select "input#sign_up_number[aria-describedby=sign_up_reach]"
+      # The cell's hint describes the cell only, not the email above it.
+      assert_select "#sign_up_email.handle__given"
+      assert_select "#sign_up_email[aria-describedby]", count: 0
+      assert_select "[aria-describedby~=sign_up_reach]", count: 1
+      assert_select "#sign_up_abroad, [data-handle-target=abroad], [data-action*='handle#abroad']", count: 0
+      assert_no_match(/Your assistant texts you here|You’ll work with your assistant by text|start with \+1/, response.body)
+    end
+  end
+
+  test "the texting box is optional and unticked, in the approved words, with the Terms and Privacy linked and the hint under it" do
+    card_on do
+      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+
+      assert_select "label.handle__agreement", text: TEXTS do
+        assert_select "input#sign_up_texts[type=checkbox][name='sign_up[texts]']:not([required]):not([checked])"
+        assert_select "a[href='/terms']", "Terms"
+        assert_select "a[href='/privacy']", "Privacy"
+      end
+      assert_select "p#sign_up_texts_hint.handle__hint", TEXTS_HINT
+      assert_select "input#sign_up_texts[aria-describedby=sign_up_texts_hint]"
+    end
+  end
+
+  test "ticked, her cell agrees to texts as she signs" do
+    card_on do
+      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+      freeze_time do
+        patch sign_up_path, params: card(texts: "1")
+        assert_redirected_to root_path
+        assert_equal Time.current, signed_in.approval_phone.texts_agreed_at
+      end
+    end
+  end
+
+  test "unticked, her cell is kept and agrees to nothing" do
+    card_on do
+      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+      patch sign_up_path, params: card
+      assert_redirected_to root_path
+      assert_equal "6045550199", signed_in.approval_phone.number
+      assert_nil signed_in.approval_phone.texts_agreed_at
+    end
+  end
+
+  # The box ticked, her assistant texts her its cards (users.when_missed: text), as the
+  # box's words say; unticked, she starts no text: no card, no hello. Her code and answers to her own texts still go (Agent#text).
+  test "ticked, her assistant texts her its cards as she signs: a card asked once her cell is confirmed is texted" do
+    card_on do
+      person, starter, = signed_up_and_confirmed(texts: "1")
+      assert person.reload.when_missed_text?, "her cards come by text"
+
+      asked = card_asked(starter)
+      assert ApprovalText.exists?(invocation: asked, user: person), "the card is offered by text"
+      assert_includes performed_jobs.map { it["job_class"] }, "ApprovalTextJob"
+      assert_includes texts_in(@texts), Agent::IncomingText.fill(Agent::Welcome::OPT_IN), "and her hello"
+    end
+  end
+
+  test "unticked, her assistant starts no text: no card text and no hello, while her code still goes" do
+    card_on do
+      person, starter, code_text = signed_up_and_confirmed(texts: nil)
+      assert person.reload.when_missed_email?, "her cards stay in the app and email"
+
+      asked = card_asked(starter)
+      assert asked.awaiting_person?
+      assert_not ApprovalText.exists?(invocation: asked), "no card text"
+      assert_not_includes (enqueued_jobs + performed_jobs).map { it["job_class"] }, "ApprovalTextJob"
+      assert_not_includes texts_in(@texts), Agent::IncomingText.fill(Agent::Welcome::OPT_IN), "no hello"
+      assert_includes texts_in(@texts), code_text, "the code she asked for still goes (Agent#text :code)"
     end
   end
 
@@ -184,6 +262,9 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
 
       assert_select "a[href='/terms']", "Terms"
       assert_select "a[href='/privacy']", "Privacy Policy"
+      assert_select "p.handle__terms-fr", "The Terms are also in French: Conditions en français."
+      assert_select "p.handle__terms-fr a[href='/terms/fr'][lang='fr-CA']", "Conditions en français"
+      assert_select "p.handle__terms-fr ~ input[type=submit]", 1, "before the button"
     end
   end
 
@@ -204,83 +285,38 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
         assert_equal "marcosmith", person.username
         assert_equal Time.current, person.emergency_notice_accepted_at
         assert_equal Time.current, person.terms_accepted_at
+        assert_equal [ "2 January 2027", "en" ], [ person.terms_version, person.terms_locale ],
+          "the English Terms, as dated on the page"
+        assert_match(/\A\d{1,2} [A-Z][a-z]+ \d{4}\z/, person.terms_version)
         assert person.approval_phone.held?
         assert_equal "6045550199", person.approval_phone.number
       end
     end
   end
 
-  test "the card asks for their street address after the cell, required, and says what it sets" do
+  # Her zone is the browser's, else the cell's, and her number's area code the cell's:
+  # the card holds no street address.
+  test "the card asks for no street address, and a card sent with one keeps none" do
     card_on do
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+      assert_select "input[name='sign_up[address]'], label[for=sign_up_address], #sign_up_address_hint", count: 0
+      assert_no_match(/street address/i, css_select("form").text)
 
-      assert_select "label[for=sign_up_address]", "Your street address"
-      assert_select "input[type=text][name='sign_up[address]'][required][autocomplete='street-address'][aria-describedby=sign_up_address_hint]"
-      assert_select "#sign_up_address_hint", "She keeps your hours."
-      ids = css_select("form input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=submit])").map { it["id"] }
-      assert_equal ids.index("sign_up_number") + 1, ids.index("sign_up_address")
-    end
-  end
-
-  test "no street address is refused, and says so under it" do
-    refused card(address: " "), :address, "Enter your street address."
-  end
-
-  test "the street address is kept on the person, as typed" do
-    card_on do
-      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
-      patch sign_up_path, params: card(address: "  8 Ave SW,  Calgary AB T2P 1J9 ")
-
-      assert_equal "8 Ave SW, Calgary AB T2P 1J9", signed_in.address
-    end
-  end
-
-  # Settings, You shows the street address typed on the card, in a field that changes it (settings/accounts/show).
-  test "the street address signed up with shows on Settings, You, in its field, and a new one typed there shows instead" do
-    card_on do
-      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example", ordinary: false)
-      assert signed_in.starter.workspace.self_serve?
       patch sign_up_path, params: card(address: "12 Main St, Toronto ON M5V 3L9")
       assert_redirected_to root_path
-
-      get settings_account_path
-      assert_response :success
-      assert_select "#user_address_form input[name='user[address]'][value=?]", "12 Main St, Toronto ON M5V 3L9"
-
-      patch settings_account_path, params: { user: { address: "100 Granville St, Vancouver BC V6C 1T2" } }
-      assert_redirected_to settings_account_path
-      follow_redirect!
-      assert_select "#user_address_form input[name='user[address]'][value=?]", "100 Granville St, Vancouver BC V6C 1T2"
-      assert_equal "100 Granville St, Vancouver BC V6C 1T2", signed_in.address
+      assert_nil User.connection.select_value(User.where(id: signed_in.id).select(:address).to_sql) # tenancy-ok: the test reads the person it signed in
     end
   end
 
-  # A card sent back for its cell keeps the street address typed on it, and the card sent again saves it.
-  test "a cell that isn't one sends the card back with the address still in its field; fixed and sent again, the address is saved and on Settings, You" do
+  test "Settings, You asks for no street address" do
     card_on do
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example", ordinary: false)
-      patch sign_up_path, params: card(number: "(604) 555", address: "12 Main St, Toronto ON M5V 3L9")
-      assert_response :unprocessable_content
-      assert_select "#sign_up_number_error", "Use a 10-digit Canadian or US cell number."
-      kept = css_select("input[name='sign_up[address]']").sole["value"]
-      assert_equal "12 Main St, Toronto ON M5V 3L9", kept
-
-      patch sign_up_path, params: card(number: "(604) 555-0142", address: kept)
-      assert_redirected_to root_path
-      assert_equal "12 Main St, Toronto ON M5V 3L9", signed_in.address
-
+      patch sign_up_path, params: card
       get settings_account_path
-      assert_select "#user_address_form input[name='user[address]'][value=?]", "12 Main St, Toronto ON M5V 3L9"
+
+      assert_response :success
+      assert_select "#user_address_form, input[name='user[address]'], #user_address_help", count: 0
     end
-  end
-
-  test "the street address's zone comes before the browser's and the cell's: a Calgary postal code is Mountain" do
-    params = card(number: "(647) 555-0157", address: "8 Ave SW, Calgary AB T2P 1J9").merge(time_zone: "America/Toronto")
-    assert_equal BrowserTimeZone.rails_name("America/Edmonton"), zone_after(params)
-  end
-
-  test "signing up takes the same lookup: a province written out places her, whatever the cell" do
-    assert_equal "Pacific Time (Canada)", zone_after(card(number: "(647) 555-0157", address: "100 Granville St, Vancouver, British Columbia"))
   end
 
   test "signing the card goes home to her card, not into /setup, and says the next step is in their email" do
@@ -295,14 +331,26 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "a spare in the street address's province is hers before an older one elsewhere, whatever the cell" do
+  test "a spare with the cell's area code is hers first, then one in the cell's province, before an older one elsewhere" do
     card_on do
-      PhoneNumberOrder.create!(number: "4165550100", state: "spare")
       PhoneNumberOrder.create!(number: "6045550101", state: "spare")
+      PhoneNumberOrder.create!(number: "4165550100", state: "spare")
+      PhoneNumberOrder.create!(number: "6475550102", state: "spare")
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
-      patch sign_up_path, params: card(number: "(647) 555-0157", address: "100 Granville St, Vancouver BC V6C 1T2")
+      patch sign_up_path, params: card(number: "(647) 555-0157")
 
-      assert_equal "6045550101", signed_in.starter.reload.phone_number
+      assert_equal "6475550102", signed_in.starter.reload.phone_number
+    end
+  end
+
+  test "with none at the cell's area code, a spare in the cell's province is hers before an older one elsewhere" do
+    card_on do
+      PhoneNumberOrder.create!(number: "6045550101", state: "spare")
+      PhoneNumberOrder.create!(number: "4165550100", state: "spare")
+      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+      patch sign_up_path, params: card(number: "(647) 555-0157")
+
+      assert_equal "4165550100", signed_in.starter.reload.phone_number
     end
   end
 
@@ -453,51 +501,60 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
         get "/setup"
         assert_no_match ABROAD, response.body
 
-        # The agent's number comes, the cell is confirmed: the hello text goes, the email not again.
+        # The agent's number comes, the cell is confirmed: no hello text until PR 5 adds the card's texting box, and the email not again.
         perform_enqueued_jobs(except: PhoneNumberOrderJob) do
           starter.take_ordered_number("4165550123")
           get "/setup"
           phone = person.reload.approval_phone
           assert phone.confirm(phone.code)
         end
-        assert_equal 1, texts_in(@texts).count { it.start_with?("Hi, I'm") }
+        assert_equal 0, texts_in(@texts).count { it.include?("you'll get texts from your assistant") }
         assert_equal 1, ActionMailer::Base.deliveries.size
       end
     end
   end
 
-  test "a cell outside the US and Canada signs up: the welcome email goes, no code is held or texted, and the line says so" do
+  test "a cell outside the US and Canada, +1 or another country's, is refused, says why under the cell, and nothing is saved, sent or ordered" do
+    refusal = "We can text only US and Canadian cells for now. To ask about yours, write to help@office.example."
     mailing do
       card_on do
         sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
         person = signed_in
 
-        assert_no_enqueued_jobs(only: PhoneNumberOrderJob) do
-          perform_enqueued_jobs(except: PhoneNumberOrderJob) { patch sign_up_path, params: card(number: "+65 9123 4567") }
+        # +65 9234 5678 is ten digits in Alabama's 659 once its +65 is gone; Jamaica's 876 is +1.
+        [ "+1 876 555 0100", "(876) 555-0100", "+65 9234 5678", "+65 9123 4567", "+44 20 7946 0958" ].each do |number|
+          with_setting(:app, :support_address, "help@office.example") do
+            assert_no_enqueued_jobs(only: PhoneNumberOrderJob) do
+              perform_enqueued_jobs(except: PhoneNumberOrderJob) { patch sign_up_path, params: card(number: number) }
+            end
+          end
+          assert_response :unprocessable_entity, number
+          assert_select ".handle__field + #sign_up_number_error", refusal
+          assert_equal 1, response.body.scan("We can text only US and Canadian cells").size, number
+          assert_select "input#sign_up_number[value=?]", number
+          person.reload
+          assert_nil person.username, number
+          assert_nil person.terms_accepted_at, number
+          assert_nil person.approval_phone, number
         end
-        assert_redirected_to root_path
-        assert_equal "marcosmith", person.reload.username
-        assert_nil person.approval_phone
         assert_empty texts_in(@texts)
-        assert_equal [ person.email ], ActionMailer::Base.deliveries.sole.to
-
-        get "/setup"
-        assert_select "p", ABROAD
+        assert_empty ActionMailer::Base.deliveries
       end
     end
   end
 
-  test "under the cell, the line about texts shows for a number outside the US and Canada, and not for one in them" do
-    card_on do
-      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
-      assert_select "#sign_up_abroad[hidden]", ABROAD
+  [ [ "Toronto", "(416) 555-0100" ], [ "San Francisco", "+1 415 555 0100" ], [ "Washington", "202-555-0100" ],
+    [ "Puerto Rico", "+1 (787) 555-0100" ], [ "the US Virgin Islands", "340 555 0100" ] ].each do |place, number|
+    test "a cell in #{place} signs up, and its code is on its way" do
+      card_on do
+        sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+        patch sign_up_path, params: card(number: number)
 
-      patch sign_up_path, params: card(number: "+65 9123 4567", terms: "0")
-      assert_select "#sign_up_abroad:not([hidden])", ABROAD
-      assert_select "#sign_up_number_error", count: 0
-
-      patch sign_up_path, params: card(number: "+1 604 555 0199", terms: "0")
-      assert_select "#sign_up_abroad[hidden]", ABROAD
+        assert_redirected_to root_path
+        assert_equal "marcosmith", signed_in.username
+        assert_equal number.delete("^0-9").delete_prefix("1"), signed_in.approval_phone.number
+        assert signed_in.approval_phone.held?
+      end
     end
   end
 
@@ -554,10 +611,11 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
         patch settings_approval_phone_path, params: { approval_phone: { code: code }, setup: 1 }
       end
       assert_redirected_to "/setup"
+      assert_nil flash[:notice], "/setup says its next step on the page; only the mobile's code takes Settings' notice on"
       assert person.approval_phone.reload.confirmed?
-      assert_equal 1, texts_in(@texts).count { it.start_with?("Hi, I'm") }, "confirming sends the hello"
+      assert_equal 0, texts_in(@texts).count { it.include?("you'll get texts from your assistant") }, "no hello without texting consent"
       follow_redirect!
-      assert_select "h1", "Check your phone and your email."
+      assert_select "h1", "Check your email."
     end
   end
 
@@ -598,8 +656,9 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
     end
   end
 
-  # Held: no number was free, so no code has gone yet (ApprovalPhone#held?), and home claims none: it comes once her number does.
-  test "while the code is held for her number, home says it comes once her number is ready, with no link" do
+  # Held: no number was free, so no code has gone yet (ApprovalPhone#held?), and home claims none: in the approved words, it comes
+  # once her number does, and until then her address, only once her mailbox is there.
+  test "while she has no number, home says she's getting one and will text the code, with her address once her mailbox is there" do
     card_on do
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
       patch sign_up_path, params: card(agent_name: "Robin")
@@ -607,8 +666,37 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       follow_redirect!
 
       assert_select ".home-card h2", "Robin"
-      assert_select ".home__step p", "One step left: Robin will text a code to (604) 555-0199 once her number is ready."
+      assert_select ".home__step p", "Robin is getting her phone number. When it’s ready, she’ll text (604) 555-0199 a code. Type it in here to finish."
       assert_select ".home__step a", count: 0
+      assert_select ".home__step p", text: /Until then/, count: 0
+
+      install_email_settings # her address is at the install's agents' domain
+      signed_in.agents.sole.update_column(:mailbox_created_at, Time.current)
+      get root_path
+      assert_select ".home__step p", text: /\AUntil then, email her at \S+@\S+\.\z/
+      assert_select ".home__step a[href^='mailto:']"
+    ensure
+      remove_email_settings
+    end
+  end
+
+  # Her number came by a way that never texted her held code: home offers to send it, as /setup does.
+  test "her number in but her code never sent, home's step sends it" do
+    card_on do
+      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+      patch sign_up_path, params: card(agent_name: "Robin")
+      person = signed_in
+      person.agents.sole.update_column(:phone_number, "4165550100")
+      assert person.approval_phone.reload.held?
+
+      get root_path
+      assert_select ".home__step p", "One step left: type the code Robin texted to (604) 555-0199."
+      assert_select ".home__step form[action=?] input[type=hidden][name=?][value=?]", settings_approval_phone_path, "approval_phone[number]", "6045550199"
+
+      post settings_approval_phone_path, params: { approval_phone: { number: "6045550199" }, setup: 1 }
+      assert_not person.approval_phone.reload.held?, "the code went"
+      get root_path
+      assert_select ".home__step form[action=?]", settings_approval_phone_path, count: 0
     end
   end
 
@@ -628,8 +716,8 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
           patch settings_approval_phone_path, params: { approval_phone: { code: person.approval_phone.code }, setup: 1 }
         end
         assert person.approval_phone.reload.confirmed?
-        assert_equal [ "Hi, I'm #{starter.name}, your new assistant. Save this number.", "What should I take off your plate first?" ],
-          texts_in(@texts).drop(1), "the hello at once, not at 08:00"
+        # Until the card offers the texting box (PR 5), SignUp gives no texting consent, so only the code goes.
+        assert_empty texts_in(@texts).drop(1), "only the code without texting consent"
       end
     end
   end
@@ -716,7 +804,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
         assert_select "p", "For the position of: your new office assistant."
         labels = css_select("form .handle__label").map { it.text.squish }
         assert_equal [ "What should we call her?", "Your name (the boss)", "Business name (optional)", "What kind of business? (optional)",
-          "Your email", "Your username", "Your cell (Jane texts here)", "Your street address", "What should she take off your plate first? (optional, pick any)",
+          "Your email", "Your username", "Your cell", "What should she take off your plate first? (optional, pick any)",
           "Anything she should know on day one? (optional)" ], labels
         assert_select "input[name='sign_up[business_name]'][placeholder='Marco Renovations']"
         assert_equal SignUp::KINDS, css_select("input[type=radio][name='sign_up[business_kind]']").map { it["value"] }
@@ -732,20 +820,26 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "once the cell is confirmed, the offer page shows her first two texts as two bubbles" do
-    card_on do
-      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
-      person, starter = signed_in, signed_in.starter
-      perform_enqueued_jobs(except: PhoneNumberOrderJob) do
-        patch sign_up_path, params: card(take_first: [ "Scheduling" ])
-        starter.take_ordered_number("4165550123")
-        get "/setup"
-        patch settings_approval_phone_path, params: { approval_phone: { code: person.reload.approval_phone.code }, setup: 1 }
-      end
-      follow_redirect!
+  test "once the cell is confirmed, the offer page shows the one text she gets, ticked; unticked, none" do
+    { "1" => [ Agent::IncomingText.fill(Agent::Welcome::OPT_IN) ], nil => [] }.each_with_index do |(texts, bubbles), n|
+      card_on do
+        sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+        person, starter = signed_in, signed_in.starter
+        perform_enqueued_jobs(except: PhoneNumberOrderJob) do
+          patch sign_up_path, params: card(take_first: [ "Scheduling" ], texts: texts)
+          starter.take_ordered_number("41655501#{23 + n}")
+          get "/setup"
+          patch settings_approval_phone_path, params: { approval_phone: { code: person.reload.approval_phone.code }, setup: 1 }
+        end
+        follow_redirect!
 
-      assert_equal [ "Hi, I'm #{starter.name}, your new assistant. Save this number.", "You said scheduling first. Want me to start there?" ],
-        css_select(".setup__bubble").map { it.text.squish }
+        assert_equal bubbles, css_select(".setup__bubble").map { it.text.squish }, "texts: #{texts.inspect}"
+        assert_equal (bubbles.any? ? [ "#{starter.name} also texted you this:" ] : []),
+          css_select(".setup__texts-label").map { it.text.squish }, "the line above them, ticked only"
+        assert_select "title", /\ACheck your email\./
+        assert_select "h1", "Check your email."
+      end
+      User.find_by!(oidc_sub: "77").destroy! # tenancy-ok: the test's own person, signed up again unticked
     end
   end
 
@@ -769,10 +863,99 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # Numbers by hand: with ordering off and no spare, a person who signs the
+  # card waits on one an admin gives from the console
+  # (Agent#take_number_by_hand). The install's alert list hears of it once.
+  test "with ordering off and no spare, signing the card tells the alert list once that her agent needs a number by hand" do
+    cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new # the test's own is a null store, which keeps nothing
+    with_setting(:app, :sign_up_card, true) do
+      with_setting(:alerts, :emails, %w[ ops@example.test ]) do
+        mailing do
+          sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+          starter = signed_in.starter
+          assert_error_reported(Agent::PhonePool::NumberNeeded) do
+            perform_enqueued_jobs { patch sign_up_path, params: card }
+          end
+
+          alert = ActionMailer::Base.deliveries.select { it.to == [ "ops@example.test" ] }.sole
+          assert_equal "Agent #{starter.id} needs a number assigned by hand", alert.subject
+          assert_match "Agent.find(#{starter.id}).take_number_by_hand(", alert.text_part&.decoded || alert.body.to_s
+
+          perform_enqueued_jobs do
+            3.times { get "/setup" }
+            PhoneNumberSweepJob.perform_now
+            assert_not starter.reload.take_spare_number
+          end
+          assert_equal 1, ActionMailer::Base.deliveries.count { it.to == [ "ops@example.test" ] }, "once, not each reload, sweep or try"
+        end
+      end
+    end
+  ensure
+    Rails.cache = cache
+  end
+
+  test "a US number given by hand turns its texts on at the install's callback, and texts her held code from it" do
+    with_setting(:app, :sign_up_card, true) do
+      with_setting(:voipms, :sms_token, "t" * 32) do
+        sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+        person, starter = signed_in, signed_in.starter
+        perform_enqueued_jobs { patch sign_up_path, params: card }
+        @texts.clear
+
+        perform_enqueued_jobs(except: PhoneNumberOrderJob) { assert starter.take_number_by_hand("6505550142") }
+
+        assert_equal "6505550142", starter.reload.phone_number
+        enabled = @texts.select { it["method"] == "setSMS" }.sole
+        assert_equal [ "6505550142", "1", PhoneNumberOrder.sms_callback ], enabled.values_at("did", "url_callback_enable", "url_callback")
+        assert_equal [ [ "6505550142", "6045550199" ] ], @texts.select { it["method"] == "sendSMS" }.map { it.values_at("did", "dst") }
+        assert_equal [ person.reload.approval_phone.code_text ], texts_in(@texts)
+      end
+    end
+  end
+
+  test "a number by hand that is not ten digits is refused loudly, and nothing is set or turned on" do
+    starter = create_user(name: "Marco Example", email: EMAIL).agents.sole
+    starter.workspace.update!(self_serve: true)
+
+    [ "+16505550142", "650555014", "16505550142", "1505550142", "" ].each do |number|
+      error = assert_raises(ArgumentError, number) { starter.take_number_by_hand(number) }
+      assert_match "ten digits", error.message
+    end
+    assert_nil starter.reload.phone_number
+    assert_empty @texts.select { it["method"] == "setSMS" }
+  end
+
+  test "a number by hand that is also a spare is taken from the pool, so no later sign-up is given it" do
+    with_setting(:voipms, :sms_token, "t" * 32) do
+      spare = PhoneNumberOrder.create!(number: "6505550142", state: "spare")
+      starter = create_user(name: "Marco Example", email: EMAIL).agents.sole
+      starter.workspace.update!(self_serve: true)
+
+      starter.take_number_by_hand("6505550142")
+
+      assert_not spare.reload.spare?
+      later = create_user(name: "Robin Example", email: "robin@example.com").agents.sole
+      assert_nil PhoneNumberOrder.take_spare(later), "never handed out again"
+    end
+  end
+
+  test "a number by hand another agent has already is refused loudly, before its texts or the pool are touched" do
+    with_setting(:voipms, :sms_token, "t" * 32) do
+      create_user(name: "Robin Example", email: "robin@example.com").agents.sole.update_column(:phone_number, "6505550142")
+      spare = PhoneNumberOrder.create!(number: "6505550142", state: "spare")
+      starter = create_user(name: "Marco Example", email: EMAIL).agents.sole
+
+      error = assert_raises(ArgumentError) { starter.take_number_by_hand("6505550142") }
+      assert_match "another agent", error.message
+      assert_nil starter.reload.phone_number
+      assert_empty @texts.select { it["method"] == "setSMS" }, "the other agent's live number keeps its callback"
+      assert spare.reload.spare?
+    end
+  end
+
   private
     def card(**fields)
-      { sign_up: { name: "Marco Example", email: EMAIL.downcase, number: "6045550199", address: "12 Main Street",
-        emergency_notice: "1", terms: "1" }.merge(fields) }
+      { sign_up: { name: "Marco Example", email: EMAIL.downcase, number: "6045550199", emergency_notice: "1", terms: "1" }.merge(fields) }
     end
 
     def capture_log
@@ -786,6 +969,34 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
     end
 
     def signed_in = User.find_by!(oidc_sub: "77") # tenancy-ok: the test reads the person it signed in
+
+    # Signed up with the box as `texts` and a spare number (so her code goes at once), then her cell confirmed by its
+    # code. The person, her starter and the code's text, read before confirming clears the code.
+    def signed_up_and_confirmed(texts:)
+      PhoneNumberOrder.create!(number: "4165550100", state: "spare")
+      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example", ordinary: false)
+      person, starter, code_text = signed_in, signed_in.starter, nil
+      perform_enqueued_jobs(except: PhoneNumberOrderJob) do
+        patch sign_up_path, params: card(texts: texts)
+        code_text = person.reload.approval_phone.code_text
+        patch settings_approval_phone_path, params: { approval_phone: { code: person.approval_phone.code }, setup: 1 }
+      end
+      assert person.approval_phone.reload.confirmed?
+      [ person, starter, code_text ]
+    end
+
+    # Her assistant asks her yes on a small card: a text it would send (ApprovalText.offered?: an approval, small).
+    def card_asked(starter)
+      starter.update!(asks_every_text: true)
+      conversation = create_conversation(starter)
+      arguments = { "to" => "4165550199", "body" => "Your parcel is here." }
+      payload = invocation_payload(conversation, tool: "send_text", arguments: arguments, call_id: "send_1")
+      perform_enqueued_jobs(only: ApprovalTextJob) do
+        Invocation.receive(conversation, task_id: payload[:taskId], call_id: payload[:callId], tool: "send_text", arguments: arguments,
+          digest: payload[:digest])
+      end
+      conversation.invocations.find_by!(call_id: payload[:callId])
+    end
 
     # The starter's time zone once the card is sent with `params`.
     def zone_after(params)
@@ -817,8 +1028,9 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       with_setting(:mail, :smtp_address, "smtp.example.com", &block)
     end
 
+    # The card with the made-up install's Terms (test/fixtures/files/legal), which the card dates its agreement by.
     def card_on(&block)
-      with_setting(:app, :sign_up_card, true) { ordering_on(&block) }
+      with_setting(:app, :legal_dir, "test/fixtures/files/legal") { with_setting(:app, :sign_up_card, true) { ordering_on(&block) } }
     end
 
     def ordering_on(&block)

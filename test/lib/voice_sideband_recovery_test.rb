@@ -1,4 +1,6 @@
 require "test_helper"
+require "async/barrier"
+require "async/queue"
 require "async/http/server"
 require "async/websocket/adapters/http"
 require_relative "../test_helpers/agent_test_helper"
@@ -6,12 +8,25 @@ require_relative "../test_helpers/agent_test_helper"
 class VoiceSidebandRecoveryTest < ActiveSupport::TestCase
   include AgentTestHelper
 
+  # Outside DurableAssistants::Live::LOST so the test helper's hang guard never
+  # gets caught by Live.attach_once and disguised as Live::Error (TimeoutError).
+  SidebandTimeout = Class.new(StandardError)
+  SIDEBAND_TIMEOUT = 15
+
   test "a transient handshake failure attaches again without losing the session" do
-    skip "Quarantined: flaky on main (TimeoutError at live.rb:111, PG seed 42010): the second attach times out against the in-process server under load. Owner: core, hunting its cause on fix/sideband-reattach-ready, which removes this skip."
     script = [ 503, [ said("Hello", "first"), closed ] ]
     output = StringIO.new
-    events, requests = with_logger(output) { listen(*script) }
+    events = requests = nil
+    report = Sync do
+      assert_error_reported(DurableAssistants::Live::Error) do
+        events, requests = with_logger(output) { listen(*script) }
+      end
+    end
 
+    assert report.handled
+    assert_includes report.error.message, "HTTP 503"
+    assert_equal 4, report.context[:call_id]
+    assert_no_match(/private response body|private response header|synthetic-key|live_fixture|Hello/, report.inspect)
     assert_match(/Voice call 4 sideband attempt=1 at=\S+ stage=connect failed error=ConnectionError http=503/, output.string)
     assert_match(/Voice call 4 sideband attempt=2 at=\S+ opened http=upgraded/, output.string)
     assert_no_match(/private response body|private response header|synthetic-key|live_fixture|Hello/, output.string)
@@ -22,10 +37,18 @@ class VoiceSidebandRecoveryTest < ActiveSupport::TestCase
 
   test "a dropped stream keeps the first words and ignores replayed deltas on reattach" do
     first = said("Hello ", "first")
-    events, requests, outcome = listen([ first ], [ first, said("again", "second"), closed ])
+    events = requests = outcome = nil
+    report = Sync do
+      assert_error_reported(DurableAssistants::Live::Error) do
+        events, requests, outcome = listen([ first ], [ first, said("again", "second"), closed ])
+      end
+    end
     transcript = Agent::VoiceCall::Transcript.new
     events.each { transcript << it }
 
+    assert report.handled
+    assert_includes report.error.message, "closed before session.closed"
+    assert_equal 4, report.context[:call_id]
     assert_equal "Caller: Hello again", transcript.lines("Assistant")
     assert_equal "remote_hangup", transcript.closed
     assert_equal 2, requests.size
@@ -40,10 +63,18 @@ class VoiceSidebandRecoveryTest < ActiveSupport::TestCase
       socket.close(1011, "private close reason")
     end
     output = StringIO.new
-    events, requests, outcome = with_logger(output) { listen(drop, [ first, said("again", "second"), closed ]) }
+    events = requests = outcome = nil
+    report = Sync do
+      assert_error_reported(DurableAssistants::Live::Error) do
+        events, requests, outcome = with_logger(output) { listen(drop, [ first, said("again", "second"), closed ]) }
+      end
+    end
     transcript = Agent::VoiceCall::Transcript.new
     events.each { transcript << it }
 
+    assert report.handled
+    assert_includes report.error.message, "WebSocket 1011"
+    assert_no_match(/private close reason|Hello|synthetic-key|live_fixture/, report.inspect)
     assert_match(/stage=read failed error=ClosedError http=unknown ws_close=1011/, output.string)
     assert_no_match(/private close reason|Hello|synthetic-key|live_fixture/, output.string)
     assert_equal "Caller: Hello again", transcript.lines("Assistant")
@@ -59,30 +90,31 @@ class VoiceSidebandRecoveryTest < ActiveSupport::TestCase
     assert_equal "Lost the call's events (ConnectionError, HTTP 403)", failure.message
   end
 
-  test "one 400 on the first attach waits briefly then reads the same call on an upgrade" do
-    output = StringIO.new
-    first = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    events, requests, outcome = with_logger(output) { listen(refused("unknown_parameter"), [ said("Hello", "first"), closed ]) }
+  test "a 400 on the first attach fails at once with no second attempt and no reattach" do
+    requests, output = [], StringIO.new
+    failure = with_logger(output) do
+      assert_raises(DurableAssistants::Live::Error) { listen(refused("unknown_parameter"), [ said("Hello", "first"), closed ], requests:) }
+    end
 
-    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - first, :>=, 0.2
-    assert_equal [ "live_fixture", "live_fixture" ], requests
-    assert_equal [ said("Hello", "first"), closed ], events
-    assert_equal :reattached, outcome
+    assert_not defined?(DurableAssistants::Live::FIRST_ATTACH_WAIT)
+    assert_equal [ "live_fixture" ], requests
+    assert_equal "Lost the call's events (ConnectionError, HTTP 400)", failure.message
+    assert_nil failure.cause
     assert_match(/attempt=1 at=\S+ stage=connect failed error=ConnectionError http=400 .*provider_code=unknown_parameter provider_type=invalid_request_error$/, output.string)
-    assert_match(/attempt=2 at=\S+ opened http=upgraded/, output.string)
+    assert_no_match(/attempt=2/, output.string)
     assert_no_match(/private detail|synthetic-key|live_fixture|Hello/, output.string)
   end
 
-  test "a second 400 stops; an unknown code and a refusal body stay private" do
+  test "a 400 with unknown code and private body stops on attempt 1 without leaking details" do
     requests, output = [], StringIO.new
     failure = with_logger(output) do
-      assert_raises(DurableAssistants::Live::Error) { listen(refused("unknown_parameter"), refused("private_detail", type: "private_type"), requests:) }
+      assert_raises(DurableAssistants::Live::Error) { listen(refused("private_detail", type: "private_type"), requests:) }
     end
 
-    assert_equal [ "live_fixture", "live_fixture" ], requests
+    assert_equal [ "live_fixture" ], requests
     assert_equal "Lost the call's events (ConnectionError, HTTP 400)", failure.message
     assert_nil failure.cause
-    assert_match(/attempt=2 at=\S+ stage=connect failed error=ConnectionError http=400 .*provider_code=unknown provider_type=unknown$/, output.string)
+    assert_match(/attempt=1 at=\S+ stage=connect failed error=ConnectionError http=400 .*provider_code=unknown provider_type=unknown$/, output.string)
     assert_no_match(/private.detail|private_type|synthetic-key|live_fixture/, output.string)
   end
 
@@ -97,14 +129,16 @@ class VoiceSidebandRecoveryTest < ActiveSupport::TestCase
       refused_body({ error: known }.to_json, content_type: "text/plain")
     ]
     malformed.each do |refusal|
-      output = StringIO.new
-      _events, requests = with_logger(output) { listen(refusal, [ closed ]) }
-      assert_equal 2, requests.length
-      assert_match(/http=400 .*provider_code=unknown provider_type=unknown$/, output.string)
+      output, requests = StringIO.new, []
+      with_logger(output) do
+        assert_raises(DurableAssistants::Live::Error) { listen(refusal, requests:) }
+      end
+      assert_equal 1, requests.length
+      assert_match(/attempt=1 .*http=400 .*provider_code=unknown provider_type=unknown$/, output.string)
     end
   end
 
-  test "repeated 400 leaves a safe transcript notice and never accepts again" do
+  test "a 400 on first attach leaves a safe transcript notice and never accepts again" do
     install_sidecar_settings
     agent = create_user.agents.sole
     create_conversation(agent)
@@ -119,13 +153,13 @@ class VoiceSidebandRecoveryTest < ActiveSupport::TestCase
       { status: 200, body: { id: 5 }.to_json }
     end
     requests = []
-    with_sideband(refused("unknown_parameter"), refused("private_detail", type: "private_type"), requests:) do
+    with_sideband(refused("unknown_parameter"), requests:) do
       call.answer(config)
       call.answer(config)
     end
     VoiceCallReportJob.perform_now(call.reload.post_call_report)
     assert_requested accept, times: 1
-    assert_equal [ "live_fixture", "live_fixture" ], requests
+    assert_equal [ "live_fixture" ], requests
     assert_equal "accepted", call.reload.outcome
     assert call.post_call_report.incomplete?
     assert_nil call.post_call_report.transcript
@@ -182,6 +216,16 @@ class VoiceSidebandRecoveryTest < ActiveSupport::TestCase
     assert_no_match(/private|synthetic-key|live_fixture/, output.string)
   end
 
+  test "the sideband fixture's hang guard raises its own error with server state, not Live::Error(TimeoutError)" do
+    hang = ->(_socket) { Async::Queue.new.dequeue }
+    error = assert_raises(VoiceSidebandRecoveryTest::SidebandTimeout) do
+      with_sideband(hang, requests: [], timeout: 0.05) do
+        DurableAssistants::Live.attach("synthetic-key", "live_fixture", call_id: 4) { }
+      end
+    end
+    assert_match(/accepted=1 requests=1 remaining=0/, error.message)
+  end
+
   private
     def with_logger(output)
       original = Rails.logger
@@ -217,22 +261,25 @@ class VoiceSidebandRecoveryTest < ActiveSupport::TestCase
 
     # Redirect only the destination. The HTTP refusal and WebSocket frames go
     # through the real client so this checks the pinned gem's failure mode.
-    def with_sideband(*script, requests:, tls: false)
+    def with_sideband(*script, requests:, tls: false, timeout: SIDEBAND_TIMEOUT)
       connect = Async::WebSocket::Client.method(:connect)
       TCPServer.open("127.0.0.1", 0) do |listener|
+        listener.listen(Socket::SOMAXCONN)
         host = "#{tls ? 'localhost' : '127.0.0.1'}:#{listener.local_address.ip_port}"
-        endpoint = Async::HTTP::Endpoint.parse("#{tls ? 'wss' : 'ws'}://#{host}/live_fixture")
+        endpoint = Async::HTTP::Endpoint.parse("#{tls ? 'wss' : 'ws'}://#{host}/live_fixture",
+          **(tls ? {} : { protocol: Async::HTTP::Protocol::HTTP11 }))
         listener = OpenSSL::SSL::SSLServer.new(listener, tls_context) if tls
+        accepted = 0
         server = Async::HTTP::Server.for(endpoint) do |request|
           requests << request.path.delete_prefix("/")
           response = script.shift or raise "Unexpected sideband request"
           if tls && (request.method != "GET" || request.path != "/v1/live/sessions/live_fixture/attach")
-            next Protocol::HTTP::Response[400, {}, [ "private TLS response body" ]]
+            next Protocol::HTTP::Response[400, { "connection" => "close" }, [ "private TLS response body" ]]
           end
 
           case response
           when Integer
-            Protocol::HTTP::Response[response, { "x-fixture" => "private response header" }, [ "private response body" ]]
+            Protocol::HTTP::Response[response, { "connection" => "close", "x-fixture" => "private response header" }, [ "private response body" ]]
           when Protocol::HTTP::Response then response
           else
             Async::WebSocket::Adapters::HTTP.open(request) do |socket|
@@ -250,15 +297,30 @@ class VoiceSidebandRecoveryTest < ActiveSupport::TestCase
           connect.call(local, **options, &block)
         end
         Sync do |task|
-          worker = task.async do |acceptor|
+          barrier = Async::Barrier.new
+          ready = Async::Queue.new
+          worker = task.async do
+            ready.enqueue(true)
             loop do
-              peer, address = listener.accept
-              acceptor.async { server.accept(peer, address) }
+              peer = listener.accept
+              accepted += 1
+              barrier.async do
+                address = peer.respond_to?(:remote_address) ? peer.remote_address : nil
+                server.accept(peer, address)
+              ensure
+                peer.close unless peer.closed?
+              end
             end
           end
-          task.with_timeout(3) { yield }
+          ready.dequeue
+          begin
+            task.with_timeout(timeout, SidebandTimeout, "Sideband fixture timed out") { yield }
+          rescue SidebandTimeout
+            raise SidebandTimeout, "Sideband fixture timed out after #{timeout}s (accepted=#{accepted} requests=#{requests.size} remaining=#{script.size})"
+          end
         ensure
           worker&.stop
+          barrier&.stop
         end
       end
     ensure

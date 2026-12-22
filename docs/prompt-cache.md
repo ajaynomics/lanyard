@@ -13,7 +13,10 @@ an hour (pi's `cacheRetention: "long"`, `cacheRetention` in `agent/runtime.mjs`)
 because a person's replies are often more than five minutes apart, and a lapsed
 cache reads the whole thread again. Writing to an hour's cache costs twice the
 input price instead of 1.25 times; reading costs the same tenth. The Claude
-subscription honours it. Compaction asks for no cache and gets none.
+subscription honours it. A summary (compaction) on Anthropic's models is asked
+in the conversation's own request with one message after it, so it reads the
+conversation's cache (`agent/patches.mjs`, until pi#12644 ships upstream); on
+another provider's model it asks for no cache and gets none.
 
 OpenAI keeps its cache for a few minutes. `Message::PromptCache#cache_ttl`
 holds the figure for each reply, by the model that made it: `LONG` for
@@ -22,7 +25,12 @@ Anthropic's, `SHORT` for anyone else's.
 ## What starts it over
 
 The cache holds a prompt from its start, so a change near the start makes the
-provider read everything after it again:
+provider read everything after it again. On a model that takes system messages
+mid-conversation (`supportsMidConvoSystemMessages`, today's Claude models), a
+change to the instructions instead appends a whole new copy of them to the
+thread (`agent/current-instructions.mjs`): the earlier thread is still read
+from the cache, but the copy is written to it and stays until a summary. A
+change to the agent's name or address always starts over. Either comes from:
 
 - the model, or its thinking level (`/model`, `/thinking`, the agent's settings);
 - the agent's name, title, instructions, skills, channels or computer;
@@ -31,8 +39,6 @@ provider read everything after it again:
 - its tools: switching one on or off, making a connector core or looked up, or
   a core connector's tools (a looked-up tool that `tool_search` loads is added
   after the rest, so it keeps the cache);
-- its notes: the instructions list the newest notes (`Agent#notes_listing`), so a
-  saved note changes them;
 - a summary of earlier messages (`/compact`, or when the context fills).
 
 Opus 5.5 subscription turns send the selected effort in the request's top-level

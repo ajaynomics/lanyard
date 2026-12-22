@@ -44,7 +44,10 @@ module DurableAssistants
   end
 
   def self.own_instruction_approval
-    { "1" => true, "0" => false }[own_instruction_approval_path.read]
+    value = own_instruction_approval_path.read.strip
+    { "1" => true, "0" => false, "" => nil }.fetch(value) do
+      raise ArgumentError, "Unexpected own_instruction_approval value: #{value.inspect}"
+    end
   rescue Errno::ENOENT
     nil
   end
@@ -70,6 +73,43 @@ module DurableAssistants
     hue = Integer(value.to_s, 10, exception: false)
     return hue if hue && (0..360).cover?(hue)
     raise ArgumentError, "APP__ACCENT_HUE must be a whole number from 0 to 360, not #{value.to_s.inspect}"
+  end
+
+  # Boolean setting reader for config/*.yml: accepts "true", "false" or blank,
+  # raising ArgumentError at boot on a typo instead of falling through.
+  def self.bool_setting(name, value, default: false)
+    text = value.to_s.strip
+    return default if text.empty?
+    return true if text == "true"
+    return false if text == "false"
+
+    raise ArgumentError, "#{name} must be true, false or blank, not #{value.inspect}"
+  end
+
+  # Enum setting reader for config/*.yml: accepts any allowed value or blank,
+  # raising ArgumentError at boot on a typo instead of falling through.
+  def self.enum_setting(name, value, allowed:, default:)
+    text = value.to_s.strip
+    return default if text.empty?
+    return text if allowed.include?(text)
+
+    raise ArgumentError, "#{name} must be #{allowed.join(', ')} or blank, not #{value.inspect}"
+  end
+
+  # Every setting's ENV name (SERVICE__KEY), from the reads under config: what
+  # an install may set. Rails reads ENV by these names only, so any other is
+  # a typo or a retired setting.
+  def self.settings_read
+    Dir[File.expand_path("**/*.{yml,rb}", __dir__)].flat_map do |path|
+      File.read(path).scan(/creds\.(?:option|require)\(\s*:(\w+)\s*,\s*:(\w+)/).map { |service, key| "#{service}__#{key}".upcase }
+    end.to_set
+  end
+
+  # The SERVICE__KEY names in env the app reads nowhere: a typo or a retired
+  # setting. Boot warns of them and goes on, since a refused boot would take an
+  # install down on a plain restart; bin/rails settings:check fails on them.
+  def self.unknown_settings(env)
+    (env.keys.grep(/\A[A-Z][A-Z0-9_]*__[A-Z0-9_]+\z/) - settings_read.to_a).sort
   end
 
   # The office's connectors: core's, then an install's own beside them from
@@ -137,7 +177,7 @@ module DurableAssistants
     # Common ones are `templates`, `generators`, or `middleware`, for example.
     #
     # Once, not reloadable: config/initializers/ reach into lib/ at boot
-    # (DurableAssistants::Glitchtip, ::Telemetry), and only the once-autoloader is
+    # (DurableAssistants::Telemetry), and only the once-autoloader is
     # ready that early.
     config.autoload_lib_once(ignore: %w[assets tasks])
 
@@ -161,6 +201,7 @@ module DurableAssistants
     # read in the YAML with Rails.app.creds.option: ENV under SERVICE__KEY,
     # then encrypted credentials. config/environments/*.rb loads after this,
     # so an environment may override any of it.
+    DurableAssistants.unknown_settings(ENV.to_h).each { warn "#{it} is no setting this app reads (.env.example); bin/rails settings:check" }
     config.x.app = config_for(:app)
     config.x.database_store = config_for(:database_store)
     config.x.glitchtip = config_for(:glitchtip)
@@ -177,7 +218,7 @@ module DurableAssistants
     config.x.mail = config_for(:mail)
     config.x.campfire = config_for(:campfire)
     config.x.voipms = config_for(:voipms)
-    config.x.usernames = config_for(:usernames)
+    config.x.telnyx = config_for(:telnyx)
     config.x.voice = config_for(:voice)
     config.x.link = config_for(:link)
     config.x.bluebubbles = config_for(:bluebubbles)
@@ -208,8 +249,9 @@ module DurableAssistants
     config.action_cable.executor_pool_size = 1
 
     # An install is one person's own, never a search result: no page, picture
-    # or file is to be indexed, whatever links to it (robots.txt and the
-    # layout's meta say so too).
+    # or file is to be indexed, whatever links to it (the layouts' meta says so
+    # too; robots.txt lets crawlers fetch pages to read this). Only its public
+    # site may be, where APP__INDEXABLE_SITE turns that on (MarketingPagesController, PricingPagesController).
     config.action_dispatch.default_headers["X-Robots-Tag"] = "noindex, nofollow"
   end
 end

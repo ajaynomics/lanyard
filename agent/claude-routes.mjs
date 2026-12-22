@@ -22,12 +22,48 @@
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { isAbsolute, resolve } from 'node:path';
 import { borrowedCustody } from './subscription-lending.mjs';
+import { formatError } from './error-code.mjs';
 
 // How long a refused route is held before a call tries it again, with no
 // reset time given: an account at its usage limit for a while, and a lender
 // that is signed out, down or not listening only until it is back.
 export const PROBE_MS = 15 * 60 * 1000;
 export const LENDER_RETRY_MS = 30 * 1000;
+export const REPEATED_REFUSAL_THRESHOLD = 3;
+// Fixed markers carried across pi-durable's string errorMessage for typed
+// route refusals, so failureReason and summaryFailureReason classify by type
+// rather than matching provider prose.
+export const USAGE_LIMIT_REFUSAL = 'usage_limit_refused';
+export const CREDENTIAL_MISSING_REFUSAL = 'credential_missing';
+export const TOKEN_REJECTED_REFUSAL = 'token_rejected';
+
+export class RouteRefusalError extends Error {
+  constructor(reason, code, message) {
+    super(message);
+    this.name = new.target.name;
+    this.reason = reason;
+    this.code = code;
+  }
+}
+
+export class UsageLimitError extends RouteRefusalError {
+  constructor(route) {
+    super('rate_limited', USAGE_LIMIT_REFUSAL, `Claude route ${route} refused at usage limit, the last route this call may take`);
+  }
+}
+
+export class CredentialMissingError extends RouteRefusalError {
+  constructor(route) {
+    super('credential_missing', CREDENTIAL_MISSING_REFUSAL, `Claude route ${route} has no sign-in`);
+  }
+}
+
+export class TokenRejectedError extends RouteRefusalError {
+  constructor(route, status) {
+    super('credential_missing', TOKEN_REJECTED_REFUSAL, `Claude route ${route} token rejected with HTTP ${status}, the last route this call may take`);
+    this.status = status;
+  }
+}
 const NAME = /^[a-z][a-z0-9@.-]{0,31}$/;
 const EMPTY_USAGE = Object.freeze({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
@@ -63,13 +99,19 @@ export function resetOf(headers, now) {
 // a token it cannot give is refused as its lend socket would refuse it (503
 // subscription_unavailable), so the call moves to the next route.
 const UNAVAILABLE = 'Subscription connection unavailable; reconnect required; no fallback';
-function ownRoute({ custody, lender }) {
+function ownRoute({ custody, lender, log = line => console.error(line) }) {
   const refused = async () => ({ status: 409, data: { error: 'subscription_borrowed', lender } });
   return {
     borrowed: true,
-    accessToken: () => custody.accessToken().catch(() => { throw Object.assign(Error(UNAVAILABLE), { refusal: 'subscription_unavailable' }); }),
+    accessToken: () => custody.accessToken().catch(error => {
+      log(`sidecar: Claude own route ${lender} token read failed: ${formatError(error)}`);
+      throw Object.assign(Error(UNAVAILABLE), { refusal: 'subscription_unavailable' });
+    }),
     async status() {
-      const connected = (await custody.status().catch(() => null))?.connected === true;
+      const connected = (await custody.status().catch(error => {
+        log(`sidecar: Claude own route ${lender} status check failed: ${formatError(error)}`);
+        return null;
+      }))?.connected === true;
       return { configured: true, connected, borrowed: true, lender, version: 0, expiresAt: null, reconnectRequired: false,
         failure: null, pending: null, credentialSource: 'borrowed', secretsExposed: false, fallback: false };
     },
@@ -77,24 +119,37 @@ function ownRoute({ custody, lender }) {
   };
 }
 
-export function claudeRouter(list, { secret, own, now = Date.now, probeMs = PROBE_MS, log = line => console.error(line) }) {
-  const ours = socketPath => own && resolve(socketPath) === resolve(own.socketPath);
-  const routes = list.map(({ name, socketPath }) => ({ name,
-    custody: ours(socketPath) ? ownRoute(own) : borrowedCustody({ socketPath, secret, now }) }));
+export function claudeRouter(list, { secret, own, now = Date.now, probeMs = PROBE_MS, log = line => console.error(line), logError = log }) {
+  const ours = socketPath => Boolean(own && resolve(socketPath) === resolve(own.socketPath));
+  const routes = list.map(({ name, socketPath }) => {
+    const isOwn = ours(socketPath);
+    return { name, kind: isOwn ? 'own' : 'borrowed',
+      custody: isOwn ? ownRoute({ ...own, log }) : borrowedCustody({ socketPath, secret, now }) };
+  });
   // Routes at their limit, by name: { until (null when unknown), probeAt, reason }.
   const limited = new Map();
+  // Consecutive 401/403 refusals per route, reset on success, so a broken
+  // sign-in cannot hide behind fallback indefinitely.
+  const rejections = new Map();
+  // Routes whose usage-limit cap has already been logged in this cap episode,
+  // cleared when the limit resets (settle) or the route answers again.
+  const capped = new Set();
   const time = at => new Date(at).toISOString();
   const settle = () => {
     for (const [name, hold] of limited) if (hold.until !== null && now() >= hold.until) {
       limited.delete(name);
+      capped.delete(name);
       log(`sidecar: Claude route ${name}'s limit reset at ${time(hold.until)}; calls go to it again`);
     }
   };
-  const usable = route => !limited.has(route.name) || now() >= limited.get(route.name).probeAt;
+  const usable = route => {
+    const hold = limited.get(route.name);
+    return !hold || (hold.until === null && now() >= hold.probeAt);
+  };
   const chain = preferred => [...routes].sort((a, b) => (b.name === preferred) - (a.name === preferred));
   // With every route held, the one that may answer soonest: one with no known
-  // reset before one waiting on its reset, then the one whose probe is due
-  // first, the chain's order between equals.
+  // reset before one waiting on its reset, then the one whose probe or reset is
+  // due first, the chain's order between equals.
   const soonest = all => [...all].sort((a, b) => {
     const [x, y] = [limited.get(a.name), limited.get(b.name)];
     return (x.until !== null) - (y.until !== null) || x.probeAt - y.probeAt;
@@ -106,10 +161,12 @@ export function claudeRouter(list, { secret, own, now = Date.now, probeMs = PROB
     return ready.length ? ready : [soonest(all)];
   };
   const limit = (route, until, reason, holdMs = probeMs) => {
-    limited.set(route.name, { until, probeAt: now() + holdMs, reason });
+    limited.set(route.name, { until, probeAt: until ?? now() + holdMs, reason });
     log(`sidecar: Claude route ${route.name} refused (${reason})${until ? `, resets ${time(until)}` : ''}; calls go to the next route`);
   };
   const answered = route => {
+    rejections.delete(route.name);
+    capped.delete(route.name);
     if (limited.delete(route.name)) log(`sidecar: Claude route ${route.name} answers again; calls go to it again`);
   };
 
@@ -118,7 +175,10 @@ export function claudeRouter(list, { secret, own, now = Date.now, probeMs = PROB
   // go to the next); '' when there is none, which fails as a missing
   // credential does (credential_missing), never on another route's.
   const tokenOf = route => route.custody.accessToken().catch(error => {
-    if (error?.refusal !== 'subscription_unavailable') return '';
+    if (error?.refusal !== 'subscription_unavailable') {
+      log(`sidecar: Claude route ${route.name} token read failed: ${formatError(error)}`);
+      return '';
+    }
     limit(route, null, error.code ? `lender socket ${error.code}` : 'lender 503 subscription_unavailable', LENDER_RETRY_MS);
     return null;
   });
@@ -126,28 +186,60 @@ export function claudeRouter(list, { secret, own, now = Date.now, probeMs = PROB
   // A call's fetch, noting a 429 it saw and when the account's limit resets:
   // only a 429 a call's own fetch saw marks a route, never "429" in an error's words.
   const watched = send => {
-    const seen = { refused: false, until: null };
+    const seen = { refused: false, until: null, rejected: null };
     seen.fetch = async (input, init) => {
       const response = await send(input, init);
       if (response.status === 429) Object.assign(seen, { refused: true, until: resetOf(response.headers, now) });
+      // A lent token gone stale (the lender has issued a new one) or no longer allowed: refused for this call like an
+      // unreachable lender.
+      if (response.status === 401 || response.status === 403) seen.rejected = response.status;
       return response;
     };
     return seen;
   };
+  // Holds a route its call saw refused, and drops a stale lent token so its next try borrows afresh.
+  const refuse = (route, seen) => {
+    if (seen.refused) {
+      limit(route, seen.until, 'HTTP 429');
+      if (!capped.has(route.name)) {
+        capped.add(route.name);
+        // Expected, not a fault: calls go to the next route until the limit resets. Logged with no category, so
+        // never reported to Rails or GlitchTip (2538); repeated 401s and 403s below still are.
+        logError(`sidecar: Claude ${route.kind} route ${route.name} capped (HTTP 429)${seen.until ? `, resets ${time(seen.until)}` : ''}; calls go to the next route`);
+      }
+      return;
+    }
+    route.custody.forget?.();
+    limit(route, null, `HTTP ${seen.rejected}`, LENDER_RETRY_MS);
+    const count = (rejections.get(route.name) ?? 0) + 1;
+    rejections.set(route.name, count);
+    if (count === REPEATED_REFUSAL_THRESHOLD) {
+      logError(`sidecar: ERROR: Claude ${route.kind} route ${route.name} refused ${count} times in a row (HTTP ${seen.rejected}); sign-in may be broken`, { category: 'claude_route_refused' });
+    }
+  };
 
   // One try on one route. False when refused for its limit and another route
-  // may take the call; otherwise the call's events, as they come.
+  // may take the call; otherwise the call's events, as they come. A last
+  // route whose lender would not lend ends the call at the usage limit
+  // (rate_limited), as a 429 there would: never sent with no key, which
+  // pi-ai reads as no credential at all.
   async function attempt(route, models, method, model, context, opts, out, last) {
     const token = await tokenOf(route);
-    if (token === null && !last) return false;
+    if (token === null) {
+      if (!last) return false;
+      throw new UsageLimitError(route.name);
+    }
+    if (!token) throw new CredentialMissingError(route.name);
     // A 400 or 500 that mentions 429 is the route's own failure.
     const seen = watched(opts.fetch ?? globalThis.fetch);
-    const source = models[method](model, context, { ...opts, apiKey: token ?? '', fetch: seen.fetch });
+    const source = models[method](model, context, { ...opts, apiKey: token, fetch: seen.fetch });
     let first = true;
     for await (const event of source) {
-      if (first && event.type === 'error' && seen.refused) {
-        limit(route, seen.until, 'HTTP 429');
+      if (first && event.type === 'error' && (seen.refused || seen.rejected)) {
+        refuse(route, seen);
         if (!last) return false;
+        if (seen.refused) throw new UsageLimitError(route.name);
+        throw new TokenRejectedError(route.name, seen.rejected);
       }
       first = false;
       out.push(event);
@@ -200,8 +292,8 @@ export function claudeRouter(list, { secret, own, now = Date.now, probeMs = PROB
           answered(route);
           return result;
         } catch (error) {
-          if (!seen.refused) throw error;
-          limit(route, seen.until, 'HTTP 429');
+          if (!seen.refused && !seen.rejected) throw error;
+          refuse(route, seen);
           if (last) throw error;
         }
       }
@@ -213,13 +305,17 @@ export function claudeRouter(list, { secret, own, now = Date.now, probeMs = PROB
         if (model.provider !== 'anthropic') return models[method](model, context, opts);
         const out = new AssistantMessageEventStream();
         void (async () => {
-          const chosen = order(await routeOf(opts.sessionId).catch(() => undefined));
+          const chosen = order(await routeOf(opts.sessionId).catch(error => {
+          logError(`sidecar: ERROR: Claude route lookup failed for session ${opts.sessionId ?? 'unknown'}: ${formatError(error)}`);
+          return undefined;
+        }));
           for (const [index, route] of chosen.entries()) {
             if (await attempt(route, models, method, model, context, opts, out, index === chosen.length - 1)) break;
           }
         })().catch(error => {
+          const errorMessage = error instanceof RouteRefusalError ? error.code : String(error?.message ?? error);
           const message = { role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id, usage: EMPTY_USAGE,
-            stopReason: 'error', errorMessage: String(error?.message ?? error), timestamp: Date.now() };
+            stopReason: 'error', errorMessage, timestamp: Date.now() };
           out.push({ type: 'error', reason: 'error', error: message });
           out.end(message);
         });

@@ -59,12 +59,13 @@ class NoNumberBeforeCardTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "the card signed with no mobile kept (a cell abroad) orders nothing, then or on a later sweep" do
+  test "the card sent with a cell outside the US and Canada is refused and orders nothing, then or on a later sweep" do
     card_on do
       sign_in_new
       starter = signed_in.starter
       patch sign_up_path, params: card(number: "+44 20 7946 0958")
-      assert_redirected_to root_path
+      assert_response :unprocessable_entity
+      assert_nil signed_in.terms_accepted_at
 
       sweep_and_order(starter)
       assert_nothing_bought
@@ -95,6 +96,34 @@ class NoNumberBeforeCardTest < ActionDispatch::IntegrationTest
       clear_enqueued_jobs
       PhoneNumberSweepJob.perform_now
       assert_equal [ [ starter, nil ] ], orders_queued_for_agents
+    end
+  end
+
+  test "signing in leaves the pool's number free; signing the card takes it and texts the code from it" do
+    card_on do
+      with_setting(:voipms, :pool, [ "2125550100" ]) do
+        sign_in_new
+        starter = signed_in.starter
+        assert_nil starter.reload.phone_number, "nothing held for a sign-in alone"
+
+        perform_enqueued_jobs { patch sign_up_path, params: card(number: "(604) 555-0199") }
+
+        assert_equal "2125550100", starter.reload.phone_number
+        assert_equal [ [ "2125550100", "6045550199" ] ], @texts.select { it["method"] == "sendSMS" }.map { it.values_at("did", "dst") }.uniq
+        assert_nothing_bought
+      end
+    end
+  end
+
+  test "a signed-up owner's second agent takes the pool's number as it is made, and nothing is bought" do
+    card_on do
+      signed_up
+      with_setting(:voipms, :pool, [ "2125550100" ]) do
+        second = nil
+        assert_no_enqueued_jobs(only: PhoneNumberOrderJob) { second = signed_in.start_agent("Second") }
+        assert_equal "2125550100", second.reload.phone_number
+        assert_nothing_bought
+      end
     end
   end
 
@@ -169,8 +198,7 @@ class NoNumberBeforeCardTest < ActionDispatch::IntegrationTest
     def signed_in = User.find_by!(oidc_sub: "77") # tenancy-ok: the test reads the person it signed in
 
     def card(**fields)
-      { sign_up: { name: "Pat Example", email: EMAIL, number: "6045550199", address: "12 Main Street",
-        emergency_notice: "1", terms: "1" }.merge(fields) }
+      { sign_up: { name: "Pat Example", email: EMAIL, number: "6045550199", emergency_notice: "1", terms: "1" }.merge(fields) }
     end
 
     def card_on(&block)

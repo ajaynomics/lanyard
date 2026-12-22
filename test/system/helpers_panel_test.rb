@@ -59,8 +59,9 @@ class HelpersPanelTest < ApplicationSystemTestCase
       assert_selector row, text: "You told it: “Only ones with a pool.”"
       assert_field "Message for the helper working on: Find three hotels near the venue.", with: ""
       assert_current_path helpers_path
-      wait_until { @sent.any? }
-      assert_match(/\] Only ones with a pool\.\n/, @sent.sole["text"])
+      sent = take_request(@sent, "the helper message")
+      assert_match(/\] Only ones with a pool\.\n/, sent["text"])
+      assert_empty @sent
       assert_no_horizontal_scroll width
 
       wait_for_live_updates
@@ -92,7 +93,7 @@ class HelpersPanelTest < ApplicationSystemTestCase
       visit agent_helpers_path(other.agent)
       assert_selector "#helpers_recent + ul > li", count: 2
       assert_no_text "Find three hotels"
-      click_on "Open thread", match: :first
+      click_on "Open conversation", match: :first
       assert_current_path conversation_path(other)
     end
 
@@ -134,8 +135,9 @@ class HelpersPanelTest < ApplicationSystemTestCase
       within(porto_row) { click_on "Message" }
       assert_selector porto_row, text: "You told it: “Only near the river.”"
       assert_field "Message for the helper working on: Find hotels in Porto.", with: ""
-      wait_until { @sent.any? }
-      assert_equal porto.call_id, @sent.sole["callId"]
+      sent = take_request(@sent, "the workflow step message")
+      assert_equal porto.call_id, sent["callId"]
+      assert_empty @sent
       assert_no_horizontal_scroll width
 
       # Cancel changes the panel in place, by broadcast: no page comes back to land over it, and no cross-fade.
@@ -240,7 +242,7 @@ class HelpersPanelTest < ApplicationSystemTestCase
     end
 
     def stub_sidecar(*conversations)
-      @sent = []
+      @sent = Queue.new
       conversations.each do |conversation|
         id = conversation.durable_id
         stub_request(:get, "#{SIDECAR}/v1/conversations/#{id}").with(query: hash_including({}))

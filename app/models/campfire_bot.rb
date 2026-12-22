@@ -57,7 +57,6 @@ class CampfireBot < ApplicationRecord
 
   # A key pasted again is vouched for again.
   before_save -> { self.confirmed_at = nil }, if: -> { will_save_change_to_bot_key? && !will_save_change_to_confirmed_at? }
-  before_destroy :confirm_if_possible
   after_destroy_commit -> { CampfireBotRemovalJob.perform_later(agent.workspace, campfire_id) }, if: -> { campfire.admin? && confirmed_at }
 
   def campfire = agent.campfire
@@ -124,7 +123,7 @@ class CampfireBot < ApplicationRecord
     agent.conversation.receive(text, from: "#{user["name"].presence || "someone"} in #{room["name"].presence || "a room"}", via: "Campfire",
       answer: "#{"It @mentions you; Campfire leaves your own name out of the text. " if mentioned}" \
         "To answer, use campfire_say with room #{room["id"]}; ending your turn does not answer.",
-      sent_at: (Time.iso8601(message["created_at"].to_s) rescue nil), request_id: "campfire:#{agent_id}:#{message["id"]}",
+      sent_at: parse_iso8601(message["created_at"]), request_id: "campfire:#{agent_id}:#{message["id"]}",
       from_person: agent.user.goes_by?(user["name"]))
   end
 
@@ -171,7 +170,8 @@ class CampfireBot < ApplicationRecord
   def member_of?(room)
     return unless campfire.admin?
     campfire.admin.rooms_of(confirmed_campfire_id).key?(Integer(room))
-  rescue DurableAssistants::Campfire::Error
+  rescue DurableAssistants::Campfire::Error => error
+    Rails.error.report(error, handled: true, context: { agent_id: agent_id, campfire_bot_id: id })
     nil
   end
 
@@ -186,12 +186,26 @@ class CampfireBot < ApplicationRecord
   # "@Name", not followed by more of a word: "@Jordan" names neither "Jordan Reyes" nor "Jordanka".
   def names?(text, other) = text.match?(/(?<![\w@])@#{Regexp.escape(other.name)}(?![\w])/i)
 
+  # Confirm before opening destroy's transaction so Campfire's HTTP check doesn't hold SQLite's write lock.
+  def destroy
+    confirm_if_possible unless destroyed_by_association || @confirmed_before_destroy
+    super
+  end
+
+  def destroy_after_confirm!
+    @confirmed_before_destroy = true
+    destroy!
+  ensure
+    @confirmed_before_destroy = false
+  end
+
   # Deleting the bot deactivates it in Campfire only if its key is vouched
   # for; a bot Campfire can't vouch for is left there, for a person to remove.
   def confirm_if_possible
     confirm if campfire.admin? && !confirmed_at
   rescue DurableAssistants::Campfire::Error => error
     Rails.logger.info "Campfire bot #{id} not vouched for, so left in Campfire: #{error.message}"
+    Rails.error.report(error, handled: true, context: { agent_id: agent_id, campfire_bot_id: id })
   end
 
   def confirm
@@ -207,7 +221,7 @@ class CampfireBot < ApplicationRecord
   def say(room, text)
     started = Time.current
     uri = messages_uri(room)
-    response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: TIMEOUT, read_timeout: TIMEOUT) do |http|
+    response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: uri.scheme == "https", max_retries: 0, open_timeout: TIMEOUT, read_timeout: TIMEOUT) do |http|
       http.post(uri.request_uri, text, "Content-Type" => "text/plain; charset=utf-8")
     end
     return response["location"].to_s[%r{/messages/(\d+)\z}, 1]&.to_i if response.is_a?(Net::HTTPSuccess)
@@ -229,12 +243,17 @@ class CampfireBot < ApplicationRecord
   # the bot may read them (v1.5.8's bot API, only in rooms it is in).
   def history(room, limit: PAGE)
     uri = messages_uri(room)
-    response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: TIMEOUT, read_timeout: TIMEOUT) do |http|
+    response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: uri.scheme == "https", max_retries: 0, open_timeout: TIMEOUT, read_timeout: TIMEOUT) do |http|
       http.get(uri.request_uri, "Accept" => "application/json")
     end
     raise Tool::Refusal, "Your bot isn't a member of Campfire room #{Integer(room)}, so it can't read it." if response.is_a?(Net::HTTPNotFound)
     raise Tool::Refusal, "Campfire refused to list the room (#{response.code})." unless response.is_a?(Net::HTTPSuccess)
-    listed = JSON.parse(response.body.to_s) rescue nil
+    listed = begin
+      JSON.parse(response.body.to_s)
+    rescue JSON::ParserError => error
+      Rails.error.report(error, handled: true, context: { campfire_bot_id: id })
+      nil
+    end
     raise Tool::Refusal, "Campfire's list of the room isn't as #{DurableAssistants::Campfire::PINNED} had it." unless listed.is_a?(Array) && listed.all?(Hash)
     listed.last(limit).map do |message|
       { id: message["id"], author: message.dig("creator", "name"), author_id: message.dig("creator", "id"),
@@ -251,10 +270,16 @@ class CampfireBot < ApplicationRecord
     # newest by this bot with the same words since the post began.
     def posted_id(room, text, since:)
       history(room).reverse.find do |message|
-        at = Time.iso8601(message[:at].to_s) rescue nil
+        at = parse_iso8601(message[:at])
         message[:author_id] == campfire_id && message[:text].to_s.squish == text.squish && at&.after?(since - CLOCK_SLACK)
       end&.dig(:id)
     rescue Tool::Refusal
+      nil
+    end
+
+    def parse_iso8601(value)
+      Time.iso8601(value.to_s)
+    rescue ArgumentError
       nil
     end
 end

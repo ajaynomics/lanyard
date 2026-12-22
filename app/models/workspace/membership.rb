@@ -55,6 +55,7 @@ class Workspace::Membership < ApplicationRecord
   # An "Always" lets the workspace's agents act unasked on the word of the
   # person who gave it, so it goes with them, in the same transaction (#40, decision 2).
   after_destroy { workspace.permissions.where(granted_by: user).destroy_all }
+  after_destroy { workspace.agents.where(assignee: user).update_all(assignee_id: nil) }
   before_update -> { notification_preferences.delete_all }, if: -> { will_save_change_to_workspace_id? || will_save_change_to_user_id? }
 
   after_update :pause_gmail_inboxes, if: -> { saved_change_to_role?(from: "owner") }
@@ -75,6 +76,10 @@ class Workspace::Membership < ApplicationRecord
   # A signed stream name never expires, so a removed person's open pages are
   # closed; on reconnecting, the workspace's lists refuse them (WorkspaceStreamsChannel).
   after_destroy_commit { ActionCable.server.remote_connections.where(current_user: user).disconnect }
+  # Who is in its workspace's organization on Concourse, and who owns it (ConcourseSyncJob).
+  after_create_commit { workspace.sync_concourse }
+  after_update_commit(if: :saved_change_to_role?) { workspace.sync_concourse }
+  after_destroy_commit(unless: :destroyed_by_association) { workspace.sync_concourse }
 
   private
     def pause_gmail_inboxes

@@ -1,4 +1,5 @@
 require "test_helper"
+require "fugit"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/passbolt_test_helper"
 
@@ -40,8 +41,14 @@ class ClioTokenRefreshJobTest < ActiveSupport::TestCase
       .to_return(status: 400, body: { error: "invalid_grant", error_description: "secret-detail-9031" }.to_json)
     renews("clio-refresh-2222", to: "clio-refresh-2223")
 
-    with_setting(:alerts, :emails, [ "ops@example.com" ]) { perform_enqueued_jobs { ClioTokenRefreshJob.perform_now } }
+    report = assert_error_reported(RuntimeError) do
+      with_setting(:alerts, :emails, [ "ops@example.com" ]) { perform_enqueued_jobs { ClioTokenRefreshJob.perform_now } }
+    end
 
+    assert report.handled
+    assert_includes report.error.message, "Clio connector #{failing.id}"
+    assert_equal failing.id, report.context[:mcp_server_id]
+    assert_no_match(/clio-refresh|clio-access|invalid_grant|secret-detail|#{PASSWORD}/, report.inspect)
     assert_equal "clio-refresh-2223", renewing.reload.oauth_tokens["refresh_token"]
     alert = ActionMailer::Base.deliveries.sole
     assert_equal [ "ops@example.com" ], alert.to

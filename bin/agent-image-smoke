@@ -1,0 +1,70 @@
+#!/bin/sh
+# The computer image (Dockerfile.agent), built fresh from this checkout and
+# started as a Sprite starts it, must bring up its screen: every guest file
+# readable by `browser`, and the screen's DevTools answering through cdp.mjs.
+# Only the built image shows what its COPY modes and packages did: on 15 Dec
+# 2026 /opt/agent/mask was 644, so Chromium could not load the extension,
+# held a dialog and never answered DevTools.
+#
+#   bin/agent-image-smoke           build the image, then check it
+#   bin/agent-image-smoke <image>   check an image already built
+#
+# Needs a Docker daemon, and never skips: without one, or if the image does
+# not build, start or bring up DevTools within AGENT_IMAGE_SMOKE_SECONDS
+# (120), it says why on stderr and exits 1. bin/agent-test does not run it,
+# as a CI host may have no Docker; it is its own CI step where Docker is.
+set -eu
+cd "$(dirname "$0")/.."
+image=${1:-}
+built=""
+name=agent-image-smoke-$$
+started=""
+
+failed() {
+  echo "agent-image-smoke: FAILED: $1" >&2
+  if [ -n "$started" ]; then
+    docker exec "$name" sh -c 'for f in /run/sprite-logs/chromium.log /run/sprite-logs/relay.log; do [ -f "$f" ] || continue; echo "--- $f"; grep -v -e sched_getscheduler -e dbus/ "$f" | tail -n 20; done' >&2 ||
+      docker logs --tail 40 "$name" >&2 || true
+  fi
+  exit 1
+}
+trap '[ -z "$started" ] || docker rm -f "$name" >/dev/null 2>&1 || true; [ -z "$built" ] || docker rmi "$built" >/dev/null 2>&1 || true' EXIT
+
+command -v docker >/dev/null 2>&1 || failed "docker is not installed here, so the computer image cannot be built or started"
+why=$(docker info 2>&1 >/dev/null) || failed "no Docker daemon answers here: $(echo "$why" | tail -n 3)"
+
+if [ -z "$image" ]; then
+  image=agent-image-smoke:$$
+  echo "agent-image-smoke: building Dockerfile.agent (computer)"
+  built=$image
+  # The host's network, as a daemon may have no default bridge.
+  docker build --quiet --network host -f Dockerfile.agent --target computer -t "$image" . >/dev/null ||
+    failed "docker build of Dockerfile.agent (target computer) failed"
+fi
+
+# A Sprite is a VM. Under Docker's default seccomp profile Chromium cannot
+# make its sandbox's namespaces and dies at once, which is not what this checks.
+# The relay's secret is made up here, never printed, and gone with the container.
+started=1
+docker run -d --name "$name" --security-opt seccomp=unconfined \
+  -e SPRITE_RELAY_SECRET="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')" "$image" >/dev/null ||
+  failed "docker run of $image failed"
+
+# Every folder `browser` must enter and every file it must read, as it is not root.
+closed=$(docker exec "$name" find /opt/agent /etc/chromium/policies/managed \( \( -type d ! -perm -005 \) -o \( -type f ! -perm -004 \) \) -print) ||
+  failed "could not list /opt/agent"
+[ -z "$closed" ] || failed "not open to the screen's browser: $(echo $closed)"
+
+seconds=${AGENT_IMAGE_SMOKE_SECONDS:-120}
+waited=0
+while :; do
+  [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || failed "the computer stopped"
+  # As `browser`, the only user that may read DevTools' token.
+  if version=$(docker exec "$name" su-exec browser sh -c 'wget -q -T 5 -O - "http://127.0.0.1:9222/$(cat /run/browser/cdp-token)/json/version"' 2>/dev/null); then
+    echo "agent-image-smoke: DevTools answered after ${waited} s: $(echo "$version" | sed -n 's/.*"Browser":"\([^"]*\)".*/\1/p')"
+    exit 0
+  fi
+  [ "$waited" -lt "$seconds" ] || failed "DevTools did not answer within $seconds s"
+  sleep 3
+  waited=$((waited + 3))
+done

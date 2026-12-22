@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Snapshot or restore the sidecar's retained store (docs/agent.md). Both take
-# the store's ownership lock, so they refuse while bin/agent is running.
+# Snapshot or restore the sidecar's retained store (docs/agent.md). A snapshot
+# runs beside bin/agent; a restore takes the store's ownership lock, so it
+# refuses while bin/agent is running.
 #
 #   bin/agent-store snapshot <snapshot.sqlite>              # from AGENT_STORE
 #   bin/agent-store restore  <snapshot.sqlite> <fresh-store.sqlite>

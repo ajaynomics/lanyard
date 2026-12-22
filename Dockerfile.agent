@@ -23,7 +23,7 @@
 # `browser`; everything else, the agent's shell included, as `agent`, which
 # can read neither secret nor reach the browser's DevTools (docs/agent.md).
 
-FROM docker.io/library/node:24.22.2-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9ed5ab39e11cf6c70e9 AS daemon
+FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS daemon
 ARG TARGETARCH
 WORKDIR /agent
 COPY agent/package.json agent/package-lock.json ./
@@ -79,29 +79,19 @@ COPY agent/guest/openbox-rc.xml /etc/xdg/openbox/rc.xml
 # A restarted Chromium opens a New Tab, never its old tabs, whatever its
 # profile says (a profile from an image before #476 says to restore them).
 COPY agent/guest/chromium-policy.json /etc/chromium/policies/managed/agent.json
-COPY agent/sprite-relay.mjs agent/guest/server.js agent/guest/spawner.mjs agent/guest/cdp.mjs agent/guest/visit.mjs agent/guest/fill.mjs agent/guest/pay.mjs agent/guest/answer.mjs agent/guest/upload.mjs agent/guest/pdf-text.mjs /opt/agent/
-COPY agent/guest/payment-target.mjs /opt/agent/
+COPY agent/sprite-relay.mjs agent/guest/server.js agent/guest/spawner.mjs agent/guest/cdp.mjs agent/guest/visit.mjs agent/guest/fill.mjs agent/guest/pay.mjs agent/guest/answer.mjs agent/guest/upload.mjs agent/guest/forget.mjs agent/guest/pdf-text.mjs /opt/agent/
+COPY agent/guest/payment-target.mjs agent/guest/screenshot.mjs /opt/agent/
 COPY --chmod=644 agent/guest/forge-file.py /opt/agent/
 COPY --chmod=755 agent/guest/entrypoint.sh /opt/agent/entrypoint.sh
 # server.js is an ES module with a .js name.
 RUN echo '{"type":"module"}' > /opt/agent/package.json && \
-    chmod 644 /etc/xdg/openbox/rc.xml /etc/chromium/policies/managed/agent.json /opt/agent/*.js /opt/agent/*.mjs /opt/agent/package.json && fc-cache -f >/dev/null
+    chmod 644 /etc/xdg/openbox/rc.xml /etc/chromium/policies/managed/agent.json /opt/agent/*.js /opt/agent/*.mjs /opt/agent/package.json && \
+    fc-cache -f >/dev/null
 # Last of the guest files, so it is a version of all of them as they lie.
 COPY --from=guest-version --chmod=644 /guest-version /opt/agent/.guest-version
 WORKDIR /home/agent
 EXPOSE 8080
 ENTRYPOINT ["/opt/agent/entrypoint.sh"]
-
-FROM daemon AS hold-dependencies
-RUN npm ci --ignore-scripts --include=dev --no-audit --no-fund
-
-FROM computer AS hold-proof
-RUN apk add --no-cache nftables openssl nss-tools util-linux iproute2 && \
-    addgroup -S hold && adduser -S -D -H -h /nonexistent -s /sbin/nologin -G hold hold
-COPY --from=hold-dependencies /agent/node_modules/ws /opt/agent/hold/node_modules/ws
-COPY agent/guest/hold/ /opt/agent/hold/
-COPY agent/guest/hold/chromium-policy.json /etc/chromium/policies/managed/hold.json
-RUN node /opt/agent/hold/prepare-image.mjs && chmod 755 /opt/agent/hold/egress-rules.sh
 
 # An unqualified build still produces the everyday computer, byte for byte.
 FROM computer AS everyday

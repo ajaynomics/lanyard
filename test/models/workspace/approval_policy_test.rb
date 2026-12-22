@@ -10,7 +10,7 @@ require_relative "../../test_helpers/voipms_test_helper"
 class Workspace::ApprovalPolicyTest < ActiveSupport::TestCase
   include AgentTestHelper, VoipmsTestHelper
 
-  HER_CELL = "5555550100".freeze
+  HER_CELL = "4155550100".freeze
   SAM = "5555550123".freeze
 
   setup do

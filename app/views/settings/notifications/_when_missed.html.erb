@@ -1,0 +1,20 @@
+<%# If none of my devices get notifications (users.when_missed; SIGNED-IN-UX plan 1.3): with no device to
+    notify, a card goes on by text or by email (Push::Audience#mails?, ApprovalText.offered?); with one, from an agent that isn't
+    headless, it stays in the app (Delivery.sends_on?). Saved as it changes (autosave). Label and helper in the approved words. -%>
+<section class="ui-group" id="when_missed" aria-label="If none of my devices get notifications">
+  <ul class="ui-group__rows">
+    <li class="ui-row">
+      <%= form_with url: settings_notifications_path, method: :patch, scope: :user, class: "ui-row__form",
+            data: { controller: "autosave", action: "change->autosave#save" } do |form| %>
+        <label class="ui-row__label" for="user_when_missed">
+          If none of my devices get notifications
+          <span class="ui-row__detail">Requests for your yes come by text or email only if none of your devices get notifications. Once one does, they come there and nowhere else.</span>
+        </label>
+        <span class="ui-row__value">
+          <%= form.select :when_missed, [ [ "My devices, or email if none get notifications", "app" ], [ "Then text me", "text" ], [ "Then email me", "email" ] ],
+                { selected: Current.user.when_missed }, id: "user_when_missed", class: "ui-row__select" %>
+        </span>
+      <% end %>
+    </li>
+  </ul>
+</section>

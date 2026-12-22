@@ -17,17 +17,29 @@ export default class extends Controller {
   static values = { draftKey: String }
 
   connect() {
+    this.fullPlaceholder = this.inputTarget.placeholder
+    this.phone = matchMedia("(max-width: 599px)")
+    this.onResize = () => this.updatePlaceholder()
+    this.phone.addEventListener("change", this.onResize)
     this.restore()
+  }
+
+  disconnect() {
+    this.phone?.removeEventListener("change", this.onResize)
   }
 
   // On connect, and after a refresh morphed the box back to what was rendered.
   restore() {
-    // A phone has room for "Message" and not the agent's name after it.
-    if (matchMedia("(max-width: 30rem)").matches) this.inputTarget.placeholder = "Message"
-    const draft = this.draftKeyValue && localStorage.getItem(this.draftKeyValue)
+    this.updatePlaceholder()
+    const draft = this.draftKeyValue && readStorage(this.draftKeyValue)
     if (draft && !this.inputTarget.value) this.inputTarget.value = draft
     this.resize()
     this.correct()
+  }
+
+  updatePlaceholder() {
+    // A phone has room for "Message" and not the agent's name after it.
+    this.inputTarget.placeholder = this.phone?.matches ? "Message" : this.fullPlaceholder
   }
 
   // A phone's keyboard capitalises and corrects a sentence, as in Messages,
@@ -59,18 +71,18 @@ export default class extends Controller {
     const text = this.lastSent ?? lastMessage()
     if (!text) return
     event.preventDefault()
-    this.fill(text)
+    fill(box, text)
     box.setSelectionRange(text.length, text.length)
   }
 
   keepDraft() {
     if (!this.draftKeyValue) return
     const text = this.inputTarget.value
-    text.trim() ? localStorage.setItem(this.draftKeyValue, text) : localStorage.removeItem(this.draftKeyValue)
+    writeStorage(this.draftKeyValue, text.trim() ? text : null)
   }
 
   get empty() {
-    return !this.inputTarget.value.trim() && !this.element.querySelector("input[type=file]")?.files.length
+    return !this.inputTarget.value.trim() && ![ ...this.element.querySelectorAll("input[type=file]") ].some(input => input.files.length)
   }
 
   resize() {
@@ -88,14 +100,14 @@ export default class extends Controller {
     // line; what follows stays in the box rather than going as the name.
     const named = this.element.querySelector(`[role=option][data-kind=argument][data-command="${CSS.escape(name)}"]`)
     if (named && argument.includes("\n")) {
-      this.say(`/${name} takes one line. Send the rest as its own message.`)
+      say(this.element, `/${name} takes one line. Send the rest as its own message.`)
       return true
     }
     const problem = command.dataset.run ? this.run(command.dataset.run) : this.submitCommand(command, argument)
-    this.say(problem ?? "")
+    say(this.element, problem ?? "")
     if (!problem) {
       this.lastSent = this.inputTarget.value.trim()
-      this.fill("")
+      fill(this.inputTarget, "")
     }
     return true
   }
@@ -111,23 +123,26 @@ export default class extends Controller {
 
   run(action) {
     if (action === "help") {
-      document.getElementById("help_dialog")?.showModal()
+      const dialog = document.getElementById("help_dialog")
+      if (dialog && !dialog.open) dialog.showModal()
     } else if (action === "copy") {
       const buttons = document.querySelectorAll("#messages [data-copy-reply]")
       if (!buttons.length) return "There is no reply to copy yet."
       buttons[buttons.length - 1].click()
     }
   }
+}
 
-  fill(text) {
-    this.inputTarget.value = text
-    this.inputTarget.dispatchEvent(new Event("input", { bubbles: true }))
-  }
+// Why a message did not go, said in one place under the box.
+export const say = (form, ...parts) => {
+  const error = form.querySelector("#composer_error")
+  if (error) error.replaceChildren(...parts.filter(Boolean))
+}
 
-  say(text) {
-    const error = this.element.querySelector("#composer_error")
-    if (error) error.textContent = text
-  }
+// As typing would: the box grows, keeps its draft and the commands follow.
+export const fill = (box, text) => {
+  box.value = text
+  box.dispatchEvent(new Event("input", { bubbles: true }))
 }
 
 // The person's newest message on the page, as they typed it.
@@ -135,4 +150,9 @@ const lastMessage = () => {
   const messages = document.querySelectorAll("#messages > [data-role=user]")
   const message = messages[messages.length - 1]
   return message?.dataset.typed ?? message?.querySelector(".ui-bubble__text")?.textContent.trim()
+}
+
+const readStorage = key => { try { return localStorage.getItem(key) } catch { return null } }
+const writeStorage = (key, value) => {
+  try { value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value) } catch {}
 }

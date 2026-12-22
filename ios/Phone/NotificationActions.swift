@@ -1,5 +1,6 @@
 import Foundation
 import os
+import UIKit
 import UserNotifications
 
 private let log = Logger(subsystem: "org.durableassistants", category: "phone-push")
@@ -13,14 +14,20 @@ private let log = Logger(subsystem: "org.durableassistants", category: "phone-pu
 enum NotificationActions {
     static func answer(_ answer: NoticeAnswer) async {
         let problem: String?
+        var badge: Int?
         do {
             let reply = try await WebSession(base: baseURL).send(PhoneRequests.answer(base: baseURL, answer))
             log.notice("notice answered: HTTP \(reply?.status ?? 0)")
             problem = NoticeReceipt.problem(answer, status: reply?.status, body: reply?.body ?? Data())
+            if problem == nil, let reply {
+                badge = NoticeReceipt.badge(after: answer, body: reply.body, shown: UIApplication.shared.applicationIconBadgeNumber)
+            }
         } catch {
             log.error("notice answer failed \((error as NSError).domain, privacy: .public) \((error as NSError).code)")
             problem = NoticeReceipt.lost
         }
+        // No page loads to set the icon's badge (TabBadgeComponent): the answer does.
+        if let badge { try? await UNUserNotificationCenter.current().setBadgeCount(badge) }
         guard let problem else { return }
         await tell(problem, about: answer)
     }

@@ -12,7 +12,7 @@ class CardHomeTest < ActionDispatch::IntegrationTest
   setup { install_sidecar_settings }
   teardown { remove_sidecar_settings }
 
-  test "home is her card: her name, Text her and Email her, and no message box or thread list" do
+  test "home is her card: her name, Text her and Email her, and no thread list" do
     with_mail_and_google do
       sign_in_via_ajent(email: "marco@example.com", name: "Marco Example")
       starter.update!(name: "Robin", phone_number: "6045550123")
@@ -26,8 +26,7 @@ class CardHomeTest < ActionDispatch::IntegrationTest
         assert_select "a[href=?]", "mailto:#{starter.email_address}", text: "Email her"
         assert_select "a[href=?]", conversations_path(agent_id: starter.id), text: "Conversations"
       end
-      assert_select "form#composer", count: 0
-      assert_select "textarea", count: 0
+      assert_select "form#composer", { count: 0 }, "the thread's own box stays on the thread"
       assert_select "#conversations, .agent-lenses, .agent-directory__cards", count: 0
     end
   end
@@ -74,7 +73,7 @@ class CardHomeTest < ActionDispatch::IntegrationTest
     assert_select "##{dom_id(second, :home)} h2", "Robin"
   end
 
-  test "her card says how many of hers wait for your OK and links to Needs you; with none, no line" do
+  test "her card says how many of hers wait for your yes and links to Needs you; with none, no line" do
     sign_in_via_ajent
     other = person.start_agent("Robin", workspace: starter.workspace)
 
@@ -83,12 +82,12 @@ class CardHomeTest < ActionDispatch::IntegrationTest
 
     waiting(starter, "Tea?")
     get root_path
-    assert_select "##{dom_id(starter, :home)} a.home-card__waiting[href=?]", approvals_path, text: "1 waiting for your OK"
+    assert_select "##{dom_id(starter, :home)} a.home-card__waiting[href=?]", approvals_path, text: "1 waiting for your yes"
     assert_select "##{dom_id(other, :home)} .home-card__waiting", count: 0
 
     waiting(starter, "Coffee?")
     get root_path
-    assert_select "##{dom_id(starter, :home)} a.home-card__waiting[href=?]", approvals_path, text: "2 waiting for your OK"
+    assert_select "##{dom_id(starter, :home)} a.home-card__waiting[href=?]", approvals_path, text: "2 waiting for your yes"
 
     starter.conversation.invocations.update_all(state: "denied")
     get root_path
@@ -107,6 +106,53 @@ class CardHomeTest < ActionDispatch::IntegrationTest
     get root_path
     assert_select "##{dom_id(starter, :home)} a.home-card__waiting[href=?]", approvals_path, text: "2 things waiting for your yes"
     assert_select "##{dom_id(starter, :home)}", text: /waiting for your OK/, count: 0
+  end
+
+  # Her card opens with her own line and a box, one step from
+  # her thread. The box sends as the thread's does (SubmissionsController), then opens the thread.
+  OPENING = "Hi, I'm {{name}}. I start today. What's the one thing you'd most like off your plate this week?".freeze
+
+  test "her card opens with her line and a box that sends to her thread" do
+    sign_in_via_ajent
+    starter.update!(name: "Jane")
+    with_setting(:app, :greeting, OPENING) do
+      get root_path
+    end
+
+    assert_select "##{dom_id(starter, :home)}" do
+      assert_select "p.home-card__opening", OPENING.sub("{{name}}", "Jane")
+      assert_select "form.home-card__ask[action=?][method=post][data-turbo=false]", conversation_submissions_path(starter.conversation) do
+        assert_select "textarea[name=content][required][aria-label=Message][placeholder=?]", "Message Jane"
+        assert_select "input[type=hidden][name=request_id]", 1
+        assert_select "button", "Send"
+      end
+    end
+  end
+
+  test "once her thread has begun, her line goes and the box stays" do
+    sign_in_via_ajent
+    starter.conversation.messages.create!(role: "user", content: "Hello", entry_id: 1, entry_key: "home-1", author: person)
+    with_setting(:app, :greeting, OPENING) do
+      get root_path
+    end
+
+    assert_select "##{dom_id(starter, :home)}" do
+      assert_select ".home-card__opening", count: 0
+      assert_select "form.home-card__ask textarea[name=content]", 1
+    end
+  end
+
+  # The usual greeting points at three things to try, which the card doesn't show: it is said on the thread alone.
+  test "an install with no greeting of its own puts no line on the card, only the box" do
+    sign_in_via_ajent
+    with_setting(:app, :greeting, nil) do
+      get root_path
+    end
+
+    assert_select "##{dom_id(starter, :home)}" do
+      assert_select ".home-card__opening", count: 0
+      assert_select "form.home-card__ask", 1
+    end
   end
 
   test "her threads stay on their own page, the list with its lenses" do

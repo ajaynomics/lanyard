@@ -7,10 +7,10 @@
 #
 # Rails keeps no copy of the item. Each run reads the lists and takes the
 # alarms whose time falls in the window it is given, so an item changed on a
-# phone a minute ago is read as it is now. The server expands a repeating
-# event into its occurrences; a repeat it leaves alone, as it does a task's,
-# is expanded here (IceCube), skipping its EXDATEs and any occurrence moved
-# to an item of its own (RECURRENCE-ID).
+# phone a minute ago is read as it is now. Events come back as stored, not
+# expanded by the server, which can take longer than the read is given;
+# every repeat is expanded here (IceCube), skipping its EXDATEs and any
+# occurrence moved to an item of its own (RECURRENCE-ID).
 class Agent::Alarm
   # How far ahead of its alarm an item may start: a reminder a week before.
   AHEAD = 8.days
@@ -25,14 +25,22 @@ class Agent::Alarm
   # Every alarm on the agent's own events and tasks that fires after `from`
   # and by `to`, the earliest first.
   def self.due(agent, from:, to:)
-    caldav = agent.own_caldav or return []
+    caldav = agent.alarm_caldav or return []
+    own_lists(caldav).flat_map { in_list(agent, caldav, it, from:, to:) }.sort_by(&:at)
+  end
+
+  def self.own_lists(caldav) = caldav.lists.select { it[:own] }
+
+  # One list's alarms, so the clock can read each on its own (AlarmMailerJob).
+  # Tasks ask the server for open items only (no COMPLETED property, RFC 4791 7.8.9):
+  # a VTODO time-range drops tasks with an absolute alarm and no due date (RFC 4791 9.9),
+  # and negating STATUS drops tasks that omit STATUS (RFC 4791 9.7.2).
+  def self.in_list(agent, caldav, list, from:, to:)
     within = (from - AHEAD)..(to + AHEAD)
-    caldav.lists.select { it[:own] }.flat_map do |list|
-      list[:kinds].flat_map do |kind|
-        range = { from: within.begin, to: within.end } if kind == "events"
-        caldav.items(list[:list], kind, **range.to_h).flat_map { |id, _etag, calendar| in_calendar(agent, list[:list], id, calendar, within) }
-      end
-    end.select { it.at > from && it.at <= to }.sort_by(&:at)
+    list[:kinds].flat_map do |kind|
+      query = kind == "events" ? { from: within.begin, to: within.end } : { incomplete: true }
+      caldav.items(list[:list], kind, **query, as_stored: true).flat_map { |id, _etag, calendar| in_calendar(agent, list[:list], id, calendar, within) }
+    end.select { it.at > from && it.at <= to }
   end
 
   def self.in_calendar(agent, list, id, calendar, within)

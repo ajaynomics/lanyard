@@ -12,8 +12,8 @@ class ThreadWaitingTest < ApplicationSystemTestCase
     visit "/auth/ajent/callback"
     @agent = User.find_by!(oidc_sub: "42").agents.sole # tenancy-ok: the test reads the person it signed in
     @conversation = create_conversation(@agent)
-    @agent.notes.remember("old", "x")
-    @agent.notes.remember("older", "y")
+    @agent.memory_lines.remember("old", "x")
+    @agent.memory_lines.remember("older", "y")
     stub_request(:get, "#{SIDECAR}/v1/conversations/12").with(query: hash_including({}))
       .to_return(body: { status: "waiting", failure: nil, pendingInputs: [], queued: [] }.to_json)
     stub_request(:get, "#{SIDECAR}/v1/conversations/12/entries").with(query: hash_including({}))

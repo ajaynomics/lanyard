@@ -153,7 +153,7 @@ class WithdrawnCardsTest < ActionDispatch::IntegrationTest
 
   test "withdraw_card is looked up, not declared, so no agent declares a tool more" do
     assert_includes @conversation.lookup_tools.map(&:tool_name), "withdraw_card"
-    assert_not @conversation.declares?("withdraw_card")
+    assert_not_includes @conversation.tools.map(&:tool_name), "withdraw_card"
     assert_not_includes Tool::Catalog::CORE, "withdraw_card"
     assert_includes @agent.own_tools.map(&:tool_name), "withdraw_card", "every agent may be asked to allow a call"
     assert_operator @agent.tool_count, :<=, Agent::TOOL_LIMIT
@@ -163,7 +163,7 @@ class WithdrawnCardsTest < ActionDispatch::IntegrationTest
     assert_nil Tool::WithdrawCard.asks
     card = send_card(FIRST, "toolu_1")
 
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert_equal({ "withdrawn" => card.id }, invoke("withdraw_card", { "card_id" => card.id }, call_id: "toolu_w")["result"])
     end
     assert card.reload.withdrawn?

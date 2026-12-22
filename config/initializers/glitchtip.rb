@@ -1,7 +1,9 @@
 config = Rails.application.config.x.glitchtip
 
 # GlitchTip is optional everywhere (production_secrets.rb): without a DSN,
-# errors stay in the logs and Sentry is never initialised.
+# errors stay in the logs and Sentry is never initialised. What a report
+# holds is sentry-ruby's default, with nothing of ours in between: no request bodies, locals, query strings, bind values or job
+# arguments. A breadcrumb keeps a query's SQL, as sentry-rails records it.
 if config.dsn.present?
   Sentry.init do |sentry|
     sentry.dsn = config.dsn
@@ -27,20 +29,25 @@ if config.dsn.present?
     sentry.transport.open_timeout = 5
     sentry.transport.timeout = 10
 
-    # No request bodies and no stack-frame locals; see lib/durable_assistants/glitchtip.rb.
-    DurableAssistants::Glitchtip.apply(sentry)
-
     # Traces already go to the shared cell over OTLP; this is errors only.
     sentry.traces_sample_rate = 0.0
   end
+
+  # An operator's bin/rails runner or console is not the app: its typos, its exit 1 and its script's errors go to
+  # its own terminal and exit, not GlitchTip. The scripts that call
+  # runner read its exit and output; none looks in GlitchTip. Closed, Sentry sends nothing, by sentry-rails'
+  # runner hook or the error subscriber alike.
+  Rails.application.runner { Sentry.close }
+  Rails.application.console { Sentry.close }
 end
 
 # sentry-rails declares its Action Cable connection hooks private, and Rails
 # 8.2 calls handle_open and handle_close on the connection directly, so every
-# /cable connection fails. Delete this once sentry-rails ships the fix
-# (getsentry/sentry-ruby#2975); it does nothing to a release that has it.
+# /cable connection fails. Calling public is a no-op once sentry-rails makes
+# them public (getsentry/sentry-ruby#2975) and raises loudly if they are
+# renamed or removed.
 ActiveSupport.on_load(:action_cable_connection) do
   Sentry::Rails::ActionCableExtensions::Connection.module_eval do
-    public :handle_open, :handle_close if private_method_defined?(:handle_open)
+    public :handle_open, :handle_close
   end
 end

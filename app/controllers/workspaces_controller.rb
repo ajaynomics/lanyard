@@ -8,7 +8,7 @@ class WorkspacesController < ApplicationController
   # its header back to Workspaces at every width (beside Settings' sidebar there is no header).
   layout -> { action_name == "index" || (action_name == "show" && @workspace&.self_serve?) ? "settings" : "application" }
   # A self-serve owner has one workspace, her account: no list and no other.
-  before_action(only: %i[ index new create ]) { raise ActiveRecord::RecordNotFound if Current.workspace.self_serve? }
+  hidden_in_self_serve -> { Current.workspace }, only: %i[ index new create ]
   before_action :set_workspace, only: %i[ show destroy ]
   before_action :set_managed_workspace, only: %i[ edit update ]
 

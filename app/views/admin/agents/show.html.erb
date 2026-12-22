@@ -1,6 +1,6 @@
 <% content_for :title, "#{@viewed.name} · All assistants" %>
 <%# For the install's admins: one assistant's thread and status, read-only. The thread shows only once the admin
-    says why; each opening is recorded (Agent::AdminView). -%>
+    says why, in the form's body; each opening is recorded (Agent::AdminView, Admin::Agents::ViewsController). -%>
 <header class="settings__header">
   <%= agent_avatar @viewed %>
   <h1><%= @viewed.name %></h1>
@@ -9,7 +9,7 @@
 
 <% if @views.nil? %>
   <section class="ui-group">
-    <%= form_with url: admin_agent_path(@viewed), method: :get, id: "admin_agent_reason" do |form| %>
+    <%= form_with scope: :admin_view, url: admin_agent_views_path(@viewed), id: "admin_agent_reason" do |form| %>
       <ul class="ui-group__rows">
         <li class="ui-row">
           <%= form.label :reason, "Why are you opening it?", class: "ui-row__label" %>
@@ -27,6 +27,8 @@
     <% end %>
   </section>
 <% else %>
+  <%# Refreshed as its thread grows, over a stream only admins hear (StreamAudience). -%>
+  <%= turbo_stream_from @conversation, :admin if @conversation %>
   <section class="ui-group" aria-labelledby="admin_agent_status_title">
     <h2 class="ui-group__title" id="admin_agent_status_title">Status</h2>
     <ul class="ui-group__rows" id="admin_agent_status">

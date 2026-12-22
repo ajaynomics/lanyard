@@ -1,14 +1,14 @@
+Hi <%= @first %>,
+
 <% if @code_due -%>
 <% if @code_held -%>
-My phone number is being set up. When it’s ready, I’ll text you a code. Type it on your setup page, and I’ll text you hello. Don’t share it with anyone.
+My phone number is being set up. Once it’s ready, I’ll text you a code. Type it on your setup page to confirm your cell. Don’t share it with anyone.
 <% else -%>
-I’ve texted you a code. Type it on your setup page, and I’ll text you hello. Don’t share it with anyone.
+I’ve texted you a code. Type it on your setup page to confirm your cell. Don’t share it with anyone.
 <% end -%>
 Your setup page: <%= @code_page %>
 
 <% end -%>
-Hi <%= @first %>,
-
 <% if @no_cell -%>
 Email me at <%= @agent.email_address %>. That reaches me any time.
 
@@ -27,26 +27,31 @@ First, connect your Gmail and calendar so I can work your inbox and schedule:
 <%= @connect %>
 <% end -%>
 <% if DurableAssistants.config(:app, :google_unverified) -%>
-Google will say it hasn’t verified <%= Brand.install.name %> yet. Tap Advanced, then Go to <%= Brand.install.name %>.
+During early access, Google will warn that it hasn’t checked us yet. Tap “Advanced”, then the link that starts with “Go to”.
 <% end -%>
 
 <% if @google -%>
 To read and send your Gmail, sign in with Google here: <%= @google %>
 
 <% end -%>
-When I need a password, I’ll text you a secure link to type it in. I never see it.
+<% if @pick -%>
+You said <%= @pick %> first. Want me to start there? Just reply.
+<% else -%>
+What should I take off your plate first? Just reply.
+<% end -%>
 
-<%# The approved What happens next: only the lines its real number and address make true. -%>
+Would you like a short brief each morning and a wrap each evening of what got done? Tell me which, or both.
+
+<%# The approved What happens next: only the lines its real number and address make true. "Text me at" is said
+    once, above, not again as a step; its number's lines stay. -%>
 <% steps = [] -%>
 <% if @no_cell -%>
-<% steps << "Email me at #{@agent.email_address}. I can only text numbers that start with +1." -%>
-<% steps << "Want to text me? Add a cell that starts with +1 under Settings, then You. Once you confirm it, I’ll text you hello." -%>
-<% else -%>
-<% steps << "I’ll text you hello from #{@agent.phone_label}. Reply to get started." if @agent.phone_label -%>
-<% steps << "To text me any time, reply in that thread or text #{@agent.phone_label}." if @agent.phone_label -%>
+<% steps << "Email me at #{@agent.email_address}. I can text only US and Canadian cells." -%>
+<% steps << "Want to text me? Add your US or Canadian cell under Settings, then You. Once you confirm it, text me at #{@agent.phone_label}." -%>
+<% elsif @agent.email_address -%>
+<% steps << "To email me, write to #{@agent.email_address}." -%>
 <% end -%>
-<% steps << "To email me, write to #{@agent.email_address}." if @agent.email_address && !@no_cell -%>
-<% if steps.any? -%>
+<% if steps.any? || @agent.phone_label -%>
 What happens next
 <% steps.each.with_index(1) do |step, n| -%>
 <%= n %>. <%= step %>
@@ -55,7 +60,7 @@ What happens next
 Save my number and address so you’ll know it’s me.
 <% end -%>
 <% if @agent.phone_label && !@no_cell -%>
-No hello text in a few minutes? Write to <%= @support %>.
+Texts not coming through? Write to <%= @support %>.
 <% end -%>
 
 <% end -%>

@@ -32,7 +32,6 @@ class SignUpTest < ApplicationSystemTestCase
       wait_for_settled_turbo
 
       fill_in "sign_up_number", with: "(604) 555-0199"
-      fill_in "sign_up_address", with: "12 Main Street"
       check "sign_up_emergency_notice"
       check "sign_up_terms"
       click_on "Sign the offer"
@@ -44,6 +43,7 @@ class SignUpTest < ApplicationSystemTestCase
       perform_enqueued_jobs(except: PhoneNumberOrderJob) { person.starter.take_ordered_number("4165550123") }
       assert_equal [ person.approval_phone.reload.code_text ], texts_in(@texts), "the number landing texts the code from it"
 
+      assert_title "#{person.starter.name} just texted you a code."
       assert_selector "h1", text: "#{person.starter.name} just texted you a code."
       perform_enqueued_jobs(only: ApprovalPhoneCodeJob)
       code = person.approval_phone.reload.code
@@ -52,7 +52,7 @@ class SignUpTest < ApplicationSystemTestCase
       fill_in "Code", with: code
       click_on "Confirm my cell"
 
-      assert_selector "h1", text: "Check your phone and your email."
+      assert_selector "h1", text: "Check your email."
       assert person.approval_phone.reload.confirmed?
     end
   end
@@ -68,45 +68,20 @@ class SignUpTest < ApplicationSystemTestCase
     assert_equal "Eastern Time (US & Canada)", zone_after_signing("(647) 555-0157", browser_zone: false)
   end
 
-  test "sign up with a street address: home shows her card, and her agent's zone is the address's" do
+  test "sign up at 390: the card asks for no street address; signed, home shows her card, her zone the browser's" do
+    page.current_window.resize_to(390, 844)
     page.driver.browser.execute_cdp("Emulation.setTimezoneOverride", timezoneId: "America/Toronto")
-    zone = zone_after_signing("(647) 555-0157", address: "100 Granville St, Vancouver BC V6C 1T2") do |starter|
+    zone = zone_after_signing("(604) 555-0199") do |starter|
       assert_selector ".home-card h2", text: starter.name
       assert_text "Signed. Check your email for what comes next."
-      assert_no_selector "h1", text: "is getting her phone number."
     end
-    assert_equal "Pacific Time (Canada)", zone
+    assert_equal "Eastern Time (US & Canada)", zone
+
+    visit settings_account_path
+    assert_no_text "street address"
+    assert_no_field "Your street address"
   ensure
     page.driver.browser.execute_cdp("Emulation.setTimezoneOverride", timezoneId: "")
-  end
-
-  test "sign up with a street address at 390: Settings, You shows it in its field, and a new one saved there stays" do
-    page.current_window.resize_to(390, 844)
-    card_on do
-      sign_in_via_ajent(subject: "77", email: "marco@example.com", name: "Marco Example", ordinary: false)
-      assert_selector "h1", text: "Shortest hiring process you’ll ever run."
-      wait_for_settled_turbo
-
-      fill_in "sign_up_number", with: "(604) 555-0199"
-      fill_in "sign_up_address", with: "12 Main St, Toronto ON M5V 3L9"
-      check "sign_up_emergency_notice"
-      check "sign_up_terms"
-      click_on "Sign the offer"
-      assert_selector ".home-card h2"
-
-      visit settings_account_path
-      within("#user_address_form") do
-        assert_field "Your street address", with: "12 Main St, Toronto ON M5V 3L9"
-        fill_in "Your street address", with: "100 Granville St, Vancouver BC V6C 1T2"
-        click_on "Save"
-      end
-      assert_text "Saved. Your time zone is now Pacific time."
-      assert_field "Your street address", with: "100 Granville St, Vancouver BC V6C 1T2"
-
-      visit settings_account_path
-      assert_field "Your street address", with: "100 Granville St, Vancouver BC V6C 1T2"
-      assert_equal "100 Granville St, Vancouver BC V6C 1T2", User.find_by!(oidc_sub: "77").address # tenancy-ok: the test reads the person it signed in
-    end
   end
 
   test "sign up at 390 wide: a cell that isn't one says so once, under the field, and the field keeps the number" do
@@ -118,7 +93,6 @@ class SignUpTest < ApplicationSystemTestCase
       wait_for_settled_turbo
 
       fill_in "sign_up_number", with: "647555"
-      fill_in "sign_up_address", with: "12 Main Street"
       check "sign_up_emergency_notice"
       check "sign_up_terms"
       click_on "Sign the offer"
@@ -134,21 +108,22 @@ class SignUpTest < ApplicationSystemTestCase
   end
 
   private
-    # Signs the card with `number` and `address`, sees home (yielding her starter, for what it shows), then opens her
+    # Signs the card with `number`, sees home (yielding her starter, for what it shows), then opens her
     # starter's page: the zone its Her time zone field holds.
     # Her browser's zone goes with the card unless `browser_zone` is false.
-    def zone_after_signing(number, browser_zone: true, address: "12 Main Street")
+    def zone_after_signing(number, browser_zone: true)
       install_email_settings
       card_on do
         sign_in_via_ajent(subject: "77", email: "marco@example.com", name: "Marco Example", ordinary: false)
         assert_selector "h1", text: "Shortest hiring process you’ll ever run."
+        assert_no_field "sign_up_address"
+        assert_selector "label[for=sign_up_number]", exact_text: "Your cell"
         wait_for_settled_turbo
         zone = find("input[name=time_zone]", visible: :all)
         assert_equal "America/Toronto", zone.value, "the browser filled in its zone" if browser_zone
         page.execute_script("document.querySelector('input[name=time_zone]').value = ''") unless browser_zone
 
         fill_in "sign_up_number", with: number
-        fill_in "sign_up_address", with: address
         check "sign_up_emergency_notice"
         check "sign_up_terms"
         click_on "Sign the offer"

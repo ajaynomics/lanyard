@@ -27,6 +27,8 @@ module Tool::Catalog
     # (docs/passwords.md): a saved key acts in someone's account.
     Tool::CallApiWithSavedKey,
     Tool::Forge,
+    # Picked one by one: a public page is not every agent's to publish.
+    Tool::PublishPage,
     # Picked one by one, never a starter's: what the workspace pages do,
     # through an agent (Tool::WorkspaceCalls). Rarely wanted, so no agent
     # carries them unasked; there is no deferring a catalogue tool yet.
@@ -56,6 +58,9 @@ module Tool::Catalog
   # Every agent has these: an agent is changed, and scheduled, by asking it,
   # and reads what waits in its inbox when it chooses (#85).
   ALWAYS = [ Tool::ChangeYourself, Tool::AddRoutine, Tool::ListRoutines, Tool::RemoveRoutine, Tool::WaitingMessages ].freeze
+  # Routines are set by task alarms on every agent: no
+  # switch of an agent's, a workspace's or the install's turns these off.
+  ROUTINES = [ Tool::AddRoutine, Tool::ListRoutines, Tool::RemoveRoutine ].map(&:tool_name).freeze
 
   # Every agent has a canvas, its documents beside the thread (Document); a
   # person may switch these off for one agent in its Tools (disabled_tools).
@@ -75,6 +80,14 @@ module Tool::Catalog
   # service or attach a computer, and disconnects one only once they approve.
   CONNECTORS = [ Tool::LinkToConnect, Tool::DisconnectConnector ].freeze
 
+  # Every agent has these, looked up, self-serve ones too: it saves and
+  # archives its own skills under the rule for changing itself (Tool::SelfEdit).
+  SKILLS = [ Tool::SaveSkill, Tool::ArchiveSkill ].freeze
+
+  # Every agent has it, looked up, self-serve ones too: it changes its own
+  # settings, and its owner's notifications, when asked (Tool::ChangeSettings).
+  SETTINGS = [ Tool::ChangeSettings ].freeze
+
   # An agent that is a Campfire bot has it (docs/campfire.md).
   CAMPFIRE = [ Tool::CampfireSay, Tool::CampfireHistory, Tool::CampfireRooms, Tool::CampfireMakeRoom ].freeze
 
@@ -89,8 +102,8 @@ module Tool::Catalog
   # An agent with a phone number has it where the install has voip.ms (docs/phone.md).
   PHONE = [ Tool::SendText ].freeze
 
-  # The install's one voice agent has it, looked up, where the gateway's call
-  # trigger is set (Tool::PlaceCall.available_to?, docs/phone.md).
+  # An agent with a voip.ms number of its own has it, looked up, where the
+  # gateway's call trigger is set (Tool::PlaceCall.available_to?, docs/phone.md).
   VOICE = [ Tool::PlaceCall ].freeze
 
   # An agent with a Telegram bot has these where it can read the vault
@@ -104,14 +117,23 @@ module Tool::Catalog
   CALENDAR = [ Tool::CalendarLists, Tool::CalendarFind, Tool::CalendarSaveEvent, Tool::CalendarSaveTask, Tool::CalendarDelete ].freeze
 
   # Never in a self-serve workspace (Workspace::ToolSwitches, docs/permissions.md):
-  # voice, and every channel that reaches people past the daily cap on new
-  # recipients that its email and texts share. iMessage and Campfire are the
+  # every channel that reaches people past the daily cap on new recipients that
+  # its email, texts and calls share (place_call counts each new number, and
+  # caps a self-serve assistant's minutes: Tool::PlaceCall). iMessage and Campfire are the
   # install's own, so their reading tools go too; a saved key can call any API.
   # The phone tools would read and change every number on the install's
   # voip.ms account, which a self-serve workspace falls back to.
-  SELF_SERVE_OFF = [ *VOICE, Tool::ImessageChats, Tool::ImessageHistory, Tool::ImessageAttachment, Tool::ImessageSend,
+  SELF_SERVE_OFF = [ Tool::ImessageChats, Tool::ImessageHistory, Tool::ImessageAttachment, Tool::ImessageSend,
     *TELEGRAM, *CAMPFIRE, Tool::CampfireDeleteRoom, *CONCOURSE, Tool::JoinConcourse, Tool::CallApiWithSavedKey,
     Tool::PhoneNumberSettings, Tool::ChangePhoneNumberSettings ].map(&:tool_name).freeze
+
+  # A self-serve workspace the install's Concourse takes in (Workspace#concourse_member?) keeps the
+  # concourse_ tools, its agents in its organization (Workspace#concourse_syncs?), each new recipient
+  # counted (Tool::ConcourseSend). Never the browser join.
+  def self.self_serve_off(workspace)
+    return SELF_SERVE_OFF unless workspace.concourse_member?
+    SELF_SERVE_OFF - CONCOURSE.map(&:tool_name)
+  end
 
   # The built-ins in every message an agent reads, wherever it has them: what
   # nearly every turn uses (talking to people on its channels, its notes, the
@@ -119,7 +141,8 @@ module Tool::Catalog
   # desktop and browser. Any other built-in is looked up as a connector's tools are (Agent#toolset),
   # so a rarely used one costs no room and the agent stays under
   # Agent::TOOL_LIMIT (#116). The agent's own calendar and tasks (CalDAV):
-  # five small tools that most agents use every day. A Google calendar
+  # five small tools that most agents use every day, and its routines, set by
+  # task alarms on every agent. A Google calendar
   # connector stays looked up, as every connector is. The sidecar adds its own beside these: codemode,
   # and desktop, browser_upload and visit_website where there is a screen.
   CORE = %w[
@@ -130,6 +153,7 @@ module Tool::Catalog
     imessage_chats imessage_history imessage_send
     list_saved_sign_ins sign_in_with_saved_password ask_for_sign_in
     calendar_lists calendar_find calendar_save_event calendar_save_task calendar_delete
+    add_routine list_routines remove_routine
   ].freeze
 
   def self.core?(tool) = CORE.include?(tool.tool_name)
@@ -137,7 +161,7 @@ module Tool::Catalog
   def self.find(name) = TOOLS[name]
 
   def self.built_ins
-    [ *TOOLS.values, *QUESTIONS, *CARDS, *CONNECTORS, *CONCOURSE, *SAVED_SIGN_INS, *ALWAYS, *CANVAS, *CAMPFIRE, *EMAIL, *DRAFTS, *PHONE, *VOICE, *TELEGRAM, *CALENDAR,
+    [ *TOOLS.values, *QUESTIONS, *CARDS, *CONNECTORS, *CONCOURSE, *SAVED_SIGN_INS, *ALWAYS, *SKILLS, *SETTINGS, *CANVAS, *CAMPFIRE, *EMAIL, *DRAFTS, *PHONE, *VOICE, *TELEGRAM, *CALENDAR,
       Tool::ReadSkill, Tool::ScreenLink, Tool::RunWorkflow, Tool::CheckHelper, Tool::CancelHelper ]
   end
 

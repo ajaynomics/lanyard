@@ -29,7 +29,6 @@ class SelfServeCardTest < ApplicationSystemTestCase
       assert_inset "the sign-up card"
 
       fill_in "sign_up_number", with: "(604) 555-0199"
-      fill_in "sign_up_address", with: "12 Main Street"
       check "sign_up_emergency_notice"
       check "sign_up_terms"
       click_on "Sign the offer"
@@ -52,6 +51,7 @@ class SelfServeCardTest < ApplicationSystemTestCase
 
       page.current_window.resize_to(390, 844)
       perform_enqueued_jobs(except: PhoneNumberOrderJob) { person.starter.take_ordered_number("4165550123") }
+      assert_title "#{person.starter.name} just texted you a code."
       assert_selector "h1", text: "#{person.starter.name} just texted you a code."
       assert_inset "the /setup code card"
     end

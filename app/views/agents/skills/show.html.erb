@@ -12,6 +12,8 @@
   </p>
 <% elsif @skill.rejected? %>
   <p class="flash" data-kind="alert" role="status">You rejected this skill, so <%= @agent %> doesn’t see it. Remove it, or approve it after all at the bottom.</p>
+<% elsif @skill.archived? %>
+  <p class="flash" data-kind="alert" role="status"><%= @agent %> archived this skill and no longer uses it. It still counts toward the 32-skill limit. It comes back if <%= @agent %> saves a skill with this name. You can remove it.</p>
 <% end %>
 
 <section class="ui-group" aria-labelledby="skill_about">
@@ -35,7 +37,7 @@
   </ul>
   <% if @skill.folder? %>
     <p class="ui-group__help">
-      When <%= @agent %> reads this skill, its files go to <code><%= @skill.location %></code> on its computer, if it has one. Without a computer it gets the SKILL.md alone.
+      When <%= @agent %> reads this skill, its files go to <code><%= @skill.location(@agent.computer) %></code> on its computer, if it has one. Without a computer it gets the SKILL.md alone.
     </p>
   <% end %>
 </section>
@@ -51,7 +53,7 @@
       <details class="skill-file" id="<%= dom_id(file) %>" <%= "open" if file.executable && !@skill.ready? %>>
         <summary class="skill-file__summary">
           <code><%= file.path %></code>
-          <% if file.executable %><span class="ui-status" data-kind="attention"><span class="ui-status__dot"></span>Program</span><% end %>
+          <% if file.executable %><%= render "ui/status", text: "Program", kind: "attention" %><% end %>
           <span class="skill-file__size"><%= skill_file_size(file.size) %></span>
         </summary>
         <%= skill_file_contents(file.path, file.content) %>
@@ -60,7 +62,7 @@
   </div>
 </section>
 
-<% unless @skill.ready? %>
+<% if @skill.needs_review? || @skill.rejected? %>
   <section class="ui-group" aria-labelledby="skill_review">
     <h2 class="ui-group__title" id="skill_review">Review</h2>
     <div class="ui-group__body skill-review">

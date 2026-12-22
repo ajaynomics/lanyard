@@ -48,14 +48,6 @@ class Routine < ApplicationRecord
     time.strftime(time.year == Time.current.in_time_zone(time.time_zone).year ? "%a %-d %b at #{clock}" : "%a %-d %b %Y at #{clock}")
   end
 
-  # A time's zone as people say it: ET for one that moves between EST and
-  # EDT, so it reads right all year; otherwise its own abbreviation.
-  def self.zone_in_words(time)
-    names = [ 1, 7 ].map { time.time_zone.local(time.year, it).strftime("%Z") }
-    general = names.map { it.sub(/[SD]T\z/, "T") }.uniq
-    names.uniq.size == 2 && general.one? && names.all?(/[SD]T\z/) ? general.sole : time.strftime("%Z")
-  end
-
   def paused? = paused_at.present?
   def once? = once_at.present?
 
@@ -70,6 +62,25 @@ class Routine < ApplicationRecord
     deliver unless waiting?
     once? ? destroy! : update!(next_run_at: next_time)
   end
+
+  # Its run due at `due`, stopped while its agent had no plan, once more now
+  # (Conversation#deliver_held_for_plan), saying when it was due, as a late
+  # run does (#lateness). Under its own id, so it is sent once however often asked.
+  def deliver_late(due)
+    send_run(", due #{self.class.in_words(due.in_time_zone(zone))}", request_id: "routine:#{id}:#{due.to_i}:late")
+  end
+
+  # The routine of `agent`'s and the time its run sent as `request_id` was
+  # due (#deliver), or nil: one since gone, as a one-off is once run, or an
+  # id of any other form.
+  def self.stopped_run(agent, request_id)
+    id, due = run_of(request_id)
+    routine = id && agent.routines.find_by(id:) or return
+    [ routine, Time.zone.at(due) ]
+  end
+
+  def self.run_of(request_id) = request_id.to_s.match(/\Aroutine:(\d+):(\d+)\z/)&.captures&.map(&:to_i)
+  private_class_method :run_of
 
   def waiting? = agent.conversation.held.exists?([ "request_id LIKE ?", "routine:#{id}:%" ])
 
@@ -91,7 +102,7 @@ class Routine < ApplicationRecord
   # RoutineJob never fires it as well as her alarm. Until then RoutineJob goes on running it.
   def move_to_calendar!
     raise NotMoved, refusal if refusal
-    caldav = agent.own_caldav
+    caldav = agent.alarm_caldav
     list = caldav.lists.find { it[:own] && it[:kinds].include?("tasks") }&.dig(:list) or raise NotMoved, "no task list of her own"
     write_task(caldav, list)
     raise NotReadBack, "its task was written but not read back" unless written?(caldav, list)
@@ -102,7 +113,7 @@ class Routine < ApplicationRecord
   def refusal
     # Past its one time, the alarm clock would never read it back: RoutineJob, which runs a missed one late, keeps it.
     if once? && once_at.past? then "its time has passed; RoutineJob runs it"
-    elsif !agent.own_caldav then "no calendar of her own"
+    elsif !agent.alarm_caldav then "no calendar of her own"
     end
   end
 
@@ -154,15 +165,24 @@ class Routine < ApplicationRecord
     end
 
     def deliver
-      agent.conversation.receive(prompt, from: "your schedule (#{in_words}#{lateness})", via: "Routine", trusted: true,
-        answer: SILENCE, request_id: "routine:#{id}:#{next_run_at.to_i}", when_busy: "followUp", quiet_ok: true)
+      request_id = "routine:#{id}:#{next_run_at.to_i}"
+      send_run(lateness(request_id), request_id:)
       self.last_run_at = Time.current
+    end
+
+    def send_run(lateness, request_id:)
+      agent.conversation.receive(prompt, from: "your schedule (#{in_words}#{lateness})", via: "Routine", trusted: true,
+        answer: SILENCE, request_id:, when_busy: "followUp", quiet_ok: true)
     end
 
     # A run held up by a busy agent or a stopped app says when it was due, so
     # a morning briefing that arrives at 3pm is read as late, not as now.
-    def lateness
-      ", due #{self.class.in_words(next_run_at.in_time_zone(zone))}" if next_run_at < SHORTEST_GAP.ago
+    # Measured from its first try: a retry under the same id says what that
+    # one said, so it is the same send (Conversation::Submission.prepare),
+    # not one refused as different that leaves the routine due for good.
+    def lateness(request_id)
+      tried = agent.conversation.submissions.find_by(request_id:)&.created_at || Time.current
+      ", due #{self.class.in_words(next_run_at.in_time_zone(zone))}" if next_run_at < tried - SHORTEST_GAP
     end
 
     def zone = ActiveSupport::TimeZone[agent.time_zone] || ActiveSupport::TimeZone["UTC"]

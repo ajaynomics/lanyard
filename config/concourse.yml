@@ -10,6 +10,9 @@
 shared:
   origin: <%= Rails.app.creds.option(:concourse, :origin).to_json %>
   token_url: <%= Rails.app.creds.option(:concourse, :token_url).to_json %>
+  # The install's own caller there (DurableAssistants::Concourse::Install).
+  install_client_id: <%= Rails.app.creds.option(:concourse, :install_client_id).to_json %>
+  install_client_secret: <%= Rails.app.creds.option(:concourse, :install_client_secret).to_json %>
 
 test:
   origin: "https://concourse.example"

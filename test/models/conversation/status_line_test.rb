@@ -35,14 +35,26 @@ class Conversation::StatusLineTest < ActiveSupport::TestCase
     assert_includes details, "89% served from cache"
   end
 
-  test "a lent-plan agent set to Opus names Haiku, the model its runs use" do
+  # A self-serve owner meets no model, effort or plan above the
+  # composer. What needs her still shows; Details keeps the rest.
+  test "a self-serve owner's line names no model, effort or plan; the line and its Details are still there" do
     @agent.workspace.update!(self_serve: true, install_sign_in: true)
-    @agent.update_columns(model: "anthropic/claude-opus-5-5")
+    reply(tokens: 84_000)
+
+    summary = html.at_css(".status-line__summary")
+    assert_equal "status_summary_conversation_#{@conversation.id}", summary["id"], "the end of a run still replaces it"
+    assert_no_match(/Sonnet|Opus|Haiku|effort|thinking|Included in plan|this thread/i, summary.text.squish)
+    assert html.at_css(".status-line__details .status-line__panel"), "Details still says them"
+  end
+
+  test "a lent-plan agent set to Haiku names Opus, the model its runs use" do
+    @agent.workspace.update!(self_serve: true, install_sign_in: true)
+    @agent.update_columns(model: "anthropic/claude-haiku-5-5")
 
     with_setting(:pi_durable, :models, [ "anthropic/claude-haiku-5-5", "anthropic/claude-opus-5-5" ]) do
       with_setting(:app, :default_model, nil) do
-        with_setting(:pi_durable, :model_limits, { "opus" => "off" }) do
-          assert_equal "Claude Haiku 5.5", Conversation::StatusLine.new(@conversation).model_name
+        with_setting(:pi_durable, :model_limits, { "haiku" => "off" }) do
+          assert_equal "Claude Opus 5.5", Conversation::StatusLine.new(@conversation).model_name
         end
       end
     end
@@ -78,7 +90,6 @@ class Conversation::StatusLineTest < ActiveSupport::TestCase
     assert_includes summary.text, "$2.14 this thread"
     assert summary.at_css("[data-nearly-full]")
     assert_equal "Getting full: summarizes soon", summary.at_css(".status-line__attention").text
-    assert Conversation::StatusLine.new(@conversation).attention?
   end
 
   test "Concourse: connected quietly, red when mail can't arrive, with the day's mail and open tasks in Details" do

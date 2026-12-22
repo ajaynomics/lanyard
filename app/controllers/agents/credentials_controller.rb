@@ -18,6 +18,6 @@ module Agents
         redirect_to address, status: :moved_permanently unless address == request.fullpath
       end
 
-      def saved(credential) = "Saved. #{@agent.name} uses your #{credential.name} from the next message."
+      def saved(credential) = credential.saved_for(@agent)
   end
 end

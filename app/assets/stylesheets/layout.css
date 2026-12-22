@@ -5,7 +5,7 @@
   .app-header {
     position: sticky; top: 0; z-index: 10;
     display: flex; align-items: center; justify-content: space-between; gap: 1rem;
-    height: var(--header-height); padding: 0 max(1rem, env(safe-area-inset-right)) 0 max(1rem, env(safe-area-inset-left));
+    height: calc(var(--header-height) + env(safe-area-inset-top)); padding: env(safe-area-inset-top) max(1rem, env(safe-area-inset-right)) 0 max(1rem, env(safe-area-inset-left));
     border-bottom: 1px solid var(--border);
     background: var(--bar);
     -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
@@ -52,24 +52,6 @@
   }
   .steps { display: grid; gap: 1rem; padding-left: 1.25rem; list-style: decimal; }
 
-  .sign-in {
-    display: grid; justify-items: center; gap: 1rem; text-align: center;
-    max-width: 22rem; margin: 18vh auto 0; padding: 0 1rem;
-    & form, & .button { width: 100%; }
-  }
-  .sign-in__mark { border-radius: var(--radius-lg); }
-
-  /* A page for someone outside, from a link (layouts/outside): one narrow column. */
-  .outside {
-    display: grid; gap: 1rem; max-width: 26rem; margin: 10vh auto 2rem;
-    padding: 0 max(1rem, env(safe-area-inset-right)) 0 max(1rem, env(safe-area-inset-left));
-    & h1 { font-size: 1.5rem; margin: 0; }
-    & p { margin: 0; }
-    & .input { font-size: max(1rem, 16px); }
-  }
-  .outside__form { display: grid; gap: 1rem; & .button { width: 100%; } }
-  .outside__alert { color: var(--destructive); }
-
   /* A conversation fills the screen below the header: messages scroll, the
      composer stays at the bottom. minmax(0, 1fr): the one-line title shrinks
      to an ellipsis when "Working…" and Stop join it, rather than widening
@@ -81,10 +63,10 @@
   /* The title, the status and the buttons wrap rather than overlap or widen
      the page: the title (.chat__heading, commands.css) keeps room for an
      ellipsis, and what does not fit goes on the next line. Why a run stopped
-     is a sentence, so it takes a line of its own under the title and buttons. */
+     is a sentence, so it takes a line of its own under the title and buttons. It spans the pane. */
   .chat__header {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem;
-    width: 100%; max-width: var(--measure); margin: 0 auto; padding: 0.75rem 1rem;
+    width: 100%; padding: 0.75rem 1rem;
   }
   .chat__title { font-size: 1rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chat__status {
@@ -99,6 +81,16 @@
     display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--thread-gap); max-width: var(--measure); margin: 0 auto;
   }
   .chat__live:not(:empty) { margin-top: 1.25rem; }
+  /* The working run's checklist (conversations/_live), above the reply: a mark for each status, done ones struck. */
+  .chat__steps {
+    display: grid; gap: 0.25rem; margin: 0; padding: 0.75rem 1rem; list-style: none;
+    border: 1px solid var(--border); border-radius: var(--radius); font-size: var(--text-sm); color: var(--muted-foreground);
+    & li::before { display: inline-block; width: 1.25rem; content: "○" / ""; }
+    & li[data-status="in_progress"] { color: var(--foreground); font-weight: 600; &::before { content: "◐" / ""; } }
+    & li[data-status="done"]::before { content: "✓" / ""; color: var(--success); }
+    & li[data-status="skipped"] { text-decoration: line-through; &::before { content: "–" / ""; } }
+    & li[data-status="failed"]::before { content: "✕" / ""; color: var(--destructive); }
+  }
   /* Waiting for the person: the agent is not working, so no "Working…" under the question. */
   .chat:has(.chat__status[data-status="waiting"]) .chat__live > .ui-message:has(.ui-typing) { display: none; }
   /* A reply whose only content was a running tool line, retired when the
@@ -123,11 +115,16 @@
     display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.5rem;
     width: calc(100% - 2rem); max-width: var(--measure); margin: 0 auto max(1rem, env(safe-area-inset-bottom));
     padding: 0.5rem 0.5rem 0.5rem 0.875rem;
-    border: 1px solid var(--input); border-radius: 1.5rem; background: var(--card);
+    border: 1px solid var(--composer-edge, var(--input)); border-radius: 1.5rem; background: var(--card);
     box-shadow: 0 1px 3px oklch(0 0 0 / 6%);
     &:focus-within { border-color: var(--ring); }
   }
   .composer[data-dragging] { border-style: dashed; border-color: var(--ring); }
+  /* Dark: a softer edge than --input, 3.16:1 on --background. A property, so focus and a drag keep the ring.
+     The paperwork look keeps --input (3.38:1; this would be 2.59:1). */
+  @media (prefers-color-scheme: dark) {
+    :root:not(.paperwork):not(:where(:has(meta[name=color-scheme][content=light]))) .composer { --composer-edge: oklch(0.49 0.016 285.9); }
+  }
   /* Every control is one 2.5rem line tall, the height of one line of text,
      and sits at the bottom as the text grows: their middles line up with the
      last line. A target is 2.75rem for a thumb; the extra spills into the
@@ -136,7 +133,8 @@
   .composer__row > :is(.composer__attach, .composer__send, .composer__steer, .composer__stop) {
     height: 2.75rem; min-height: 0; margin-block: calc((var(--line) - 2.75rem) / 2);
   }
-  .composer__attach { flex: none; width: 2.75rem; margin-left: -0.5rem; }
+  html[data-keyboard-open] .composer { margin-bottom: 0.5rem; }
+  .composer__attach { flex: none; width: 2.75rem; margin-left: -0.5rem; &:has(:focus-visible) { outline: 2px solid var(--ring); outline-offset: 2px; } }
   .composer__error { color: var(--destructive); font-size: 0.875rem; &:empty { display: none; } }
   /* What is attached, before it is sent: a thumbnail each, with a remove button big enough for a thumb. */
   .composer__attachments { display: flex; flex-wrap: wrap; gap: 0.5rem; }
@@ -151,6 +149,9 @@
   .composer__remove {
     position: absolute; top: 0.125rem; right: 0.125rem; width: 1.75rem; height: 1.75rem; display: grid; place-items: center;
     border: 0; border-radius: 999px; background: oklch(0 0 0 / 60%); color: white; font-size: 1rem; line-height: 1; cursor: pointer;
+  }
+  @media (pointer: coarse) {
+    .composer__remove { width: 2.75rem; height: 2.75rem; }
   }
   /* A file that is not a picture: its chip (ui-files), the remove button at its end. */
   .composer__file {
@@ -199,8 +200,10 @@
   /* A helper in the background: where it stands, what the person told it, and Message and Cancel while it works. */
   .helper { display: grid; gap: 0.375rem; }
   /* Its task is long and wraps on a phone: the dot stays by the first line, and what follows lines up with the words. */
-  .helper > .ui-trace > summary { align-items: flex-start; padding-block: calc((2rem - 1lh) / 2); }
-  .helper > .ui-trace > summary > .ui-trace__icon { margin-block-start: calc((1lh - 0.5rem) / 2); }
+  .helper > .ui-trace, .tool-call-group {
+    & > summary { align-items: flex-start; padding-block: calc((2rem - 1lh) / 2); }
+    & > summary > .ui-trace__icon { margin-block-start: calc((1lh - 0.5rem) / 2); }
+  }
   .helper > .ui-trace[data-status="cancelled"] > summary > .ui-trace__icon { background: var(--muted-foreground); }
   .helper__note {
     display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin: 0 0 0 1rem;
@@ -240,6 +243,7 @@
   .needs-you__more { color: var(--muted-foreground); }
   .message__queued-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; & .button { min-height: 44px; } & .button[aria-label] { min-width: 44px; } }
   .message__usage { font-size: 0.75rem; color: var(--muted-foreground); }
+  .message__unanswered { margin: 0; font-size: 0.8125rem; color: var(--destructive); }
   .message-summary { max-width: var(--measure); }
   .question__form { display: grid; gap: 0.75rem; }
   .question__options { display: flex; flex-wrap: wrap; gap: 0.5rem; border: 0; padding: 0; margin: 0; }
@@ -278,6 +282,7 @@
     min-height: 0; padding: 1rem 0.75rem; overflow-y: auto; overflow-x: hidden; min-width: 0;
   }
   .chat-panel__open { gap: 0; padding-inline: 0.25rem 0.5rem; color: var(--link); font-size: 1.0625rem; font-weight: 400; }
+  .chat__sidebar-toggle { display: none; flex: none; color: var(--muted-foreground); }
   /* A phone goes back to its list instead (below). */
   .chat__back { display: none; }
   /* It slides by data-shown, and with a swipe's finger (panel_controller.js). */
@@ -297,8 +302,13 @@
   .chat-layout__resize { display: none; }
 
   @media (min-width: 960px) {
-    /* Room for the row menu as well as the name and time; a person's chosen width still wins. */
-    .chat-layout { grid-template-columns: clamp(14rem, var(--sidebar-width, clamp(20rem, 26vw, 22rem)), 28rem) minmax(0, 1fr); }
+    /* Room for the row menu as well as the name and time; capped proportionally so the chat keeps at least two-thirds on portrait/split windows. */
+    .chat-layout { grid-template-columns: clamp(14rem, var(--sidebar-width, clamp(17rem, 26vw, 21.5rem)), min(28rem, 34vw)) minmax(0, 1fr); }
+    .chat-layout[data-sidebar-collapsed] {
+      grid-template-columns: minmax(0, 1fr);
+      & > .chat-panel:not([open]), & > .chat-layout__resize { display: none; }
+    }
+    .chat__sidebar-toggle { display: inline-flex; margin-inline-start: -0.375rem; }
     .chat-layout__resize {
       display: block; grid-area: 1 / 1; justify-self: end; z-index: 2; inline-size: 0.5rem; margin-inline-end: -0.25rem;
       cursor: col-resize; touch-action: none;
@@ -311,22 +321,26 @@
     /* Placed, as its edge shares its cell. */
     .chat-panel:not([open]) > .chat-sidebar { grid-area: 1 / 1; }
     .chat-panel__open { display: none; }
-    /* Translucent, as a Mac's sidebar is. */
+    /* Sidebar column over plain page ground: solid token fill avoids an idle compositing layer. */
     .chat-sidebar {
       border-right: 1px solid var(--border);
-      background: var(--sidebar); backdrop-filter: blur(24px) saturate(1.6);
+      background: var(--sidebar);
     }
     .chat__new { display: none; }
+  }
+  @media (pointer: fine) {
+    .chat-sidebar { gap: 0.5rem; padding: 0.625rem 0.5rem; }
+    .chat-sidebar .agent-group__title { line-height: 2rem; padding-inline: 0.5rem; }
   }
   .chat-sidebar__top { display: flex; align-items: center; gap: var(--space-1); }
   .chat-sidebar__search { flex: 1; min-width: 0; }
   .chat-sidebar__search .input { min-height: 2.25rem; padding-block: var(--space-1); border-color: transparent; border-radius: var(--radius-sm); background: var(--muted); }
+  @media (pointer: coarse) { .chat-sidebar__search .input { min-height: 2.75rem; } }
   .chat-sidebar__search .input:focus-visible { border-color: var(--ring); }
   .chat-sidebar__new { flex: none; color: var(--ring); }
   .chat-sidebar form { display: block; }
   .chat-sidebar__conversations { flex: 1; }
-  .chat-sidebar .conversation-list__page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.125rem; align-content: start; }
-  .chat-sidebar .conversation-list__page { margin-top: 0.125rem; }
+  .chat-sidebar .conversation-list__page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.125rem; align-content: start; margin-top: 0.125rem; }
   /* Workspace groups (conversations/_group). */
   .agent-group__title, .agent-group > .ui-marker { padding-inline: 0.875rem; }
   .agent-group__title { display: flex; align-items: center; gap: var(--space-2); margin: 0; font-size: 0.8125rem; font-weight: 400; line-height: 2.75rem; color: var(--muted-foreground); }
@@ -419,7 +433,7 @@
         -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
       }
     }
-    .chat__footer { bottom: 0; }
+    .chat__footer { bottom: var(--keyboard-inset, 0px); }
     .chat__back { display: inline-flex; }
     .chat-panel__open { display: none; }
     /* Only the thread has an action sheet. List menus stay by their triggers. */
@@ -451,6 +465,7 @@
     background: var(--background); font-size: 0.875rem; cursor: pointer;
     &:hover { background: var(--accent); }
   }
+  @media (pointer: coarse) { .chat__suggestion { min-height: 2.75rem; } }
 }
 
 @layer app {
@@ -527,8 +542,6 @@
   [data-standing="stopped"] .conversation-row__name { color: var(--muted-foreground); }
   /* Open, it is being read. */
   [data-standing="unread"] > [aria-current="page"] .conversation-row__marker { visibility: hidden; }
-  /* In the sidebar a row is its title alone; the list has the rest. */
-  .chat-sidebar .conversation-row__meta, .chat-sidebar .conversation-row__actions { display: none; }
 }
 
 /* Motion: short, and none at all under prefers-reduced-motion. */
@@ -536,8 +549,8 @@
   :root { interpolate-size: allow-keywords; }
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation-duration: var(--duration); }
 
-  /* A message the person just sent, and the agent's dots, rise into place. */
-  .chat__messages > [data-pending], .chat__live > .ui-message {
+  /* A message the person just sent, and the agent's typing dots, rise into place (not restored/morphed replies). */
+  .chat__messages > [data-pending], .chat__live > .ui-message:has(.ui-typing) {
     transition: opacity var(--duration) var(--ease-out), translate var(--duration) var(--ease-out);
     @starting-style { opacity: 0; translate: 0 0.5rem; }
   }
@@ -556,6 +569,11 @@
   /* A phone's thread is the page (above). */
   @media (max-width: 599px) { .chat__header { animation-timeline: scroll(root); } }
   @keyframes lift { from { box-shadow: 0 1px 0 transparent; } to { box-shadow: 0 1px 0 var(--border), 0 6px 12px -8px oklch(0 0 0 / 20%); } }
+  /* A desktop's header keeps its hairline; a scroll adds only the shadow. */
+  @media (min-width: 960px) {
+    .chat__header { border-bottom: 1px solid var(--border); animation-name: lift-soft; }
+  }
+  @keyframes lift-soft { from { box-shadow: 0 6px 12px -8px transparent; } to { box-shadow: 0 6px 12px -8px oklch(0 0 0 / 20%); } }
 
   /* Below the sidebar's width the app is a stack of screens, as an iPhone's is: a page opened slides in from
      the right over the one it leaves, which drifts aside; going back (history, or a way back: data-going-up,
@@ -585,7 +603,9 @@
 
   @media (prefers-reduced-motion: reduce) {
     ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
-    .chat__messages > [data-pending], .chat__live > .ui-message, .ui-reasoning::details-content, .message__actions { transition: none; }
+    .chat__messages > [data-pending], .chat__live > .ui-message:has(.ui-typing), .ui-reasoning::details-content,
+    .message__actions, .chat-panel::backdrop, .chat-layout__resize::after, #chat_actions[popover], .chat-sidebar .tree-row > .tree-control { transition: none; }
+    [data-standing="working"] .conversation-row__marker i { animation: none; }
   }
 }
 
@@ -617,11 +637,26 @@
 }
 
 @layer app {
+  /* Adapt the chat pane to its own width on desktop/tablet (narrow split, portrait monitor, or open canvas). */
+  @media (min-width: 600px) {
+    .chat { container: chat / inline-size; }
+  }
+  @container chat (max-width: 44rem) {
+    .chat__header { padding: 0.5rem 0.75rem; }
+    .chat__viewport { padding: 0 0.75rem 1.25rem; }
+    .chat__messages, .chat__live { --thread-gap: 0.875rem; }
+    .composer, .status-line, .needs-you { width: calc(100% - 1.5rem); }
+    .status-line__room { width: 2.75rem; }
+    .ui-bubble { max-width: min(96%, 38rem); }
+    .ui-message[data-role="user"] { max-width: min(92%, 38rem); }
+    .ui-message[data-avatar="true"] { grid-template-columns: 1.5rem minmax(0, 1fr); gap: 0 0.5rem; }
+    .ui-message[data-avatar="true"] > .ui-avatar { width: 1.5rem; height: 1.5rem; font-size: 0.625rem; }
+  }
+
   /* The status line (conversations/_status_line); Details opens above it. */
-  .chat { grid-template-rows: auto minmax(0, 1fr) auto; }
   .status-line {
-    position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1.25rem;
-    width: calc(100% - 2rem); max-width: var(--measure); margin: 0.5rem auto; padding-inline: 0.5rem;
+    position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 0.125rem 0.75rem;
+    width: calc(100% - 2rem); max-width: var(--measure); margin: 0.375rem auto; padding-inline: 0.25rem;
     font-size: 0.75rem; color: var(--muted-foreground);
   }
   .status-line__summary { display: contents; }
@@ -654,7 +689,7 @@
     & h3:first-child { margin-top: 0; }
     & dl { display: contents; }
     & dt { color: var(--muted-foreground); }
-    & dd { margin: 0; }
+    & dd { margin: 0; overflow-wrap: anywhere; }
   }
   .status-line__aside { color: var(--muted-foreground); }
   .chat:has(.chat__status[data-status="running"]) .status-line .chat__cache { display: none; }

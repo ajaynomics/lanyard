@@ -43,4 +43,44 @@ class VoipmsReceivedTextTest < ActiveSupport::TestCase
     stub_voipms(status: "invalid_credentials")
     assert_raises(Voipms::Error) { Voipms.received_text(555) }
   end
+
+  test "an unreadable date reports ArgumentError without quoting the value" do
+    stub_voipms(status: "success", sms: [
+      { id: "555", date: "soon-secret-99", type: "1", did: "4165550123", contact: "6045550199", message: "YES 1234" }
+    ])
+
+    report = assert_error_reported(ArgumentError) do
+      assert_nil Voipms.received_text(555)
+    end
+
+    assert report.handled
+    assert_not_includes report.inspect, "soon-secret-99"
+  end
+
+  test "an unexpected error parsing a date propagates instead of returning nil" do
+    stub_voipms(status: "success", sms: [
+      { id: "555", date: "trigger-bug", type: "1", did: "4165550123", contact: "6045550199", message: "YES 1234" }
+    ])
+    klass = ActiveSupport::TimeZone
+    klass.alias_method :original_strptime_for_voipms_test, :strptime
+    klass.define_method(:strptime) do |str, fmt, now = self.now|
+      raise NoMethodError, "unexpected zone bug" if str == "trigger-bug"
+      original_strptime_for_voipms_test(str, fmt, now)
+    end
+
+    assert_raises(NoMethodError) { Voipms.received_text(555) }
+  ensure
+    if klass.method_defined?(:original_strptime_for_voipms_test)
+      klass.alias_method :strptime, :original_strptime_for_voipms_test
+      klass.remove_method :original_strptime_for_voipms_test
+    end
+  end
+
+  test "non-parse errors in sent_at propagate loudly instead of returning nil" do
+    broken = Object.new
+    def broken.to_s = raise("clock broken")
+
+    error = assert_raises(RuntimeError) { Voipms.send(:sent_at, broken) }
+    assert_equal "clock broken", error.message
+  end
 end

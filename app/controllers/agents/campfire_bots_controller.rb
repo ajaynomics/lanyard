@@ -9,23 +9,24 @@ module Agents
 
     def create
       CampfireBot.make_for(@agent) unless @agent.campfire_bot
-      redirect_to agent_section_path(@agent, :channels), notice: "#{@agent} is a Campfire bot, in every open room."
+      redirect_to agent_section_path(@agent, :channels), notice: "#{@agent} is a Campfire bot, in every open room.", status: :see_other
     rescue DurableAssistants::Campfire::Error => error
-      redirect_to agent_section_path(@agent, :channels), alert: error.message
+      Rails.error.report(RuntimeError.new("Campfire bot setup failed (#{error.class.name})"), handled: true, context: { agent_id: @agent.id })
+      redirect_to agent_section_path(@agent, :channels), alert: error.message, status: :see_other
     end
 
     def update
       bot = @agent.campfire_bot || @agent.build_campfire_bot
       if bot.update(params.expect(campfire_bot: [ :bot_key ]))
-        redirect_to agent_section_path(@agent, :channels), notice: "#{@agent} is a Campfire bot. Give Campfire its webhook address."
+        redirect_to agent_section_path(@agent, :channels), notice: "#{@agent} is a Campfire bot. Give Campfire its webhook address.", status: :see_other
       else
-        redirect_to agent_section_path(@agent, :channels), alert: bot.errors.full_messages.to_sentence
+        redirect_to agent_section_path(@agent, :channels), alert: bot.errors.full_messages.to_sentence, status: :see_other
       end
     end
 
     def destroy
       @agent.campfire_bot&.destroy!
-      redirect_to agent_section_path(@agent, :channels), notice: "#{@agent} is no longer a Campfire bot."
+      redirect_to agent_section_path(@agent, :channels), notice: "#{@agent} is no longer a Campfire bot.", status: :see_other
     end
   end
 end

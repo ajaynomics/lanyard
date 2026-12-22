@@ -1,6 +1,7 @@
 require "test_helper"
 require_relative "../../test_helpers/agent_test_helper"
 require_relative "../../test_helpers/caldav_test_helper"
+require_relative "../../test_helpers/passbolt_test_helper"
 
 # A routine is a repeating event on the agent's own calendar, and a one-off
 # a task due once on her own task list, each with a reminder at its time:
@@ -9,6 +10,7 @@ require_relative "../../test_helpers/caldav_test_helper"
 class Tool::AddRoutineTest < ActiveSupport::TestCase
   include AgentTestHelper
   include CaldavTestHelper
+  include PassboltTestHelper
   include ActiveJob::TestHelper
 
   MONDAY = Time.utc(2026, 11, 9, 12) # 7am in Toronto
@@ -82,52 +84,48 @@ class Tool::AddRoutineTest < ActiveSupport::TestCase
       { "at" => "2026-11-09T06:59" } => /already passed.*2026-11-09 07:00/,
       { "at" => "2026-02-30T10:00" } => /can't read/,
       { "at" => "2026-11-12T15:00", "schedule" => "every day at 8am" } => /exactly one.*not both/,
+      { "schedule" => "0 9 1 * 1" } => /days of the month or days of the week/,
       {} => /exactly one.*not neither/ }.each_with_index do |(given, refused), index|
       call = travel_to(MONDAY) { receive("c#{index}", "add_routine", given.merge("prompt" => "x")) }
       assert call[:isError], given.inspect
-      assert_match refused, @conversation.invocations.find_by!(call_id: "c#{index}").error
+      error = @conversation.invocations.find_by!(call_id: "c#{index}").error
+      assert_match refused, error
+      # About its time: the same words made again at another time are this one set again (Invocation#retried_after?).
+      assert Tool::AddRoutine.retimed?(error), error
     end
+    assert Tool::AddRoutine.retimed?("Tuesday at 2:09pm has passed; give a time in the future."), "as #call says it, the time passing as it runs"
     assert_empty @items.values.flat_map(&:keys)
   end
 
-  test "a one-off's card can't be approved after its time: it was missed, and writes nothing" do
-    arguments = { "at" => "2026-11-09T08:00", "prompt" => "x" }
-    travel_to(MONDAY) { receive("late", "add_routine", arguments) }
-    travel_to(EIGHT + 1.hour) do
-      assert_raises(Invocation::Conflict) { @conversation.invocations.find_by!(call_id: "late").approve!(by: @maya) }
-      assert receive("late", "add_routine", arguments)[:isError]
-    end
-    assert_match "This was for 8:00 am Mon 9 Nov. That time has passed", @conversation.invocations.find_by!(call_id: "late").error
-    assert_empty @items.values.flat_map(&:keys)
-  end
-
-  test "it asks every time, never Always, even where the install approves everything; a one-off's card says when in words" do
+  test "a schedule asks every time, never Always, even where the install allows everything" do
     @agent.permissions.create!(tool_name: "add_routine", granted_by: @agent.user)
     travel_to(MONDAY) do
-      with_setting(:app, :approve_everything, true) do
-        { "c1" => { "schedule" => "every day at 8am" }, "c2" => { "at" => "2026-11-12T15:00" } }.each do |call_id, given|
-          assert_equal "waiting", receive(call_id, "add_routine", given.merge("prompt" => "Forward me every invoice."))[:status]
-          invocation = @conversation.invocations.find_by!(call_id: call_id)
-          assert invocation.awaiting_person?
-          assert_empty invocation.always_choices
-        end
-        one_off = @conversation.invocations.find_by!(call_id: "c2")
-        assert_equal "Wake #{@agent.name} once, Thu 12 Nov at 15:00 ET?", one_off.approval_title
-        assert_match "Eastern Time", one_off.approval_note
+      with_setting(:app, :approvals, "allow") do
+        assert_equal "waiting", receive("c1", "add_routine", "schedule" => "every day at 8am", "prompt" => "Forward me every invoice.")[:status]
+        invocation = @conversation.invocations.find_by!(call_id: "c1")
+        assert invocation.awaiting_person?
+        assert_empty invocation.always_choices
       end
     end
     assert_empty @items.values.flat_map(&:keys)
   end
 
-  test "a self-serve owner's one-off card says its time on a 12-hour clock; an ordinary one keeps 24 hours" do
+  # The Friday wrap-up the starter offers (config/agents/assistant/instructions.md): asked
+  # through add_routine, nothing is on her calendar or in Rails until she says yes; then it wakes her agent at 4pm Friday.
+  test "the starter's Friday wrap-up waits for her yes, nothing written before it; once she approves it repeats at 4pm Friday" do
+    wrap = { "schedule" => "every friday at 4pm", "title" => "Friday wrap-up",
+      "prompt" => "Send your owner a short Friday wrap-up: what got done this week and what’s waiting on them. If nothing happened this week, send nothing." }
     travel_to(MONDAY) do
-      { "c1" => "2026-11-12T15:00", "c2" => "2027-01-14T09:05" }.each { |call_id, at| receive(call_id, "add_routine", "at" => at, "prompt" => "x") }
-      @agent.workspace.update!(self_serve: true)
-      assert_equal "Do this once, Thu 12 Nov at 3:00 pm Eastern time?", @conversation.invocations.find_by!(call_id: "c1").approval_title
-      assert_equal "Do this once, Thu 14 Jan 2027 at 9:05 am Eastern time?", @conversation.invocations.find_by!(call_id: "c2").approval_title
-      @agent.workspace.update!(self_serve: false)
-      assert_equal "Wake #{@agent.name} once, Thu 12 Nov at 15:00 ET?", @conversation.invocations.reload.find_by!(call_id: "c1").approval_title
+      assert_equal "waiting", receive("c1", "add_routine", wrap)[:status]
+      assert @conversation.invocations.find_by!(call_id: "c1").awaiting_person?
     end
+    assert_empty @items.values.flat_map(&:keys), "nothing on her calendar before her yes"
+    assert_empty Routine.all # tenancy-ok: no row anywhere
+
+    travel_to(MONDAY) { added("c1", wrap) }
+    friday_four = Time.utc(2026, 11, 13, 21) # 4pm in Toronto
+    assert_equal [ friday_four ], Agent::Alarm.due(@agent, from: MONDAY, to: MONDAY + 7.days).map(&:at)
+    assert_empty Routine.all # tenancy-ok: on her calendar, not a row
   end
 
   test "a self-serve owner never reads Allow add routine?: a card with no time of its own says Set a reminder?" do
@@ -166,7 +164,7 @@ class Tool::AddRoutineTest < ActiveSupport::TestCase
   # Invocation 54: allowed, then refused by the calendar server. The agent
   # told her owner it was never approved, and the card said only "Allowed."
   test "allowed and then failed: the agent is told it was approved and failed, and the card says it didn't work" do
-    arguments = { "at" => "2026-11-12T15:00", "prompt" => "Call the plumber." }
+    arguments = { "schedule" => "every weekday at 8am", "prompt" => "Brief me on the day." }
     travel_to(MONDAY) do
       receive("c1", "add_routine", arguments)
       @conversation.invocations.find_by!(call_id: "c1").approve!(by: @maya)
@@ -179,15 +177,17 @@ class Tool::AddRoutineTest < ActiveSupport::TestCase
       assert_match(/\AApproved, but it failed: The calendar server couldn't save \S+ \(HTTP 400\)\.\z/, outcome[:result][:error])
       card = ApplicationController.render(partial: "invocations/invocation", locals: { invocation: @conversation.invocations.find_by!(call_id: "c1") })
       assert_match "Didn’t work: The calendar server couldn't save", Nokogiri::HTML.fragment(card).at_css("[role=alert]")&.text.to_s
+      assert_not Tool::AddRoutine.retimed?(@conversation.invocations.find_by!(call_id: "c1").error), "not about its time"
     end
   end
 
   # A self-serve owner never meets the server's words ("agent", "HTTP 400", an
-  # item's id): her card says only that it didn't go through. The agent is
-  # still told the error, to explain in her thread; Lanyard's card keeps it.
-  test "allowed and then failed in a self-serve workspace: the card says only that it didn't go through" do
+  # item's id): her card keeps what she allowed, and says in one line that it
+  # didn't go through and what she can do. The agent is still told the error,
+  # to explain in her thread; Lanyard's card keeps it.
+  test "allowed and then failed in a self-serve workspace: the card keeps what she allowed, and says it didn't go through" do
     @agent.workspace.update!(self_serve: true)
-    arguments = { "at" => "2026-11-12T15:00", "prompt" => "Call the plumber." }
+    arguments = { "schedule" => "every weekday at 8am", "prompt" => "Brief me on the day." }
     travel_to(MONDAY) do
       receive("c1", "add_routine", arguments)
       @conversation.invocations.find_by!(call_id: "c1").approve!(by: @maya)
@@ -197,15 +197,17 @@ class Tool::AddRoutineTest < ActiveSupport::TestCase
       outcome = receive("c1", "add_routine", arguments)
 
       assert_match "Approved, but it failed: The calendar server couldn't save", outcome[:result][:error]
-      card = Nokogiri::HTML.fragment(ApplicationController.render(partial: "invocations/invocation",
-        locals: { invocation: @conversation.invocations.find_by!(call_id: "c1") }))
-      assert_equal "Didn’t go through", card.at_css("[role=alert]")&.text.to_s.strip
-      assert_equal "Didn’t go through", card.text.squish, "nothing else: no error, no trace, no input"
+      failed = @conversation.invocations.find_by!(call_id: "c1")
+      card = Nokogiri::HTML.fragment(ApplicationController.render(partial: "invocations/invocation", locals: { invocation: failed }))
+      assert_equal "This didn’t go through. Ask #{@agent.name} to try again.", card.at_css("[role=alert]")&.text.to_s.strip
+      assert_includes card.text, failed.approval_title || failed.allow_title, "the card she allowed"
+      assert_includes card.text, "Brief me on the day.", "what she allowed"
+      [ "calendar server", "HTTP", "400", "agent" ].each { assert_no_match(/#{it}/i, card.text, "no error's words: #{it}") }
     end
   end
 
   test "a card it stopped waiting on, allowed and then failed, is reported to the agent as approved and failed" do
-    arguments = { "at" => "2026-11-12T15:00", "prompt" => "Call the plumber." }
+    arguments = { "schedule" => "every weekday at 8am", "prompt" => "Brief me on the day." }
     told = []
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { told << JSON.parse(it.body); { status: 202, body: { id: 1 }.to_json } }
     install_sidecar_settings
@@ -221,18 +223,91 @@ class Tool::AddRoutineTest < ActiveSupport::TestCase
     remove_sidecar_settings
   end
 
+  # A one-off's card from before one-offs stopped asking is still waiting when this deploys: allowing it saves the
+  # one-off, as it would have, and denying it saves nothing.
+  test "a one-off's card already waiting when one-offs stopped asking can still be allowed or denied" do
+    arguments = { "at" => "2026-11-12T15:00", "prompt" => "Call the plumber about the leak." }
+    travel_to(MONDAY) do
+      # A second apart: Needs you lists oldest first, and two cards made in the same frozen instant tie (PostgreSQL then
+      # returns them in either order).
+      allowed, denied = %w[ c1 c2 ].each_with_index.map do |call_id, index|
+        travel index.seconds
+        payload = invocation_payload(@conversation, tool: "add_routine", arguments: arguments, call_id: call_id)
+        @conversation.invocations.create!(task_id: payload[:taskId], call_id: call_id, tool_name: "add_routine", arguments: arguments,
+          digest: payload[:digest], state: "awaiting_person", asked: "approval", expires_at: 1.day.from_now)
+      end
+      assert_equal [ allowed, denied ], Invocation.waiting_for_approval, "both still on Needs you"
+
+      allowed.approve!(by: @maya)
+      denied.deny!(by: @maya)
+      receive("c1", "add_routine", arguments)
+      perform_enqueued_jobs(only: InvocationCallJob)
+
+      assert allowed.reload.succeeded?, allowed.error
+      assert denied.reload.denied?
+      assert_equal [ "Call the plumber about the leak." ], @items["tasks"].values.map { Icalendar::Calendar.parse(it.last).first.todos.sole.description.to_s }
+    end
+  end
+
   test "an agent with no list of its own is not offered routines" do
     assert_includes tool_names, "add_routine"
     @agent.update!(caldav_password: nil)
     assert_not_includes tool_names, "add_routine"
   end
 
+  # Her own calendar server may be events-only (docs/calendar.md, "Event-only
+  # collections"): it takes no task and no alarm. With the install's account
+  # beside it, her routines and their alarms go there instead.
+  EVENTS = "https://events.example.test"
+
+  test "an agent whose own server is events-only, with the install's account too, is offered add_routine, and its alarm is on the install's account" do
+    events_only
+    assert_includes tool_names, "add_routine"
+
+    result = travel_to(MONDAY) { added("c1", "at" => "2026-11-12T15:00", "prompt" => "Call the plumber about the leak.") }
+
+    assert caldav_item("tasks", result[:id]).todos.sole
+    assert_equal [ Time.utc(2026, 11, 12, 20) ], Agent::Alarm.due(@agent, from: MONDAY, to: MONDAY + 4.days).map(&:at)
+    assert @agent.alarm_calendar?, "the clock reads its alarms"
+  ensure
+    remove_fake_passbolt
+  end
+
+  test "nothing for a routine or its alarm goes to the events-only server" do
+    events_only
+    travel_to(MONDAY) do
+      added("c1", "schedule" => "every weekday at 8am", "prompt" => "Brief me on the day.")
+      Agent::Alarm.due(@agent, from: MONDAY, to: MONDAY + 2.days)
+    end
+
+    assert_not_requested :any, /\A#{Regexp.escape(EVENTS)}/
+  ensure
+    remove_fake_passbolt
+  end
+
+  test "an agent whose own server is events-only, with no install account, is not offered add_routine" do
+    events_only
+    @agent.update!(caldav_username: nil, caldav_password: nil)
+
+    assert_not_includes tool_names, "add_routine"
+    assert_not @agent.alarm_calendar?
+  ensure
+    remove_fake_passbolt
+  end
+
   private
     def tool_names = @agent.reload.conversation.definition.values_at(:tools, :lookup).compact.flatten.pluck(:name)
 
+    def events_only
+      install_fake_passbolt(name: "Events sign-in", uri: EVENTS)
+      @agent.create_calendar_server!(vault_entry: "Events sign-in", collection_urls: "#{EVENTS}/calendars/work/\n")
+      @agent.reload
+    end
+
     def added(call_id, arguments)
       receive(call_id, "add_routine", arguments)
-      @conversation.invocations.find_by!(call_id: call_id).approve!(by: @maya)
+      invocation = @conversation.invocations.find_by!(call_id: call_id)
+      invocation.approve!(by: @maya) if invocation.awaiting_person?
       receive(call_id, "add_routine", arguments)
       perform_enqueued_jobs(only: InvocationCallJob)
       outcome = receive(call_id, "add_routine", arguments)

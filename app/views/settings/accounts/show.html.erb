@@ -30,21 +30,12 @@
   <p class="ui-group__help" id="user_name_help"><%= starter&.workspace&.self_serve? ? "The name #{starter.name} uses for you." : "What this app calls you." %> Your email comes from your <%= DurableAssistants::Oidc.label %> account; change it there.</p>
 </section>
 
+<%# Show assistant work: the thread page says it ([data-show-work]) and the stylesheet hides the work for this person. -%>
 <section class="ui-group">
-  <%# A plain save, not autosave: saving it takes the zone it names (User#take_address_time_zone), said in a notice. -%>
-  <%= form_with model: Current.user, url: settings_account_path, method: :patch, id: "user_address_form" do |form| %>
-    <ul class="ui-group__rows">
-      <li class="ui-row">
-        <%= form.label :address, "Your street address", class: "ui-row__label" %>
-        <span class="ui-row__value">
-          <%= form.text_field :address, maxlength: SignUp::ADDRESS_LIMIT, class: "ui-row__input", autocomplete: "street-address",
-                aria: { describedby: "user_address_help", invalid: (Current.user.errors[:address].any? || nil) } %>
-        </span>
-      </li>
-      <li class="ui-row"><%= form.submit "Save", class: "button" %></li>
-    </ul>
-  <% end %>
-  <p class="ui-group__help" id="user_address_help">For a Canadian address, this also sets your time zone.<% if (starter = Current.user.starter) %> If you change it, <%= starter.name %> keeps her number.<% end %></p>
+  <ul class="ui-group__rows">
+    <%= render "settings/switch_row", id: "show_work", url: settings_account_path, on: Current.user.show_work?, param: "user[show_work]",
+          label: "Show assistant work", detail: "How each reply was worked out: the thinking and every step." %>
+  </ul>
 </section>
 
 <%= render "settings/accounts/owner_sign_ins", owner: Current.user if Admission.owner %>
@@ -58,7 +49,7 @@
 <section class="ui-group">
   <ul class="ui-group__rows">
     <li class="ui-row">
-      <%= button_to "Sign out", sign_out_path, method: :delete, class: "button", data: { turbo: hotwire_native_app?, variant: "ghost" }, form_class: "inline",
+      <%= button_to "Sign out", sign_out_path, method: :delete, class: "button", data: { turbo: false, variant: "ghost" }, form_class: "inline",
             form: { data: { controller: "drafts", action: "submit->drafts#clear" } } %>
     </li>
   </ul>

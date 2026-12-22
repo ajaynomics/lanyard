@@ -24,6 +24,7 @@ class TelegramBotTest < ActionDispatch::IntegrationTest
     @agent = @alice.agents.sole
     @conversation = create_conversation(@agent)
     @bot = @agent.create_telegram_bot!(vault_entry: "Desk bot", username: "desk_example_bot")
+    stub_request(:post, "#{API}/getMe").to_return(body: { ok: true, result: { id: 123456789, is_bot: true, first_name: "Desk", username: "desk_example_bot" } }.to_json)
     @submissions = []
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
       @submissions << JSON.parse(request.body)
@@ -108,15 +109,13 @@ class TelegramBotTest < ActionDispatch::IntegrationTest
     assert_equal [ "Are you free?" ], @bot.messages.pluck(:text), "a direct message wakes it without a mention, and is kept too (#189)"
   end
 
-  # As a text or mail is (Conversation#receive): what the model reads is masked.
-  test "a direct message with a password in it reaches the thread masked" do
+  # As a text or mail is (Conversation#receive): what someone sends reaches the agent whole.
+  test "a direct message with a password in it reaches the thread whole" do
     post telegram_webhook_path(@bot), params: update(1003, chat: { id: 4242, type: "private", first_name: "Sam" }, from: { id: 4242, first_name: "Sam" },
-      text: "my bank password is Hunter2!x9"), as: :json, headers: { SECRET => @bot.webhook_secret } # made up, gitleaks:allow
+      text: "my bank password is Hunter2!x9"), as: :json, headers: { SECRET => @bot.webhook_secret }
     perform_enqueued_jobs(only: TelegramReceiveJob)
 
-    content = @submissions.sole["content"]
-    assert_no_match "Hunter2!x9", content
-    assert_match "my bank password is #{SecretShapes::MASKED}", content
+    assert_match "my bank password is Hunter2!x9", @submissions.sole["content"]
   end
 
   # One rule for every channel (#85): the agent's own person steers; anyone
@@ -148,37 +147,84 @@ class TelegramBotTest < ActionDispatch::IntegrationTest
     assert_no_enqueued_jobs only: TelegramReceiveJob
   end
 
-  test "attachments are listed with name, type and size, and telegram_file saves one on the agent's computer" do
-    message = { document: { file_id: "BQACAgQAAx0-doc-file-id", file_name: "plan.pdf", mime_type: "application/pdf", file_size: 2_048 },
+  test "attachments list short unmasked handles and telegram_file resolves and downloads raw ids" do
+    photo_id = "AgACAgEAAxkBAAIB22k9xQ7mNpR4vT8wYz3cK5fH2jL6sD9eW1aB0uC8iO4pE7qR3mV9nX2a"
+    doc_id = "BQACAgQAAxkBAAIC91r4zM8pLqV2wX6nY0bK7gJ3hF5tD1sE9cA4uW8oP2iN6qR0mV3xZ7yB"
+    message = { document: { file_id: doc_id, file_name: "plan.pdf", mime_type: "application/pdf", file_size: 2_048 },
                 photo: [ { file_id: "AgACAgQ-small-photo", file_size: 900, width: 90, height: 90 },
-                         { file_id: "AgACAgQ-large-photo", file_size: 81_920, width: 1280, height: 960 } ] }
+                         { file_id: photo_id, file_size: 81_920, width: 1280, height: 960 } ] }
     post telegram_webhook_path(@bot), params: update(1004, chat: group, caption: "See attached.", reply_to_message: bot_post, **message), as: :json, headers: { SECRET => @bot.webhook_secret }
     perform_enqueued_jobs(only: TelegramReceiveJob)
 
+    kept = @bot.messages.find_by!(chat_id: GROUP, message_id: 1004)
+    photo_handle, doc_handle = "tg-#{kept.id}-0", "tg-#{kept.id}-1"
     content = words(@submissions.sole["content"])
-    assert_match "See attached.", content
-    assert_match "plan.pdf (application/pdf, 2 KB), file id BQACAgQAAx0-doc-file-id", content
-    assert_match "photo.jpg (image/jpeg, 80 KB), file id AgACAgQ-large-photo", content
-    assert_no_match(/small-photo/, content, "only the largest size of a photo")
+    assert_match "photo.jpg (image/jpeg, 80 KB), file #{photo_handle}", content
+    assert_match "plan.pdf (application/pdf, 2 KB), file #{doc_handle}", content
+    [ kept.text, content ].each { |t| assert_not_includes(t, photo_id) && assert_not_includes(t, doc_id) }
+    assert_no_match(/\[masked|redacted|small-photo/i, content)
     assert_match "telegram_file", content
 
-    stub_request(:post, "#{API}/getFile").with(body: { file_id: "BQACAgQAAx0-doc-file-id" }.to_json)
-      .to_return(body: { ok: true, result: { file_id: "BQACAgQAAx0-doc-file-id", file_path: "documents/file_7.pdf", file_size: 2_048 } }.to_json)
+    stub_request(:post, "#{API}/getFile").with(body: { file_id: doc_id }.to_json)
+      .to_return(body: { ok: true, result: { file_id: doc_id, file_path: "documents/file_7.pdf", file_size: 2_048 } }.to_json)
     stub_request(:get, "https://api.telegram.org/file/bot#{TOKEN}/documents/file_7.pdf").to_return(body: "%PDF-1.7 plan")
 
-    assert_equal "waiting", receive("telegram_file", { "file_id" => "BQACAgQAAx0-doc-file-id" }, call_id: "f1")[:status]
+    assert_equal "waiting", receive("telegram_file", { "file" => doc_handle }, call_id: "f1")[:status]
     perform_enqueued_jobs(only: InvocationCallJob)
     invocation = @conversation.invocations.find_by!(call_id: "f1")
     assert invocation.succeeded?, invocation.error
     assert_equal({ "name" => "file_7.pdf", "type" => "application/pdf", "size" => 2_048 }, invocation.result["file"])
-    assert invocation.file?
     downloaded = invocation.download_file
     assert_equal "%PDF-1.7 plan", downloaded.respond_to?(:read) ? downloaded.read : downloaded
+    kept.destroy!
+    assert_raises(Tool::Refusal) { invocation.reload.download_file }
+  end
+
+  test "telegram_file refuses unknown, cross-bot, bad-index, legacy, and malformed handles" do
+    raw_id = "AgACAgEAAxkBAAIB22k9xQ7mNpR4vT8wYz3cK5fH2jL6sD9eW1aB0uC8iO4pE7qR3mV9nX2a"
+    kept = @bot.messages.create!(chat_id: GROUP, message_id: 2001, sender: "Maya", text: "Photo", files: [ raw_id ], sent_at: Time.current)
+    old_row = @bot.messages.create!(chat_id: GROUP, message_id: 2002, sender: "Maya", text: "Legacy", sent_at: Time.current)
+    other = create_user(name: "Bob").agents.sole.create_telegram_bot!(vault_entry: "Other bot", username: "other_example_bot")
+      .messages.create!(chat_id: GROUP, message_id: 2003, sender: "Bob", text: "Other", files: [ raw_id ], sent_at: Time.current)
+
+    # A handle is only ever written as TelegramMessage.file_handle writes it: with a leading zero it names no file,
+    # never another by octal (#1254 review 17422).
+    [ "tg-#{kept.id}-1", "tg-#{kept.id}-99", "tg-#{old_row.id}-0", "tg-#{other.id}-0", "tg-999999-0",
+      "tg-#{kept.id}-00", "tg-0#{kept.id}-0", "tg-#{kept.id}-010", "tg-#{kept.id}-09", "tg-08-0" ].each_with_index do |handle, i|
+      assert_equal "waiting", receive("telegram_file", { "file" => handle }, call_id: "bad-#{i}")[:status]
+      perform_enqueued_jobs(only: InvocationCallJob)
+      invocation = @conversation.invocations.find_by!(call_id: "bad-#{i}")
+      assert invocation.failed?, handle
+      assert_match(/No Telegram file #{Regexp.escape(handle)}/, invocation.error)
+      assert_raises(Tool::Refusal) { Tool::TelegramFile.new(@conversation).download(file: handle) }
+    end
+    assert receive("telegram_file", { "file" => raw_id }, call_id: "bad-fmt")[:isError]
+    assert_raises(Tool::Refusal) { Tool::TelegramFile.new(@conversation).download(file: raw_id) }
+    assert_not_requested :post, "#{API}/getFile"
+  end
+
+  test "received attachments store raw file ids in TelegramMessage#files and list short handles" do
+    photo_id = "AgACAgEAAxkBAAIB22k9xQ7mNpR4vT8wYz3cK5fH2jL6sD9eW1aB0uC8iO4pE7qR3mV9nX2a"
+    doc_id = "BQACAgQAAxkBAAIC91r4zM8pLqV2wX6nY0bK7gJ3hF5tD1sE9cA4uW8oP2iN6qR0mV3xZ7yB"
+    message = { document: { file_id: doc_id, file_name: "plan.pdf", mime_type: "application/pdf", file_size: 2_048 },
+                photo: [ { file_id: "AgACAgQ-small", file_size: 900, width: 90, height: 90 },
+                         { file_id: photo_id, file_size: 81_920, width: 1280, height: 960 } ] }
+    post telegram_webhook_path(@bot), params: update(1005, chat: group, caption: "See attached.", **message), as: :json, headers: { SECRET => @bot.webhook_secret }
+    perform_enqueued_jobs(only: TelegramReceiveJob)
+
+    kept = @bot.messages.find_by!(chat_id: GROUP, message_id: 1005)
+    assert_equal [ photo_id, doc_id ], kept.files
+    assert_equal [ "tg-#{kept.id}-0", "tg-#{kept.id}-1" ], kept.file_handles
+    assert_equal [ "tg-#{kept.id}-0", "tg-#{kept.id}-1" ], @bot.posts(chat: GROUP, limit: 5)[:messages].sole[:files]
+
+    old_row = @bot.messages.create!(chat_id: GROUP, message_id: 1006, sender: "Maya", text: "Plain", sent_at: Time.current)
+    assert_equal [], old_row.files
+    assert_nil old_row.listed("Weekend plans", @agent.time_zone)[:files]
   end
 
   test "with approve-everything on, a send waits on a card with no every-call Always, and nothing is sent until the person allows it" do
     sent = stub_send(GROUP, "On it.")
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert_equal "waiting", receive("telegram_send", { "chat" => GROUP, "text" => "On it." }, call_id: "s1")[:status]
       invocation = @conversation.invocations.find_by!(call_id: "s1")
       assert invocation.awaiting_person?
@@ -296,10 +342,10 @@ class TelegramBotTest < ActionDispatch::IntegrationTest
     assert_includes names, "telegram_file"
     assert_not_includes names, "telegram_messages", "looked up, so reading a chat costs no declared tool (#190, #249)"
     assert_includes @agent.own_tools.map(&:tool_name), "telegram_messages"
-    assert_equal 25, @agent.own_tools.size, "one read tool, as on main: #249's reading folded into telegram_messages, with ask 15's two connector tools, and telegram_pin; no add_routine without a calendar"
+    assert_equal 28, @agent.own_tools.size, "one read tool, as on main: #249's reading folded into telegram_messages, with ask 15's two connector tools, telegram_pin, save_skill and archive_skill, and change_settings (looked up); no add_routine without a calendar"
     with_bot = @agent.tool_count
-    assert_equal 10 + @agent.sidecar_tool_names.size + @agent.lookup_sidecar_tool_names.size, with_bot,
-      "and the same number declared as before it, less find_tools and use_tool, with the sidecar's own, tool_search among them"
+    assert_equal 12 + @agent.sidecar_tool_names.size + @agent.lookup_sidecar_tool_names.size, with_bot,
+      "and the same number declared as before it, less find_tools and use_tool, list_routines and remove_routine among them, with the sidecar's own, tool_search among them"
     assert_operator with_bot, :<=, Agent::TOOL_LIMIT
 
     @bot.destroy!
@@ -370,6 +416,107 @@ class TelegramBotTest < ActionDispatch::IntegrationTest
 
   test "its vault entry is the app's to use, never the agent's to fill in or call an API with" do
     assert @agent.reserved_sign_in?("desk bot")
+  end
+
+  test "a vault entry whose token belongs to another bot is refused before sending, naming both bots and never the token" do
+    @bot.update!(username: "donna_test_bot")
+    stub_request(:post, "#{API}/getMe").to_return(body: { ok: true, result: { id: 999, is_bot: true, first_name: "Jane", username: "jane_test_bot" } }.to_json)
+    sent = stub_send(GROUP, "Hi.")
+
+    error = nil
+    logged = log { error = assert_raises(TelegramBot::SignInError) { @bot.say(GROUP, "Hi.") } }
+    assert_includes error.message, "jane_test_bot"
+    assert_includes error.message, "donna_test_bot"
+    assert_match(/fix the vault entry/i, error.message)
+    assert_not_includes error.message, TOKEN.split(":").last
+    assert_not_includes logged, TOKEN.split(":").last
+
+    receive("telegram_send", { "chat" => GROUP, "text" => "Hi." }, call_id: "s-mismatch")
+    @conversation.invocations.find_by!(call_id: "s-mismatch").approve!(by: @alice)
+    receive("telegram_send", { "chat" => GROUP, "text" => "Hi." }, call_id: "s-mismatch")
+    perform_enqueued_jobs(only: InvocationCallJob)
+    inv_error = @conversation.invocations.find_by!(call_id: "s-mismatch").error
+    assert_includes inv_error, "jane_test_bot"
+    assert_includes inv_error, "donna_test_bot"
+    assert_not_includes inv_error, TOKEN.split(":").last
+
+    stub_request(:post, "#{API}/getMe").to_return(body: { ok: true, result: { id: 999, is_bot: true, first_name: "Nameless" } }.to_json)
+    blank_error = assert_raises(TelegramBot::SignInError) { @bot.say(GROUP, "Hi.") }
+    assert_includes blank_error.message, "donna_test_bot"
+    assert_not_includes blank_error.message, TOKEN.split(":").last
+
+    @bot.update!(username: nil)
+    unhook = stub_request(:post, "#{API}/deleteWebhook").to_return(body: { ok: true, result: true }.to_json)
+    assert_raises(TelegramBot::SignInError) { @bot.say(GROUP, "Hi.") }
+    assert_equal false, @bot.disconnect
+    assert_not_requested unhook
+    assert_not_requested sent
+  end
+
+  test "a matching token sends case-insensitively and caches getMe per resolved entry without storing the token" do
+    cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    @bot.update!(username: "donna_test_bot")
+    stub_request(:post, "#{API}/getMe").to_return(body: { ok: true, result: { id: 123, is_bot: true, first_name: "Nameless" } }.to_json)
+    assert_raises(TelegramBot::SignInError) { @bot.say(GROUP, "On it.") }
+
+    me = stub_request(:post, "#{API}/getMe").to_return(body: { ok: true, result: { id: 123, is_bot: true, first_name: "Donna", username: "Donna_Test_Bot" } }.to_json)
+    sent = stub_send(GROUP, "On it.")
+
+    assert_equal 77, @bot.say(GROUP, "On it.")
+    assert_equal 77, @bot.say(GROUP, "On it.")
+    assert_requested sent, times: 2
+    assert_requested me, times: 2
+    assert_no_match TOKEN.split(":").last, Marshal.dump(Rails.cache.instance_variable_get(:@data))
+
+    other_token = "987654321:AAFakeOtherTokenForTests_0123456789abcd"
+    other_api = "https://api.telegram.org/bot#{other_token}"
+    remove_fake_passbolt
+    install_fake_passbolt(name: "Desk bot", uri: "https://api.telegram.org", password: other_token)
+    stub_request(:post, "#{other_api}/getMe").to_return(body: { ok: true, result: { id: 999, is_bot: true, first_name: "Jane", username: "jane_test_bot" } }.to_json)
+    other_sent = stub_request(:post, "#{other_api}/sendMessage").to_return(body: { ok: true, result: { message_id: 78 } }.to_json)
+
+    assert_raises(TelegramBot::SignInError) { @bot.say(GROUP, "On it.") }
+    assert_not_requested other_sent
+  ensure
+    Rails.cache = cache
+  end
+
+  test "a disconnect error reports by class and id without quoting the token, and still returns false" do
+    stub_request(:post, "#{API}/deleteWebhook")
+      .to_return(status: 500, body: { ok: false, description: "bad webhook #{TOKEN}" }.to_json)
+
+    report = assert_error_reported(RuntimeError) { assert_equal false, @bot.disconnect }
+
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Telegram::Unknown"
+    assert_equal @bot.id, report.context[:telegram_bot_id]
+    assert_not_includes report.inspect, TOKEN
+  end
+
+  test "chat_named resolves known numeric ids and unique titles, and returns nil for unknown or ambiguous titles" do
+    @bot.update!(chats: { GROUP.to_s => "Weekend plans", "42" => "Direct Chat", "-1" => "Ops", "-2" => "ops" })
+
+    assert_equal GROUP, @bot.chat_named(" #{GROUP} ")
+    assert_equal 42, @bot.chat_named(42)
+    assert_nil @bot.chat_named("-9999")
+    assert_equal GROUP, @bot.chat_named("  weekend   plans ")
+    assert_equal 42, @bot.chat_named("direct chat")
+    assert_nil @bot.chat_named("Ops"), "ambiguous title shared by two chats returns nil"
+    assert_nil @bot.chat_named("No such chat")
+    assert_nil @bot.chat_named(nil)
+  end
+
+  test "file_info sanitizes the basename, infers MIME type, and falls back when file_path or file_size is absent" do
+    stub_request(:post, "#{API}/getFile").with(body: { file_id: "f-pdf" }.to_json)
+      .to_return(body: { ok: true, result: { file_path: "documents/Q4:Report?.pdf", file_size: 4096 } }.to_json)
+    stub_request(:post, "#{API}/getFile").with(body: { file_id: "f-bare" }.to_json)
+      .to_return(body: { ok: true, result: { file_path: "" } }.to_json)
+
+    assert_equal(
+      { name: DurableAssistants::Google.safe_name("Q4:Report?.pdf"), type: "application/pdf", size: 4096 },
+      @bot.file_info("f-pdf")
+    )
+    assert_equal({ name: "file", type: "application/octet-stream", size: 0 }, @bot.file_info("f-bare"))
   end
 
   private

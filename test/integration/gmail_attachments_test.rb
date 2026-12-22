@@ -89,7 +89,8 @@ class GmailAttachmentsTest < ActionDispatch::IntegrationTest
       arguments = mail_to("sam@example.net", attachments: [ "/home/agent/plan.pdf" ])
       invoke(tool, arguments, call_id: call_id)
       perform_enqueued_jobs(only: InvocationPreviewJob)
-      @conversation.invocations.find_by!(call_id: call_id).approve!(by: @alice)
+      # A send asks; a draft, which nobody gets until the person sends it, does not.
+      approve_if_waiting(@conversation, call_id, by: @alice)
       run_call(tool, arguments, call_id: call_id)
 
       raw = kind == :send ? bodies[:send]["raw"] : bodies[:draft].dig("message", "raw")
@@ -99,27 +100,39 @@ class GmailAttachmentsTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "a draft with a file is saved as multipart; a file that changed after it was allowed asks again" do
-    drafts = []
-    stub_request(:post, "#{GMAIL}/drafts").with { drafts << JSON.parse(it.body) }.to_return(json(id: "d1", message: { id: "m1", threadId: "t2" }))
+  test "a message with a file that changed after it was allowed asks again" do
+    sent = []
+    stub_request(:post, "#{GMAIL}/messages/send").with { sent << JSON.parse(it.body) }.to_return(json(id: "m9", threadId: "t2"))
     upload "/home/agent/plan.pdf", PDF
     arguments = mail_to("sam@example.net", attachments: [ "/home/agent/plan.pdf" ])
-    invoke("mcp__gmail__create_draft", arguments)
+    invoke(SEND, arguments)
     perform_enqueued_jobs(only: InvocationPreviewJob)
     call = @conversation.invocations.sole.reload
     assert_equal [ "plan.pdf (#{PDF.bytesize} Bytes)" ], call.preview["attachments"]
     call.approve!(by: @alice)
 
     upload "/home/agent/plan.pdf", "Wire the deposit to the account below."
-    run_call("mcp__gmail__create_draft", arguments)
+    run_call(SEND, arguments)
     assert call.reload.awaiting_person?, "the approval is void"
     assert_equal [ "plan.pdf (38 Bytes)" ], call.preview["attachments"]
-    assert_empty drafts
+    assert_empty sent
 
     call.approve!(by: @alice)
-    assert_equal "d1", run_call("mcp__gmail__create_draft", arguments).dig("result", "draft_id")
-    mail = Mail.new(Base64.urlsafe_decode64(drafts.sole.dig("message", "raw")))
+    run_call(SEND, arguments)
+    mail = Mail.new(Base64.urlsafe_decode64(sent.sole["raw"]))
     assert_equal [ "Wire the deposit to the account below." ], mail.attachments.map(&:decoded)
+  end
+
+  test "a draft with a file is saved as multipart, with no card, as the file stands when it runs" do
+    drafts = []
+    stub_request(:post, "#{GMAIL}/drafts").with { drafts << JSON.parse(it.body) }.to_return(json(id: "d1", message: { id: "m1", threadId: "t2" }))
+    upload "/home/agent/plan.pdf", PDF, tool: "mcp__gmail__create_draft"
+    arguments = mail_to("sam@example.net", attachments: [ "/home/agent/plan.pdf" ])
+
+    assert_equal "d1", run_call("mcp__gmail__create_draft", arguments).dig("result", "draft_id")
+    assert_nil @conversation.invocations.sole.approval
+    mail = Mail.new(Base64.urlsafe_decode64(drafts.sole.dig("message", "raw")))
+    assert_equal [ PDF ], mail.attachments.map { it.decoded.b }
   end
 
   test "a file that didn't arrive, or was over the limits, stops the call by its name alone, and nothing is sent or saved" do
@@ -139,12 +152,10 @@ class GmailAttachmentsTest < ActionDispatch::IntegrationTest
       assert_equal "gone.pdf didn't arrive from your computer, so nothing was sent or saved. Send again.", done.dig("result", "error")
       assert_not_includes done.to_json, "/home/agent/gone.pdf"
 
-      with_setting(:mail, :attachment_limit_mb, 1) do
-        upload "/home/agent/big.pdf", "x" * (1.megabyte + 1), call_id: "toolu_3", tool: "mcp__gmail__create_draft"
-        assert_response :content_too_large
-        done = run_call("mcp__gmail__create_draft", mail_to("sam@example.net", attachments: [ "/home/agent/big.pdf" ]), call_id: "toolu_3")
-        assert_match(/big.pdf didn't arrive/, done.dig("result", "error"))
-      end
+      upload "/home/agent/big.pdf", "x" * (10.megabytes + 1), call_id: "toolu_3", tool: "mcp__gmail__create_draft"
+      assert_response :content_too_large
+      done = run_call("mcp__gmail__create_draft", mail_to("sam@example.net", attachments: [ "/home/agent/big.pdf" ]), call_id: "toolu_3")
+      assert_match(/big.pdf didn't arrive/, done.dig("result", "error"))
     end
     assert_not_requested sends
     assert_not_requested drafts
@@ -165,13 +176,8 @@ class GmailAttachmentsTest < ActionDispatch::IntegrationTest
       arguments = mail_to("sam@example.net", attachments: [ "/home/agent/plan.pdf" ])
 
       upload "/home/agent/plan.pdf", PDF, tool: name, call_id: "toolu_d#{accounts.size}"
-      invoke(name, arguments, call_id: "toolu_d#{accounts.size}")
-      perform_enqueued_jobs(only: InvocationPreviewJob)
-      call = @conversation.invocations.find_by!(call_id: "toolu_d#{accounts.size}")
-      assert call.awaiting_person?, "it asks as it would declared"
-      assert_includes call.details["attachments"], "plan.pdf (#{PDF.bytesize} Bytes)"
-      call.approve!(by: @alice)
       assert_equal "d1", run_call(name, arguments, call_id: "toolu_d#{accounts.size}").dig("result", "draft_id"), accounts
+      assert_not @conversation.invocations.find_by!(call_id: "toolu_d#{accounts.size}").awaiting_person?, "it runs as it would declared"
       assert_equal [ PDF ], Mail.new(Base64.urlsafe_decode64(drafts.sole.dig("message", "raw"))).attachments.map { it.decoded.b }
     end
   end

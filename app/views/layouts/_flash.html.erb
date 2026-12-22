@@ -6,7 +6,7 @@
 <% messages.each do |kind, message| %>
   <% alert = kind.to_s == "alert" %>
   <%= tag.div id: "flash_#{SecureRandom.hex(4)}", class: "flash", role: alert ? "alert" : "status", data: { kind: kind, controller: "toast bridge--haptic bridge--toast native--flash",
-        toast_dismiss_after_value: (alert ? 0 : 6000), bridge_message: message, bridge_feedback: (alert ? "error" : "success"),
+        toast_dismiss_after_value: (alert ? 0 : ApplicationHelper.toast_dismiss_ms), bridge_message: message, bridge_feedback: (alert ? "error" : "success"),
         action: "mouseenter->toast#pause mouseleave->toast#start focusin->toast#pause focusout->toast#start " \
                 "native--flash:show->bridge--haptic#vibrate native--flash:show->bridge--toast#show" } do %>
     <p class="flash__message"><%= message %></p>

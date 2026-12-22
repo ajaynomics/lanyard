@@ -12,6 +12,11 @@
 # one, after ActiveStorage::SetBlob, so its blob_scope is the one used.
 Rails.application.config.to_prepare do
   ActiveStorage::BaseController.include Authentication
+  # Serving a picture or file never owns the session or shows a flash; skipping
+  # the session once signed in stops expire_after from re-sending a stale cookie
+  # over an in-flight redirect's flash.
+  ActiveStorage::BaseController.etaggers = []
+  ActiveStorage::BaseController.before_action { request.session_options[:skip] = true if Current.user }
   [ ActiveStorage::Blobs::RedirectController, ActiveStorage::Blobs::ProxyController, ActiveStorage::Representations::BaseController ]
     .each { it.include ReachableBlobs }
 end

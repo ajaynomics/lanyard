@@ -1,13 +1,14 @@
 require "test_helper"
 
 # Each Google connector in the gallery (config/connectors.yml) asks for exactly
-# the scopes its tools use: no more, so a scope nothing calls fails here, and
-# no fewer, so every tool it offers is one Google allows (McpServer::Google.allowed?).
+# the scopes in this table: a scope added or dropped there fails here, and
+# every tool it offers is one Google allows at them (McpServer::Google.allowed?).
+# Drive asks for all of Drive, so the person's files are hers to change.
 class McpServer::GoogleScopesTest < ActiveSupport::TestCase
   NEEDS = {
-    gmail: %w[ gmail.readonly gmail.compose ],
+    gmail: %w[ gmail.modify ],
     calendar: %w[ calendar.calendarlist.readonly calendar.events ],
-    drive: %w[ drive.file ],
+    drive: %w[ drive ],
     chat: %w[ chat.spaces.readonly chat.messages.readonly chat.messages.create chat.messages.reactions.create ]
   }.freeze
 

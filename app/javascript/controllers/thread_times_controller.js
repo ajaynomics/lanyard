@@ -22,20 +22,24 @@ export default class extends Controller {
 
   draw() {
     this.observer.disconnect()
-    this.element.querySelectorAll(".ui-time[data-day]").forEach(separator => separator.remove())
-    const turns = [ ...this.element.querySelectorAll(".ui-message[data-at]") ]
-    turns.forEach((turn, index) => {
-      const at = new Date(turn.dataset.at)
-      const before = turns[index - 1], after = turns[index + 1]
-      if (!before || !sameDay(before, at)) turn.before(separator(at))
-      const last = !after || after.dataset.role !== turn.dataset.role || !sameDay(after, at) || new Date(after.dataset.at) - at > RUN
-      const time = turn.querySelector(".message__time")
-      if (!time) return
-      time.toggleAttribute("data-last", last)
-      const full = at.toLocaleString(undefined, { dateStyle: "full", timeStyle: "short" })
-      time.replaceChildren(span(after ? clock(at) : ago(at)), span(full))
-    })
-    this.observer.observe(this.element, { childList: true, subtree: true })
+    try {
+      this.element.querySelectorAll(".ui-time[data-day]").forEach(separator => separator.remove())
+      const turns = [ ...this.element.querySelectorAll(".ui-message[data-at]") ]
+      turns.forEach((turn, index) => {
+        const at = new Date(turn.dataset.at)
+        if (isNaN(at)) return
+        const before = turns[index - 1], after = turns[index + 1]
+        if (!before || !sameDay(before, at)) turn.before(separator(at))
+        const last = !after || after.dataset.role !== turn.dataset.role || !sameDay(after, at) || new Date(after.dataset.at) - at > RUN
+        const time = turn.querySelector(".message__time")
+        if (!time) return
+        time.toggleAttribute("data-last", last)
+        const full = at.toLocaleString(undefined, { dateStyle: "full", timeStyle: "short" })
+        time.replaceChildren(span(after ? clock(at) : ago(at)), span(full))
+      })
+    } finally {
+      this.observer.observe(this.element, { childList: true })
+    }
   }
 }
 

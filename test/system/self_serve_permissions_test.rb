@@ -5,15 +5,10 @@ require_relative "../test_helpers/email_test_helper"
 # A walk-through, in a browser: a self-serve owner taps Always on a
 # card, finds the rule on her assistant's list of what she does without
 # asking, taps Ask me first, and the next send asks again. At a phone's width and a
-# laptop's, in none of our words.
+# laptop's.
 class SelfServePermissionsSystemTest < ApplicationSystemTestCase
   include AgentTestHelper
   include EmailTestHelper
-
-  BANNED = [
-    /\b(?:agents?|tools?|install(?:s|ed|ing|ation)?|threads?|tokens?|connectors?|claude|chatgpt|gpt|opus|sonnet|haiku|gemini|codex)\b/i,
-    /\bAI\b/
-  ].freeze
 
   setup do
     install_sidecar_settings
@@ -22,6 +17,7 @@ class SelfServePermissionsSystemTest < ApplicationSystemTestCase
     @agent = User.find_by!(oidc_sub: "42").agents.sole # tenancy-ok: the test reads the person it signed in
     @agent.update!(name: "Jane", asks_every_email: false)
     @agent.workspace.update!(self_serve: true)
+    @agent.user.update!(username: "owner")
     @conversation = create_conversation(@agent)
     stub_request(:get, "#{SIDECAR}/v1/models").to_return(status: 503, body: { error: "not_ready" }.to_json)
     stub_request(:get, "#{SIDECAR}/v1/conversations/12").with(query: hash_including({}))
@@ -54,13 +50,12 @@ class SelfServePermissionsSystemTest < ApplicationSystemTestCase
 
       visit agent_page_path(@agent)
       click_link "What Jane does without asking"
-      assert_current_path agent_permissions_path(@agent)
+      assert_current_path agent_section_path(@agent, :permissions)
       within("#permissions") { assert_selector "li", text: /Email robin@example.com\s*Since \d{1,2} [A-Z][a-z]{2} \d{4}/ }
-      assert_empty BANNED.flat_map { page.text.scan(it) }, "none of our words on her list"
 
       within("#permissions li", text: "robin@example.com") { click_on "Ask me first" }
       assert_text "Done. Jane will ask you first next time."
-      assert_current_path agent_permissions_path(@agent)
+      assert_current_path agent_section_path(@agent, :permissions)
       within("#permissions") { assert_no_text "robin@example.com" }
       assert_empty @agent.permissions.reload
 

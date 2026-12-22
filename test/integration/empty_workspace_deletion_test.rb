@@ -142,8 +142,6 @@ class EmptyWorkspaceDeletionTransactionTest < ActionDispatch::IntegrationTest
   end
 
   test "a contact save already in progress wins against an older delete confirmation" do
-    skip "PostgreSQL row locking; SQLite serializes both writers at transaction start" unless Workspace.connection_db_config.adapter == "postgresql"
-
     owner = User.create!(oidc_sub: "empty-workspace-contact-race", email: "operator@example.com", name: "Synthetic Owner")
     personal = owner.personal_workspace
     personal.agents.create!(user: owner, name: "Synthetic existing agent", instructions: "Help.", model: Agent.models.first)
@@ -154,6 +152,7 @@ class EmptyWorkspaceDeletionTransactionTest < ActionDispatch::IntegrationTest
     deleter.get path
     token = deleter.css_select("#delete_workspace input[name=confirmation]").sole["value"]
 
+    postgresql = Workspace.connection_db_config.adapter == "postgresql"
     Workspace.with_connection do |writer|
       ready = Queue.new
       thread = nil
@@ -163,21 +162,41 @@ class EmptyWorkspaceDeletionTransactionTest < ActionDispatch::IntegrationTest
         # so the delete request starts before the update can commit.
         assert membership.update(sole_contact: nil, phone_number: "2025550100")
 
-        thread = Thread.new do
-          Workspace.with_connection do |db|
-            ready << db.select_value("SELECT pg_backend_pid()")
-            deleter.delete path, params: { confirm_name: workspace.name, confirmation: token }
+        if postgresql
+          thread = Thread.new do
+            Workspace.with_connection do |db|
+              ready << db.select_value("SELECT pg_backend_pid()")
+              deleter.delete path, params: { confirm_name: workspace.name, confirmation: token }
+            end
           end
-        end
-        # Release the save only once the delete path waits on the actual writer.
-        # Before the fix it waits at DELETE, after all of its checks ran.
-        pid = writer.select_value("SELECT pg_backend_pid()")
-        reader_pid = ready.pop(timeout: 5)
-        assert reader_pid, "the delete request must lease its own connection"
-        refute_equal pid, reader_pid
-        Workspace.uncached do
-          Timeout.timeout(5) do
-            Thread.pass until writer.select_value("SELECT #{pid} = ANY(pg_blocking_pids(#{reader_pid}))")
+          # Release the save only once the delete path waits on the actual writer.
+          # Before the fix it waits at DELETE, after all of its checks ran.
+          pid = writer.select_value("SELECT pg_backend_pid()")
+          reader_pid = ready.pop(timeout: 5)
+          assert reader_pid, "the delete request must lease its own connection"
+          refute_equal pid, reader_pid
+          Workspace.uncached do
+            Timeout.timeout(5) do
+              Thread.pass until writer.select_value("SELECT #{pid} = ANY(pg_blocking_pids(#{reader_pid}))")
+            end
+          end
+        else
+          # SQLite holds a database-wide write lock for the open transaction, so
+          # the delete request starts concurrently and waits on BEGIN IMMEDIATE
+          # until this save commits.
+          writer_thread = Thread.current
+          signaled = false
+          callback = ->(*, payload) do
+            next if signaled || Thread.current == writer_thread
+            next unless payload[:sql].to_s.include?("workspaces")
+            signaled = true
+            ready << true
+          end
+          ActiveSupport::Notifications.subscribed(callback, "sql.active_record") do
+            thread = Thread.new do
+              deleter.delete path, params: { confirm_name: workspace.name, confirmation: token }
+            end
+            assert ready.pop(timeout: 5), "the delete request should start while the contact save is open"
           end
         end
       end

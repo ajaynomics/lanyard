@@ -1,10 +1,12 @@
 require "test_helper"
+require_relative "../test_helpers/push_test_helper"
 require_relative "../test_helpers/agent_test_helper"
 
 class ConversationsControllerTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
   include ActiveJob::TestHelper
   include ActionCable::TestHelper
+  include PushTestHelper
 
   setup do
     install_sidecar_settings
@@ -122,20 +124,263 @@ class ConversationsControllerTest < ActionDispatch::IntegrationTest
     assert_equal @agent.conversation.definition[:digest], conversation.definition_digest
   end
 
-  test "an unreachable sidecar is a polite message, not an error page" do
+  # A first message the sidecar didn't answer goes again by itself under its own id (ConversationDeliveryJob), once.
+  test "a message the sidecar doesn't answer at first goes again by itself, under its id, and starts its turn" do
+    conversation = create_conversation(@agent)
+    sent = stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions")
+      .with { JSON.parse(it.body)["requestId"] == "m-7" }
+      .to_timeout.then.to_return(status: 202, body: { id: 7 }.to_json)
+
+    post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-7" }
+
+    assert_redirected_to conversation_page_path(conversation)
+    assert_nil flash[:alert]
+    perform_enqueued_jobs(only: ConversationDeliveryJob)
+    assert_requested sent, times: 2
+    assert conversation.submissions.sole.accepted_at, "the turn started"
+  end
+
+  # Once its tries are spent, the message itself says so, under it, leaving the thread running.
+  test "a message the sidecar never answers, try after try, says under it that it didn't go" do
+    conversation = create_conversation(@agent)
+    sent = stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_timeout
+
+    post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-8" }
+    5.times { perform_enqueued_jobs(only: ConversationDeliveryJob) }
+
+    assert_requested sent, times: 6
+    assert_no_enqueued_jobs only: ConversationDeliveryJob
+    conversation.reload
+    assert_not_equal "error", conversation.execution_status
+    assert_nil conversation.failure
+    assert_nil conversation.submissions.sole.accepted_at
+    stub_request(:get, %r{#{SIDECAR}/v1/conversations/12}).to_return(status: 503, body: { error: "not_ready" }.to_json)
+    get conversation_path(conversation)
+    assert_select ".message--unsent" do
+      assert_select ".ui-bubble__text", "Hello"
+      assert_select ".message__unsent", "The agent couldn’t be reached. Send your message again in a few minutes."
+    end
+  end
+
+  test "a message taken before its tries run out is never marked failed, shown unsent or notified" do
+    subscribe(@agent.workspace.owner)
     conversation = create_conversation(@agent)
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_timeout
+    post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-t" }
+    loaded = conversation.submissions.sole
+    conversation.submissions.update_all(accepted_at: Time.current, receipt: { id: 7 })
 
-    post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-2" }
+    updates = capture_turbo_stream_broadcasts(conversation) { loaded.unreachable }
 
+    assert_nil conversation.submissions.sole.failed_at
+    assert_empty updates.flat_map { it.css(".message--unsent") }
+    assert_empty enqueued_jobs.select { it["job_class"] == "Push::DeliveryJob" }
+    stub_request(:get, %r{#{SIDECAR}/v1/conversations/12}).to_return(status: 503, body: { error: "not_ready" }.to_json)
+    get conversation_path(conversation)
+    assert_select ".message--unsent", count: 0
+  end
+
+  test "a message that never went stops being said once a later one goes, and doesn't come back with the next to fail" do
+    conversation = create_conversation(@agent)
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").with { JSON.parse(it.body)["requestId"] != "m-later" }.to_timeout
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").with { JSON.parse(it.body)["requestId"] == "m-later" }
+      .to_return(status: 202, body: { id: 9 }.to_json)
+    stub_request(:get, %r{#{SIDECAR}/v1/conversations/12}).to_return(status: 503, body: { error: "not_ready" }.to_json)
+    post conversation_submissions_path(conversation), params: { content: "First", request_id: "m-first" }
+    5.times { perform_enqueued_jobs(only: ConversationDeliveryJob) }
+    get conversation_path(conversation)
+    assert_select ".message--unsent .ui-bubble__text", "First"
+
+    updates = capture_turbo_stream_broadcasts(conversation) do
+      post conversation_submissions_path(conversation), params: { content: "Later", request_id: "m-later" }
+    end
+
+    unsent = updates.select { it["target"] == dom_id(conversation, :unsent) }
+    assert_not_empty unsent, "the open page hears the line go"
+    assert_empty unsent.last.css(".message--unsent")
+    get conversation_path(conversation)
+    assert_select ".message--unsent", count: 0
+
+    post conversation_submissions_path(conversation), params: { content: "Last", request_id: "m-last" }
+    updates = capture_turbo_stream_broadcasts(conversation) { 5.times { perform_enqueued_jobs(only: ConversationDeliveryJob) } }
+    assert_equal [ "Last" ], updates.last.css(".message--unsent .ui-bubble__text").map(&:text)
+    get conversation_path(conversation)
+    assert_equal [ "Last" ], css_select(".message--unsent .ui-bubble__text").map(&:text)
+  end
+
+  test "a message said not to have gone, whose words then come back from the sidecar under its id, stops being said" do
+    conversation = create_conversation(@agent)
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_timeout
+    post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-late" }
+    5.times { perform_enqueued_jobs(only: ConversationDeliveryJob) }
+    assert conversation.submissions.sole.failed_at
+    stub_request(:get, "#{SIDECAR}/v1/conversations/12").to_return(body: { status: "idle", failure: nil, pendingInputs: [] }.to_json)
+    stub_request(:get, "#{SIDECAR}/v1/conversations/12/entries").with(query: hash_including({}))
+      .to_return(body: { entries: [ { id: "1", entryId: 1, role: "user", content: "Hello", requestId: "m-late" } ], cursor: 1, more: false }.to_json)
+
+    updates = capture_turbo_stream_broadcasts(conversation) { ConversationSyncJob.perform_now(conversation, refresh: true) }
+
+    assert_nil conversation.submissions.sole.failed_at
+    unsent = updates.select { it["target"] == dom_id(conversation, :unsent) }
+    assert_not_empty unsent, "the open page hears the line go"
+    assert_empty unsent.last.css(".message--unsent")
+    get conversation_path(conversation)
+    assert_select ".message--unsent", count: 0
+    assert_select ".ui-bubble", text: "Hello", count: 1
+  end
+
+  test "a message whose words came back from the sidecar before its tries ran out is never said not to have gone" do
+    subscribe(@agent.workspace.owner)
+    conversation = create_conversation(@agent)
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_timeout
+    post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-early" }
+    stub_request(:get, "#{SIDECAR}/v1/conversations/12").to_return(body: { status: "idle", failure: nil, pendingInputs: [] }.to_json)
+    stub_request(:get, "#{SIDECAR}/v1/conversations/12/entries").with(query: hash_including({}))
+      .to_return(body: { entries: [ { id: "1", entryId: 1, role: "user", content: "Hello", requestId: "m-early" } ], cursor: 1, more: false }.to_json)
+    ConversationSyncJob.perform_now(conversation, refresh: true)
+
+    updates = capture_turbo_stream_broadcasts(conversation) { 5.times { perform_enqueued_jobs(only: ConversationDeliveryJob) } }
+
+    assert_nil conversation.submissions.sole.failed_at
+    assert_empty updates.flat_map { it.css(".message--unsent") }
+    assert_empty enqueued_jobs.select { it["job_class"] == "Push::DeliveryJob" }
+    get conversation_path(conversation)
+    assert_select ".message--unsent", count: 0
+  end
+
+  test "a message said not to have gone, then taken under its id, stops being said" do
+    conversation = create_conversation(@agent)
+    sent = stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_timeout
+    post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-again" }
+    5.times { perform_enqueued_jobs(only: ConversationDeliveryJob) }
+    submission = conversation.submissions.sole
+    assert submission.failed_at
+    remove_request_stub(sent)
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 202, body: { id: 7 }.to_json)
+
+    updates = capture_turbo_stream_broadcasts(conversation) { submission.deliver }
+
+    assert_nil submission.reload.failed_at
+    assert submission.accepted_at
+    unsent = updates.select { it["target"] == dom_id(conversation, :unsent) }
+    assert_not_empty unsent, "the open page hears the line go"
+    assert_empty unsent.last.css(".message--unsent")
+  end
+
+  test "a message the sidecar never answers leaves the turn another message started running" do
+    conversation = create_conversation(@agent)
+    conversation.submissions.create!(request_id: "m-a", input_digest: "d", payload_digest: "d", definition_digest: "d",
+      durable_id: "12", accepted_at: Time.current)
+    conversation.update!(execution_status: "running")
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_timeout
+
+    post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-b" }
+    5.times { perform_enqueued_jobs(only: ConversationDeliveryJob) }
+
+    conversation.reload
+    assert_equal "running", conversation.execution_status
+    assert_nil conversation.failure
+  end
+
+  test "on a self-serve install, a message that never went says so under it in the self-serve lines, after a fresh load too" do
+    install_push_settings
+    @agent.workspace.update!(self_serve: true)
+    @agent.update!(name: "Iris")
+    subscribe(@agent.workspace.owner)
+    conversation = create_conversation(@agent)
+    conversation.update!(execution_status: "running")
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_timeout
+    post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-c" }
+    support = DurableAssistants.config(:app, :support_address)
+    line = "Iris didn’t get this message. Send it again in a few minutes. If it still fails, write to #{support}."
+
+    updates = capture_turbo_stream_broadcasts(conversation) { 5.times { perform_enqueued_jobs(only: ConversationDeliveryJob) } }
+
+    assert_equal [ line ], updates.flat_map { it.css(".message--unsent .message__unsent").map(&:text) }
+    assert updates.any? { it.at_css(".message--unsent .message__unsent a[href='mailto:#{support}']") }
+    notices = enqueued_jobs.select { it["job_class"] == "Push::DeliveryJob" }.map { ActiveJob::Arguments.deserialize(it["arguments"]).last }
+    assert_equal [ line ], notices.map { it[:body] }
+    assert_equal "running", conversation.reload.execution_status
+    stub_request(:get, %r{#{SIDECAR}/v1/conversations/12}).to_return(status: 503, body: { error: "not_ready" }.to_json)
+    get conversation_path(conversation)
+    assert_select ".message--unsent .message__unsent", line
+    assert_select ".message--unsent .message__unsent a[href='mailto:#{support}']", support
+  ensure
+    remove_push_settings
+  end
+
+  # The old container, stopping in a deploy, answers 503 not_ready and passes nothing on (bin/agent-container): the
+  # sidecar not there (Client::Unavailable). A page's send then goes again by itself under its id, as with a missing
+  # socket: nothing is reported, and no error is said (after #1635).
+  test "a page's send while the old sidecar says it isn't ready goes again by itself, unreported, and starts its turn" do
+    conversation = create_conversation(@agent)
+    sent = stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions")
+      .with { JSON.parse(it.body)["requestId"] == "m-2" }
+      .to_return(status: 503, body: { error: "not_ready" }.to_json).then.to_return(status: 202, body: { id: 2 }.to_json)
+
+    assert_no_error_reported do
+      post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-2" }
+    end
+
+    assert_redirected_to conversation_page_path(conversation)
+    assert_nil flash[:alert]
+    perform_enqueued_jobs(only: ConversationDeliveryJob)
+    assert_requested sent, times: 2
+    assert conversation.submissions.sole.accepted_at, "the turn started"
+  end
+
+  # Any other 503 is the sidecar's own refusal, not a gap: it is reported and said at once.
+  test "a sidecar's other 503 is reported and said at once, not sent again" do
+    conversation = create_conversation(@agent)
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 503, body: { error: "computer_unavailable" }.to_json)
+
+    report = assert_error_reported(RuntimeError) do
+      post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-4" }
+    end
+
+    assert_equal "Sidecar unavailable (DurableAssistants::PiDurable::Client::Error)", report.error.message
+    assert_equal [ 503, "computer_unavailable" ], report.context.values_at(:status, :category)
+    assert_no_enqueued_jobs only: ConversationDeliveryJob
     assert_redirected_to root_path
+  end
+
+  # A page's send to a sidecar not there goes again by itself (SubmissionsController), so the caller that meets
+  # agent_unavailable is the JSON one: it reports Unavailable and answers 503 with the usual words.
+  test "a sidecar not there, as in a deploy, is still reported, as Unavailable, with the same 503 and words" do
+    conversation = create_conversation(@agent)
+    [ Errno::ENOENT, Errno::ECONNREFUSED ].each_with_index do |gone, n|
+      stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_raise(gone)
+
+      reports = capture_error_reports { post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-gone-#{n}" }, as: :json }
+
+      report = reports.find { it.error.message.start_with?("Sidecar unavailable") }
+      assert report, "agent_unavailable reported nothing: #{reports.map { it.error.class }}"
+      assert report.handled
+      assert_equal "Sidecar unavailable (DurableAssistants::PiDurable::Client::Unavailable)", report.error.message
+      assert_equal 503, report.context[:status]
+      assert_response :service_unavailable
+      assert_equal [ "agent_unavailable", "The agent couldn’t be reached. Send your message again in a few minutes." ],
+        response.parsed_body.values_at("error", "message")
+    end
+  end
+
+  # A sidecar that failed outright (a 500, not a gap that goes again by itself) is said; on a self-serve install, in
+  # its lines.
+  test "on a self-serve install, a sidecar that failed is said in the self-serve lines" do
+    @agent.workspace.update!(self_serve: true)
+    @agent.update!(name: "Iris")
+    conversation = create_conversation(@agent)
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 500)
+
+    post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "m-3" }
+
     follow_redirect!
-    assert_equal "The agent is not reachable right now. Try again shortly.", flash[:alert]
+    assert_equal "Iris didn’t get this message. Send it again in a few minutes. If it still fails, write to #{DurableAssistants.config(:app, :support_address)}.", flash[:alert]
   end
 
   test "a person approves a waiting call and the sidecar's doorbell is rung after commit" do
     conversation = create_conversation(@agent)
-    @agent.notes.remember("old", "x")
+    @agent.memory_lines.remember("old", "x")
     payload = invocation_payload(conversation, tool: "forget_note", arguments: { "key" => "old" })
     Invocation.receive(conversation, task_id: 7, call_id: "toolu_1", tool: "forget_note", arguments: { "key" => "old" }, digest: payload[:digest])
     invocation = conversation.invocations.sole
@@ -188,7 +433,14 @@ class ConversationsControllerTest < ActionDispatch::IntegrationTest
 
     updates = capture_turbo_stream_broadcasts(conversation) { ConversationSyncJob.perform_now(conversation, refresh: true) }
     assert updates.any? { it["target"] == "messages" && it.text.include?("Forget the old note") }
-    assert updates.any? { it["target"] == Invocation.dom_target("call_9") && it.text.include?("Allow forget note?") }
+    invocation = conversation.invocations.find_by!(call_id: "call_9")
+    signal = updates.find { it["action"] == "refetch" && it["target"] == Invocation.dom_target("call_9") }
+    assert_equal conversation_invocation_path(conversation, invocation), signal&.[]("src")
+    assert_not_includes signal.to_html, "Allow forget note?"
+
+    get signal["src"], headers: { "Accept" => "text/vnd.turbo-stream.html" }
+    assert_response :ok
+    assert_select "turbo-stream[action=replace][target=?]", Invocation.dom_target("call_9"), text: /Allow forget note\?/
 
     get conversation_path(conversation)
     assert_select ".ui-message[data-role=assistant] .ui-markdown", "Sure."
@@ -242,7 +494,19 @@ class ConversationsControllerTest < ActionDispatch::IntegrationTest
 
     updates = capture_turbo_stream_broadcasts(conversation) { ConversationSyncJob.perform_now(conversation, refresh: true) }
 
-    assert updates.any? { it["target"] == "flash" && it.at_css(".flash[role=alert]")&.text&.include?("The agent is not reachable right now; showing what was saved.") }
+    assert updates.any? { it["target"] == "flash" && it.at_css(".flash[role=alert]")&.text&.include?("The agent couldn’t be reached. Here’s everything saved so far.") }
+  end
+
+  test "on a self-serve install, an unreachable sidecar on the open page is said in the self-serve lines" do
+    @agent.workspace.update!(self_serve: true)
+    @agent.update!(name: "Iris")
+    conversation = create_conversation(@agent)
+    stub_request(:get, "#{SIDECAR}/v1/conversations/12/entries").with(query: hash_including({})).to_timeout
+
+    updates = capture_turbo_stream_broadcasts(conversation) { ConversationSyncJob.perform_now(conversation, refresh: true) }
+
+    assert_equal [ "Iris isn’t answering right now. Here’s everything saved so far." ],
+      updates.filter_map { it.at_css(".flash[role=alert] .flash__message")&.text if it["target"] == "flash" }
   end
 
   test "a message the sidecar refuses says why, and keeps the text to try again" do
@@ -256,19 +520,23 @@ class ConversationsControllerTest < ActionDispatch::IntegrationTest
     assert_select "turbo-stream[target=composer]", count: 0
   end
 
-  test "a self-serve person whose agent's computer is refused is told to write to support@example.com" do
+  # The approved words: her assistant's name, as she gave it, reaches the page's flash.
+  test "a self-serve person whose assistant's computer is refused is told so by its name, with no address where none is set" do
     @agent.workspace.update!(self_serve: true)
+    @agent.update!(name: "myBot")
     conversation = create_conversation(@agent)
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 422, body: { error: "computer_unavailable" }.to_json)
 
-    post conversation_submissions_path(conversation), params: { content: "Run ls", request_id: "req-9" }, as: :turbo_stream
+    with_setting(:app, :support_address, Conversation::AnswerBack::NO_SUPPORT_ADDRESS) do
+      post conversation_submissions_path(conversation), params: { content: "Run ls", request_id: "req-9" }, as: :turbo_stream
+    end
 
-    assert_select "turbo-stream[action=update][target=flash] template",
-      text: "This agent’s computer is not available here. Write to support@example.com and we’ll sort it out."
+    assert_select "turbo-stream[action=update][target=flash] template", text: "myBot’s computer isn’t available."
   end
 
   test "the refusal gives the install's support address" do
     @agent.workspace.update!(self_serve: true)
+    @agent.update!(name: "myBot")
     conversation = create_conversation(@agent)
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 422, body: { error: "computer_unavailable" }.to_json)
 
@@ -277,7 +545,7 @@ class ConversationsControllerTest < ActionDispatch::IntegrationTest
     end
 
     assert_select "turbo-stream[action=update][target=flash] template",
-      text: "This agent’s computer is not available here. Write to help@office.example and we’ll sort it out."
+      text: "myBot’s computer isn’t available. Write to help@office.example for help."
     assert_match "Write to help@office.example and we’ll look into it.", with_setting(:app, :support_address, "help@office.example") { Conversation::Failure.computer_stopped("Jane") }
   end
 
@@ -285,6 +553,7 @@ class ConversationsControllerTest < ActionDispatch::IntegrationTest
   PNG = Base64.strict_decode64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
   def picture(bytes = PNG, type: "image/png", name: "dot.png") = Rack::Test::UploadedFile.new(StringIO.new(bytes), type, original_filename: name)
 
+  # With no computer to save them on (Conversation::Handover), they say so, as a file does, and nothing is held here.
   test "pictures go to the sidecar as image blocks after the words, typed by their bytes, and are not stored here" do
     conversation = create_conversation(@agent)
     sent = nil
@@ -296,7 +565,10 @@ class ConversationsControllerTest < ActionDispatch::IntegrationTest
 
     assert_response :success
     image = { "type" => "image", "data" => Base64.strict_encode64(PNG), "mimeType" => "image/png" }
-    assert_equal [ { "type" => "text", "text" => "What is this?" }, image, image ], sent["content"].map { it["text"] ? it.merge("text" => words(it["text"])) : it }
+    listed = "What is this?\n\n<attached_files>\n#{Conversation::Attachments::HEADING}\n" \
+      "- dot.png (image/png, 70 Bytes): not saved: you have no computer here to save it on.\n" \
+      "- dot.jpg (image/png, 70 Bytes): not saved: you have no computer here to save it on.\n</attached_files>"
+    assert_equal [ { "type" => "text", "text" => listed }, image, image ], sent["content"].map { it["text"] ? it.merge("text" => words(it["text"])) : it }
     assert_equal 0, ActiveStorage::Blob.count
     assert_select "turbo-stream[action=update][target=composer_error]"
   end
@@ -310,7 +582,8 @@ class ConversationsControllerTest < ActionDispatch::IntegrationTest
     post conversation_submissions_path(conversation), params: { request_id: "m-4", images: [ picture ] }, as: :turbo_stream
 
     assert_equal [ "text", "image" ], sent["content"].pluck("type")
-    assert_equal "", words(sent["content"].first["text"]), "the words are the thread's date alone"
+    assert_equal "\n\n<attached_files>\n#{Conversation::Attachments::HEADING}\n- dot.png (image/png, 70 Bytes): not saved: you have no computer here to save it on.\n</attached_files>",
+      words(sent["content"].first["text"]), "the words are the picture's line and the time and date notices alone"
   end
 
   test "nothing at all is not a message" do

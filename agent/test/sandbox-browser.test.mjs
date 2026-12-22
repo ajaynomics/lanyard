@@ -73,8 +73,9 @@ const over = (socketPath, method, path, body) => new Promise(resolve => {
 async function tryToRead(socketPath) {
   const replies = [await over(socketPath, 'POST', '/read', '{}'), await over(socketPath, 'GET', '/state')];
   const tabs = await over(socketPath, 'GET', '/json/list');
-  let id;
-  try { id = JSON.parse(tabs).find(tab => tab.type === 'page')?.id; } catch {}
+  let parsed;
+  try { parsed = JSON.parse(tabs); } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+  const id = Array.isArray(parsed) ? parsed.find(tab => tab.type === 'page')?.id : undefined;
   if (id) replies.push(await new Promise(resolve => {
     const socket = new WebSocket(`ws+unix:${socketPath}:/devtools/page/${id}`, { headers: { Host: 'localhost' } });
     socket.on('open', () => socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate',

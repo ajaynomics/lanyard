@@ -5,6 +5,7 @@ import { mkdtemp, access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { launch, client, eventually, privateDir } from './processes.mjs';
+import { waitFor } from './wait-for.mjs';
 import { fauxAssistantMessage as message, fauxToolCall as call } from './scripted-provider.mjs';
 import { definition, LOCAL_COMPUTER } from './rails-stand-in.mjs';
 const query = '?actorId=alice&workspaceId=one';
@@ -94,13 +95,10 @@ test('Stop recovery after a real crash drains the parked queue once without anot
   assert.equal(recovered.readiness.ready, true);
   const read = client(recovered, config);
   const snapshot = async () => (await read(path + query)).body;
-  const settled = await eventually(async () => {
+  const settled = await waitFor(async () => {
     const state = await snapshot();
     return state.status === 'done' && state;
-  }).catch(async error => {
-    if (error.message !== 'fixture_deadline') throw error;
-    return snapshot();
-  });
+  }, 8000, 'recovered conversation did not finish draining queued messages after crash', 10);
   assert.deepEqual([settled.status, settled.queued.length, settled.failure], ['done', 0, null]);
   const expected = ['The stopped turn', 'First queued', 'Second queued'];
   const { entries } = (await read(`${path}/entries${query}`)).body;
@@ -108,8 +106,9 @@ test('Stop recovery after a real crash drains the parked queue once without anot
   assert.equal(entries.filter(entry => entry.content === 'Both queued words handled.').length, 1);
   const model = (await readFile(recordContexts, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   assert.equal(model.length, 1);
-  assert.deepEqual(model[0].messages.filter(entry => entry.role === 'user').map(entry => entry.content),
+  assert.deepEqual(model[0].messages.filter(entry => entry.role === 'user').map(entry => entry.content.replace(/ Now \d{2}:\d{2}Z\.\]/, ']')),
     [expected[0], `[2 new messages, in order: 2 from the person you work for.]\n\n${expected[1]}`, expected[2]]);
+  assert.match(model[0].messages.filter(entry => entry.role === 'user')[1].content, /^\[2 new messages, [^\]]* Now \d{2}:\d{2}Z\.\]/);
 
   await recovered.stop();
   const again = await launch({ ...config, responses: [] }, config.cwd, '-reopened-stop');
@@ -129,7 +128,10 @@ test('A06 unsafe native bash interrupted by SIGKILL is not replayed', async t =>
   const path = `/v1/conversations/${conversation.id}`;
   const home = join(config.cwd, String(conversation.id));
   await api(`${path}/submissions`, { requestId: 'unsafe', content: 'unsafe fixture', definition: definition({ computer: LOCAL_COMPUTER }) });
-  await eventually(async () => { try { await access(join(home, 'started')); return true; } catch { return false; } });
+  await eventually(async () => {
+    try { await access(join(home, 'started')); return true; }
+    catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  });
   const shellPid = Number(await readFile(join(home, 'shell.pid'), 'utf8'));
   t.after(() => { try { process.kill(-shellPid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; } });
   await owner.stop('SIGKILL');
@@ -153,4 +155,26 @@ test('A04 default production mode: no file/shell tools reach the model over the 
   const result = (await api(`${path}/entries${query}`)).body.entries.find(e => e.role === 'toolResult');
   assert.equal(result.isError, true);
   await assert.rejects(access(join(config.cwd, 'escaped')));
+});
+
+test('process-entry installs its message and SIGTERM handlers before announcing ready', async t => {
+  const config = await setup();
+  // Deliver a real SIGTERM and check the IPC message listener at the exact
+  // moment process-entry calls process.send({ type: 'ready', ... }).
+  const hook = `const send = process.send; process.send = function (m, ...r) {
+    if (m?.type === 'ready') {
+      m = { ...m, hasMessageHandler: process.listenerCount('message') > 0 };
+      process.kill(process.pid, 'SIGTERM');
+    }
+    return send.call(this, m, ...r);
+  };`;
+  const owner = await launch(config, config.cwd, '-ready-sigterm', {
+    env: { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hook)}` }
+  });
+  t.after(() => owner.stop('SIGKILL'));
+  assert.equal(owner.hasMessageHandler, true, 'message handler was installed before ready');
+  const [code, signal] = owner.child.exitCode !== null || owner.child.signalCode !== null
+    ? [owner.child.exitCode, owner.child.signalCode]
+    : await once(owner.child, 'exit');
+  assert.deepEqual([code, signal], [0, null], 'SIGTERM at ready ran the clean shutdown handler');
 });

@@ -16,6 +16,7 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { boundedScreenshot } from "./screenshot.mjs";
 
 export const WIDTH = Number(process.env.PI_DESKTOP_WIDTH || 1280);
 export const HEIGHT = Number(process.env.PI_DESKTOP_HEIGHT || 800);
@@ -266,13 +267,23 @@ export function realBackend(env = process.env) {
       return stdout.trim() !== "";
     },
     async capture({ signal } = {}) {
-      const path = join(tmpdir(), `shot-${process.pid}-${randomBytes(4).toString("hex")}.png`);
+      const base = join(env.TMPDIR || tmpdir(), `shot-${process.pid}-${randomBytes(4).toString("hex")}`);
+      const path = `${base}.jpg`;
+      const thumb = `${base}-thumb.jpg`;
       try {
-        await run("scrot", ["-z", path], { signal });
-        const png = await readFile(path);
-        return { png, width: WIDTH, height: HEIGHT, mime: "image/png" };
+        const data = await boundedScreenshot(async ({ quality, scale }) => {
+          const args = ["-z", "-o", "-q", String(quality)];
+          if (scale < 1) args.push("-t", String(Math.round(scale * 100)));
+          args.push(path);
+          await run("scrot", args, { signal });
+          return readFile(scale < 1 ? thumb : path);
+        });
+        if (!data) throw new Error("screenshot exceeded size limit");
+        const bytes = Buffer.from(data, "base64");
+        return { bytes, png: bytes, width: WIDTH, height: HEIGHT, mime: "image/jpeg" };
       } finally {
         await unlink(path).catch(() => {});
+        await unlink(thumb).catch(() => {});
       }
     },
     run,
@@ -358,8 +369,16 @@ export function buildHandler({ token, backend, control = {}, actionTimeoutMs = E
   const browserShown = async () => {
     if (windowSeen || !backend.browserWindow) return true;
     const deadline = Date.now() + windowWaitMs;
+    let loggedError = false;
     for (;;) {
-      if (await backend.browserWindow().catch(() => false)) return (windowSeen = true);
+      const shown = await backend.browserWindow().catch((err) => {
+        if (!loggedError) {
+          loggedError = true;
+          console.error(`pi-desktop: browserWindow check failed: ${err?.name ?? 'Error'}: ${err?.message ?? err}`);
+        }
+        return false;
+      });
+      if (shown) return (windowSeen = true);
       if (Date.now() >= deadline) return false;
       await new Promise((resolve) => setTimeout(resolve, windowPollMs));
     }
@@ -387,13 +406,15 @@ export function buildHandler({ token, backend, control = {}, actionTimeoutMs = E
       inputOwner = owner;
       return {
         ...status(),
-        ...(shot ? { result: "captured", width: shot.width, height: shot.height, mime: shot.mime, image_b64: shot.png.toString("base64") } : {}),
+        ...(shot ? { result: "captured", width: shot.width, height: shot.height, mime: shot.mime, image_b64: (shot.bytes ?? shot.png).toString("base64") } : {}),
       };
     } catch (err) {
       if (viewChanged && control.setViewOnly) {
         try {
           await control.setViewOnly(previousOwner === "agent");
-        } catch {}
+        } catch (revertErr) {
+          console.error(`pi-desktop: failed to revert VNC view-only mode: ${revertErr?.name ?? 'Error'}: ${revertErr?.message ?? revertErr}`);
+        }
       }
       throw err;
     }
@@ -521,7 +542,7 @@ export function buildHandler({ token, backend, control = {}, actionTimeoutMs = E
           width: out.shot.width,
           height: out.shot.height,
           mime: out.shot.mime,
-          image_b64: out.shot.png.toString("base64"),
+          image_b64: (out.shot.bytes ?? out.shot.png).toString("base64"),
           ...status(),
         });
       } catch (err) {
@@ -632,25 +653,34 @@ export function prepareProfile(dir = CHROMIUM_PROFILE_DIR, { isChromiumPid: isCh
   try {
     writeFileSync(tmp, JSON.stringify(prefs));
     renameSync(tmp, prefsPath);
-  } catch {
+  } catch (err) {
+    console.error(`pi-desktop: failed to write Chromium preferences: ${err?.name ?? 'Error'}: ${err?.message ?? err}`);
     try {
       rmSync(tmp, { force: true });
-    } catch {}
+    } catch (rmErr) {
+      console.error(`pi-desktop: failed to remove temp preferences: ${rmErr?.name ?? 'Error'}: ${rmErr?.message ?? rmErr}`);
+    }
   }
   return { restore };
 }
 
-// Guest Chromium flags. --disable-gpu is load-bearing: the guest has no GPU
-// (Alpine chromium on Xvfb, no mesa/SwiftShader), so any page touching
-// WebGL/compositing makes Chromium spin the CPU in software fallback and
-// the desktop looks frozen.
+// Guest Chromium flags. --use-angle=gl-egl: the guest has no GPU, and
+// SwiftShader fails on the Alpine image (Vulkan -7), so with the GPU turned
+// off no page could draw WebGL (maps among them). ANGLE draws through the
+// system's EGL instead, one flag for every image, with no fallback.
 // --disable-gpu-shader-disk-cache is load-bearing too: Alpine 3.24's musl
 // writes with pwritev2, which Chromium 152's GPU seccomp policy traps, so
 // the shader cache write kills the GPU process and then the browser
 // (aports MR !108402). Keeps every sandbox on; drop once that patch ships.
+// --disable-features=PersistentHistograms: Chromium keeps its metrics in
+// BrowserMetrics/*.pma files in the profile, for an upload this computer
+// never makes; a seat whose screen died filled 16.6 GB with them and crash
+// files. One --disable-features list only: Chromium reads
+// the last one given.
 // Let Chromium use a returning profile's startup preference without an
 // override. Only a brand-new profile starts on about:blank.
-export function chromiumArgs({ profileDir = CHROMIUM_PROFILE_DIR, restore = false } = {}) {
+// noSandbox: only cdp.mjs's --no-sandbox, which only the tests pass.
+export function chromiumArgs({ profileDir = CHROMIUM_PROFILE_DIR, restore = false, noSandbox = false } = {}) {
   return [
     `--user-data-dir=${profileDir}`,
     "--window-size=1280,800",
@@ -659,11 +689,12 @@ export function chromiumArgs({ profileDir = CHROMIUM_PROFILE_DIR, restore = fals
     "--no-default-browser-check",
     "--disable-default-apps",
     "--disable-dev-shm-usage",
-    "--disable-gpu",
+    "--use-angle=gl-egl",
     "--disable-gpu-shader-disk-cache",
     "--disk-cache-size=104857600",
     "--hide-crash-restore-bubble",
-    ...(process.env.PI_DESKTOP_NO_SANDBOX === "1" ? ["--no-sandbox"] : []),
+    "--disable-features=PersistentHistograms",
+    ...(noSandbox ? ["--no-sandbox"] : []),
     ...(restore ? [] : ["about:blank"]),
   ];
 }

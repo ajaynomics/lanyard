@@ -15,15 +15,22 @@ module DurableAssistants
         https://mail.google.com/
       ].freeze
 
-      def initialize(client:, scope:, redirect_uri:)
+      def self.scope_names(scope)
+        scope.to_s.split.map { |name| name == EMAIL_SCOPE ? "email" : name }.uniq.sort
+      end
+
+      def initialize(client:, scope:, redirect_uri:, include_granted_scopes: false, expected_scopes: nil, allowed_scopes: nil)
         @client, @scope, @redirect_uri = client, scope, redirect_uri
+        @include_granted_scopes, @expected_scopes, @allowed_scopes = include_granted_scopes, expected_scopes, allowed_scopes
       end
 
       def authorization_url(state:, verifier:)
         challenge = Base64.urlsafe_encode64(Digest::SHA256.digest(verifier), padding: false)
-        "#{AUTHORIZE}?#{URI.encode_www_form(client_id: @client.fetch("client_id"), redirect_uri: @redirect_uri,
+        params = { client_id: @client.fetch("client_id"), redirect_uri: @redirect_uri,
           response_type: "code", scope: @scope, state: state, code_challenge: challenge, code_challenge_method: "S256",
-          access_type: "offline", prompt: "consent select_account")}"
+          access_type: "offline", prompt: "consent select_account" }
+        params[:include_granted_scopes] = "true" if @include_granted_scopes
+        "#{AUTHORIZE}?#{URI.encode_www_form(params)}"
       end
 
       def exchange(code:, verifier:)
@@ -49,7 +56,7 @@ module DurableAssistants
 
       private
         def json(uri, request)
-          response = Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
+          response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: true, max_retries: 0, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
           raise Error, "Google declined the request" unless response.is_a?(Net::HTTPSuccess)
           JSON.parse(response.body.to_s)
         rescue JSON::ParserError, SocketError, SystemCallError, Timeout::Error, OpenSSL::SSL::SSLError, IOError, *MAY_HAVE_GONE
@@ -59,14 +66,19 @@ module DurableAssistants
         def valid_grant?(tokens)
           tokens.is_a?(Hash) && tokens["token_type"].to_s.casecmp?("Bearer") &&
             tokens["expires_in"].is_a?(Integer) && tokens["expires_in"].between?(1, 1.day.to_i) &&
-            tokens["scope"].is_a?(String) && scope_names(tokens["scope"]) == scope_names(@scope) &&
+            tokens["scope"].is_a?(String) && valid_scopes?(tokens["scope"]) &&
             %w[ access_token refresh_token ].all? { |key| tokens[key].is_a?(String) && tokens[key].match?(/\A[!-~]{1,8192}\z/) }
         end
 
-        # Google can return its full email scope URL for the requested OIDC
-        # shorthand. Compare the full scope set after normalizing just that alias.
-        def scope_names(scope)
-          scope.split.map { |name| name == EMAIL_SCOPE ? "email" : name }.uniq.sort
+        def valid_scopes?(returned)
+          got = self.class.scope_names(returned)
+          if @include_granted_scopes
+            required = self.class.scope_names(@expected_scopes || @scope)
+            allowed = @allowed_scopes ? self.class.scope_names(@allowed_scopes.join(" ")) : required
+            (required - got).empty? && (got - allowed).empty?
+          else
+            got == self.class.scope_names(@scope)
+          end
         end
     end
   end

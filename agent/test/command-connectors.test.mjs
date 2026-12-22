@@ -7,12 +7,15 @@ import test from 'node:test';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { realpath, mkdir } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
+import { PassThrough } from 'node:stream';
 import { createServer } from '../server.mjs';
-import { commandConnectors, localCommand } from '../command-connectors.mjs';
+import { commandConnectors, exitLine, localCommand } from '../command-connectors.mjs';
 import { spritesStandIn } from './sprites-stand-in.mjs';
 import { privateDir } from './processes.mjs';
 import { railsStandIn } from './rails-stand-in.mjs';
 import { scriptedProvider, fauxAssistantMessage as message } from './scripted-provider.mjs';
+import { tuneSpritesBridges } from '../computers.mjs';
 
 const SIDECAR_TOKEN = 'sidecar-token-0123456789';
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), 'stdio-mcp-server.mjs');
@@ -117,7 +120,8 @@ test('on a Sprite: the relay runs it in the agent\'s home folder, reuses it, and
   const root = await privateDir('omakase-connectors-sprites-');
   const api = await spritesStandIn(root);
   t.after(() => api.close());
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_KEEPALIVE_MS: '100' });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  t.after(tuneSpritesBridges({ keepAliveMs: '100' }));
   const f = await setup(t, { sprites: { token: api.token, image: api.image } });
   const computer = { provider: 'sprites', name: 'ss-b6' };
   const name = `ss-b6-c${f.id}`;
@@ -136,4 +140,30 @@ test('on a Sprite: the relay runs it in the agent\'s home folder, reuses it, and
   const woken = await f.where({ computer, entry: { ...ENTRY, cwd: 'work' } });
   assert.notEqual(woken.pid, first.pid);
   assert.equal(api.sprites.get(name).state, 'running', 'the Sprite was started again');
+});
+
+test('commandConnectors logs non-empty invalid JSON stdout lines without leaking raw line content', async t => {
+  const errors = [];
+  const connectors = commandConnectors({ callMs: 5000, idleMs: 60000, logError: line => errors.push(String(line)) });
+  t.after(() => connectors.close());
+
+  const reply = await connectors.message('fixture', ENTRY, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'where', arguments: {} } }, async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    createInterface({ input: stdin }).on('line', raw => {
+      const req = JSON.parse(raw);
+      if (req.method === 'initialize') {
+        stdout.write('\nnot-json-secret-payload\n');
+        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: '2025-06-18', capabilities: {} } })}\n`);
+      } else if (req.method === 'tools/call') {
+        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { ok: true } })}\n`);
+      }
+    });
+    return { stdin, stdout, kill: () => { stdout.end(exitLine(0, '')); } };
+  });
+
+  assert.deepEqual(reply.result, { ok: true });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /command-connector.*invalid JSON/i);
+  assert.equal(errors[0].includes('not-json-secret-payload'), false);
 });

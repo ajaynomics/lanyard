@@ -222,4 +222,12 @@ class SkillTest < ActiveSupport::TestCase
     assert_equal [ [ "scripts/plan.sh", "echo hi", true ] ], copy.files.map { [ it.path, it.content, it.executable ] }
     assert_equal 1, skill.files.count, "the original keeps its own"
   end
+
+  test "review_reason names programs when any bundled file is executable and files otherwise" do
+    with_program = @agent.skills.from_folder(skill_folder("SKILL.md" => skill_md("trip"), "scripts/plan.sh" => "echo hi", "references/a.md" => "A"))
+    with_files_only = @agent.skills.from_folder(skill_folder("SKILL.md" => skill_md("guide"), "references/a.md" => "A"))
+
+    assert_equal "programs in it", with_program.review_reason
+    assert_equal "files with it", with_files_only.review_reason
+  end
 end

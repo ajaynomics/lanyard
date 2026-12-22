@@ -5,6 +5,8 @@ import { Controller } from "@hotwired/stimulus"
 // browser does not find them.
 export default class extends Controller {
   clear() {
-    for (const key of Object.keys(localStorage)) if (key.startsWith("draft:")) localStorage.removeItem(key)
+    try {
+      for (const key of Object.keys(localStorage)) if (key.startsWith("draft:")) localStorage.removeItem(key)
+    } catch {}
   }
 }

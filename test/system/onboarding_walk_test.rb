@@ -4,6 +4,7 @@ require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/caldav_test_helper"
 require_relative "../test_helpers/email_test_helper"
 require_relative "../test_helpers/voipms_test_helper"
+require_relative "../test_helpers/passbolt_test_helper"
 
 # The self-serve onboarding walk, one test per step a tester checks, each from a
 # real browser: a new person signs up on the card (APP__SIGN_UP_CARD) with a
@@ -13,20 +14,28 @@ require_relative "../test_helpers/voipms_test_helper"
 # stubbed; the agent's own calls arrive as the sidecar makes them
 # (Invocation.receive).
 class OnboardingWalkTest < ApplicationSystemTestCase
-  include AgentTestHelper, CaldavTestHelper, EmailTestHelper, VoipmsTestHelper, ActiveJob::TestHelper, ActionMailbox::TestHelper
+  include AgentTestHelper, CaldavTestHelper, EmailTestHelper, VoipmsTestHelper, PassboltTestHelper, ActiveJob::TestHelper, ActionMailbox::TestHelper
 
   CELL = "6475550157"
   SPARE = "4165550100"
   EMAIL = "marco@example.com"
   SUPPORT = "support@example.com"
   ADDRESS = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/
+  SMS_TOKEN = "w" * 40
+  ASK = /\A[^:]+: Allow (.+) to (.+)\? Reply YES (\d{4}) or NO\.\z/
 
   setup do
     install_sidecar_settings
     install_voipms_settings
     install_email_settings
     ActionMailer::Base.deliveries.clear
-    @texts = stub_voipms
+    # Each text she sends is listed where voip.ms lists it, for the app to read back by its id (ApprovalTextReplyJob).
+    @listed = []
+    @texts = stub_voipms do |form|
+      next { status: "success", sms: 23434 } unless form["method"] == "getSMS"
+      listed = @listed.select { it["id"] == form["sms"] }
+      listed.any? ? { status: "success", sms: listed } : { status: "no_sms" }
+    end
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/\d+(\?.*)?\z}).to_return(body: { status: "idle", failure: nil, pendingInputs: [] }.to_json)
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/\d+/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
     stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [] }.to_json)
@@ -50,7 +59,7 @@ class OnboardingWalkTest < ApplicationSystemTestCase
 
       # The code takes her back to /setup (Settings::ApprovalPhonesController#update), which shows her agent's card.
       assert_current_path setup_path
-      assert_selector "h1", text: /check your phone and your email/i
+      assert_selector "h1", text: "Check your email."
       within ".agent-card##{dom_id(starter, :card)}" do
         assert_selector ".agent-card__name", text: name
         assert_text starter.phone_label
@@ -159,7 +168,7 @@ class OnboardingWalkTest < ApplicationSystemTestCase
       assert_only_support_addresses("the code page")
 
       person = type_code
-      assert_selector "h1", text: "Check your phone and your email."
+      assert_selector "h1", text: "Check your email."
       assert_only_support_addresses("the page after the code", required: true, allowed: [ person.starter.reload.email_address ])
 
       visit root_path
@@ -208,7 +217,7 @@ class OnboardingWalkTest < ApplicationSystemTestCase
         to_cell = -> { texts_in(@texts.select { it["dst"] == CELL && it["did"] == starter.phone_number }) }
 
         TextReceiveJob.perform_now("901", from: CELL, to: starter.phone_number, body: " Arrêt ", at: Time.current)
-        assert_equal Agent::IncomingText::STOPPED.fetch("ARRÊT"), to_cell.call.last
+        assert_equal Agent::IncomingText.fill(Agent::IncomingText::STOPPED.fetch("ARRÊT")), to_cell.call.last
         assert_empty told, "a stop asks nothing of her agent"
 
         texted = agent_calls(conversation, "send_text", { "to" => CELL, "body" => "Still there?" }, "c-stopped")
@@ -217,7 +226,7 @@ class OnboardingWalkTest < ApplicationSystemTestCase
         assert_not_includes to_cell.call, "Still there?"
 
         TextReceiveJob.perform_now("902", from: CELL, to: starter.phone_number, body: "START", at: Time.current)
-        assert_equal Agent::IncomingText::STARTED, to_cell.call.last(2)
+        assert_equal Agent::IncomingText::STARTED.map { Agent::IncomingText.fill(it) }, to_cell.call.last(Agent::IncomingText::STARTED.size)
         agent_calls(conversation, "send_text", { "to" => CELL, "body" => "Back again." }, "c-started")
         perform_enqueued_jobs(only: InvocationCallJob)
         assert_equal "Back again.", to_cell.call.last
@@ -229,8 +238,8 @@ class OnboardingWalkTest < ApplicationSystemTestCase
     end
   end
 
-  # Her texts pack into the fewest SMS of up to 160 (Voipms.parts, reply: true); only the welcome keeps to 70.
-  test "e. a long reply to her cell arrives in the fewest texts of at most 160, its lines whole and in order, from the one call" do
+  # Short texts go via sendSMS while they fit; longer replies go whole via sendMMS.
+  test "e. a long reply to her cell arrives whole as one MMS, its lines intact, from the one call" do
     card_on do
       person = sign_up
       starter = person.starter.reload
@@ -246,16 +255,105 @@ class OnboardingWalkTest < ApplicationSystemTestCase
 
         agent_calls(conversation, "send_text", { "to" => CELL, "body" => body }, "c-long")
         perform_enqueued_jobs(only: InvocationCallJob)
-        sent = texts_to_anyone.call.drop(before)
-        assert_equal [ CELL ], @texts.select { it["did"] == starter.phone_number }.drop(before).map { it["dst"] }.uniq, "to her cell alone"
-        assert sent.all? { it.length <= 160 }, sent.map(&:length).inspect
-        assert_equal lines, sent.flat_map { it.split("\n") }, "every line whole, once, in order"
-        assert sent.each_cons(2).all? { |part, after| "#{part}\n#{after.lines.first.chomp}".length > 160 }, "the fewest parts: none could take the next line"
-        assert_operator sent.size, :<, lines.size
+        sent_forms = @texts.select { it["did"] == starter.phone_number }.drop(before)
+        assert_equal [ [ CELL, "sendMMS", body ] ], sent_forms.map { it.values_at("dst", "method", "message") }, "one whole MMS to her cell alone"
 
         visit conversation_path(conversation)
         assert_selector "#composer"
       end
+    end
+  end
+
+  # Her texts come in as voip.ms sends them: its SMS URL callback, GET /sms/:token, then each read back by its id.
+  test "f. the code on /setup, texted from her cell, confirms it; her agent's hello is texted to it next" do
+    card_on do
+      start_sign_up
+      send_card
+      person = User.find_by!(oidc_sub: "77") # tenancy-ok: the test reads the person it signed in
+      starter = person.starter.reload
+      perform_enqueued_jobs(only: ApprovalPhoneCodeJob)
+      phone = person.approval_phone.reload
+      assert_equal [ phone.code_text ], texts_to_cell(starter), "her code, as it is texted today"
+
+      # Within the code's ten minutes (ApprovalPhone::CODE_LASTS).
+      texts_in_from_cell(starter, phone.code_to_text)
+      assert phone.reload.confirmed?, "the code the screen shows, texted from her cell, confirmed it"
+      assert_selector "h1", text: "Check your email."
+
+      perform_enqueued_jobs(only: WelcomeJob)
+      hello = texts_to_cell(starter).drop(1)
+      assert_equal [ Agent::IncomingText.fill(Agent::Welcome::OPT_IN) ], hello, "her agent said hello by text, once"
+    end
+  end
+
+  test "g. YES with the code from her cell allows the card her agent texted her, and says so" do
+    card_on do
+      person = sign_up
+      starter = person.starter.reload
+      starter.update!(asks_every_text: true)
+      person.update!(when_missed: "text")
+      at_her_noon(starter) do
+        conversation = starter.conversation
+        texted_before(starter, "4165550199")
+        before = texts_to_cell(starter).size
+        invocation = perform_enqueued_jobs(only: ApprovalTextJob) { agent_calls(conversation, "send_text", { "to" => "4165550199", "body" => "Your parcel is here." }, "c-ask") }
+        ask = texts_to_cell(starter).drop(before).first
+        code = ask.to_s[ASK, 3]
+        assert code, "the card was texted to her cell: #{ask.inspect}"
+
+        texts_in_from_cell(starter, "Yes #{code}")
+        assert invocation.reload.approved?
+        assert_equal person, invocation.approval.decided_by
+        assert_equal "Got it. #{starter.name} is going ahead.", texts_to_cell(starter).last
+      end
+    end
+  end
+
+  test "h. HELP from her cell gets who her agent is and where help is; STOP gets one confirmation; neither reaches her thread" do
+    card_on do
+      person = sign_up
+      starter = person.starter.reload
+      at_her_noon(starter) do
+        conversation = starter.conversation
+        conversation.update!(durable_id: "12") unless conversation.durable_id
+        told = []
+        stub_request(:post, %r{\A#{SIDECAR}/v1/conversations/12/submissions\z}).to_return { |request|
+          told << JSON.parse(request.body)
+          { status: 202, body: { id: told.size, status: "queued" }.to_json } }
+
+        texts_in_from_cell(starter, "help")
+        helped = texts_to_cell(starter).last
+        assert_includes helped, "texts from your assistant at"
+        assert_includes helped, SUPPORT
+
+        texts_in_from_cell(starter, "STOP")
+        assert_equal Agent::IncomingText.fill(Agent::IncomingText::ENGLISH_STOPPED), texts_to_cell(starter).last
+        assert_empty told, "neither asks anything of her agent"
+      end
+    end
+  end
+
+  # A text with a link is the one most likely to pass a stand-in and fail on a phone: each part voip.ms takes is one SMS (VoipmsTestHelper.too_long?).
+  test "i. a card that needs her agent's screen texts her a link to it, whole in one SMS, which opens the screen" do
+    card_on do
+      person = sign_up
+      starter = person.starter.reload
+      starter.update!(asks_every_text: true)
+      person.update!(when_missed: "text")
+      starter.create_computer!(provider: "sprites", state: "on")
+      install_fake_passbolt
+      at_her_noon(starter) do
+        before = texts_to_cell(starter).size
+        perform_enqueued_jobs(only: ApprovalTextJob) { agent_calls(starter.conversation, "sign_in_with_saved_password", { "name" => "Bank" }, "c-screen") }
+        sent = @texts.select { it["dst"] == CELL && it["did"] == starter.phone_number }.drop(before)
+        ask, link = texts_in(sent)
+        assert_match ASK, ask
+        url = link.to_s[%r{\ASee #{Regexp.escape(starter.name)}'s screen live for 10 minutes: (http\S+/screen_passes/[A-Za-z0-9]+)\z}, 1]
+        assert url, link.inspect
+        assert sent.none? { VoipmsTestHelper.too_long?(it["message"]) }, "each text is one SMS voip.ms takes"
+      end
+    ensure
+      remove_fake_passbolt
     end
   end
 
@@ -283,7 +381,7 @@ class OnboardingWalkTest < ApplicationSystemTestCase
     remove_caldav
   end
 
-  test "d. her card says when she has no events coming up and no open reminders" do
+  test "d. her card asks to connect Google Calendar when she has no events and says no open reminders" do
     card_on do
       person = sign_up
       starter = person.starter.reload
@@ -292,7 +390,9 @@ class OnboardingWalkTest < ApplicationSystemTestCase
 
       visit root_path
       within ".home-card##{dom_id(starter, :home)}" do
-        assert_selector ".home-calendar__none", text: "No events coming up."
+        assert_selector ".home-calendar__none a[href='#{workspace_connectors_path(starter.workspace)}']",
+          text: "Connect Google Calendar to see her week here."
+        assert_no_text "No events coming up."
         assert_selector "h4", text: /\Aher reminders\z/i
         assert_selector ".home-calendar__none", text: "No open reminders."
         assert_no_text "Her calendar isn’t set up yet."
@@ -381,7 +481,7 @@ class OnboardingWalkTest < ApplicationSystemTestCase
       assert zone.value.present?, "the browser filled in its zone" if browser_zone
       page.execute_script("document.querySelector('input[name=time_zone]').value = ''") unless browser_zone
       fill_in "sign_up_number", with: "(647) 555-0157"
-      fill_in "sign_up_address", with: "12 Main Street"
+      check "sign_up_texts" # her agent texts her cards and its hello (10DLC): she agrees
       check "sign_up_emergency_notice"
       check "sign_up_terms"
       click_on "Sign the offer"
@@ -402,6 +502,25 @@ class OnboardingWalkTest < ApplicationSystemTestCase
       click_on "Confirm my cell"
       wait_until("her cell to be confirmed") { person.approval_phone.reload.confirmed? }
       person
+    end
+
+    def texts_to_cell(agent) = texts_in(@texts.select { it["dst"] == CELL && it["did"] == agent.phone_number })
+
+    # A text from her cell to `agent`, as voip.ms tells of it: listed under its id, and its callback to the real route.
+    def texts_in_from_cell(agent, body)
+      id = (9000 + @listed.size).to_s
+      @listed << { "id" => id, "date" => Time.current.utc.strftime("%Y-%m-%d %H:%M:%S"), "type" => "1", "did" => agent.phone_number, "contact" => CELL, "message" => body }
+      with_setting(:voipms, :sms_token, SMS_TOKEN) do
+        response = Rack::MockRequest.new(Rails.application).get(text_webhook_path(SMS_TOKEN, id: id, from: CELL, to: agent.phone_number, message: body,
+          date: Time.current.utc.strftime("%Y-%m-%d %H:%M:%S")))
+        assert_equal [ 200, "ok" ], [ response.status, response.body ]
+      end
+      # Each read back may queue the next (TextReceiveJob, the answer's text): a few rounds, never more,
+      # so a job that queues itself again fails here instead of hanging the run.
+      jobs = [ ApprovalTextReplyJob, TextReceiveJob, ApprovalTextJob ]
+      waiting = -> { enqueued_jobs.select { it["job_class"].in?(jobs.map(&:name)) } }
+      5.times { perform_enqueued_jobs(only: jobs) if waiting.call.any? }
+      assert_empty waiting.call.map { it["job_class"] }, "her text's jobs still queued after five rounds: one queues itself again"
     end
 
     def welcome_mail(agent)

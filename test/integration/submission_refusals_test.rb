@@ -22,62 +22,65 @@ class SubmissionRefusalsTest < ActionDispatch::IntegrationTest
   end
   teardown { remove_sidecar_settings }
 
-  REFUSALS.each do |error, (type, status)|
+  REFUSALS.each do |error, (_type, status)|
     test "#{error} is truthful JSON with status #{status}" do
-      refusal = refusal_for(type)
-      with_refusal(refusal) do
-        assert_no_difference -> { @user.shares.count } do
-          post conversation_submissions_path(@conversation), params: { content: "Keep this", request_id: "same-json" }, as: :json
+      setup = prepare_refusal(error, request_id: "same-json")
+      assert_no_difference -> { @user.shares.count } do
+        if setup[:images]
+          post conversation_submissions_path(@conversation),
+            params: { content: setup[:content] || "Keep this", request_id: "same-json", images: setup[:images] },
+            headers: { "Accept" => "application/json" }
+        else
+          post conversation_submissions_path(@conversation),
+            params: { content: setup[:content] || "Keep this", request_id: "same-json" }, as: :json
         end
       end
       assert_response status
-      assert_equal({ "error" => error, "message" => refusal.message }, response.parsed_body)
+      assert_equal({ "error" => error, "message" => setup[:message] }, response.parsed_body)
     end
 
     test "#{error} only updates the Turbo draft error without replacing the request id" do
-      refusal = refusal_for(type)
-      with_refusal(refusal) do
-        assert_no_difference -> { @user.shares.count } do
-          post conversation_submissions_path(@conversation), params: { content: "Keep this", request_id: "same-turbo", images: [ picture ] }, as: :turbo_stream
-        end
+      setup = prepare_refusal(error, request_id: "same-turbo", images: [ picture ])
+      assert_no_difference -> { @user.shares.count } do
+        post conversation_submissions_path(@conversation),
+          params: { content: setup[:content] || "Keep this", request_id: "same-turbo", images: setup[:images] }, as: :turbo_stream
       end
       assert_response status
       assert_select "turbo-stream", count: 1
-      assert_select "turbo-stream[action=update][target=composer_error] template", text: refusal.message
+      assert_select "turbo-stream[action=update][target=composer_error] template", text: setup[:message]
       assert_select "input[name=request_id]", count: 0
       assert_select "turbo-stream[target=composer_request_id]", count: 0
       assert_select "turbo-stream[target=composer]", count: 0
     end
 
     test "#{error} stages the exact HTML draft and full picture with the original id, unsent on reload" do
-      refusal = refusal_for(type)
       # Above the Share sheet's truncation limit, below the raw input limit;
       # whitespace, Unicode and HTML characters must all survive unchanged.
       text = "  <draft>&é\n" + "é" * 31_000 + "\n  "
-      share = nil
-      with_refusal(refusal) do |attempts|
-        assert_difference -> { @user.shares.count }, 1 do
-          post conversation_submissions_path(@conversation), params: { content: text, request_id: "same-html", images: [ picture ] }
-        end
-        share = @user.shares.sole
-        assert_redirected_to conversation_path(@conversation, share: share)
-        assert_equal refusal.message, flash[:alert]
-        assert_equal text.bytes, share.text.bytes
-        assert_equal "same-html", share.submission_request_id
-        assert_equal PNG, share.files.sole.download
-        assert_equal "draft.png", share.files.sole.filename.to_s
-        assert_equal "image/png", share.files.sole.content_type
-
-        2.times do
-          get conversation_path(@conversation, share: share)
-          assert_response :success
-          assert_equal text, css_select("#composer textarea[name=content]").sole.text
-          assert_select "#composer input[name=request_id][value=same-html]", count: 1
-          assert_select "#composer input[name=share_id][value=?]", share.id.to_s
-          assert_select "#composer [data-controller=shared-pictures][data-shared-pictures-files-value*=?]", "draft.png"
-        end
-        assert_equal 1, attempts.size, "opening or reloading a staged draft must not submit it"
+      text = "/wide#{text}" if error == "too_large"
+      setup = prepare_refusal(error, request_id: "same-html", images: [ picture ])
+      submissions_before = @conversation.submissions.count
+      assert_difference -> { @user.shares.count }, 1 do
+        post conversation_submissions_path(@conversation), params: { content: text, request_id: "same-html", images: setup[:images] }
       end
+      share = @user.shares.sole
+      assert_redirected_to conversation_path(@conversation, share: share)
+      assert_equal setup[:html_alert], flash[:alert]
+      assert_equal text.bytes, share.text.bytes
+      assert_equal "same-html", share.submission_request_id
+      assert_equal PNG, share.files.sole.download
+      assert_equal "draft.png", share.files.sole.filename.to_s
+      assert_equal "image/png", share.files.sole.content_type
+
+      2.times do
+        get conversation_path(@conversation, share: share)
+        assert_response :success
+        assert_equal text, css_select("#composer textarea[name=content]").sole.text
+        assert_select "#composer input[name=request_id][value=same-html]", count: 1
+        assert_select "#composer input[name=share_id][value=?]", share.id.to_s
+        assert_select "#composer [data-controller=shared-pictures][data-shared-pictures-files-value*=?]", "draft.png"
+      end
+      assert_equal submissions_before, @conversation.submissions.count, "opening or reloading a staged draft must not submit it"
       assert_not_requested :post, %r{#{SIDECAR}/v1/conversations/\d+/submissions}
 
       outsider = create_user(name: "Outsider")
@@ -97,12 +100,10 @@ class SubmissionRefusalsTest < ActionDispatch::IntegrationTest
   test "a failed HTML send never overwrites or deletes an existing share and keeps every valid upload" do
     original = @user.shares.create!(text: "Earlier draft", submission_request_id: "earlier-id")
     original.files.attach(io: StringIO.new(PNG), filename: "earlier.png", content_type: "image/png")
-    with_refusal(Conversation::ImagesRefused.new("Only pictures can be sent.")) do
-      post conversation_submissions_path(@conversation), params: { content: "Actual text  ", request_id: "failed-id", share_id: original.id,
-        images: [ picture("not a picture", name: "notes.txt"), picture(name: "first.png"), picture(name: "second.png") ] }
-    end
+    post conversation_submissions_path(@conversation), params: { content: "Actual text  ", request_id: "failed-id", share_id: original.id,
+      images: [ picture("not a picture", name: "notes.txt"), picture(name: "first.png"), picture(name: "second.png") ] }
     assert_response :see_other
-    assert_equal "Only pictures can be sent. notes.txt wasn't added: only pictures can be sent to an agent.", flash[:alert]
+    assert_equal "Only PNG, JPEG, WebP and GIF pictures can be sent. notes.txt wasn't added: only pictures can be sent to an agent.", flash[:alert]
     assert_equal "Earlier draft", original.reload.text
     assert_equal "earlier-id", original.submission_request_id
     assert_equal PNG, original.files.sole.download
@@ -114,9 +115,8 @@ class SubmissionRefusalsTest < ActionDispatch::IntegrationTest
   end
 
   test "an image-only failed HTML send retains the picture and original request id" do
-    with_refusal(Conversation::Submission::Conflict.new) do
-      post conversation_submissions_path(@conversation), params: { request_id: "picture-id", images: [ picture ] }
-    end
+    prepare_refusal("conflict", request_id: "picture-id")
+    post conversation_submissions_path(@conversation), params: { request_id: "picture-id", images: [ picture ] }
     share = @user.shares.sole
     assert_equal "", share.text
     assert_equal "picture-id", share.submission_request_id
@@ -131,22 +131,18 @@ class SubmissionRefusalsTest < ActionDispatch::IntegrationTest
     delete sign_out_path
     headers = { "Authorization" => "Bearer #{token}" }
 
-    REFUSALS.except("refused").each do |error, (type, status)|
-      refusal = refusal_for(type)
-      with_refusal(refusal) do |attempts|
-        post conversation_submissions_path(@conversation), params: { content: "Watch draft", request_id: "watch-id" }, as: :json, headers: headers
-        assert_response status
-        assert_equal({ "error" => error, "message" => refusal.message }, response.parsed_body)
-        assert_equal [ @conversation.id ], attempts
-      end
+    REFUSALS.except("refused").each do |error, (_type, status)|
+      request_id = "watch-#{error}"
+      setup = prepare_refusal(error, request_id: request_id)
+      post conversation_submissions_path(@conversation), params: { content: setup[:content] || "Watch draft", request_id: request_id }, as: :json, headers: headers
+      assert_response status
+      assert_equal({ "error" => error, "message" => setup[:message] }, response.parsed_body)
     end
 
     outsider = create_user(name: "Outsider")
-    with_refusal(Conversation::Submission::Conflict.new) do |attempts|
-      post conversation_submissions_path(outsider.conversations.sole), params: { content: "No", request_id: "watch-id" }, as: :json, headers: headers
-      assert_response :not_found
-      assert_empty attempts
-    end
+    post conversation_submissions_path(outsider.conversations.sole), params: { content: "No", request_id: "watch-id" }, as: :json, headers: headers
+    assert_response :not_found
+    assert_empty outsider.conversations.sole.submissions
   end
 
   test "successful Turbo sends remove the failed draft and renew the request id" do
@@ -173,20 +169,21 @@ class SubmissionRefusalsTest < ActionDispatch::IntegrationTest
       Rack::Test::UploadedFile.new(StringIO.new(bytes), "image/png", original_filename: name)
     end
 
-    def refusal_for(type)
-      type == Conversation::ImagesRefused ? type.new("The model cannot look at pictures.") : type.new
-    end
-
-    def with_refusal(refusal)
-      attempts = []
-      original = Conversation.instance_method(:submit)
-      Conversation.define_method(:submit) do |*args, **options|
-        attempts << id
-        raise refusal
+    def prepare_refusal(error, request_id:, images: nil)
+      case error
+      when "too_large"
+        @conversation.agent.prompts.find_or_create_by!(name: "wide") { it.body = "$ARGUMENTS" * 4 }
+        message = Conversation::Submission::TooLarge.new.message
+        { content: "/wide #{"x" * 17_000}", message: message, html_alert: message, images: images }
+      when "conflict"
+        Conversation::Submission.prepare(@conversation, "Earlier words", request_id: request_id, when_busy: "steer")
+        message = Conversation::Submission::Conflict.new.message
+        { message: message, html_alert: message, images: images }
+      when "refused"
+        message = "Only PNG, JPEG, WebP and GIF pictures can be sent."
+        { message: message, html_alert: "#{message} notes.txt wasn't added: only pictures can be sent to an agent.",
+          images: [ *images, picture("not a picture", name: "notes.txt") ] }
       end
-      yield attempts
-    ensure
-      Conversation.define_method(:submit, original)
     end
 
     def stub_acceptance

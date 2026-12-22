@@ -1,12 +1,12 @@
 # Plan of record
 
-The decisions that shape durable-assistants, in one place.
+The decisions that shape Lanyard, in one place.
 
 ## What things are
 
 | Layer | Name | Notes |
 |---|---|---|
-| Project | **durable-assistants** | One Rails app for a household or a small team to run their own agents. It ships as two published images, the app and the agent sidecar. |
+| Project | **Lanyard** | One Rails app for a household or a small team to run their own agents. It ships as two published images, the app and the agent sidecar. |
 | Install | one deployment | The images, its settings and its people (`docs/deployments.md`). Sign-in, model accounts, the Google app and the Concourse network are its settings; another install can differ. An install is configuration, never a copy of this code. |
 | Agent | one thread | Its own name, address, instructions, model, computer, notes, connectors and routines. Screens say "agent"; the code calls its thread a Conversation. |
 | Computer | where its work runs | A Sprite (a small virtual machine), a folder on a machine over SSH, or a folder on this machine in development. Optional. |
@@ -30,7 +30,7 @@ The decisions that shape durable-assistants, in one place.
    they answered "Always", or the install allows everything
    (`APP__APPROVALS=allow`). What goes out in the person's own name, an
    iMessage from their phone, asks every time, unless the install approves
-   everything (`APP__APPROVE_EVERYTHING=true`). Both are the default for a
+   everything (`APP__APPROVALS=everything`). Either is the default for a
    workspace whose owner chose no approval policy of its own (#226,
    docs/permissions.md). Payments and requests for sign-ins show a card under
    every policy, as does the first call with each saved API key. An exact

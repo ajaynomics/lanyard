@@ -1,5 +1,6 @@
 require "test_helper"
 require "open3"
+require_relative "test_helpers/zip_test_helper"
 require "yaml"
 
 # The push-signing check needs Apple's codesign and a real exported .ipa, so it
@@ -7,6 +8,7 @@ require "yaml"
 # the procedure checks the very .ipa it uploads, before uploading it, and the
 # check refuses what it cannot read.
 class NativePushEntitlementTest < ActiveSupport::TestCase
+  include ZipTestHelper
   CHECK = Rails.root.join("ios/bin/check-push-entitlement")
 
   test "the TestFlight build signs the phone app with push" do
@@ -140,7 +142,7 @@ class NativePushEntitlementTest < ActiveSupport::TestCase
         PYTHON
         File.chmod(0o755, File.join(bin, "codesign"), File.join(bin, "plutil"))
         ipa = File.join(folder, "Lanyard.ipa")
-        system("cd #{folder.shellescape} && zip -qr #{ipa.shellescape} Payload", exception: true)
+        zip(ipa, folder, "Payload")
         Open3.capture3({ "PATH" => "#{bin}:#{ENV['PATH']}" }, CHECK.to_s, ipa)
       end
     end

@@ -14,6 +14,9 @@
 # A command connector is reached through the sidecar (CommandTransport), on
 # the computer of the conversation it serves.
 class McpServer < ApplicationRecord
+  # Google's Picker, gone; the column goes in a later deploy.
+  self.ignored_columns += %w[ picked_files ]
+
   # Room for `mcp__<name>__` and a readable tool name inside the sidecar's 64.
   NAME = /\A[a-z][a-z0-9_]{0,19}\z/
   LOCAL_HOSTS = %w[ localhost 127.0.0.1 ::1 [::1] ].freeze
@@ -26,9 +29,6 @@ class McpServer < ApplicationRecord
   # second account of one service needs. The `mcp` gem has no setting for
   # extra authorization parameters, so they are added to the address it hands us.
   AUTHORIZATION_PARAMS = { "accounts.google.com" => { "access_type" => "offline", "prompt" => "consent select_account" } }.freeze
-  # A Drive file's id, as Google's Picker gives it, and how many picked files a connector lists.
-  PICKED_ID = /\A[\w-]{10,200}\z/
-  PICKED_LIMIT = 500
 
   # Anything the server or the wire can go wrong with, as one plain message.
   class Unreachable < StandardError; end
@@ -47,6 +47,8 @@ class McpServer < ApplicationRecord
   # Made through a person alone, it is in their personal workspace.
   before_validation { self.workspace ||= conversation ? conversation.workspace : user&.personal_workspace }
   include SelfServe
+  include GoogleRevocation
+  include Held
   # The agents it is core for: a workspace's connector only (Agent::CoreConnector).
   has_many :core_connectors, class_name: "Agent::CoreConnector", dependent: :delete_all
   has_many :connector_moves, class_name: "Agent::ConnectorMove", dependent: :nullify
@@ -88,9 +90,11 @@ class McpServer < ApplicationRecord
   validate :url_or_command
   validate :x_keys, if: :x?
   # The vault entry that holds its OAuth app (McpServer::VaultClient), by name.
-  validates :vault_entry, presence: true, length: { maximum: 200 }, if: -> { clio? || vault_app? }
+  validates :vault_entry, presence: true, length: { maximum: 200 }, if: -> { clio? || (vault_app? && !unavailable_chat?) }
   validate :added_in_its_workspace, on: :create
-  validate :app_is_the_gallerys, if: :oauth_app
+  validate :chat_not_retired, on: :create
+  validate :an_app_to_sign_in_with, on: :create
+  validate :app_is_the_gallerys, if: -> { oauth_app && (new_record? || will_save_change_to_oauth_app? || will_save_change_to_url?) }
   validate :fits_the_agents, if: -> { tools_changed? || loaded_changed? || disabled_tools_changed? }
   # Only when it is turned on: one already on and losing its key is switched off by install_for instead.
   validate :has_a_key_here, if: -> { install && !conversation && enabled? && (new_record? || will_save_change_to_enabled?) }
@@ -98,6 +102,12 @@ class McpServer < ApplicationRecord
   # Only when pasted: the sign-in that follows, on this same record, binds the
   # registration to its issuer, and keeping it again would undo that.
   before_save :keep_own_client, if: -> { client_id && will_save_change_to_client_id? }
+
+  # A sign-in the service sent back refused, other than a cancel: a Google
+  # Workspace whose admin blocks apps they haven't approved (admin_policy_enforced).
+  SIGN_IN_BLOCKED = "%{name} couldn’t connect because the sign-in was blocked. If your organization’s admin limits which " \
+    "services can use your account, ask them to allow %{app}, or connect a different account."
+  CHAT_UNAVAILABLE = "Google Chat is not available."
 
   # The redirect address registered with every authorization server: one
   # route on this app's public origin (APP__URL).
@@ -144,16 +154,8 @@ class McpServer < ApplicationRecord
   # key is set.
   def self.install_entries
     DurableAssistants.config(:install_connectors, default: {}).to_h.transform_keys(&:to_s)
-      .select { |name, entry| entry[:url].present? && !switched_off?(name) }
+      .select { |_, entry| entry[:url].present? }
   end
-
-  # The CRM is on unless the install switches it off (APP__CRM): off, it is no
-  # office connector at all, as if it had no address, though each workspace's
-  # is kept (install_for) for when it is switched back on.
-  def self.crm? = DurableAssistants.config(:app, :crm) != false
-
-  def self.switched_off = crm? ? [] : %w[ crm ]
-  def self.switched_off?(name) = switched_off.include?(name.to_s)
 
   # Keeps each office connector a workspace has following the install: its
   # address and the install's word on core. One whose entry, or every key for
@@ -161,12 +163,11 @@ class McpServer < ApplicationRecord
   # for is switched off, never deleted, and the log says so once. It never
   # makes one, nor switches one back on: that is a person's choice (turn_on).
   # A workspace whose owner was deleted has nobody to hold them, and is left as it is.
-  # One the install switched off is only hidden, so it is left as it is too.
   def self.install_for(workspace)
     return unless workspace.owner
     usable = workspace.install_entries.select { |_, entry| entry[:api_key].present? }
     keyed = install_entries.select { |_, entry| entry[:api_key].present? }.keys | usable.keys
-    installed = workspace.mcp_servers.global.where.not(install: [ nil, *switched_off ])
+    installed = workspace.mcp_servers.global.where.not(install: nil)
     installed.where.not(install: keyed).destroy_all
     installed.where(install: keyed).find_each do |connector|
       if (entry = usable[connector.install]) then connector.follow_install_entry(entry)
@@ -245,7 +246,11 @@ class McpServer < ApplicationRecord
   # The install's word on an office connector: core for each of the workspace's
   # agents where it fits, or lookup for all of them.
   def follow_install(core)
-    core ? workspace.agents.each { make_core_for(it) } : core_connectors.delete_all
+    if core
+      workspace.agents.each { make_core_for(it) }
+    elsif core_connectors.exists?
+      core_connectors.delete_all
+    end
   end
 
   # Core for the agent where it fits beside its other tools; where it does
@@ -296,7 +301,9 @@ class McpServer < ApplicationRecord
   # command connector runs on a conversation's computer: its own, or for a
   # person's connector, the conversation the refresh was asked from.
   def refresh(conversation = self.conversation)
+    return if held?
     return if unavailable_in_self_serve?
+    return record_problem(CHAT_UNAVAILABLE, tools: [], refreshed_at: Time.current) if unavailable_chat?
 
     return refresh_google if google
     return refresh_imap if imap?
@@ -320,6 +327,8 @@ class McpServer < ApplicationRecord
   # Tool::Mcp to read. A call that fails says so on the connector, and one
   # that succeeds clears a failure that is no longer true.
   def call_tool(name, arguments, conversation: nil)
+    refuse_while_held
+    raise Tool::Refusal, CHAT_UNAVAILABLE if unavailable_chat?
     ensure_self_serve_tool!(name)
     return Google.new(self).call_tool(name, arguments, conversation:) if gmail_grant?
 
@@ -351,7 +360,8 @@ class McpServer < ApplicationRecord
   # is why the last refresh or call failed. With a conversation, a command
   # connector it cannot run says so.
   def status(conversation = nil)
-    if !enabled? then "off"
+    if !on? then "off"
+    elsif unavailable_chat? then "unavailable"
     elsif conversation && !usable_by?(conversation) then "no_computer"
     elsif needs_sign_in? then "needs_sign_in"
     elsif refresh_error.present? then "failing"
@@ -369,9 +379,7 @@ class McpServer < ApplicationRecord
 
   # A command connector runs only on a computer, so a conversation without one that is on gets none of its tools.
   def usable_by?(conversation)
-    return false if unavailable_in_self_serve?
-    # One turned on before the install switched its entry off, kept until it is switched back on.
-    return false if install && McpServer.switched_off?(install)
+    return false if unavailable_in_self_serve? || unavailable_chat?
     return gmail_granted_to?(conversation) if gmail_grant?
 
     !command? || conversation.agent.computer&.on? == true
@@ -392,6 +400,11 @@ class McpServer < ApplicationRecord
   # :gmail, :calendar, :drive or :chat for a connector to Google's hosted servers, which this
   # app answers through Google's plain APIs instead (McpServer::Google).
   def google = Google.kind(url)
+  # Google Chat uses only a person's own OAuth app, never the install's CASA-locked Google app.
+  # Chat on the install's own Google app is unavailable, as is a saved one with no app of its own. One being
+  # added from the gallery (vault_app?) with its entry left blank isn't: its vault_entry is asked for.
+  def unavailable_chat? = google == :chat && (oauth_app.present? || !(own_chat_client? || (new_record? && vault_app?)))
+  def own_chat_client? = oauth_app.blank? && (client_id.present? || oauth_client.to_h["client_id"].present? || (vault_app? && vault_entry.present?))
   # A mailbox read over IMAP, headers only, answered here too (McpServer::Imap).
   def imap? = Imap.imap?(url)
   def x? = X.x?(url)
@@ -400,7 +413,7 @@ class McpServer < ApplicationRecord
   # Tools this app lists itself, so their flags (asks every time) are its own, not a server's claim.
   def own_listing? = google.present? || imap? || x? || clio?
   # Its gallery entry keeps its OAuth app in the vault (McpServer::VaultClient), and none was pasted instead.
-  def vault_app? = gallery&.last&.dig(:vault).present? && client_id.blank? && oauth_client.to_h["client_id"].blank?
+  def vault_app? = gallery&.last&.dig(:vault).present? && client_id.blank? && oauth_client.to_h["client_id"].blank? && (vault_entry.present? || oauth_app.blank?)
   def tool_classes = listed_tools.reject { tool_off?(it.listing["name"]) }
 
   def tool_off?(name) = disabled_tools.include?(name)
@@ -433,7 +446,48 @@ class McpServer < ApplicationRecord
 
   # Its sign-in is this person's to carry on: theirs, for every agent, on, and signed
   # out (the chat's Connect offer, and ConnectorsController's unfinished gallery connector).
-  def resumable_by?(person) = person.present? && user_id == person.id && conversation_id.nil? && enabled? && signed_out?
+  def resumable_by?(person) = person.present? && user_id == person.id && conversation_id.nil? && enabled? && (signed_out? || outgrown_scope?)
+
+  # A gallery Gmail or Drive connector on the instance's app, granted less than the scope its changes need
+  # (McpServer::Google::OUTGROWN): it keeps reading, and its owner's connect link signs it in again at the
+  # gallery's value (Tool::LinkToConnect). One on the person's own app would sign in the same way, so it isn't.
+  # A workspace connector already covered by a thread connector of the same name stops asking to reconnect.
+  def outgrown_scope? = outgrown_google_scope? && !covered_by_thread?
+
+  def outgrown_google_scope? = google.present? && gallery.present? && on_instance_app? && McpServer::Google.new(self).outgrown?
+
+  # A workspace Gmail or Drive connector whose every conversation in this workspace (branches included)
+  # replaces it with an enabled, full-scope thread connector of the same name (or switches it off),
+  # with at least one thread covering it, and no agent left without a conversation.
+  def covered_by_thread?
+    return false unless conversation_id.nil? && google.in?(McpServer::Google::OUTGROWN.keys) && workspace
+
+    agents = workspace.agents.includes(:conversation).to_a
+    return false if agents.empty? || agents.any? { it.conversation.nil? }
+
+    conversation_ids = workspace.conversations.pluck(:id)
+    threads = workspace.mcp_servers.where(conversation_id: conversation_ids, name: name).index_by(&:conversation_id)
+    has_replacement = false
+    conversation_ids.all? do |conversation_id|
+      thread = threads[conversation_id]
+      next false unless thread
+      next true if thread.switch_off?
+
+      if thread.enabled? && thread.google == google && thread.signed_in? && !thread.gmail_grant? && !McpServer::Google.new(thread).outgrown?
+        has_replacement = true
+      end
+    end && has_replacement
+  end
+
+  # A thread Google connector on the instance's app whose grant lacks one or more of its gallery scopes
+  # (Agent::GmailConnect): its own link can re-sign it, asking Google only for what is missing.
+  def resignable_google_link?
+    conversation_id.present? && google.in?(Agent::GmailConnect::SERVICES.map(&:to_sym)) &&
+      McpServer::Google.new(self).missing_gallery_scopes.any?
+  end
+
+  # Made from a gallery entry that names the instance's app, with no app of the person's own in its place.
+  def on_instance_app? = oauth_app.present? && oauth_client.to_h["client_id"].blank? && !vault_app?
 
   # What goes with every request: pi's `headers`, and the token field as a bearer header.
   def request_headers = (headers || {}).merge(install_entry&.dig(:api_key) ? { "Authorization" => "Bearer #{install_entry[:api_key]}" } : {})
@@ -453,35 +507,26 @@ class McpServer < ApplicationRecord
       "token_endpoint_auth_method" => app[:client_secret].present? ? "client_secret_post" : "none" }.compact
   end
 
-  # Google's Picker, on a Drive connector signed in with the instance's app:
-  # a file the person picks there is given to the app, so drive.file opens it.
-  # It needs the app's browser key and its project number, which starts its client ID.
-  def picker
-    return unless google == :drive && oauth_client.to_h["client_id"].blank? && (client_id = instance_client&.dig("client_id"))
-    api_key, app_id = DurableAssistants.config(:connectors, :apps, :google, :picker_api_key), client_id[/\A\d+(?=-)/]
-    { api_key:, app_id: } if api_key.present? && app_id
-  end
-
-  # The files picked in Google's Picker, by Drive's id, each once.
-  def pick(files)
-    picked = Array(files).filter_map { { "id" => it[:id].to_s, "name" => it[:name].to_s.first(500) } if it[:id].to_s.match?(PICKED_ID) }
-    update!(picked_files: (picked_files + picked).uniq { it["id"] }.last(PICKED_LIMIT))
-  end
-
   # Starts a sign-in: the address of the service's sign-in page to send the
   # person to, or nil when the server let us in without one. The `mcp` gem
   # does the work: the 401, discovery, registration, PKCE and `state`.
   def sign_in_url
+    refuse_while_held
+    raise Unreachable, CHAT_UNAVAILABLE if unavailable_chat?
     raise Unreachable, SelfServe::UNAVAILABLE if unavailable_in_self_serve?
     return Clio.new(self).sign_in_url if clio?
     # Read first: a vault that refuses stops the sign-in before the service is asked or the old one forgotten.
-    VaultClient.new(self).to_h if vault_app?
+    authorization.client_information if vault_app? || on_instance_app?
     ordinary_oauth_write do
       scope = self_serve_oauth_scope || oauth_scope
-      if google == :gmail && scope == GmailGrant::SEARCH_SCOPE && !self_serve_oauth_scope && oauth_app == McpServer.gallery_attributes(:gmail)[:oauth_app]
-        scope = McpServer.gallery_attributes(:gmail)[:oauth_scope]
+      scope = gallery.last[:scope] if google && gallery.present? && on_instance_app? && !self_serve_oauth_scope
+      # A sign-in that works is kept, with its scope, until the new one finishes (Authorization#save_tokens):
+      # one left unfinished costs nothing.
+      if signed_in?
+        @sign_in_scope = scope
+      else
+        update!(oauth_tokens: nil, oauth_scope: scope)
       end
-      update!(oauth_tokens: nil, oauth_scope: scope)
     end
     connect(signing_in: true) { nil }
     started_without_a_challenge if signs_in?
@@ -489,21 +534,36 @@ class McpServer < ApplicationRecord
     with_authorization_params(pending.authorization_url)
   end
 
+  # The scope a sign-in being started asks for; kept off the row until it finishes.
+  def sign_in_scope = @sign_in_scope || oauth_scope
+
   # A server that lists its tools without a 401 gives the gem nothing to start
   # from, so a connector set up to sign in starts from the server's published
   # metadata instead, as it would after a challenge.
   def started_without_a_challenge
     flow = MCP::Client::OAuth::Flow.new(provider: authorization(signing_in: true).provider)
-    with_authorization_params(flow.authorization_url) if flow.run!(server_url: canonical_url, scope: oauth_scope.presence) == :redirect
+    with_authorization_params(flow.authorization_url) if flow.run!(server_url: canonical_url, scope: sign_in_scope.presence) == :redirect
   end
 
   # Completes the sign-in with the service's redirect back to us.
   def finish_sign_in(callback_params)
+    refuse_while_held
+    raise Unreachable, CHAT_UNAVAILABLE if unavailable_chat?
     raise Unreachable, SelfServe::UNAVAILABLE if unavailable_in_self_serve?
     raise SignInNeeded, "This connector uses an agent-bound Gmail grant." if gmail_grant?
     return Clio.new(self).finish_sign_in(callback_params.to_h.stringify_keys) if clio?
+    # Before the flow's RFC 9207 check, which refuses Google's Cancel and a block (neither carries `iss`):
+    # no code, nothing redeemed, and never the service's own words.
+    case callback_params.to_h["error"]
+    when nil then nil
+    when "access_denied" then raise Unreachable, "You cancelled signing in to #{name}, so nothing was connected. You can connect it again here any time."
+    else raise Unreachable, format(SIGN_IN_BLOCKED, name: name, app: DurableAssistants.config(:app, :name))
+    end
+    replacing = signed_in?
     MCP::Client::OAuth::Flow.new(provider: authorization.provider)
       .finish!(server_url: canonical_url, callback_params: callback_params.to_h)
+    # It may be another Google account: as when a sign-in starts from none, its inbox waits and its reply grants end.
+    end_gmail_permissions if replacing && google == :gmail
     # Without one the sign-in lapses with its first token, in about an hour.
     Rails.logger.warn "Google connector #{id} signed in without a refresh token" if google && oauth_tokens&.dig("refresh_token").blank?
   rescue MCP::Client::OAuth::Flow::AuthorizationError => problem
@@ -513,6 +573,7 @@ class McpServer < ApplicationRecord
   # Forgets the tokens, as pi's logout does. The registration stays for the
   # next sign-in, and its tools stay listed, offered to no agent until then (Agent#tools).
   def sign_out
+    hold_google_revocation
     update!(oauth_tokens: nil, refresh_error: "Signed out.", sign_in_needed: true, refreshed_at: Time.current)
   end
 
@@ -536,6 +597,7 @@ class McpServer < ApplicationRecord
 
   private
     def full_listing
+      return [] if unavailable_chat?
       if google then Google.listing(google).select { offered?(it["name"]) && Google.allowed?(google, it["name"], oauth_scope) &&
         (!gmail_grant? || it["name"] == GmailGrant::SEARCH) }
       elsif imap? then Imap::TOOLS
@@ -577,6 +639,10 @@ class McpServer < ApplicationRecord
       raise SignInNeeded, "#{name} needs you to sign in." if failure.error_type == :unauthorized
       raise Unreachable, "Could not reach #{name}: #{failure.original_error.message}" if failure.original_error.is_a?(Address::Refused)
       raise_timed_out if failure.original_error.is_a?(Faraday::TimeoutError)
+      # Read as a limit (Backoff.unavailable?), not as the gem's "Internal error".
+      raise Unreachable, "#{name} is rate-limited. Wait a couple minutes before trying it again." if failure.original_error.is_a?(Faraday::TooManyRequestsError)
+      # The parser quotes what the server sent, which is the server's, not this app's to show or keep.
+      raise Unreachable, "#{name} sent an answer that is not JSON-RPC." if failure.error_type == :parse_error
       raise Unreachable, "Could not reach #{name}: #{failure.message}".truncate(500)
     rescue Faraday::TimeoutError
       raise_timed_out
@@ -624,7 +690,8 @@ class McpServer < ApplicationRecord
 
     def http_transport(signing_in, max_message_bytes)
       oauth = authorization(signing_in:).provider if !authorized_by_header? && (signing_in || signed_in?)
-      rotating_refresh? ? Renewal.new(self).renew : renew(oauth) if oauth && expiring?
+      # Signing in asks for new tokens; the ones kept until then are not renewed on its way.
+      rotating_refresh? ? Renewal.new(self).renew : renew(oauth) if oauth && expiring? && !signing_in
       options = { url: url, headers: request_headers, oauth: oauth, max_message_bytes: max_message_bytes, max_reconnection_wait: TIMEOUT }
       # A refresh token good once is refreshed after a 401 under a claim too (HttpTransport); any other by the gem.
       return HttpTransport.new(self, **options) { bound(it) } if oauth && rotating_refresh?
@@ -640,7 +707,9 @@ class McpServer < ApplicationRecord
     # the gem refreshes once more or the person is asked to sign in again.
     def renew(oauth)
       MCP::Client::OAuth::Flow.new(provider: oauth).refresh!(server_url: canonical_url)
-    rescue MCP::Client::OAuth::Flow::AuthorizationError
+    rescue MCP::Client::OAuth::Flow::AuthorizationError => error
+      Rails.error.report(RuntimeError.new("MCP connector #{id} token renewal failed (#{error.class.name})"),
+        handled: true, context: { mcp_server_id: id })
       nil
     end
 
@@ -654,9 +723,15 @@ class McpServer < ApplicationRecord
     # A server that wants a sign-in has refused any tokens we hold, so they are
     # forgotten: the connector says "needs sign-in" however it was found out.
     def record_problem(message, sign_in: false, **changes)
+      return if held?
       restore_attributes
       Rails.logger.warn "#{self.class.name} #{id} needs a new sign-in (#{message}); it held #{oauth_tokens&.dig("refresh_token").present? ? "a" : "no"} refresh token" if sign_in
       update!(refresh_error: message, sign_in_needed: sign_in, **changes, **(sign_in ? { oauth_tokens: nil } : {}))
+    end
+
+    def end_gmail_permissions
+      pause_gmail_inboxes
+      gmail_reply_grants.delete_all
     end
 
     # Losing a grant revokes the copy permission, even if a second sign-in
@@ -666,7 +741,8 @@ class McpServer < ApplicationRecord
         paused_reason: "Sign in to the Gmail connector, then turn its inbox back on.", updated_at: Time.current)
     end
 
-    def broadcast_change = workspace.members.each { broadcast_refresh_later_to(it, :connectors) }
+    # A connector that went with its workspace (User::Purge) has no one left to tell: read after the commit, it is nil.
+    def broadcast_change = workspace&.members&.each { broadcast_refresh_later_to(it, :connectors) }
 
     def with_authorization_params(url)
       uri = URI(url.to_s)
@@ -714,6 +790,19 @@ class McpServer < ApplicationRecord
       errors.add(:base, "Only a gallery connector can use this instance’s #{oauth_app} app") unless urls.include?(url)
     end
 
+    # A gallery entry whose app may be the instance's, a vault entry's or a
+    # pasted one: with no instance app set, one of the others is needed now,
+    # not only at sign-in.
+    def an_app_to_sign_in_with
+      return unless oauth_app.present? && gallery&.last&.dig(:vault).present? && !McpServer.instance_app?(oauth_app)
+      return if vault_entry.present? || client_id.present? || oauth_client.to_h["client_id"].present?
+      errors.add(:vault_entry, "can’t be blank: this install has no #{gallery.last[:label]} app of its own")
+    end
+
+    def chat_not_retired
+      errors.add(:base, CHAT_UNAVAILABLE) if unavailable_chat?
+    end
+
     def switches_off_only_for_a_conversation
       errors.add(:url, "can’t be blank") unless conversation && !enabled?
     end
@@ -726,7 +815,12 @@ class McpServer < ApplicationRecord
     end
 
     def x_keys
-      keys = JSON.parse(token.to_s) rescue {}
+      keys = begin
+        JSON.parse(token.to_s)
+      rescue JSON::ParserError => error
+        Rails.error.report(RuntimeError.new("X connector token is not valid JSON (#{error.class.name})"), handled: true, context: { mcp_server_id: id })
+        {}
+      end
       errors.add(:token, "needs X’s four values: consumer key and secret, access token and secret") unless keys.is_a?(Hash) && X::KEYS.all? { keys[it].present? }
     end
 
@@ -748,7 +842,7 @@ class McpServer < ApplicationRecord
     # the limit never refuses it. A conversation's own is its agent's alone.
     def fits_the_agents
       past_the_limit.each do |agent, count|
-        errors.add(:base, "#{name} offers #{tools.size} tools; #{agent} can have #{Agent::TOOL_LIMIT} in all and would have #{count}")
+        errors.add(:base, "#{name} offers #{tool_classes.size} tools; #{agent} can have #{Agent::TOOL_LIMIT} in all and would have #{count}")
       end
     end
 
@@ -760,9 +854,9 @@ class McpServer < ApplicationRecord
       agents.filter_map do |agent|
         # Each of the agent's conversations, with its own connectors too, as
         # Agent#tools_fit counts them; the workspace's, before it has one.
-        sets = conversation ? [ conversation.connectors ] : agent.conversations.map(&:connectors).presence || [ workspace.mcp_servers.global.select(&:enabled?) ]
+        sets = conversation ? [ conversation.connectors ] : agent.conversations.map(&:connectors).presence || [ workspace.mcp_servers.global.on.to_a ]
         count = sets.map do |set|
-          agent.wanted_tool_count(set.reject { |other| other == self || other.name == name } + [ self ].select(&:enabled?), signed_out: true)
+          agent.wanted_tool_count(set.reject { |other| other == self || other.name == name } + [ self ].select(&:on?), signed_out: true)
         end.max
         [ agent, count ] if count > Agent::TOOL_LIMIT
       end

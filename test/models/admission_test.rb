@@ -20,7 +20,7 @@ class AdmissionTest < ActiveSupport::TestCase
       assert_not Admission.admits?("sam@example.com.evil.test")
       assert_not Admission.admits?("")
       assert_not Admission.open_sign_up?
-      assert_not Admission.only_by_open_sign_up?("sam@example.com")
+      assert_not Admission.self_serve?("sam@example.com")
     end
   end
 
@@ -40,6 +40,21 @@ class AdmissionTest < ActiveSupport::TestCase
       invitation.approve(by: owner)
       assert Admission.admits?("guest@example.com")
     end
+  end
+
+  test "with an email list, a waitlisted email let in is admitted until that is undone, and the list is unchanged" do
+    entry = WaitlistEntry.add("waiting@example.net")
+    with_setting(:access, :emails, %w[ sam@example.com ]) do
+      assert_not Admission.admits?("waiting@example.net")
+      entry.update!(admitted_at: Time.current)
+      assert Admission.admits?("Waiting@Example.net")
+      assert_not Admission.admits?("other@example.net")
+      assert_equal %w[ sam@example.com ], Admission.emails
+      entry.update!(admitted_at: nil)
+      assert_not Admission.admits?("waiting@example.net")
+    end
+    entry.update!(admitted_at: Time.current)
+    with_setting(:access, :owner, "operator@example.com") { assert_not Admission.admits?("waiting@example.net") }
   end
 
   test "an install that serves one person admits only them, so no stranger signs in as its owner" do
@@ -86,5 +101,24 @@ class AdmissionTest < ActiveSupport::TestCase
     workspace = Workspace.create!(name: "Team")
     workspace.memberships.create!(user: guest, role: "owner")
     with_setting(:access, :owner, "owner@example.com") { assert_not Admission.invited?("guest@example.com") }
+  end
+
+  # Who starts self-serve (User.create_signed_in), for four emails on each kind of install, none invited:
+  # open sign-up starts everyone self-serve; a listed install only those let in from its waitlist and not on its list.
+  {
+    [ :open, "stranger@example.net" ] => true, [ :open, "listed@example.net" ] => true,
+    [ :open, "let-in@example.net" ] => true, [ :open, "both@example.net" ] => true,
+    [ :listed, "stranger@example.net" ] => false, [ :listed, "listed@example.net" ] => false,
+    [ :listed, "let-in@example.net" ] => true, [ :listed, "both@example.net" ] => false
+  }.each do |(install, email), self_serve|
+    test "on #{install == :open ? "open sign-up" : "a listed install"}, #{email.split("@").first} #{self_serve ? "starts" : "does not start"} self-serve" do
+      WaitlistEntry.create!(email: "let-in@example.net", admitted_at: Time.current)
+      WaitlistEntry.create!(email: "both@example.net", admitted_at: Time.current)
+      with_setting(:access, :emails, install == :open ? [] : %w[ listed@example.net both@example.net ]) do
+        assert_equal install == :open, Admission.open_sign_up?
+        assert_not Admission.invited?(email)
+        assert_equal self_serve, Admission.self_serve?(email)
+      end
+    end
   end
 end

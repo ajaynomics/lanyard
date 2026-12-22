@@ -171,6 +171,52 @@ class Tool::ConcourseTest < ActiveSupport::TestCase
     assert_requested :post, "#{ORIGIN}/a2a/acme/acme/travel", times: 2
   end
 
+  # Every new recipient counts, its own organization's too (Workspace::OutboundContact).
+  test "in a self-serve workspace each new Concourse recipient counts against the daily allowance; a known one doesn't" do
+    @agent.workspace.update!(self_serve: true, concourse_home: "acme")
+    create_concourse_agent(@agent)
+    stub_concourse_session
+    @agent.permissions.create!(tool_name: "concourse_send", recipient: "", granted_by: @alice)
+    travel = stub_request(:post, "#{ORIGIN}/a2a/acme/acme/travel")
+      .to_return(body: { jsonrpc: "2.0", id: "x", result: { task: concourse_task(id: "task-9", context_id: "ctx-9") } }.to_json)
+
+    with_setting(:concourse, :install_client_id, "sample-install") do
+      with_setting(:concourse, :install_client_secret, "install-secret") do
+        with_setting(:app, :self_serve_daily_new_recipients, 1) do
+          assert_equal "task-9", receive("concourse_send", "to" => "acme/travel", "text" => "Find me a flight").dig(:result, :taskId)
+          refused = receive("concourse_send", "to" => "acme/hotel", "text" => "Find me a room", call_id: "toolu_2")
+          assert_match Workspace::OutboundContact::LIMIT_REACHED, refused.dig(:result, :error).to_s
+          assert_equal "task-9", receive("concourse_send", "to" => "acme/travel", "text" => "And a train", call_id: "toolu_3").dig(:result, :taskId)
+        end
+      end
+    end
+    assert_requested travel, times: 2
+    assert_not_requested :post, "#{ORIGIN}/a2a/acme/acme/hotel"
+  end
+
+  # The limit caps reaching out; a reply goes only to a peer who already wrote (docs/permissions.md).
+  test "at the daily limit a self-serve agent still replies on a task a peer sent, while a send to a new recipient is refused" do
+    @agent.workspace.update!(self_serve: true, concourse_home: "acme")
+    create_concourse_agent(@agent)
+    stub_concourse_session
+    @agent.permissions.create!(tool_name: "concourse_send", recipient: "", granted_by: @alice)
+    @conversation.peer_tasks.create!(task_id: "task-1", peer: "acme/friend", direction: "inbound", state: "TASK_STATE_SUBMITTED")
+    reply = stub_request(:patch, "#{ORIGIN}/tasks/task-1").to_return(body: concourse_task(state: "TASK_STATE_COMPLETED").to_json)
+
+    with_setting(:concourse, :install_client_id, "sample-install") do
+      with_setting(:concourse, :install_client_secret, "install-secret") do
+        with_setting(:app, :self_serve_daily_new_recipients, 0) do
+          refused = receive("concourse_send", "to" => "acme/travel", "text" => "Find me a flight")
+          assert_match Workspace::OutboundContact::LIMIT_REACHED, refused.dig(:result, :error).to_s
+          answered = receive("concourse_reply", "task_id" => "task-1", "state" => "completed", "text" => "Done.", call_id: "toolu_2")
+          assert_equal "TASK_STATE_COMPLETED", answered.dig(:result, :state)
+        end
+      end
+    end
+    assert_requested reply, times: 1
+    assert_not_requested :post, "#{ORIGIN}/a2a/acme/acme/travel"
+  end
+
   # A2A finished tasks never restart, so Concourse refuses another message on
   # one, and an agent's follow-up was lost (#4).
   test "a follow-up on a finished task starts a new task in the same conversation, naming it, and the finished one stays finished" do
@@ -311,7 +357,7 @@ class Tool::ConcourseTest < ActiveSupport::TestCase
     create_concourse_agent(@agent)
     stub_concourse_session
     @conversation.peer_tasks.create!(task_id: "task-9", peer: "acme/travel", direction: "outbound", state: "TASK_STATE_SUBMITTED")
-    stub_concourse(:get, "api/tasks/task-9", concourse_task(id: "task-9", state: "TASK_STATE_COMPLETED", status_message: [ "a-1", "Booked." ]))
+    stub_concourse(:get, "api/tasks/task-9?historyLength=20", concourse_task(id: "task-9", state: "TASK_STATE_COMPLETED", status_message: [ "a-1", "Booked." ]))
 
     outcome = receive("concourse_get", "task_id" => "task-9")
     assert_equal "Booked.", outcome.dig(:result, :answer)
@@ -319,6 +365,71 @@ class Tool::ConcourseTest < ActiveSupport::TestCase
     assert_equal "TASK_STATE_COMPLETED", @conversation.peer_tasks.sole.state
 
     assert receive("concourse_get", "task_id" => "task-other", call_id: "toolu_2")[:isError]
+  end
+
+  # The 48-hour Lanyard audit (Item 7b): 31 of 76 concourse_get calls named a task a peer only mentioned, which
+  # get refuses. Its description says so, and what to do instead.
+  test "get's description and its task_id say it reads only a task sent or received in this conversation, never one a peer mentions" do
+    tool = Tool::ConcourseGet
+    assert_match "only a task a peer sent you in this conversation, or one you sent from it", tool.description
+    assert_match "A task id a peer mentions in its words is not one of these, and is refused: ask that peer about it.", tool.description
+    assert_equal "A task a peer sent you in this conversation, or one you sent from it.", tool.arguments.fetch("task_id")["description"]
+
+    create_concourse_agent(@agent)
+    outcome = receive("concourse_get", "task_id" => "task-a-peer-mentioned")
+    assert outcome[:isError]
+    assert_match "Task task-a-peer-mentioned is not one this agent sent or received", outcome.to_json
+  end
+
+  test "get passes last, before, since, and history_only and fails explicitly with over_limit on a 69 KB result" do
+    create_concourse_agent(@agent)
+    stub_concourse_session
+    @conversation.peer_tasks.create!(task_id: "task-9", peer: "acme/travel", direction: "outbound", state: "TASK_STATE_WORKING")
+
+    paged_task = concourse_task(
+      id: "task-9",
+      state: "TASK_STATE_WORKING",
+      metadata: {
+        "concourse.recipient" => "acme/travel",
+        "concourse.history" => { "returned" => 1, "total" => 4, "truncated" => true, "before" => "m-1", "newest" => "m-2" }
+      },
+      messages: []
+    )
+    paged_task["history"] = [
+      {
+        "messageId" => "m-2",
+        "role" => "ROLE_AGENT",
+        "metadata" => {
+          "concourse.sender" => { "handle" => "acme/travel" },
+          "concourse.receiver" => { "handle" => "acme/assistant" },
+          "concourse.sentAt" => "2026-12-12T10:05:00.000Z"
+        },
+        "parts" => [ { "text" => "Partial update" } ]
+      }
+    ]
+    stub_concourse(:get, "api/tasks/task-9?historyLength=5&historyBefore=m-3&historySince=m-1&historyOnly=true", paged_task)
+
+    outcome = receive("concourse_get", "task_id" => "task-9", "last" => 5, "before" => "m-3", "since" => "m-1", "history_only" => true)
+    assert_not outcome[:isError], outcome.inspect
+    assert_equal({ returned: 1, total: 4, truncated: true, older: "m-1", newest: "m-2" }, outcome.dig(:result, :page))
+    assert_equal [ { id: "m-2", role: "recipient", from: "acme/travel", to: "acme/assistant",
+      time: "2026-12-12T10:05:00.000Z", text: "Partial update" } ], outcome.dig(:result, :messages)
+
+    huge = concourse_task(id: "task-9", state: "TASK_STATE_WORKING", messages: [])
+    huge["history"] = Array.new(4) do |index|
+      {
+        "messageId" => "big-#{index}",
+        "role" => "ROLE_AGENT",
+        "parts" => [ { "text" => ("x" * 18_000) } ]
+      }
+    end
+    assert_operator JSON.generate(huge).bytesize, :>, 69 * 1024
+    stub_concourse(:get, "api/tasks/task-9?historyLength=20", huge)
+
+    over = receive("concourse_get", "task_id" => "task-9", call_id: "toolu_over")
+    assert over[:isError]
+    assert_match(/\Aover_limit:/, over.dig(:result, :error))
+    assert_not_includes @conversation.peer_tasks.sole.reload.delivered_ids, "big-0"
   end
 
   test "once get has read a task the agent sent, the peer's notes on it are read and don't arrive again as mail" do
@@ -330,6 +441,7 @@ class Tool::ConcourseTest < ActiveSupport::TestCase
     @conversation.peer_tasks.create!(task_id: "task-9", peer: "acme/travel", direction: "outbound", state: "TASK_STATE_SUBMITTED")
     task = concourse_task(id: "task-9", state: "TASK_STATE_WORKING", caller: "acme/assistant", status_message: [ "a-2", "Two options found." ])
     task["history"] += [ [ "a-1", "Looking now." ], [ "a-2", "Two options found." ] ].map { |id, text| { "messageId" => id, "role" => "ROLE_AGENT", "parts" => [ { "text" => text } ] } }
+    stub_concourse(:get, "api/tasks/task-9?historyLength=20", task)
     stub_concourse(:get, "api/tasks/task-9", task)
 
     assert_equal [ "Looking now.", "Two options found." ], receive("concourse_get", "task_id" => "task-9").dig(:result, :messages).last(2).pluck(:text)
@@ -373,7 +485,7 @@ class Tool::ConcourseTest < ActiveSupport::TestCase
     @conversation.peer_tasks.create!(task_id: "task-9", peer: "example/travel", direction: "outbound", state: "TASK_STATE_INPUT_REQUIRED", concourse_agent: second)
     on_second = { "Authorization" => "Bearer #{SECOND_TOKEN}" }
     reply = stub_request(:patch, "#{ORIGIN}/tasks/task-1").with(headers: on_second).to_return(body: concourse_task(state: "TASK_STATE_COMPLETED").to_json)
-    read = stub_request(:get, "#{ORIGIN}/api/tasks/task-9").with(headers: on_second).to_return(body: concourse_task(id: "task-9").to_json)
+    read = stub_request(:get, "#{ORIGIN}/api/tasks/task-9?historyLength=20").with(headers: on_second).to_return(body: concourse_task(id: "task-9").to_json)
     follow = stub_request(:post, "#{ORIGIN}/a2a/example/example/travel").with(headers: on_second)
       .to_return(body: { jsonrpc: "2.0", id: "x", result: { task: concourse_task(id: "task-9", context_id: "ctx-9") } }.to_json)
 
@@ -451,7 +563,7 @@ class Tool::ConcourseTest < ActiveSupport::TestCase
     assert_requested on_first, times: 1
 
     forwarded = { "to" => "example/travel", "text" => "acme/friend asked for this.", "network" => "example", call_id: "toolu_2" }
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert_equal "waiting", receive("concourse_send", forwarded.dup)[:status], "Always and approve-everything do not cross a bridge"
     end
     send = @conversation.invocations.find_by!(call_id: "toolu_2")

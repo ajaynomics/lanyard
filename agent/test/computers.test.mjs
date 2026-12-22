@@ -1,38 +1,37 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile, writeFile, mkdir, readdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, readdir, symlink } from 'node:fs/promises';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { connect, createServer as createTcpServer } from 'node:net';
 import { join, dirname } from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
-import { validComputer, offeredComputers, spritesComputers, spriteName, wakeSprite, screenScript, parseSize } from '../computers.mjs';
+import { localDaemon } from '@earendil-works/pi-env';
+import { boxdStandIn } from './boxd-stand-in.mjs';
+import { computerBridge, validComputer, offeredComputers, spritesComputers, spriteName, wakeSprite, screenScript, deskAction, parseSize, tuneSpritesBridges } from '../computers.mjs';
 import { fillSignIn } from '../sign-in.mjs';
 import { desktop } from '../desktop.mjs';
 import { failureReason } from '../runtime.mjs';
 import { getCurrentTools } from '@earendil-works/pi-ai/utils/transcript';
-import { spritesStandIn } from './sprites-stand-in.mjs';
+import { logOnFailure, spritesStandIn } from './sprites-stand-in.mjs';
 import { privateDir } from './processes.mjs';
+import { waitFor } from './wait-for.mjs';
+import { setTimeout as pause } from 'node:timers/promises';
 import { createRuntime, ownToolNames, TOOL_LIMIT } from '../runtime.mjs';
 import { railsStandIn, definition } from './rails-stand-in.mjs';
 import { scriptedProvider, fauxAssistantMessage as message, fauxToolCall as call } from './scripted-provider.mjs';
 
 const BRIDGE = join(dirname(fileURLToPath(import.meta.url)), '..', 'sprites-bridge.mjs');
-// A 300 ms boot limit stands for a Sprite whose relay never answers. The
-// bridge gives each platform request the same limit, which a loaded host can
-// miss, so these tests time only the wait for the relay: in the bridge they
-// start, a request's timeout never fires.
+// A 300 ms boot limit (tuneSpritesBridges, the bridge's --boot-ms) stands for
+// a Sprite whose relay never answers. The bridge gives each platform request
+// the same limit, which a loaded host can miss, so these tests time only the
+// wait for the relay: in the bridge they start, a request's timeout never fires.
 const RELAY_BOOT_LIMIT = {
-  SPRITES_BOOT_MS: '300',
   NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent('AbortSignal.timeout = () => new AbortController().signal;')}`
 };
-
-const eventually = async (check, ms = 5000) => {
-  const end = Date.now() + ms;
-  while (Date.now() < end) { if (await check()) return true; await new Promise(r => setTimeout(r, 25)); }
-  return false;
-};
+const shortBoot = t => { const untune = tuneSpritesBridges({ bootMs: 300 }); t.after(untune); return untune; };
 
 test('a computer is none, local, or a named sprite; anything else is refused', () => {
   assert.equal(validComputer(null), null);
@@ -81,7 +80,7 @@ test('with SPRITES_RELAY=connect a Sprite is reached through the platform, never
   const root = await privateDir('omakase-sprites-connect-');
   const api = await spritesStandIn(root);
   spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_RELAY: 'connect' });
-  const computers = spritesComputers({ token: api.token, image: api.image, onLog: () => {} });
+  const computers = spritesComputers({ token: api.token, image: api.image, onLog: logOnFailure(t) });
   t.after(async () => { computers.close(); await api.close(); });
 
   const env = await computers.env('ss-b7-c13');
@@ -97,8 +96,8 @@ test('with SPRITES_RELAY=connect a Sprite is reached through the platform, never
 test('a sprite computer with a size is made with it, and a start keeps the size it was made with', async t => {
   const root = await privateDir('omakase-sprites-size-');
   const api = await spritesStandIn(root);
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_IDLE_MS: '400' });
-  const computers = spritesComputers({ token: api.token, image: api.image, onLog: () => {} });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  const computers = spritesComputers({ idleMs: 400, token: api.token, image: api.image, onLog: logOnFailure(t) });
   t.after(async () => { computers.close(); await api.close(); });
 
   await computers.env('ss-b9-c1', { cpus: 4, memoryMib: 8192, diskMib: 16384 });
@@ -123,8 +122,8 @@ test('a self-serve sprite, said with idleStop, is made to sleep when idle; any o
     assert.equal(validComputer(bad), undefined, JSON.stringify(bad));
   const root = await privateDir('omakase-sprites-idle-');
   const api = await spritesStandIn(root);
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_IDLE_MS: '400' });
-  const computers = spritesComputers({ token: api.token, image: api.image, onLog: () => {} });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  const computers = spritesComputers({ idleMs: 400, token: api.token, image: api.image, onLog: logOnFailure(t) });
   t.after(async () => { computers.close(); await api.close(); });
 
   await computers.env('ss-b9-c3', undefined, { idleStop: true });
@@ -138,12 +137,12 @@ test('a self-serve sprite, said with idleStop, is made to sleep when idle; any o
 });
 
 test('the sidecar offers local only in trusted mode, and sprites only with a token and an image', () => {
-  assert.deepEqual({ ...offeredComputers({ execution: 'none' }) }, { local: false, sprites: false, ssh: false });
-  assert.deepEqual({ ...offeredComputers({ execution: 'trusted-local-single-tenant' }) }, { local: true, sprites: false, ssh: false });
-  assert.deepEqual({ ...offeredComputers({ execution: 'none', sprites: { token: '', image: 'i' } }) }, { local: false, sprites: false, ssh: false });
-  assert.deepEqual({ ...offeredComputers({ execution: 'none', sprites: { token: 't' } }) }, { local: false, sprites: false, ssh: false });
-  assert.deepEqual({ ...offeredComputers({ execution: 'none', sprites: { token: 't', image: 'i' } }) }, { local: false, sprites: true, ssh: false });
-  assert.deepEqual({ ...offeredComputers({ execution: 'none', ssh: { dir: '/rails/storage/agent/ssh' } }) }, { local: false, sprites: false, ssh: true });
+  assert.deepEqual({ ...offeredComputers({ execution: 'none' }) }, { local: false, sprites: false, boxd: false, ssh: false });
+  assert.deepEqual({ ...offeredComputers({ execution: 'trusted-local-single-tenant' }) }, { local: true, sprites: false, boxd: false, ssh: false });
+  assert.deepEqual({ ...offeredComputers({ execution: 'none', sprites: { token: '', image: 'i' } }) }, { local: false, sprites: false, boxd: false, ssh: false });
+  assert.deepEqual({ ...offeredComputers({ execution: 'none', sprites: { token: 't' } }) }, { local: false, sprites: false, boxd: false, ssh: false });
+  assert.deepEqual({ ...offeredComputers({ execution: 'none', sprites: { token: 't', image: 'i' } }) }, { local: false, sprites: true, boxd: false, ssh: false });
+  assert.deepEqual({ ...offeredComputers({ execution: 'none', ssh: { dir: '/rails/storage/agent/ssh' } }) }, { local: false, sprites: false, boxd: false, ssh: true });
   assert.throws(() => spritesComputers({}), /sprites_token_required/);
   assert.throws(() => spritesComputers({ token: 't' }), /sprites_image_required/);
 });
@@ -155,13 +154,82 @@ function spritesEnv(t, values) {
   t.after(() => { for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
 }
 
+// A boxd machine's daemon is an exec stream boxd sees as a connection to it, and pi-env pings
+// down it every five seconds, so while it is open the machine is never idle and never sleeps
+// As a Sprite's, the bridge closes it once no
+// request has been in flight for its idle time; work running longer keeps it.
+test('a boxd computer\'s daemon stream closes when idle, and stays open while work runs past its idle time', async t => {
+  const api = await boxdStandIn({ machineEnv: await (async () => {
+    const dir = await privateDir('omakase-boxd-daemon-');
+    await symlink(localDaemon(), join(dir, 'pi-env'));
+    return { PATH: `${dir}:${dirname(process.execPath)}:/usr/bin:/bin` };
+  })() });
+  spritesEnv(t, { BOXD_BASE_URL: api.url, BOXD_API_KEY: api.token, SPRITES_IMAGE: api.image });
+  const computers = spritesComputers({ idleMs: 200, token: api.token, image: api.image, bridge: computerBridge('boxd'), onLog: logOnFailure(t) });
+  t.after(async () => { computers.close(); await api.close(); });
+
+  const env = await computers.env('ss-b11-c1');
+  let output = '';
+  // A second, five times its idle time, with a request in flight throughout.
+  const ran = await env.exec('sleep 1; printf done', { onOutput: text => { output += text; } }, ctx);
+  assert.equal(ran.ok, true, JSON.stringify(ran));
+  assert.deepEqual([ran.value.exitCode, output], [0, 'done']);
+
+  await waitFor(() => api.streams() === 0, 5000, 'the daemon stream stayed open when idle, keeping the machine awake', 25);
+  // And its bridge is gone, so the next request starts a new one (as the Sprite's test below).
+  await waitFor(async () => (await bridgesRunning()).length === 0, 5000, 'the idle bridge did not exit', 25);
+  const again = await env.exec('printf again', { onOutput: () => {} }, ctx);
+  assert.equal(again.ok, true, 'the next request opens it again');
+});
+
+// The sidecar, not the bridge, says when a daemon connection is idle, and lets it go before the
+// bridge is stopped, so the next request starts a new bridge. When the bridge decided, a request
+// sent as it went went to it and was lost, however slowly its exit was seen.
+test('a request after a computer\'s idle time reaches a new bridge, never one on its way out', async t => {
+  const api = await boxdStandIn({ machineEnv: await (async () => {
+    const dir = await privateDir('omakase-boxd-linger-');
+    await symlink(localDaemon(), join(dir, 'pi-env'));
+    return { PATH: `${dir}:${dirname(process.execPath)}:/usr/bin:/bin` };
+  })() });
+  spritesEnv(t, { BOXD_BASE_URL: api.url, BOXD_API_KEY: api.token, SPRITES_IMAGE: api.image });
+  // The real bridge, under one that is slow to go once it has stopped: as a loaded host is to reap it.
+  const dir = await privateDir('omakase-boxd-lingering-bridge-');
+  const bridge = join(dir, 'boxd-bridge.mjs');
+  await writeFile(bridge, `import { spawn } from 'node:child_process';
+const child = spawn(process.execPath, [${JSON.stringify(computerBridge('boxd'))}, ...process.argv.slice(2)], { stdio: 'inherit' });
+process.on('SIGTERM', () => child.kill('SIGTERM'));
+child.on('exit', code => setTimeout(() => process.exit(code ?? 1), process.argv.includes('serve') ? 1000 : 0));
+`);
+  const computers = spritesComputers({ idleMs: 200, token: api.token, image: api.image, bridge, onLog: logOnFailure(t) });
+  t.after(async () => { computers.close(); await api.close(); });
+
+  const env = await computers.env('ss-b11-c2');
+  assert.equal((await env.exec('printf one', { onOutput: () => {} }, ctx)).ok, true);
+  await waitFor(() => api.streams() === 0, 5000, 'the daemon stream stayed open when idle', 25);
+  let output = '';
+  const again = await env.exec('printf again', { onOutput: text => { output += text; } }, ctx);
+  assert.equal(again.ok, true, JSON.stringify(again));
+  assert.equal(output, 'again');
+});
+
+// The computer bridges this process runs, by their command lines.
+async function bridgesRunning() {
+  const found = [];
+  for (const pid of await children()) {
+    const line = await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(error => { if (PROC_GONE.has(error.code)) return ''; throw error; });
+    if (line.includes('-bridge.mjs')) found.push(pid);
+  }
+  return found;
+}
+
 // This process's children, zombies included: a child stays one until Node
 // reaps it, and Node runs its exit handlers as it reaps it.
+const PROC_GONE = new Set(['ENOENT', 'ESRCH', 'EACCES']);
 async function children() {
   const found = [];
-  for (const pid of await readdir('/proc').catch(() => [])) {
+  for (const pid of await readdir('/proc')) {
     if (!/^\d+$/.test(pid)) continue;
-    const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => '');
+    const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(error => { if (PROC_GONE.has(error.code)) return ''; throw error; });
     if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]) === process.pid) found.push(Number(pid));
   }
   return found;
@@ -173,8 +241,8 @@ test('a sprite computer: created once with the image, relay secret and settings;
   const root = await privateDir('omakase-sprites-');
   // The spawner holds these by mistake: what it starts gets a fixed environment, so never them.
   const api = await spritesStandIn(root, { spawnerEnv: { SPRITE_RELAY_SECRET: 'f'.repeat(64), PI_DESKTOP_TOKEN: 'e'.repeat(64) } });
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_IDLE_MS: '400' });
-  const computers = spritesComputers({ token: api.token, image: api.image, onLog: () => {} });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  const computers = spritesComputers({ idleMs: 400, token: api.token, image: api.image, onLog: logOnFailure(t) });
   t.after(async () => { computers.close(); await api.close(); });
 
   const env = await computers.env('ss-b7-c12');
@@ -205,12 +273,12 @@ test('a sprite computer: created once with the image, relay secret and settings;
   assert.equal(api.log.filter(line => line === 'POST /v1/sprites').length, 1);
 
   // Idle: the bridge disconnects, so nothing of ours keeps the Sprite awake.
-  assert.ok(await eventually(() => api.connections() === 0), 'disconnects when idle');
+  await waitFor(() => api.connections() === 0, 5000, 'bridge did not disconnect when idle', 25);
   // The socket closes just before the bridge exits. Wait until Node has reaped
   // it, which is when pi-env sees the exit: a fixed wait let a loaded host's
   // next request go to the dying bridge and fail as a lost connection.
   const { relay, spawner } = api.sprites.get('ss-b7-c12');
-  assert.ok(await eventually(async () => (await children()).every(pid => pid === relay.pid || pid === spawner.pid)), 'the bridge has exited');
+  await waitFor(async () => (await children()).every(pid => pid === relay.pid || pid === spawner.pid), 5000, 'bridge process did not exit', 25);
   // The platform stops it later; the next request starts it again, files kept.
   await api.stop('ss-b7-c12');
   const again = await computers.env('ss-b7-c12');
@@ -227,8 +295,8 @@ test('a sprite name is the agent\'s prefix and the conversation id, within the p
 test('the relay closes a connection without the secret before any daemon starts', async t => {
   const root = await privateDir('omakase-sprites-relay-');
   const api = await spritesStandIn(root);
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_IDLE_MS: '400' });
-  const computers = spritesComputers({ token: api.token, image: api.image, onLog: () => {} });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  const computers = spritesComputers({ idleMs: 400, token: api.token, image: api.image, onLog: logOnFailure(t) });
   t.after(async () => { computers.close(); await api.close(); });
   await computers.env('ss-b9-c1');
   const { port } = api.sprites.get('ss-b9-c1');
@@ -247,7 +315,7 @@ test('a sprite computer is refused without a valid token, or with an image the p
   const api = await spritesStandIn(root);
   for (const [token, image] of [['wrong-token', api.image], [api.token, 'registry.example/acme/other:1']]) {
     spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: token, SPRITES_IMAGE: image });
-    const computers = spritesComputers({ token, image, onLog: () => {} });
+    const computers = spritesComputers({ token, image, onLog: logOnFailure(t) });
     await assert.rejects(computers.env('ss-b8-c1'));
     computers.close();
   }
@@ -265,7 +333,7 @@ test('an agent whose definition names a sprite runs its shell on its own Sprite,
     ...scriptedProvider([message(call('bash', { command: 'pwd > where.txt' }), { stopReason: 'toolUse' }), message('done')]),
     authorize: async scope => ({ ...scope, allowed: true, cwd }), invoke: rails.invoke, onComputerLog: () => {} });
   t.after(async () => { await runtime.close(); await api.close(); });
-  assert.deepEqual({ ...runtime.offered }, { local: false, sprites: true, ssh: false });
+  assert.deepEqual({ ...runtime.offered }, { local: false, sprites: true, boxd: false, ssh: false });
   const scope = { actorId: 'alice', workspaceId: 'one' };
   const { id } = await runtime.create({ ...scope, requestId: 'create' });
   const sub = await runtime.submit(id, { ...scope, requestId: 'shell', content: 'where are you?',
@@ -367,6 +435,7 @@ test('a sprite that misses its boot limit is tried again and the agent answers; 
   const slow = new Set(['ss-b8', 'ss-b6']);
   const api = await spritesStandIn(root, { unhealthy: name => slow.has(name.replace(/-c[0-9]+$/, '')) });
   spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, ...RELAY_BOOT_LIMIT });
+  shortBoot(t);
   const cwd = await privateDir('omakase-sprites-slow-bot-');
   const logged = [];
   const runtime = await createRuntime({ storePath: join(cwd, 'state.sqlite'), sprites: { token: api.token, image: api.image }, limits: { maxRetries: 0 } }, {
@@ -398,22 +467,96 @@ test('a sprite that misses its boot limit is tried again and the agent answers; 
   assert.equal(logged.join('').match(/did not start its relay in time/g)?.length, 3, 'tried three times');
 });
 
+// This process's child running `wake` for this Sprite, by its command line.
+const bridgeOf = name => Number(readdirSync('/proc').find(pid => {
+  if (!/^\d+$/.test(pid)) return false;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1] === String(process.pid) &&
+      readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').slice(1, 4).join(' ') === `${BRIDGE} ${name} wake`;
+  } catch (error) {
+    if (PROC_GONE.has(error.code)) return false;
+    throw error;
+  }
+}));
+
+const procState = pid => {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0];
+  } catch (error) {
+    if (PROC_GONE.has(error.code)) return null;
+    throw error;
+  }
+};
+
+// A wake's bridge that stops, as a frozen process does, is stopped once it
+// outlives the boot limit and its relay's checks: that wake fails, said, and
+// the one waiting its turn behind it runs (#764).
+test('a wake whose bridge is stuck past its boot limit fails as wake_timed_out, and the next wake then runs', async t => {
+  const name = 'ss-stuck-c1';
+  let frozenPid = null;
+  let slow = true, lookups = 0;
+  let first, next;
+  // The first wake's lookup outlasts its boot limit and grace, as on a loaded
+  // host, so only the bridge that wake spawned may be frozen, never the next's.
+  const api = await spritesStandIn(await privateDir('omakase-sprites-stuck-'), { lookup: () => lookups++ === 0 && pause(1000), unhealthy: () => slow });
+  // Time only the relay wait, as the other boot-limit tests do: a loaded host's
+  // slow create or health request must not trip AbortSignal.timeout(bootMs)
+  // before SIGSTOP freezes the bridge.
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, ...RELAY_BOOT_LIMIT });
+  const untune = shortBoot(t);
+  t.after(async () => {
+    if (frozenPid && procState(frozenPid) === 'T') {
+      try { process.kill(frozenPid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+    await api.close();
+    await Promise.allSettled([first, next].filter(Boolean));
+  });
+  const timerSpy = t.mock.method(globalThis, 'setTimeout');
+  const said = [];
+  first = wakeSprite(name, undefined, { onLog: line => said.push(line), graceMs: 500 });
+  await waitFor(() => bridgeOf(name) > 0, 5000, `no wake bridge for ${name}`, 5);
+  frozenPid = bridgeOf(name);
+  process.kill(frozenPid, 'SIGSTOP');
+  await waitFor(() => procState(frozenPid) === 'T', 5000, `bridge ${frozenPid} did not stop`, 5);
+  next = wakeSprite(name);
+  let bound;
+  try {
+    await assert.rejects(
+      Promise.race([first, new Promise((_, reject) => {
+        bound = setTimeout(() => reject(new Error('wake did not time out within short grace')), 10000);
+      })]),
+      { message: 'wake_timed_out' }
+    );
+  } finally {
+    clearTimeout(bound);
+  }
+  assert.match(said.join(''), new RegExp(`^sprites-bridge wake ${name} stopped: still running after its boot limit and 0\\.5 s:\\n`));
+  await assert.rejects(next, { message: /did not start its relay in time/ });
+  assert.ok(timerSpy.mock.calls.some(call => call.arguments[1] === 300 + 60000),
+    'default wakeSprite keeps the full 60 s grace beyond its boot limit');
+  // With graceMs: 0 and the default boot limit, the boot limit alone still covers a normal wake.
+  slow = false;
+  untune();
+  delete process.env.NODE_OPTIONS;
+  await wakeSprite(name, undefined, { graceMs: 0 });
+});
+
 // A run its computer stopped is run again when Rails asks (Conversation::ComputerRetry),
 // on the thread as it stands: the person's message, not yet answered, is
 // answered, and sent nowhere twice. Only a run its computer stopped.
-// Quarantined: flaky on main (timed out after 20 s waiting for the resumed run). Owner: core, hunting its cause on
-// fix/computer-retry-resume, which removes this skip.
-test('a run its computer stopped runs again on the same message when Rails asks, once its computer starts',
-  { skip: 'quarantined: flaky on main (20 s wait for the resumed run); owner core, fix/computer-retry-resume' }, async t => {
+test('a run its computer stopped runs again on the same message when Rails asks, once its computer starts', async t => {
   const root = await privateDir('omakase-sprites-again-');
-  let slow = true;
-  const api = await spritesStandIn(root, { unhealthy: () => slow });
+  let slow = true, bootPolls = 0;
+  const api = await spritesStandIn(root, { unhealthy: () => slow || (bootPolls > 0 && bootPolls-- > 0) });
   spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, ...RELAY_BOOT_LIMIT });
+  const untune = shortBoot(t);
   const cwd = await privateDir('omakase-sprites-again-bot-');
   const seen = [];
   const runtime = await createRuntime({ storePath: join(cwd, 'state.sqlite'), sprites: { token: api.token, image: api.image }, limits: { maxRetries: 0 } }, {
     ...scriptedProvider([context => { seen.push(context.messages.filter(m => m.role === 'user').length); return message('answered'); }, message('never')]),
-    authorize: async scope => ({ ...scope, allowed: true, cwd }), invoke: railsStandIn().invoke, computerRetryMs: [], onComputerLog: () => {} });
+    authorize: async scope => ({ ...scope, allowed: true, cwd }), invoke: railsStandIn().invoke, computerRetryMs: [], onComputerLog: logOnFailure(t) });
   t.after(async () => { await runtime.close(); await api.close(); });
   const scope = { actorId: 'alice', workspaceId: 'one' };
   const { id } = await runtime.create({ ...scope, requestId: 'create' });
@@ -421,9 +564,14 @@ test('a run its computer stopped runs again on the same message when Rails asks,
   await (await runtime.harness.submission(sub.id, ctx)).wait(ctx);
   assert.deepEqual((await runtime.snapshot(id, scope)).failure, { reason: 'computer_unavailable' });
 
+  // A normal Sprite boot taking >300 ms (two health polls) after recovery must
+  // not trip the 300 ms test boot limit that forced the first failure.
   slow = false;
+  bootPolls = 1;
+  untune();
+  delete process.env.NODE_OPTIONS;
   assert.deepEqual(await runtime.continueAfterComputer(id, scope), { continued: true });
-  assert.ok(await eventually(async () => (await runtime.snapshot(id, scope)).status === 'done', 20000));
+  await waitFor(async () => (await runtime.snapshot(id, scope)).status === 'done', 20000, 'continued conversation did not reach done', 25);
   assert.deepEqual(seen, [1], 'the one message, answered once');
   // Nothing stopped it now: asked again, nothing runs.
   assert.deepEqual(await runtime.continueAfterComputer(id, scope), { continued: false });
@@ -529,19 +677,26 @@ async function fakeDesk(token) {
   return { seen, port: server.address().port, close: () => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }) };
 }
 
-// Quarantined: flaky on main ("did not start within 20 s"). Owner: core, hunting its cause on fix/sidecar-says-why,
-// which removes this skip.
-test('the desktop tool reaches the screen through the relay, which alone adds the bearer; nothing runs on the computer',
-  { skip: 'quarantined: flaky on main (did not start within 20 s); owner core, fix/sidecar-says-why' }, async t => {
+test('the desktop tool reaches the screen through the relay, which alone adds the bearer; nothing runs on the computer', async t => {
   const root = await privateDir('omakase-sprites-desk-');
   const bearer = 'd'.repeat(64);
   const desk = await fakeDesk(bearer);
   // The screen's browser, which a desktop action on a Sprite just made waits for.
-  const devtools = createHttpServer((request, response) => response.writeHead(404).end());
+  let devtoolsRequests = 0;
+  const devtools = createHttpServer((request, response) => { devtoolsRequests++; response.writeHead(404).end(); });
   await new Promise(resolve => devtools.listen(0, '127.0.0.1', resolve));
-  const api = await spritesStandIn(root, { guestEnv: { SPRITE_DESK_PORT: String(desk.port), PI_DESKTOP_TOKEN: bearer } });
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_CDP_PORT: String(devtools.address().port) });
-  t.after(async () => { await api.close(); await desk.close(); devtools.close(); });
+  const devtoolsPort = devtools.address().port;
+  const api = await spritesStandIn(root, { guestEnv: { PI_DESKTOP_TOKEN: bearer }, relayArgs: ['--desk-port', String(desk.port)] });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  t.after(tuneSpritesBridges({ cdpPort: String(devtoolsPort) }));
+  t.after(async () => {
+    if (!t.passed) {
+      t.diagnostic(`desktop relay context: devtoolsPort=${devtoolsPort} devtoolsRequests=${devtoolsRequests} deskPort=${desk.port} deskSeen=${desk.seen.length} apiUrl=${api.url} apiLog=${JSON.stringify(api.log)}`);
+    }
+    await api.close();
+    await desk.close();
+    devtools.close();
+  });
   const env = { id: 'sprites:ss-b4-c2', exec: async () => { throw new Error('the desktop ran a command on the computer'); } };
 
   const result = await desktop.execute({ action: 'click', x: 10, y: 20 }, { env }, ctx);
@@ -564,6 +719,33 @@ test('the desktop tool reaches the screen through the relay, which alone adds th
   // A desk that is down is an error, not a fallback onto the computer.
   await desk.close();
   await assert.rejects(desktop.execute({ action: 'screenshot' }, { env }, ctx), /The screen is not running/);
+});
+
+test('a screen readiness probe recovers when its first DevTools connection stalls without answering', async t => {
+  const root = await privateDir('omakase-sprites-probe-stall-');
+  const bearer = 'd'.repeat(64);
+  const desk = await fakeDesk(bearer);
+  let attempts = 0;
+  const stalled = [];
+  const devtools = createHttpServer((request, response) => {
+    if (++attempts === 1) { stalled.push(request.socket); return; }
+    response.writeHead(404).end();
+  });
+  await new Promise(resolve => devtools.listen(0, '127.0.0.1', resolve));
+  const api = await spritesStandIn(root, { guestEnv: { PI_DESKTOP_TOKEN: bearer }, relayArgs: ['--desk-port', String(desk.port)] });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  t.after(tuneSpritesBridges({ cdpPort: String(devtools.address().port), screenWaitMs: '3000' }));
+  t.after(async () => {
+    for (const socket of stalled) socket.destroy();
+    await api.close();
+    await desk.close();
+    devtools.close();
+  });
+  const env = { id: 'sprites:ss-b4-c2s', exec: async () => { throw new Error('the desktop ran a command on the computer'); } };
+
+  const result = await desktop.execute({ action: 'screenshot' }, { env }, ctx);
+  assert.equal(result.output[0].text, 'captured (1280x800)');
+  assert.ok(attempts >= 2, `expected probe to abort stalled attempt and retry, got ${attempts}`);
 });
 
 // The old relay destroys an AGENT-DESK connection with the action line still
@@ -668,14 +850,16 @@ test('a screen script runs through the relay\'s AGENT-BROWSER, with only its sig
   const devtools = createHttpServer((request, response) => response.end());
   await new Promise(resolve => devtools.listen(0, '127.0.0.1', resolve));
   const cdpToken = 'c'.repeat(64);
-  const api = await spritesStandIn(root, { browserEnv: { SPRITE_SPAWN_SCRIPTS: script, SPRITE_CDP_TOKEN: cdpToken, SPRITE_CDP_PORT: String(devtools.address().port) } });
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_CDP_PORT: String(devtools.address().port) });
+  const api = await spritesStandIn(root, { browserEnv: { SPRITE_SPAWN_SCRIPTS: script, SPRITE_CDP_TOKEN: cdpToken }, browserArgs: ['--cdp-port', String(devtools.address().port)] });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  t.after(tuneSpritesBridges({ cdpPort: String(devtools.address().port) }));
   t.after(async () => { await api.close(); devtools.close(); });
 
   let out = '';
   const ran = await screenScript('ss-b6-c1', ['node', script, 'one'], { env: { AGENT_SIGN_IN: '{"password":"made-up"}', OTHER: 'x', NODE_OPTIONS: '--require=/tmp/x.js' },
     onOutput: (text, _ctx, info) => { if (info.stream === 'stdout') out += text; } });
-  assert.deepEqual(ran, { ok: true, value: { exitCode: 0 } });
+  // woke: the bridge made, so woke, the Sprite for this first call, and finds it running at the last.
+  assert.deepEqual(ran, { ok: true, value: { exitCode: 0, woke: true } });
   assert.deepEqual(JSON.parse(out).seen, { AGENT_CDP: `http://127.0.0.1:${devtools.address().port}/${cdpToken}`, AGENT_SIGN_IN: '{"password":"made-up"}', args: ['one'] });
 
   // The sign-in tool goes this way, never through the agent's exec.
@@ -697,7 +881,7 @@ test('a screen script runs through the relay\'s AGENT-BROWSER, with only its sig
   await new Promise(resolve => devtools.close(resolve));
   out = '';
   const unheld = await screenScript('ss-b6-c1', ['node', script], { onOutput: (text, _ctx, info) => { if (info.stream === 'stdout') out += text; } });
-  assert.deepEqual(unheld, { ok: true, value: { exitCode: 3 } });
+  assert.deepEqual(unheld, { ok: true, value: { exitCode: 3, woke: false } });
   assert.equal(out, '');
 });
 
@@ -733,4 +917,39 @@ test('a Sprite made before AGENT-BROWSER, whose relay closes it unanswered, is t
   assert.notEqual(failed.error?.code, 'key_refused', 'a reset is a failure, never a refused key');
   assert.equal((await useSignIn()).isError, true);
   assert.deepEqual(ran, []);
+});
+
+test('wokenFirst reports wake failure through logError with class and sprite name only before starting the action', async () => {
+  const reported = [];
+  let errorCode = 'ETIMEDOUT';
+  try {
+    await deskAction('sw-fail-c1', { action: 'screenshot' }, {
+      timeoutMs: 200,
+      wake: async () => { throw Object.assign(new TypeError('wake_secret_canary'), { code: errorCode }); },
+      logError: (line, opts) => reported.push({ line: String(line), category: opts?.category })
+    });
+  } catch {}
+  assert.equal(reported.length, 1, JSON.stringify(reported));
+  assert.equal(reported[0].category, 'sprite_wake_failed');
+  assert.ok(reported[0].line.includes('sw-fail-c1') && reported[0].line.includes('TypeError: '), reported[0].line);
+});
+
+test('spritesComputers.env aborts link.info when its signal aborts mid-flight', async t => {
+  const { promise: hit, resolve: markHit } = Promise.withResolvers();
+  const server = createHttpServer((req, res) => { markHit(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  spritesEnv(t, { SPRITES_URL: `http://127.0.0.1:${server.address().port}`, SPRITES_TOKEN: 'synthetic-token', SPRITES_IMAGE: 'registry.example/agent:1' });
+  const computers = spritesComputers({ token: 'synthetic-token', image: 'registry.example/agent:1', onLog: () => {} });
+  t.after(() => { computers.close(); server.closeAllConnections?.(); server.close(); });
+  const ac = new AbortController();
+  const pending = computers.env('ss-c2-c1', undefined, { signal: ac.signal });
+  pending.catch(() => {});
+  await hit;
+  ac.abort(new Error('cancel_c2'));
+  const outcome = await Promise.race([
+    pending.then(() => 'resolved', error => ({ rejected: error })),
+    new Promise(resolve => setTimeout(() => resolve('hung'), 500))
+  ]);
+  assert.notEqual(outcome, 'hung', 'env() ignored abort signal');
+  assert.equal(outcome.rejected?.code, 'aborted');
 });

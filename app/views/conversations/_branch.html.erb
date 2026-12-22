@@ -1,4 +1,4 @@
-<%# locals: (conversation:, tree:, current:, selected:, collapsed:, owner:) -%>
+<%# locals: (conversation:, tree:, current:, selected:, collapsed:, owner:, current_helper: nil) -%>
 <% agent = conversation.agent %>
 <% children = tree.reports(conversation) %>
 <% expanded = selected.include?(agent.id) || !collapsed.include?(agent.id.to_s) %>
@@ -7,7 +7,7 @@
       style: ("--tree-offset: #{tree.depth(conversation)}" if manager) do %>
   <%# In the phone app, holding the row opens its menu as the app's own sheet (native--context-menu). -%>
   <%= tag.div class: "tree-row", data: { controller: "native--context-menu", native__context_menu_title_value: agent.to_s, action: context_menu_hold } do %>
-    <%= render "conversations/conversation", conversation: conversation, current: current, waiting: tree.waiting(conversation), waiting_for: tree.waiting_for(conversation) %>
+    <%= render "conversations/conversation", conversation: conversation, current: (current unless current_helper), waiting: tree.waiting(conversation), waiting_for: tree.waiting_for(conversation) %>
     <%= render "conversations/row_menu", conversation: conversation, owner: owner %>
     <% if children.any? %>
       <% waiting = tree.waiting_below(conversation) %>
@@ -19,6 +19,10 @@
       <span class="tree-manager">Reports to <%= manager %></span>
     <% end %>
   <% end %>
+  <% unless agent.workspace.self_serve? %>
+    <% branch_helpers = (tree.helpers(conversation) + ([ current_helper ] if current_helper&.conversation_id == conversation.id).to_a).uniq(&:id) %>
+    <%= render "conversations/helper_list", conversation: conversation, helpers: branch_helpers, current_helper: current_helper %>
+  <% end %>
   <% if children.any? %>
     <%= tag.details open: expanded, data: { action: "toggle->reporting-tree#remember", group: agent.id, was_open: expanded, name: agent.name } do %>
       <%= tag.summary class: "button tree-control tree-toggle", title: pluralize(children.size, "direct report"), data: { variant: "ghost", size: "icon" },
@@ -28,7 +32,7 @@
       <% end %>
       <%= tag.ul id: dom_id(agent, :reports), class: "tree-children" do %>
         <%= render partial: "conversations/branch", collection: children, as: :conversation,
-              locals: { tree: tree, current: current, selected: selected, collapsed: collapsed, owner: owner } %>
+              locals: { tree: tree, current: current, current_helper: current_helper, selected: selected, collapsed: collapsed, owner: owner } %>
       <% end %>
     <% end %>
   <% end %>

@@ -102,12 +102,16 @@ class Push::DeviceTest < ActiveSupport::TestCase
   test "a device Apple says is gone is forgotten; a failure on the way is not" do
     with_apns do
       with_apple(->(**) { DurableAssistants::Apns::Response.new(500, "InternalServerError") }) do
-        assert_equal :failed, @device.deliver({ title: "Iris", url: "/" }).outcome
+        assert_error_reported(RuntimeError) do
+          assert_equal :failed, @device.deliver({ title: "Iris", url: "/" }).outcome
+        end
       end
       assert Push::Device.exists?(@device.id) # tenancy-ok: test checks the one row it made
 
       with_apple(->(**) { DurableAssistants::Apns::Response.new(410, "Unregistered") }) do
-        assert_equal :expired, @device.deliver({ title: "Iris", url: "/" }).outcome
+        assert_no_error_reported do
+          assert_equal :expired, @device.deliver({ title: "Iris", url: "/" }).outcome
+        end
       end
       assert_not Push::Device.exists?(@device.id) # tenancy-ok: test checks the one row it made
     end
@@ -133,6 +137,25 @@ class Push::DeviceTest < ActiveSupport::TestCase
       DurableAssistants::Apns.singleton_class.alias_method :post, :real_post
     end
     travel(1.second) { with_apns { assert_minted_now } }
+  end
+
+  test "this_session matches only the device whose session_digest is the session's private id, never a nil-digest device" do
+    session_box = Struct.new(:id)
+    this_id = Rack::Session::SessionId.new("a" * 32)
+    other_id = Rack::Session::SessionId.new("b" * 32)
+    unknown_id = Rack::Session::SessionId.new("c" * 32)
+
+    assert_nil @device.session_digest
+    mine = @robin.push_devices.create!(token: "cd" * 32, environment: "sandbox", session_digest: this_id.private_id)
+    @robin.push_devices.create!(token: "ef" * 32, environment: "sandbox", session_digest: other_id.private_id)
+
+    assert_equal this_id.private_id, Push::Device.digest(session_box.new(this_id))
+    assert_not_equal this_id.public_id, Push::Device.digest(session_box.new(this_id))
+    assert_nil Push::Device.digest(session_box.new(nil))
+
+    assert_nil @robin.push_devices.this_session(session_box.new(nil)), "a session with no id never matches a nil-digest device"
+    assert_equal mine, @robin.push_devices.this_session(session_box.new(this_id))
+    assert_nil @robin.push_devices.this_session(session_box.new(unknown_id))
   end
 
   private

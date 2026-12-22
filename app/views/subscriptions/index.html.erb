@@ -2,6 +2,9 @@
 
 <header class="settings__header"><h1>Models</h1></header>
 <p class="muted">Your agents reach their models through subscriptions signed in here, once each, or Claude through an API key saved here. Each agent’s model says which it uses; one never stands in for another. They are shared by every person’s agents.</p>
+<% if Current.workspace&.owner == Current.user %>
+  <p><%= link_to "Add your own gateway", workspace_credentials_path(Current.workspace) %></p>
+<% end %>
 <%# Named in full: Subscriptions::LoginsController renders this page too. %>
 <%= render partial: "subscriptions/subscription", collection: @subscriptions %>
 <%= render partial: "subscriptions/api_key", collection: @api_keys %>

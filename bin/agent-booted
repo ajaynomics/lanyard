@@ -1,0 +1,8 @@
+#!/bin/sh
+# The agent role's Docker health check (config/deploy.*.yml): has this container's own bin/agent-container booted,
+# waiting for the store or serving? Not whether the sidecar is ready. Kamal starts the new container and waits for
+# this before it stops the old one, which holds the store until then, so readiness would never come.
+# Docker runs it inside the container it checks, and the file is outside the shared volume, so it is that container's
+# own: another container's socket can never pass it.
+pid=$(cat "${AGENT_BOOTED_FILE:-/tmp/agent-container.booted}" 2>/dev/null) || exit 1
+[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null

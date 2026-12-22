@@ -23,13 +23,15 @@ class SignInPageTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "in the paperwork look, the front door is light only" do
+  test "in the paperwork look, the front door and the public pages are light only" do
     in_paperwork do
-      [ sign_in_path ].each do |path|
-        get path
-        assert_select "meta[name=theme-color]", 1, path
-        assert_select "meta[name=theme-color][content=?]", "#faf6ee", 1, path
-        assert_select "meta[name=color-scheme][content=light]", 1, path
+      with_setting(:app, :legal_dir, "test/fixtures/files/legal") do
+        [ sign_in_path, terms_path, privacy_path ].each do |path|
+          get path
+          assert_select "meta[name=theme-color]", 1, path
+          assert_select "meta[name=theme-color][content=?]", "#faf6ee", 1, path
+          assert_select "meta[name=color-scheme][content=light]", 1, path
+        end
       end
     end
   end

@@ -186,3 +186,19 @@ test('through the ChatGPT subscription: the bearer and the account id from the t
   assert.equal(sent.body.instructions, undefined);
   assert.deepEqual(sent.body.input[0], { role: 'developer', content: 'You are an assistant.' });
 });
+
+test('openaiCodexOAuthProtocol logs exchange status and transport error class without leaking tokens, codes or verifiers', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+  const code = 'codex-secret-code', verifier = 'codex-secret-verifier', rt = 'rt_secret_refresh_leak';
+
+  const refused = openaiCodexOAuthProtocol({ dispatch: async () => new Response(`bad ${rt}`, { status: 401 }) });
+  await assert.rejects(refused.exchange({ code, verifier }), /OAuth outcome unconfirmed/);
+  assert.ok(errors.some(line => /openai-codex-oauth: token exchange failed \(Error HTTP 401\)/.test(line)), errors.join('\n'));
+
+  errors.length = 0;
+  const netFail = openaiCodexOAuthProtocol({ dispatch: async () => { throw new TypeError(`failed with ${rt}`); } });
+  await assert.rejects(netFail.refresh(rt), /OAuth outcome unconfirmed/);
+  assert.ok(errors.some(line => /openai-codex-oauth: token exchange failed \(TypeError\)/.test(line)), errors.join('\n'));
+  assert.equal(errors.some(line => line.includes(rt) || line.includes(code) || line.includes(verifier)), false, errors.join('\n'));
+});

@@ -213,6 +213,22 @@ class InstallConnectorsTest < ActionDispatch::IntegrationTest
       "plain http inside the host is only for an address the office names"
   end
 
+  test "steady-state lookup install connector runs no core_connectors DELETE when none exist" do
+    stub_mcp_server(url: WIKI, tools: %w[ search ].map { mcp_tool(it) })
+    Rails.application.config.x.install_connectors[:wiki][:loaded] = false
+    alice = install_owner
+    wiki = alice.mcp_servers.sole
+    InstallConnectorsJob.perform_now
+    assert_empty alice.agents.sole.core_connectors.reload
+
+    assert_no_queries_match(/DELETE FROM "core_connectors"/) { InstallConnectorsJob.perform_now }
+
+    alice.agents.sole.core_connectors.create!(mcp_server: wiki)
+    InstallConnectorsJob.perform_now
+    assert_empty alice.agents.sole.core_connectors.reload
+    assert_no_queries_match(/DELETE FROM "core_connectors"/) { InstallConnectorsJob.perform_now }
+  end
+
   private
     # The office's owner (OFFICE__OWNER_EMAIL), with the wiki turned on in their own workspace.
     def install_owner

@@ -4,11 +4,13 @@ class Agent::ReportingInstructions
   end
 
   def to_s
-    manager = @agent.manager
-    reports = @agent.reports.order(:name, :id).to_a
+    manager = @agent.parent_id ? @agent.workspace.agents.includes(:concourse_agents, :workspace).find_by(id: @agent.parent_id) : nil
+    reports = @agent.reports.includes(:concourse_agents, :workspace, :workspace_setup).order(:name, :id).to_a
     return "" unless manager || reports.any?
 
-    lines = [ ("Manager: #{peer(manager)}" if manager), *reports.map { |report| "Direct report: #{peer(report)}#{first_turn_id(report)}" } ]
+    home = @agent.workspace.concourse_home
+    ours = filter_identities(@agent.concourse_agents.admitted, home)
+    lines = [ ("Manager: #{peer(manager, home, ours)}" if manager), *reports.map { |report| "Direct report: #{peer(report, home, ours)}#{first_turn_id(report)}" } ]
     <<~PROMPT
 
       ## Reporting lines
@@ -29,21 +31,20 @@ class Agent::ReportingInstructions
       " — local report ID #{report.id}" if @agent.tool_names.include?("brief_report") && report.workspace_setup&.manager_id == @agent.id
     end
 
-    def peer(other)
-      identity = route_to(other)
+    def peer(other, home, ours)
+      identity = route_to(other, home, ours)
       "#{other.name.squish} — #{identity ? "peer #{identity.handle}, network #{identity.organization}" : "no clear Concourse route"}"
     end
 
-    def route_to(other)
-      home = @agent.workspace.concourse_home
-      ours = identities(@agent, home)
-      theirs = identities(other, home)
+    def route_to(other, home, ours)
+      theirs = filter_identities(other.concourse_agents, home)
       shared = theirs.select { |identity| ours.any? { it.organization == identity.organization } }
       shared.sole if shared.one?
     end
 
-    def identities(agent, home)
-      identities = agent.concourse_agents.admitted
-      home ? identities.where(organization: home).select(&:speaks?) : identities.select(&:connected?)
+    def filter_identities(records, home)
+      records.select do |identity|
+        identity.admitted? && (home ? identity.organization == home && identity.speaks? : identity.connected?)
+      end
     end
 end

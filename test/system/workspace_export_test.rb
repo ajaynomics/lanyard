@@ -24,12 +24,12 @@ class WorkspaceExportTest < ApplicationSystemTestCase
     owner = User.find_by!(oidc_sub: "owner") # tenancy-ok: the person this test signed in
     workspace = Workspace.make(name: "Home", owner: owner)
     agent = owner.start_agent("Maya", workspace: workspace)
-    agent.notes.create!(key: "dentist", body: "Fridays only.")
+    agent.memory_lines.remember("dentist", "Fridays only.")
     page.driver.browser.execute_cdp("Browser.setDownloadBehavior", behavior: "allow", downloadPath: @downloads)
 
     visit workspace_path(workspace)
     click_on "Export your data"
-    assert_selector ".flash", text: /on its way/
+    assert_selector "#export [role=status]", text: /Its link will be here/
     perform_enqueued_jobs(only: WorkspaceExportJob)
 
     visit workspace_path(workspace)

@@ -13,6 +13,7 @@
 import { posix } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { defineTool } from '@earendil-works/pi-durable';
+import { formatError } from './error-code.mjs';
 
 const UPLOAD = '/opt/agent/upload.mjs';
 export const SHARED_FOLDER = 'browser-files';
@@ -53,7 +54,9 @@ export const browserUpload = defineTool({
       onOutput: (text, _ctx, info) => { if (info?.stream !== 'stderr' && answer.length < MAX_ANSWER) answer += text; } }, context);
     if (ran === null || (ran.ok && ran.value.exitCode === 3)) return refused('The screen\'s browser is not running; try again in a moment.');
     let reply;
-    try { reply = JSON.parse(answer); } catch {}
+    try { reply = JSON.parse(answer); } catch (error) {
+      console.error(`browser-upload: invalid JSON from upload helper: ${formatError(error)}`);
+    }
     if (!reply) return refused('The screen\'s browser did not take the file. A computer made before browser_upload must be made again.');
     if (!reply.ok) return refused(String(reply.error ?? 'The file could not be put in the field.'));
     return textResult(`Put ${reply.name} (${reply.size} bytes) into the file field on ${reply.url}. Press the page's button to send it, with the desktop tool.`);

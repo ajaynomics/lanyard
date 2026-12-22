@@ -12,11 +12,15 @@ class PrivateInstallTest < ActionDispatch::IntegrationTest
     assert_equal "noindex, nofollow", response.headers["X-Robots-Tag"]
   end
 
-  test "robots.txt turns every crawler away, and there is no sitemap" do
-    robots = Rails.public_path.join("robots.txt").read
-    assert_match %r{^User-agent: \*\nDisallow: /$}, robots
-    assert_no_match(/sitemap/i, robots.lines.grep_v(/\A#/).join)
+  test "robots.txt lets crawlers fetch pages to read noindex, and there is no sitemap" do
+    get "/robots.txt"
+    assert_response :success
+    directives = response.body.lines.grep_v(/\A#/).join
+    assert_match(/^User-agent: \*$/m, directives)
+    assert_no_match(%r{^Disallow:\s*/}i, directives)
+    assert_no_match(/sitemap/i, directives)
     assert_not Rails.public_path.join("sitemap.xml").exist?
+    assert response.body.start_with?("# This install is not for search engines; every page sends noindex, nofollow"), response.body
   end
 
   test "the install sheet shows the icon in the accent and pictures of the app" do

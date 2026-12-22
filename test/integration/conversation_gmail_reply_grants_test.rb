@@ -296,13 +296,16 @@ class ConversationGmailReplyGrantsTest < ActionDispatch::IntegrationTest
     assert_nil call.reload.gmail_reply_grant_address
   end
 
+  # The connector is on the install's Google app, so renewing names that app's
+  # client: Google refuses a refresh that names none.
   test "routine refresh uses the same sign-in and keeps the grant" do
     add_grant
     @connector.reload.update!(oauth_tokens: tokens("initial").merge("expires_at" => 1.minute.ago.to_i))
-    refresh = stub_request(:post, DurableAssistants::Google::TOKEN_URL).with(body: hash_including("refresh_token" => "initial-refresh"))
+    refresh = stub_request(:post, DurableAssistants::Google::TOKEN_URL)
+      .with(body: hash_including("refresh_token" => "initial-refresh", "client_id" => "instance-id", "client_secret" => "synthetic-secret"))
       .to_return(json({ access_token: "renewed-access", expires_in: 3600 }))
     lookup = thread_with(identity: "renewed")
-    call = invoke(REPLY)
+    call = with_google_app { invoke(REPLY) }
 
     assert_predicate call, :succeeded?, call.error
     assert_equal ADDRESS, @connector.gmail_reply_grants.sole.address
@@ -310,6 +313,20 @@ class ConversationGmailReplyGrantsTest < ActionDispatch::IntegrationTest
     assert_equal "Bearer renewed-access", @sent.sole.first
     assert_requested refresh, times: 1
     assert_requested lookup, times: 1
+  end
+
+  test "with the install's Google app unset, renewal asks Google nothing and the send fails visibly" do
+    add_grant
+    @connector.reload.update!(oauth_tokens: tokens("initial").merge("expires_at" => 1.minute.ago.to_i))
+    call = invoke(REPLY)
+
+    assert_card call
+    call.approve!(by: @owner)
+    call = invoke(REPLY)
+    assert_predicate call, :failed?, call.attributes.slice("state", "error").inspect
+    assert_equal "mcp__gmail__send_message failed: #{McpServer::Google::Renewal::FAILED}", call.error
+    assert_empty @sent
+    assert_not_requested :post, DurableAssistants::Google::TOKEN_URL
   end
 
   private
@@ -329,6 +346,14 @@ class ConversationGmailReplyGrantsTest < ActionDispatch::IntegrationTest
     end
 
     def json(value) = { status: 200, headers: { "Content-Type" => "application/json" }, body: value.to_json }
+
+    def with_google_app
+      apps = Rails.application.config.x.connectors[:apps]
+      Rails.application.config.x.connectors[:apps] = apps.merge(google: { client_id: "instance-id", client_secret: "synthetic-secret" })
+      yield
+    ensure
+      Rails.application.config.x.connectors[:apps] = apps
+    end
 
     def default_headers = { "Subject" => "Booking", "Message-ID" => "<first@example.net>", "From" => ADDRESS }
 

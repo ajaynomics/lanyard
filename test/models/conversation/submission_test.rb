@@ -14,6 +14,13 @@ class Conversation::SubmissionTest < ActiveSupport::TestCase
   end
   teardown { remove_sidecar_settings }
 
+  # Answered means its sender was: one with no one to answer can only be given up.
+  test "a send is marked answered only with someone to answer" do
+    sent = Conversation::Submission.prepare(@conversation, "Hello", request_id: "answered", when_busy: "steer")
+    assert_not sent.update(answered_back_at: Time.current)
+    assert sent.update(answer_back: { "via" => "Text", "to" => "4165550199" }, answered_back_at: Time.current)
+  end
+
   test "a lost response replays identical bytes after midnight and edits instead of rebuilding context" do
     travel_to Time.utc(2026, 11, 14, 23, 59)
     @agent.update!(time_zone: "UTC")
@@ -40,7 +47,7 @@ class Conversation::SubmissionTest < ActiveSupport::TestCase
     assert_match "The new instructions.", last.dig("definition", "instructions"),
       "the settings go as they are now: a late retry never puts back what was changed"
     assert_equal captured.id, document.reload.seen_version_id
-    assert document.changed_since_seen?, "the newer edit was not in the prepared message"
+    assert_includes @agent.documents.changed_since_seen, document, "the newer edit was not in the prepared message"
     assert_equal Date.new(2026, 11, 14), @conversation.reload.dated_on
   ensure
     travel_back
@@ -107,7 +114,7 @@ class Conversation::SubmissionTest < ActiveSupport::TestCase
     sent = []
     stub_request(:post, @url).with { sent << JSON.parse(it.body); true }.to_return(status: 202, body: { id: 64 }.to_json)
 
-    assert_nothing_raised { @conversation.receive("x" * 70_000, from: "a@example.com", via: "Email", request_id: "long") }
+    assert_nothing_raised { @conversation.receive("x" * 70_000, from: "alice@example.com", via: "Email", request_id: "long", answer_back: { "via" => "Email", "to" => @conversation.user.email }) }
     body = sent.sole["content"]
     assert_includes body, "<helpers_cancelled>"
     assert_operator Conversation.utf16_length(body), :<=, Conversation::Submission::LIMIT
@@ -303,7 +310,7 @@ class Conversation::SubmissionTest < ActiveSupport::TestCase
     assert_equal({ "id" => 61 }, @conversation.reload.submit("Once", request_id: "crash"))
     assert_not_requested :post, @url
     assert_equal captured.id, document.reload.seen_version_id
-    assert document.changed_since_seen?
+    assert_includes @agent.documents.changed_since_seen, document
     assert prepared.reload.acknowledged_at
     assert_nil prepared.payload
   end
@@ -366,18 +373,21 @@ class Conversation::SubmissionTest < ActiveSupport::TestCase
   end
 
   test "final UTF16 boundaries preserve expanded words and refuse mandatory overflow without acknowledgment" do
-    @conversation.update!(dated_on: @conversation.today)
-    @agent.prompts.create!(name: "wide", body: "$ARGUMENTS" * 4)
-    raw = "/wide #{"😀" * 8_192}"
-    sent = []
-    stub_request(:post, @url).with { sent << JSON.parse(it.body); true }.to_return(status: 202, body: { id: 61 }.to_json)
-    @conversation.submit(raw, request_id: "fits")
-    assert_equal 65_536, Conversation.utf16_length(sent.sole.fetch("content"))
-    @conversation.update!(dated_on: nil)
-    assert_raises(Conversation::Submission::TooLarge) { @conversation.submit(raw, request_id: "too-wide", images: [ picture ]) }
-    assert_not @conversation.submissions.exists?(request_id: "too-wide")
-    assert_nil @conversation.reload.dated_on
-    assert_equal 1, sent.size
+    travel_to Time.utc(2026, 12, 7, 13, 5) do
+      @conversation.update!(dated_on: @conversation.today)
+      room = Conversation::Submission::LIMIT - Conversation.utf16_length(Conversation.typed_at(Time.current, @agent.time_zone))
+      @agent.prompts.create!(name: "wide", body: "#{"x" * (room % 8)}#{"$ARGUMENTS" * 4}")
+      raw = "/wide #{"😀" * (room / 8)}"
+      sent = []
+      stub_request(:post, @url).with { sent << JSON.parse(it.body); true }.to_return(status: 202, body: { id: 61 }.to_json)
+      @conversation.submit(raw, request_id: "fits")
+      assert_equal 65_536, Conversation.utf16_length(sent.sole.fetch("content"))
+      @conversation.update!(dated_on: nil)
+      assert_raises(Conversation::Submission::TooLarge) { @conversation.submit(raw, request_id: "too-wide", images: [ picture ]) }
+      assert_not @conversation.submissions.exists?(request_id: "too-wide")
+      assert_nil @conversation.reload.dated_on
+      assert_equal 1, sent.size
+    end
   end
 
   test "raw person input keeps its byte limit even when UTF16 would fit" do
@@ -395,7 +405,7 @@ class Conversation::SubmissionTest < ActiveSupport::TestCase
     assert_nil record.accepted_at
     assert_nil record.acknowledged_at
     assert record.payload
-    assert document.reload.changed_since_seen?
+    assert_includes @agent.documents.changed_since_seen, document.reload
   end
 
   test "a projection rebuild keeps the same summary identity for an acknowledgment" do

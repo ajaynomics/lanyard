@@ -13,7 +13,7 @@ class Settings::NotificationsController < ApplicationController
   end
 
   def update
-    Current.user.update!(params.expect(user: %i[ push_messages push_needs_you push_errors ]))
+    Current.user.update!(params.expect(user: %i[ push_messages push_needs_you push_errors when_missed ]))
     saved settings_notifications_path
   end
 end

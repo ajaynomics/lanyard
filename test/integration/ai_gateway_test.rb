@@ -23,6 +23,11 @@ class AiGatewayTest < ActionDispatch::IntegrationTest
   teardown { remove_sidecar_settings }
 
   test "blank lists no client workspace: no workspace sees or may call a gateway model" do
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: {
+      models: [ { id: OTHER, name: "Claude Sonnet 5.5", thinkingLevels: %w[ low medium high ] },
+                { id: GATEWAY, name: "Claude Sonnet 5.5", thinkingLevels: %w[ low medium high ] } ],
+      signedIn: %w[ anthropic ]
+    }.to_json)
     assert_equal [], AiGateway.workspace_ids
     [ @workspace, @client ].each do |workspace|
       assert_empty ModelCatalog.choices(workspace: workspace).map(&:id).grep(/\Agateway\//), workspace.name

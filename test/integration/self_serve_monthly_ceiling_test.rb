@@ -9,6 +9,10 @@ class SelfServeMonthlyCeilingTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
   include ConcourseTestHelper
 
+  US = "+12125550123".freeze
+  CANADA = "+14165550123".freeze
+  UK = "+442071838750".freeze
+
   setup do
     install_sidecar_settings
     @owner = create_user(name: "Owner", email: "operator@example.com")
@@ -36,8 +40,13 @@ class SelfServeMonthlyCeilingTest < ActionDispatch::IntegrationTest
         assert_nil @conversation.submit("At", request_id: "at")
         assert_requested @submissions, times: 1
         assert_equal Conversation::Failure::MONTHLY_LIMIT, @conversation.reload.failure
-        assert_equal "Stopped: this workspace has reached its monthly spending limit. Its agents can work again from the 1st of next month (UTC).",
-          Conversation::Failure.sentence(@conversation.failure)
+        # The approved words, whole: no "Stopped" in front, on the thread or in a notification.
+        words = "Your assistant has used this month’s free early access and is paused until the 1st. Nothing is charged. Questions? support@acn.test"
+        with_setting(:app, :support_address, "support@acn.test") do
+          assert_equal words, Conversation::Failure.sentence(@conversation.failure, @conversation)
+          assert_equal words, Conversation::Failure.status(@conversation.failure, @conversation)
+        end
+        assert_no_bill_words words
 
         spend "5"
         assert_refused
@@ -62,8 +71,10 @@ class SelfServeMonthlyCeilingTest < ActionDispatch::IntegrationTest
     concourse = create_concourse_agent(@agent)
     stub_concourse_session
     stub_concourse(:get, "agents/7/tasks?pageSize=50", { tasks: [ concourse_task(messages: [ [ "m-1", "Book Friday?" ] ]) ], blockedTasks: [], nextPageToken: "" })
+    # The approved words: what the peer is told.
+    refusal = "Not delivered: this assistant is paused until the 1st of next month (UTC). Send it again then."
     rejected = stub_request(:patch, "#{ORIGIN}/tasks/task-1")
-      .with { JSON.parse(it.body, symbolize_names: true) in { state: "TASK_STATE_REJECTED", message: { parts: [ { text: Conversation::Failure::MONTHLY_LIMIT_REFUSAL } ] } } }
+      .with { JSON.parse(it.body, symbolize_names: true) in { state: "TASK_STATE_REJECTED", message: { parts: [ { text: ^refusal } ] } } }
       .to_return(headers: { "Content-Type" => "application/json" }, body: concourse_task(state: "TASK_STATE_REJECTED").to_json)
 
     with_setting(:app, :self_serve_monthly_cost_cents, 2000) do
@@ -74,6 +85,7 @@ class SelfServeMonthlyCeilingTest < ActionDispatch::IntegrationTest
 
     assert_not_requested @submissions
     assert_requested rejected, times: 1
+    assert_no_bill_words refusal
   end
 
   test "a new UTC month starts the count again" do
@@ -88,6 +100,63 @@ class SelfServeMonthlyCeilingTest < ActionDispatch::IntegrationTest
         @conversation.submit("Happy new year", request_id: "january")
         assert_requested @submissions, times: 1
       end
+    end
+  end
+
+  # Calls cost the install what voip.ms bills: by the dialled number's country, in 6-second steps,
+  # under the same ceiling, never a second one. Only this month's.
+  test "a US call counts toward the ceiling at $0.010 a minute, in 6-second steps, with model spend, this month only" do
+    travel_to Time.utc(2026, 12, 15, 12) do
+      with_setting(:app, :self_serve_monthly_cost_cents, 2000) do
+        spend "19.98"
+        call_for US, ms: 3_600_000, at: Time.utc(2026, 11, 30, 23)
+        call_for US, ms: 60_001, at: Time.utc(2026, 12, 2) # 61 s, billed 66: 1.1 cents
+        assert_not @workspace.over_monthly_ceiling?, "1,998 cents of models and 1.1 for the call"
+
+        call_for US, ms: 53_001, at: Time.utc(2026, 12, 3) # 54 s: 0.9 cents
+        assert @workspace.over_monthly_ceiling?, "2,000 cents"
+        assert_not @workspace.over_monthly_ceiling?(at: Time.utc(2026, 12, 2, 12)), "as it stood before the second call"
+        assert_refused
+      end
+    end
+  end
+
+  test "a Canadian call counts toward the ceiling at $0.009 a minute, in 6-second steps" do
+    with_setting(:app, :self_serve_monthly_cost_cents, 2000) do
+      spend "19.99"
+      call_for CANADA, ms: 65_001 # 66 s: 0.99 cents
+      assert_not @workspace.over_monthly_ceiling?, "1,999.99 cents"
+
+      call_for CANADA, ms: 1 # a step, 6 s: 0.09 cents
+      assert @workspace.over_monthly_ceiling?, "2,000.08 cents"
+    end
+  end
+
+  # A call made while the workspace was ordinary, to a country with no rate, is never free.
+  test "a call to a country with no rate is reported and counted at the highest rate" do
+    with_setting(:app, :self_serve_monthly_cost_cents, 2000) do
+      spend "19.99"
+      call_for UK, ms: 59_999 # 60 s at the highest rate, $0.010: 1 cent
+      assert_error_reported(Tool::PlaceCall::NoRate) do
+        assert @workspace.over_monthly_ceiling?, "1,999 cents of models and 1 for the call"
+      end
+    end
+  end
+
+  # A call whose transcript never came counts its whole grant against the minutes, so its cost
+  # counts the same seconds, not nothing.
+  test "a call whose transcript never came costs its whole grant" do
+    with_setting(:app, :self_serve_monthly_cost_cents, 2000) do
+      spend "19.90"
+      call_for US, ms: nil, max_seconds: 594 # 9.9 cents
+      assert_not @workspace.over_monthly_ceiling?, "1,999.9 cents"
+
+      call_for US, ms: nil, max_seconds: 6 # 0.1 cents
+      assert @workspace.over_monthly_ceiling?, "2,000 cents"
+
+      call_for US, ms: nil, max_seconds: 0 # dialled nothing: free
+      call_for US, ms: nil # an ordinary call with no grant and no transcript: nothing to count
+      assert_equal BigDecimal("10"), @workspace.outbound_calls.cost_cents
     end
   end
 
@@ -152,6 +221,15 @@ class SelfServeMonthlyCeilingTest < ActionDispatch::IntegrationTest
   end
 
   private
+    # A call the workspace's agent made to `number`, whose transcript's last line starts `ms` in (none when nil),
+    # granted `max_seconds`, as at `at`.
+    def call_for(number, ms:, at: Time.current, max_seconds: nil)
+      invocation = @conversation.invocations.create!(task_id: "7", call_id: "call-#{SecureRandom.hex(4)}", tool_name: "place_call",
+        arguments: { "number" => number, "purpose" => "Ask." }, digest: "digest", state: "succeeded")
+      transcript = [ { "speaker" => "agent", "at" => 0, "words" => "Hello." }, { "speaker" => "other", "at" => ms, "words" => "Bye." } ] if ms
+      OutboundCall.create!(invocation:, purpose: "Ask.", created_at: at, ended_at: at, transcript:, max_seconds:)
+    end
+
     def spend(dollars, at: Time.current)
       @workspace.model_usages.create!(agent: @agent, agent_name: @agent.name, model: "anthropic/claude-sonnet-5-5",
         total_tokens: 1, cost: BigDecimal(dollars), created_at: at)
@@ -161,6 +239,11 @@ class SelfServeMonthlyCeilingTest < ActionDispatch::IntegrationTest
       post "/agent/accesses", params: { actorId: @owner.id.to_s, workspaceId: @agent.id.to_s }, headers: rails_bearer, as: :json
       assert_response :ok
       assert_equal true, response.parsed_body["allowed"]
+    end
+
+    # The ceiling's words can't read like a bill.
+    def assert_no_bill_words(words)
+      [ "$", "spending", "AI" ].each { assert_not_includes words, it }
     end
 
     def assert_refused

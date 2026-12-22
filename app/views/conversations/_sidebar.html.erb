@@ -1,20 +1,22 @@
-<%# locals: (agent:, groups:, current:) -%>
+<%# locals: (agent:, groups:, current:, current_helper: nil) -%>
 <% content_for :reporting_picker, "yes" %>
 <%# Shaped as Messages' list: search and a new agent at the top, then a row per agent, under the workspace it is in. -%>
-<nav class="chat-sidebar" aria-label="Agents" data-controller="list-nav" data-action="keydown->list-nav#move">
+<%# A self-serve owner's words name her assistant, never an agent (A), as her settings sidebar does. -%>
+<% self_serve = agent.workspace.self_serve? %>
+<nav class="chat-sidebar" aria-label="<%= self_serve ? "Your assistant" : "Agents" %>" data-controller="list-nav" data-action="keydown->list-nav#move">
   <div class="chat-sidebar__top">
     <%= form_with url: conversations_path, method: :get, class: "chat-sidebar__search", role: "search" do |form| %>
       <%= form.hidden_field :agent_id, value: agent.id, id: nil %>
-      <%= form.label :q, "Search this agent’s messages", class: "visually-hidden", id: nil, for: "sidebar_search" %>
+      <%= form.label :q, self_serve ? "Search your messages with #{agent.name}" : "Search this agent’s messages", class: "visually-hidden", id: nil, for: "sidebar_search" %>
       <%= form.search_field :q, id: "sidebar_search", placeholder: "Search messages", class: "input",
             aria: { keyshortcuts: "Control+K Meta+K /" }, data: { shortcuts_target: "search" } %>
     <% end %>
-    <%= link_to new_agent_path(workspace_id: agent.workspace_id), class: "button chat-sidebar__new", data: { variant: "ghost", size: "icon" }, aria: { label: "New agent" }, title: "New agent (⌘N)" do %>
+    <%= link_to new_agent_path(workspace_id: agent.workspace_id), class: "button chat-sidebar__new", data: { variant: "ghost", size: "icon" }, aria: { label: self_serve ? "New assistant" : "New agent" }, title: self_serve ? "New assistant (⌘N)" : "New agent (⌘N)" do %>
       <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
     <% end %>
   </div>
   <div class="chat-sidebar__conversations agent-groups">
-    <%= render partial: "conversations/group", collection: groups, as: :group, locals: { current: current } %>
+    <%= render partial: "conversations/group", collection: groups, as: :group, locals: { current: current, current_helper: current_helper } %>
   </div>
   <%# The foot is the person's own, as a Mac app's account is: who is signed in, and signing out. -%>
   <div class="chat-sidebar__account">

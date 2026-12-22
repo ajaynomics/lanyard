@@ -2,18 +2,15 @@ require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/push_test_helper"
 
-# A computer records the image its Sprites are made from, and one below the
-# install's floor is said, once, to its agent and its workspace's owner
-# (docs/computers.md, "An older image"). Saying is all: remaking a Sprite
-# deletes its home folder, which only the owner may approve.
+# A computer records the image its Sprites are made from, and can be marked to
+# keep its image. The legacy floor and remake notice were removed once nightly
+# refresh moved Sprites onto Computer.current_image.
 class ComputerImageTest < ActiveSupport::TestCase
   include AgentTestHelper
   include PushTestHelper
   include ActiveJob::TestHelper
 
   OLD = "registry.example/acme/assistants-agent:1111111".freeze
-  FLOOR = "registry.example/acme/assistants-agent:2222222".freeze
-  NEWER = "registry.example/acme/assistants-agent:3333333".freeze
   CURRENT = "registry.example/acme/assistants-agent:4444444".freeze
 
   setup do
@@ -36,13 +33,22 @@ class ComputerImageTest < ActiveSupport::TestCase
     remove_sidecar_settings
   end
 
-  test "a self-serve owner hears of an older image with no link, since her computer has no page" do
-    @agent.workspace.update!(self_serve: true)
-    sprite(image: OLD)
-    with_floor { @conversation.submit("Hello", request_id: "first") }
+  test "the image floor and older_image? remake notices are removed while historical notices still strip" do
+    assert_not defined?(Computer::ImageFloor)
+    assert_not Computer.method_defined?(:older_image?)
+    assert_not Computer.method_defined?(:untold_older_image?)
+    assert_not Computer.method_defined?(:image_told!)
+    assert_equal "Hello", Message.without_notices("Hello#{Computer::OLDER_IMAGE_NOTICE}")
 
-    assert_equal Computer::OLDER_IMAGE_FOR_OWNER, notices.sole.last[:body]
-    assert_nil notices.sole.last[:url]
+    sprite(image: OLD)
+    with_setting(:pi_durable, :computer_image, CURRENT) do
+      @conversation.submit("Hello", request_id: "first")
+    end
+
+    assert_equal 1, @sent.size
+    assert @sent.none? { it.include?(Computer::OLDER_IMAGE) }
+    assert_empty notices
+    assert_nil @agent.computer.reload.image_told_at
   end
 
   test "a computer records the image it is made from; a local one has none" do
@@ -54,93 +60,6 @@ class ComputerImageTest < ActiveSupport::TestCase
       assert_nil local.create_computer!(provider: "local", state: "on").reload.image
     end
     assert_equal CURRENT, @agent.computer.reload.image
-  end
-
-  test "below the floor, the agent's next message carries the warning, the owner hears it, and the person's words show as typed" do
-    sprite(image: OLD)
-    with_floor { @conversation.submit("Hello", request_id: "first") }
-
-    assert_includes @sent.sole, Computer::OLDER_IMAGE
-    assert_equal "Hello", words(Message.without_notices(@sent.sole))
-    assert_equal [ [ @owner, Computer::OLDER_IMAGE_FOR_OWNER ] ], notices.map { |user, payload| [ user, payload[:body] ] }
-    assert_equal "Your agent's computer was made from an older version and is missing some fixes, such as reopening tabs after a restart. " \
-      "Remaking it brings it up to date, but files and sign-ins on it are not kept.", Computer::OLDER_IMAGE_FOR_OWNER
-    assert @agent.computer.reload.image_told_at
-  end
-
-  test "a computer with no recorded image is told while a floor is set" do
-    sprite(image: nil)
-    with_floor { @conversation.submit("Hello", request_id: "first") }
-
-    assert_includes @sent.sole, Computer::OLDER_IMAGE
-    assert_equal 1, notices.size
-  end
-
-  test "it is said only once, to the agent and to the owner" do
-    sprite(image: OLD)
-    with_floor do
-      @conversation.submit("Hello", request_id: "first")
-      @conversation.submit("And again", request_id: "second")
-    end
-
-    assert_equal [ true, false ], @sent.map { it.include?(Computer::OLDER_IMAGE) }
-    assert_equal 1, notices.size
-  end
-
-  test "nothing is said with the floor blank, nor for the floor, a later image on its list, the current image or a local computer" do
-    sprite(image: nil)
-    @conversation.submit("Blank floor", request_id: "blank")
-    [ FLOOR, NEWER, CURRENT ].each_with_index do |image, index|
-      @agent.computer.update!(image: image)
-      with_floor { @conversation.submit("On #{image}", request_id: "listed-#{index}") }
-    end
-    @agent.computer.update!(provider: "local", image: nil)
-    with_floor { @conversation.submit("Local", request_id: "local") }
-
-    assert_equal 5, @sent.size
-    assert @sent.none? { it.include?(Computer::OLDER_IMAGE) }
-    assert_empty notices
-    assert_nil @agent.computer.reload.image_told_at
-  end
-
-  test "nothing is ever remade: the computer is left as it was, and only the message reaches the sidecar" do
-    computer = sprite(image: OLD)
-    before = computer.attributes.except("image_told_at", "updated_at")
-    with_floor do
-      @conversation.submit("Hello", request_id: "first")
-      @conversation.submit("Again", request_id: "second")
-    end
-
-    assert_equal before, computer.reload.attributes.except("image_told_at", "updated_at")
-    assert_not computer.held?
-    assert_requested :post, @url, times: 2
-    assert_no_enqueued_jobs only: ComputerRemovalJob
-  end
-
-  test "a computer marked to keep its image tells neither the agent nor the owner, and is never marked told" do
-    sprite(image: OLD).update!(keep_image: true)
-    with_floor do
-      @conversation.submit("Hello", request_id: "first")
-      @conversation.submit("Again", request_id: "second")
-    end
-
-    assert_equal 2, @sent.size
-    assert @sent.none? { it.include?(Computer::OLDER_IMAGE) }
-    assert_empty notices
-    assert_nil @agent.computer.reload.image_told_at
-  end
-
-  test "an unmarked computer below the floor is still told, as is one whose mark is cleared" do
-    computer = sprite(image: OLD)
-    assert_not computer.keep_image?
-    computer.update!(keep_image: true)
-    with_floor { @conversation.submit("Kept", request_id: "kept") }
-    computer.update!(keep_image: false)
-    with_floor { @conversation.submit("Cleared", request_id: "cleared") }
-
-    assert_equal [ false, true ], @sent.map { it.include?(Computer::OLDER_IMAGE) }
-    assert_equal 1, notices.size
-    assert computer.reload.image_told_at
   end
 
   # docs/computers.md, "Guest files": the sidecar leaves a kept Sprite's guest
@@ -183,7 +102,6 @@ class ComputerImageTest < ActiveSupport::TestCase
 
     ids.each { Computer.find_by!(name: Computer.named_after(it)).update!(keep_image: true) }
     assert_equal [ true, true, false ], [ *marked, other ].map { it.reload.keep_image? }
-    with_floor { assert_not marked.first.reload.older_image? }
 
     ids.each { Computer.find_by!(name: Computer.named_after(it)).update!(keep_image: false) }
     assert_equal [ false, false, false ], [ *marked, other ].map { it.reload.keep_image? }
@@ -197,13 +115,6 @@ class ComputerImageTest < ActiveSupport::TestCase
 
     def sprite(image:)
       @agent.create_computer!(provider: "sprites", state: "on").tap { it.update_column(:image, image) }
-    end
-
-    # The floor and a later image still in use, with CURRENT the image new Sprites get.
-    def with_floor(&block)
-      with_setting(:pi_durable, :computer_image, CURRENT) do
-        with_setting(:pi_durable, :computer_image_floor, [ FLOOR, NEWER ], &block)
-      end
     end
 
     def notices

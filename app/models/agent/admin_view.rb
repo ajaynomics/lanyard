@@ -5,6 +5,12 @@ class Agent::AdminView < ApplicationRecord
   belongs_to :agent, optional: true
   belongs_to :user, optional: true
 
+  # How long an opening shows the thread to its admin, and refreshes it live
+  # (Admin::Agents::ViewsController, Message#refresh_admin_views).
+  OPEN_FOR = 1.hour
+
+  scope :lasting, -> { where(created_at: OPEN_FOR.ago..) }
+
   validates :email, :reason, presence: true
 
   before_validation { self.agent_name ||= agent&.name }

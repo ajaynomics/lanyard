@@ -4,6 +4,7 @@ import SwiftUI
 /// same words again keeps the id, so the agent gets one message. Changing the
 /// words makes a new message with a new id.
 struct ComposeView: View {
+    @EnvironmentObject private var desk: NoticeDesk
     let agent: AgentRow
 
     @State private var text = Self.prefill
@@ -31,6 +32,10 @@ struct ComposeView: View {
             }
         }
         .navigationTitle(agent.name)
+        .onAppear { desk.composing = agent.conversationId }
+        .onDisappear {
+            if desk.composing == agent.conversationId { desk.composing = nil }
+        }
     }
 
     /// UI tests cannot type on a Watch simulator, so in a debug build they

@@ -25,8 +25,12 @@ class StopKeepsWaitingMessageTest < ApplicationSystemTestCase
       after = request.uri.query_values.to_h["after"].to_i
       { body: { entries: @entries.select { it[:entryId] > after }, cursor: @entries.last[:entryId], more: false }.to_json }
     end
-    @submitted = stub_request(:post, "#{SIDECAR}/v1/conversations/18/submissions").with(body: hash_including("whenBusy" => "steer"))
-      .to_return(status: 202, body: { id: 31, status: "queued" }.to_json)
+    @submitted = Queue.new
+    stub_request(:post, "#{SIDECAR}/v1/conversations/18/submissions").with(body: hash_including("whenBusy" => "steer"))
+      .to_return {
+        @submitted << true
+        { status: 202, body: { id: 31, status: "queued" }.to_json }
+      }
     @stops = Queue.new
     stub_request(:post, "#{SIDECAR}/v1/conversations/18/cancellations").with { @stops << JSON.parse(it.body) }
       .to_return(body: { cancelled: true }.to_json)
@@ -71,7 +75,7 @@ class StopKeepsWaitingMessageTest < ApplicationSystemTestCase
       assert_selector ".composer__stop[aria-label=Stop]"
 
       find("#composer textarea").send_keys(B, :enter)
-      wait_until("B to reach the sidecar") { WebMock::RequestRegistry.instance.times_executed(@submitted.request_pattern).positive? }
+      take_request(@submitted, "B to reach the sidecar")
       @state[:queued] = waiting("steer")
       frame(busy: true, tail: "Day one: Porto, then", queued: waiting("steer"))
       assert_selector ".chat__queued", text: "Steering · #{@agent} reads this after its current step"

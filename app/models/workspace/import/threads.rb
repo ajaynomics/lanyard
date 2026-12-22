@@ -56,7 +56,8 @@ class Workspace::Import::Threads
       report["carried"][id] = conversation.durable_id
       folder = @source.computer_folder(agent_id, from)
       report["computer_files"][id] = copy(folder, Pathname(conversation.agent.workdir).join(conversation.durable_id)) if folder
-    rescue DurableAssistants::PiDurable::Client::Error
+    rescue DurableAssistants::PiDurable::Client::Error => error
+      Rails.error.report(error, handled: true, context: { workspace_import_id: @import.id, conversation_id: conversation.id })
       report["waiting"] << id
     end
     report

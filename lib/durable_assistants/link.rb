@@ -95,8 +95,13 @@ module DurableAssistants
     # Link's error code and message, never the body: a card's would hold its number.
     def self.perform(request)
       uri = request.uri
-      response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
-      answer = JSON.parse(response.body) rescue nil
+      response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: uri.scheme == "https", open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
+      answer = begin
+        JSON.parse(response.body.to_s)
+      rescue JSON::ParserError
+        Rails.error.report(JSON::ParserError.new("Link response is not valid JSON"), handled: true)
+        nil
+      end
       return answer if response.is_a?(Net::HTTPSuccess) && answer.is_a?(Hash)
       error = answer.is_a?(Hash) ? answer["error"] : nil
       code = error.is_a?(Hash) ? error["code"] : error

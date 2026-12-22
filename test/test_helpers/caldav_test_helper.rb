@@ -1,8 +1,8 @@
 # A CalDAV server in memory, as Radicale answers (docs/calendar.md): one
 # account's home with a calendar and a task list, items kept by name with an
 # ETag, PUT and DELETE honouring If-Match and If-None-Match. A REPORT answers
-# every item of the list; the time-range and the expansion of a repeating
-# event are the server's, and are left to the real one. Each collection names
+# every item of the list, honouring the VTODO open-tasks filter (RFC 4791 7.8.9);
+# time-range and the expansion of a repeating event are left to the real server. Each collection names
 # its owner, as a server does, so a list shared into the home can be told from
 # the account's own (share_caldav_list).
 module CaldavTestHelper
@@ -48,13 +48,20 @@ module CaldavTestHelper
       id = file&.delete_suffix(".ics")
       case request.method
       when :propfind then multistatus(home_and_lists(home))
-      when :report then multistatus(@caldav_items[list].map { |key, (etag, ics)| item(home + list + "/" + key + ".ics", etag, ics) })
+      when :report then multistatus(reported_items(list, request).map { |key, (etag, ics)| item(home + list + "/" + key + ".ics", etag, ics) })
       when :get then @caldav_items[list].key?(id) ? { status: 200, body: @caldav_items[list][id].last, headers: { "ETag" => @caldav_items[list][id].first } } : { status: 404 }
       when :put then put(list, id, request)
       when :delete
         return { status: 412 } unless @caldav_items[list][id]&.first == request.headers["If-Match"]
         @caldav_items[list].delete(id) and { status: 200 }
       end
+    end
+
+    def reported_items(list, request)
+      items = @caldav_items[list]
+      xml = Nokogiri::XML(request.body.to_s).remove_namespaces!
+      return items unless xml.at_xpath("//comp-filter[@name='VTODO']/prop-filter[@name='COMPLETED']/is-not-defined")
+      items.reject { |_, (_, ics)| ics.match?(/^COMPLETED[:;]/i) }
     end
 
     def put(list, id, request)

@@ -39,13 +39,25 @@ async function setup(t, responses, around = (rails, invocation) => rails.invoke(
   t.after(() => app.close());
   assert.equal(app.readiness().ready, true);
   const { port } = await app.listen(0);
-  const api = client({ url: `http://127.0.0.1:${port}` }, config);
+  const rawApi = client({ url: `http://127.0.0.1:${port}` }, config);
+  let lastFetch = null;
+  const api = async (reqPath, data, method) => {
+    lastFetch = { url: `http://127.0.0.1:${port}${reqPath}`, method: method ?? (data ? 'POST' : 'GET'), error: null };
+    try {
+      const reply = await rawApi(reqPath, data, method);
+      lastFetch = { ...lastFetch, status: reply.status };
+      return reply;
+    } catch (error) {
+      lastFetch = { ...lastFetch, error: error.message, causeCode: error.cause?.code ?? null, causeMessage: error.cause?.message ?? null };
+      throw error;
+    }
+  };
   const { body: { id } } = await api('/v1/conversations', { requestId: 'create' });
   const path = `/v1/conversations/${id}`;
   const harness = app.runtime.harness;
   const conversation = () => harness.conversation(id, ctx);
-  return { rails, api, path, harness, conversation, runtime: app.runtime, id, computer: join(cwd, String(id)),
-    voiceChecks, faux: provider.faux,
+  return { port, rails, api, path, harness, conversation, runtime: app.runtime, id, computer: join(cwd, String(id)),
+    voiceChecks, faux: provider.faux, lastFetch: () => lastFetch,
     submit: (route, requestId, extra = {}) => api(`${path}/${route}`, { requestId, content: requestId, ...extra }),
     snapshot: async () => (await api(path + scope)).body,
     entries: async () => (await (await conversation()).entries({ order: 'ascending' }, 100, undefined, ctx)).items };
@@ -236,6 +248,9 @@ for (const unavailable of [false, true]) test(`voice model requests stop when cu
     if (++checks <= 2) return verifiedVoice(request);
     if (unavailable) throw new Error('fixture callback unavailable');
     return {}; // An ordinary allow is not a voice attestation.
+  });
+  t.after(() => {
+    if (!t.passed) t.diagnostic(`phone-scope context: port=${f.port} checks=${checks} unavailable=${unavailable} lastFetch=${JSON.stringify(f.lastFetch())}`);
   });
   const result = await finish(f, await f.submit(phoneRoute, 'voice fixture', { whenBusy: 'reject', humanPrincipal, definition: agent }));
   assert.equal(result.status, 'unanswered');

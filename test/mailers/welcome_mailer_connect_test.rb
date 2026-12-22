@@ -58,6 +58,19 @@ class WelcomeMailerConnectTest < ActionMailer::TestCase
     assert_equal URI(without).path, URI(with).path
   end
 
+  test "an invalid owner address reports and omits the Google sign-in link instead of failing silently" do
+    @agent.conversation.mcp_servers.create!(**McpServer.gallery_attributes(:gmail), user: @user, workspace: @agent.workspace, name: "gmail", enabled: false)
+    @user.update_column(:email, "not-an-email")
+
+    report = assert_error_reported(GoogleAccountStart::InvalidAddress) do
+      @body = WelcomeMailer.welcome(@user.reload, @agent.reload).body.to_s
+    end
+
+    assert report.handled
+    assert_equal @agent.id, report.context[:agent_id]
+    assert_no_match(/sign in with Google/, @body)
+  end
+
   private
     # The welcome is text alone, with no HTML part: the link on the line after its words.
     def connect_link(mail, words = "connect your Gmail and calendar")

@@ -13,6 +13,7 @@ class PaperworkFacesTest < ApplicationSystemTestCase
 
   teardown { OmniAuth.config.mock_auth[:ajent] = nil }
 
+  # You has nothing to save since it lost the street address; its faces are still the brand's.
   test "the sign-in page, You and an agent's Instructions use the brand faces and a green Save" do
     with_setting(:app, :paperwork_look, true) do
       visit sign_in_path
@@ -20,10 +21,10 @@ class PaperworkFacesTest < ApplicationSystemTestCase
 
       sign_in_via_ajent
       agent = User.find_by!(oidc_sub: "42").agents.sole # tenancy-ok: the person this test signed in
-      { "You" => settings_account_path, "Instructions" => agent_instructions_path(agent) }.each do |name, path|
-        visit path
-        assert_brand_look name
-      end
+      visit settings_account_path
+      assert_brand_look "You", save: false
+      visit agent_instructions_path(agent)
+      assert_brand_look "Instructions"
     end
   end
 
@@ -48,16 +49,16 @@ class PaperworkFacesTest < ApplicationSystemTestCase
   end
 
   private
-    def assert_brand_look(page_name)
+    def assert_brand_look(page_name, save: true)
       assert_selector "h1"
-      assert_selector SAVE
+      assert_selector SAVE if save
 
       assert_match(/\A"?Redaction"?,/, computed("h1"), "#{page_name}: the H1 is Redaction")
       assert_match(/\A"Atkinson Hyperlegible Next",/, computed("body"), "#{page_name}: the text is Atkinson")
       assert_match(/\A"Atkinson Hyperlegible Next",/, added("h2"), "#{page_name}: an H2 is Atkinson, not Redaction")
       assert_no_match(/JetBrains/, added("code"), "#{page_name}: code is in no JetBrains Mono")
       assert_equal GREEN, page.evaluate_script("getComputedStyle(document.querySelector(#{SAVE.to_json})).backgroundColor"),
-        "#{page_name}: Save is the brand green"
+        "#{page_name}: Save is the brand green" if save
     end
 
     def computed(selector) = page.evaluate_script("getComputedStyle(document.querySelector(#{selector.to_json})).fontFamily")

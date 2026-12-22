@@ -13,17 +13,30 @@ class GoogleAccountStartsController < ApplicationController
   rate_limit to: 5, within: 1.minute, name: "preview-token", only: :create, if: :preview?, by: :preview_digest
   rate_limit to: 30, within: 1.minute, name: "callback", only: :callback
 
-  # A no-referrer form sends Origin null. The POST also requires the
-  # browser's same-origin Fetch Metadata, more narrowly than Rails' default.
+  # A no-referrer form sends Origin null, which Rails' origin check refuses outright, so it is off here. The POST
+  # requires the browser's same-origin Fetch Metadata instead: Rails' own Sec-Fetch-Site check (:header_only)
+  # also lets a same-site page through, and a sibling subdomain must not start a Google sign-in in this browser.
   self.forgery_protection_origin_check = false
+
+  # Only its own scripts and styles; its own preview fetch on the start page alone; a form only to itself or Google.
+  content_security_policy do |policy|
+    policy.default_src :none
+    policy.script_src :self
+    policy.style_src :self, :unsafe_inline
+    policy.img_src :self
+    policy.font_src :self
+    policy.form_action :self, "https://accounts.google.com"
+    policy.base_uri :none
+    policy.frame_ancestors :none
+  end
+  content_security_policy(only: :show) { |policy| policy.connect_src :self }
 
   def show
     head :bad_request if request.query_string.present?
   end
 
   def create
-    return head :forbidden unless request.headers["Sec-Fetch-Site"] == "same-origin" &&
-      request.origin.in?([ nil, "null", GoogleAccountStart.canonical_origin ])
+    return head :forbidden unless request.headers["Sec-Fetch-Site"] == "same-origin"
     return head :bad_request if request.query_string.present? || request.media_type != "application/x-www-form-urlencoded"
     fields = request.request_parameters
     allowed = %w[ authenticity_token start_token ]
@@ -47,11 +60,16 @@ class GoogleAccountStartsController < ApplicationController
     grant = attempt.grant_for(connector)
     tokens = grant.exchange(code: query["code"], verifier: GoogleAccountStart.verifier(state))
     return failed(:unprocessable_content) unless identity_matches?(attempt, connector, grant, tokens)
-    return failed(:gone) unless attempt.save_grant(tokens)
+    from_link = session.delete(:google_link_start) == connector.id
+    return failed(:gone) unless attempt.save_grant(tokens, enable: from_link)
+    McpServerRefreshJob.perform_later(connector, told: connector.conversation) if from_link
+    @connected = from_link
     @agent_name = connector.conversation.agent.name if connector.gmail_grant?
     @self_serve = connector.workspace&.self_serve?
     render :complete
-  rescue DurableAssistants::Google::Error
+  rescue DurableAssistants::Google::Error => error
+    Rails.error.report(RuntimeError.new("Google account start callback failed (#{error.class.name})"), handled: true,
+      context: { google_account_start_id: attempt&.id, mcp_server_id: connector&.id })
     failed(:unprocessable_content)
   end
 
@@ -88,8 +106,6 @@ class GoogleAccountStartsController < ApplicationController
     def protect_page
       no_store
       response.set_header("Referrer-Policy", "no-referrer")
-      preview_source = "connect-src 'self'; " if action_name == "show"
-      response.set_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; #{preview_source}style-src 'self' 'unsafe-inline'; img-src 'self'; form-action 'self' https://accounts.google.com; base-uri 'none'; frame-ancestors 'none'")
       head :not_found unless canonical_request?
       head :not_acceptable unless performed? || request.format.html? || (action_name == "create" && request.format.text? && preview?)
     end

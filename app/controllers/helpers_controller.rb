@@ -4,7 +4,7 @@
 class HelpersController < ApplicationController
   include WorkspaceScoped
   # Not a self-serve owner's: she has no Helpers.
-  before_action { raise ActiveRecord::RecordNotFound if Current.workspace.self_serve? }
+  hidden_in_self_serve -> { Current.workspace }
   layout "settings"
 
   def index

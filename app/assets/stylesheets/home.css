@@ -16,17 +16,31 @@
   ascent-override: 98.4%; descent-override: 31.6%; line-gap-override: 0%;
 }
 
+/* Light paper tokens on :root so the bar, toasts and buttons match home in any look or scheme. Unlayered, as tokens.css is. */
+html:root:has(.home) {
+  color-scheme: light;
+  --home-ground: #faf6ee; --home-paper: #fffdf8; --home-ink: #1c2420; --home-muted: #55605a;
+  --home-line: #e6e2da; --home-accent: #c2501a; --home-green: #1e3b2f; --home-green-light: #e4eee8;
+  --background: var(--home-ground); --foreground: var(--home-ink); --card: var(--home-paper); --card-foreground: var(--home-ink);
+  --muted: var(--home-green-light); --muted-foreground: var(--home-muted); --accent: var(--home-green-light); --border: var(--home-line);
+  --primary: var(--home-green); --primary-foreground: var(--home-ground); --ring: var(--home-accent); --link: var(--home-green);
+  --motion-press: 100ms; --motion-fade: 160ms; --ease-enter: cubic-bezier(0.2, 0, 0, 1); --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+}
+
 @layer app {
-  :root:has(.home) {
-    color-scheme: light;
-    --home-ground: #faf6ee; --home-paper: #fffdf8; --home-ink: #1c2420; --home-muted: #55605a;
-    --home-line: #e6e2da; --home-accent: #c2501a; --home-green: #1e3b2f; --home-green-light: #e4eee8;
+  :root:has(.home) .app-header {
+    height: calc(var(--header-height) + env(safe-area-inset-top)); padding-top: env(safe-area-inset-top);
+    border-bottom: 0; background: var(--background); -webkit-backdrop-filter: none; backdrop-filter: none; animation: none;
+  }
+  @supports (animation-timeline: scroll()) {
+    :root:has(.home) .app-header { animation: home-bar-edge linear both; animation-timeline: scroll(root); animation-range: 0 1.5rem; }
+    @keyframes home-bar-edge { to { box-shadow: 0 1px 0 var(--border); } }
   }
   body:has(.home) {
     background: var(--home-ground); color: var(--home-ink);
     font: 17px/1.5 "Atkinson Hyperlegible Next", "Atkinson Hyperlegible Next Fallback", Arial, sans-serif;
   }
-  .home { display: grid; gap: 1rem; max-width: 32rem; margin: 0 auto; padding: 1rem max(1rem, env(safe-area-inset-left)) 2rem; }
+  .home { display: grid; gap: 1rem; max-width: 32rem; margin: 0 auto; padding: 1rem max(1rem, env(safe-area-inset-right)) max(2rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)); }
   .home__step {
     display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; padding: 1rem 1.25rem; border-radius: 1rem;
     background: var(--home-green-light); color: var(--home-green);
@@ -47,6 +61,15 @@
       overflow-wrap: anywhere; text-wrap: balance;
       & a { color: inherit; text-decoration: none; }
     }
+  }
+  .home-card__opening { font-size: 1.0625rem; }
+  .home-card__ask {
+    display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 0.5rem;
+    & textarea {
+      min-width: 0; min-height: 44px; padding: 0.625rem 0.875rem; border: 1px solid var(--home-line); border-radius: 0.75rem;
+      background: var(--home-ground); color: inherit; font: inherit; resize: vertical;
+    }
+    & .button { min-height: 44px; padding-inline: 1.25rem; border: 0; background: var(--home-green); color: var(--home-ground); font-weight: 600; }
   }
   .home-card__reach {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem;
@@ -79,6 +102,20 @@
   .home-card__more {
     justify-self: start; display: inline-flex; align-items: center; min-height: 44px;
     color: var(--home-muted); font-size: 0.9375rem;
+  }
+  .home__step .button[data-variant="link"] {
+    min-height: 44px; padding-inline: 0.25rem; border: 0; background: transparent;
+    color: var(--home-green); text-decoration: underline; text-underline-offset: 0.2em; font-weight: 600;
+  }
+  .home-card__reach .button { transition: opacity var(--motion-press) var(--ease-enter), scale var(--motion-press) var(--ease-enter); }
+  .home-card__chips a {
+    transition: background-color var(--motion-fade) var(--ease-exit), border-color var(--motion-fade) var(--ease-exit), scale var(--motion-press) var(--ease-enter);
+    @media (hover: hover) { &:hover { border-color: var(--home-muted); transition-timing-function: var(--ease-enter); } }
+    &:active { scale: 0.97; }
+  }
+  .home-card__waiting, .home-card__more { transition: opacity var(--motion-press) var(--ease-enter); &:active { opacity: 0.7; } }
+  @media (prefers-reduced-motion: reduce) {
+    .home-card__reach .button, .home-card__chips a, .home-card__waiting, .home-card__more { transition: none; &:active { scale: none; } }
   }
   @media (min-width: 640px) { .home { padding-block-start: 2rem; } }
 }

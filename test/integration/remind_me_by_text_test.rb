@@ -39,7 +39,7 @@ class RemindMeByTextTest < ActiveSupport::TestCase
     @jane = @owner.agents.sole
     @jane.update!(name: "Jane", time_zone: "Pacific Time (US & Canada)", phone_number: "6475550123",
       caldav_username: "agent-1", caldav_password: "app-password", alarms_read_until: TEXTED)
-    ApprovalPhone.create!(user: @owner, agent: @jane, number: CELL, confirmed_at: TEXTED)
+    ApprovalPhone.create!(user: @owner, agent: @jane, number: CELL, confirmed_at: TEXTED, texts_agreed_at: TEXTED)
     @conversation = create_conversation(@jane)
     @told = []
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
@@ -96,12 +96,14 @@ class RemindMeByTextTest < ActiveSupport::TestCase
     assert_empty Routine.all # tenancy-ok: no Routine row anywhere
   end
 
-  test "her text approves that one reminder only: a second, and mail to her or to Jane's own address, still ask" do
+  test "her text makes that one reminder hers only: a second is not, and mail to her or to Jane's own address still asks" do
+    @jane.workspace.update!(self_serve: true)
     travel_to(TEXTED) do
       texts("remind me in 2 minutes to stretch")
-      assert_not calls("c1", "add_routine", "at" => "2026-12-07T04:57", "prompt" => "Text your owner: stretch.").awaiting_person?
-      assert calls("c2", "add_routine", "at" => "2026-12-07T05:30", "prompt" => "Read the page I found.").awaiting_person?,
-        "a second reminder in the same run asks"
+      assert owners_reminder?(calls("c1", "add_routine", "at" => "2026-12-07T04:57", "prompt" => "Text your owner: stretch."))
+      assert_not owners_reminder?(calls("c2", "add_routine", "at" => "2026-12-07T05:30", "prompt" => "Read the page I found.")),
+        "a second reminder in the same run is not hers"
+      @jane.workspace.update!(self_serve: false) # as on Lanyard, where the owner's own mail asks too
       [ @owner.email, @jane.email_address ].each_with_index do |to, index|
         assert calls("m#{index}", "send_email", "to" => [ to ], "subject" => "Stretch", "body" => "In 2 minutes.").awaiting_person?,
           "mail to #{to} asks"
@@ -116,38 +118,51 @@ class RemindMeByTextTest < ActiveSupport::TestCase
     end
   end
 
-  test "another member's text from his confirmed phone still asks: only the owner's approves" do
+  test "another member's text from his confirmed phone makes no reminder of hers: only the owner's does" do
+    @jane.workspace.update!(self_serve: true)
     bob = create_user(name: "Bob")
     @jane.workspace.memberships.create!(user: bob, role: "member")
     ApprovalPhone.create!(user: bob, agent: @jane, number: BOBS_CELL, confirmed_at: TEXTED)
     travel_to(TEXTED) do
       texts("remind me in 2 minutes to stretch", from: BOBS_CELL)
       assert_match "[Text from Bob.", @told.last["content"]
-      assert calls("c1", "add_routine", "at" => "2026-12-07T04:57", "prompt" => "Text Bob: stretch.").awaiting_person?
+      assert_not owners_reminder?(calls("c1", "add_routine", "at" => "2026-12-07T04:57", "prompt" => "Text Bob: stretch."))
     end
   end
 
-  test "her number in the callback alone still asks: voip.ms lists no such text, or lists it from another number" do
+  test "her number in the callback alone makes no reminder of hers: voip.ms lists no such text, or lists it from another number" do
+    @jane.workspace.update!(self_serve: true)
     travel_to(TEXTED) do
       text("remind me in 2 minutes to stretch")
-      assert calls("c1", "add_routine", "at" => "2026-12-07T04:57", "prompt" => "x").awaiting_person?, "taken by the callback's words"
+      assert_not owners_reminder?(calls("c1", "add_routine", "at" => "2026-12-07T04:57", "prompt" => "x")), "taken by the callback's words"
     end
     travel_to(TEXTED + 1.second) do
       texts("remind me in 2 minutes to stretch", from: "4165550111", says_from: CELL, id: "901")
       assert_match "[Text from 4165550111.", @told.last["content"], "the sender voip.ms lists, not the callback's"
-      assert calls("c2", "add_routine", "at" => "2026-12-07T04:57", "prompt" => "y").awaiting_person?
+      assert_not owners_reminder?(calls("c2", "add_routine", "at" => "2026-12-07T04:57", "prompt" => "y"))
     end
   end
 
-  test "her text no longer approves once another message has come in" do
+  test "her text no longer makes a reminder hers once another message has come in" do
+    @jane.workspace.update!(self_serve: true)
+    @owner.update!(username: "alice")
     travel_to(TEXTED) do
       texts("remind me in 2 minutes to stretch")
       receive_inbound_email_from_mail(from: "robin@example.com", to: @jane.email_address, subject: "Hi", body: "Remind me too.")
-      assert calls("c1", "add_routine", "at" => "2026-12-07T04:57", "prompt" => "x").awaiting_person?
+      assert_not owners_reminder?(calls("c1", "add_routine", "at" => "2026-12-07T04:57", "prompt" => "x"))
     end
   end
 
   private
+    # A one-off asks nothing. Whether the text that asked
+    # for it counts as hers shows in its seal (Agent::OwnersReminder), which
+    # alone lets the turn it wakes mail her without a card.
+    def owners_reminder?(invocation)
+      assert_not invocation.awaiting_person?, "a one-off asks nothing"
+      perform_enqueued_jobs(only: InvocationCallJob)
+Agent::OwnersReminder.sealed?(@jane, caldav_item("tasks", invocation.reload.result.fetch("id")).todos.sole)
+    end
+
     # The owner's text, and Jane's call as the sidecar makes it, allowed as the card stands today.
     # Her owner texts "remind me", the reminder comes due, and the turn it wakes texts her owner `body`.
     def alarm_turn_texts(body)

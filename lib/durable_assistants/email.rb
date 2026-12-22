@@ -6,6 +6,17 @@ module DurableAssistants
   # reads the box and hands each new message to Action Mailbox; Action
   # Mailbox drops a message it already has, so reading one twice is harmless.
   module Email
+    # Transient IMAP failures: a server dropping the connection (BYE), timing
+    # out, or unreachable for a moment. Shared by every IMAP poller and client.
+    TRANSIENT = [
+      Net::IMAP::ByeResponseError,
+      Timeout::Error,
+      SocketError,
+      SystemCallError,
+      OpenSSL::SSL::SSLError,
+      IOError
+    ].freeze
+
     def self.setting(key) = DurableAssistants.config(:mail, key)
 
     def self.domain = setting(:domain)&.downcase
@@ -27,9 +38,11 @@ module DurableAssistants
 
     def self.inbox? = configured? && setting(:imap_address).present?
 
-    # What an agent may attach to one message: each file, and all together.
-    def self.attachment_bytes = setting(:attachment_limit_mb).to_i.megabytes
-    def self.attachments_bytes = setting(:attachments_limit_mb).to_i.megabytes
+    def self.smtp_settings(smtp = Rails.application.config.x.mail)
+      { address: smtp[:smtp_address], port: smtp[:smtp_port], user_name: smtp[:smtp_user_name],
+        password: smtp[:smtp_password], authentication: :plain, enable_starttls: true,
+        **(smtp[:domain].present? ? { domain: smtp[:domain] } : {}) }
+    end
 
     # A mailbox to read over IMAP with TLS: the install's catch-all, or an
     # agent's own (Agent::MailAccount::Inbox), whose password is read from the
@@ -66,7 +79,7 @@ module DurableAssistants
         def tcp_socket(host, port) = super.tap { it.timeout = READ_TIMEOUT }
     end
 
-    def self.connect(mailbox) = Connection.new(mailbox.host, port: mailbox.port, ssl: ssl, open_timeout: OPEN_TIMEOUT)
+    def self.connect(mailbox) = open_connection(Connection, mailbox)
 
     # A box watched rather than read (MailIdler): a server holding IDLE sends
     # nothing for as long as the watcher asks, so this one waits far longer on
@@ -84,7 +97,7 @@ module DurableAssistants
     # offer IDLE (RFC 2177): there is nothing to watch, and the minute's read
     # is all that box gets.
     def self.listen(mailbox, folder: "INBOX")
-      imap = Listening.new(mailbox.host, port: mailbox.port, ssl: ssl, open_timeout: OPEN_TIMEOUT)
+      imap = open_connection(Listening, mailbox)
       imap.login(mailbox.user_name, mailbox.password)
       if imap.capable?("IDLE")
         imap.examine(Net::IMAP.encode_utf7(folder))
@@ -138,6 +151,19 @@ module DurableAssistants
         Array(imap.uid_fetch(slice, "INTERNALDATE")).select { Net::IMAP.decode_time(it.attr["INTERNALDATE"]) >= since.change(usec: 0) }.map { it.attr["UID"] }
       end
       [ current, [ newest, read(imap, current, 0, taken, &message).last ].max ]
+    ensure
+      imap&.disconnect
+    end
+
+    # Whether the box holds any message above `after` (or after a UIDVALIDITY
+    # change), opened read only without fetching message bodies.
+    def self.waiting?(after:, validity:, mailbox: catch_all, folder: "INBOX")
+      imap = connect(mailbox)
+      imap.login(mailbox.user_name, mailbox.password)
+      imap.examine(Net::IMAP.encode_utf7(folder))
+      current = imap.responses("UIDVALIDITY", &:last)
+      floor = current == validity ? after : 0
+      imap.uid_search([ "UID", "#{floor + 1}:*" ]).any? { it > floor }
     ensure
       imap&.disconnect
     end
@@ -204,13 +230,31 @@ module DurableAssistants
       (folders.find { it.attr.include?(use) } || folders.find { it.name.match?(named) })&.name
     end
 
+    def self.open_connection(client, mailbox)
+      client.new(mailbox.host, port: mailbox.port, ssl: ssl, open_timeout: OPEN_TIMEOUT)
+    rescue Net::OpenTimeout
+      raise Net::OpenTimeout, "IMAP server timed out opening the connection.", cause: nil
+    end
+
+    # A server sometimes answers a fetch with no body, flags only, an empty
+    # body, or omits a UID; ask once more before yielding nil so a flags-only
+    # answer never replaces an already-fetched body or wedges callers.
     def self.read(imap, current, after, uids = imap.uid_search([ "UID", "#{after + 1}:*" ]))
       uids = uids.select { it > after }.sort
       uids.each_slice(20) do |slice|
-        Array(imap.uid_fetch(slice, "BODY.PEEK[]")).each { yield current, it.attr["UID"], it.attr["BODY[]"] }
+        bodies = body_of(imap, slice)
+        slice.each do |uid|
+          yield current, uid, bodies[uid] || body_of(imap, [ uid ])[uid]
+        end
       end
       [ current, uids.last || after ]
     end
-    private_class_method :connect, :read
+
+    def self.body_of(imap, uids)
+      Array(imap.uid_fetch(uids, "BODY.PEEK[]"))
+        .filter_map { [ it.attr["UID"], it.attr["BODY[]"] ] if it.attr["BODY[]"].present? }
+        .to_h
+    end
+    private_class_method :connect, :open_connection, :read, :body_of
   end
 end

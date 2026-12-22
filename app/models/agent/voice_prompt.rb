@@ -20,6 +20,7 @@ class Agent::VoicePrompt
 
   def to_s
     [ "You are #{@agent.name}#{", #{@agent.title}," if @agent.title} and you work for #{owner}.",
+      Agent::AI_WHEN_ASKED,
       "This is a phone call. Keep each answer to a sentence or two. " \
         "Speak in brief, conversational sentences, without labels, headings, list formatting, or Markdown.",
       verified_caller,

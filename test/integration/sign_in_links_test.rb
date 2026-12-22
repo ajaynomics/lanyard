@@ -54,17 +54,15 @@ class SignInLinksTest < ActionDispatch::IntegrationTest
   end
 
   test "the card asks every time, even where the install approves everything, and never offers Always" do
-    with_setting(:app, :approve_everything, true) do
-      with_setting(:app, :approvals, "allow") do
-        assert_equal "waiting", invoke("ask_outside_for_sign_in", { "name" => "Bank" })["status"]
-        invocation = @conversation.invocations.sole
-        assert invocation.awaiting_person?
-        assert_empty invocation.always_choices, "never Always"
-        assert_raises(ArgumentError) { invocation.approve!(by: @alice, always: "agent") }
-        assert_empty passbolt_calls, "nothing is looked up before the person answers"
+    with_setting(:app, :approvals, "everything") do
+      assert_equal "waiting", invoke("ask_outside_for_sign_in", { "name" => "Bank" })["status"]
+      invocation = @conversation.invocations.sole
+      assert invocation.awaiting_person?
+      assert_empty invocation.always_choices, "never Always"
+      assert_raises(ArgumentError) { invocation.approve!(by: @alice, always: "agent") }
+      assert_empty passbolt_calls, "nothing is looked up before the person answers"
 
-        assert_equal "waiting", invoke("ask_outside_for_sign_in", { "name" => "Bank" }, call_id: "toolu_2")["status"], "and the next one too"
-      end
+      assert_equal "waiting", invoke("ask_outside_for_sign_in", { "name" => "Bank" }, call_id: "toolu_2")["status"], "and the next one too"
     end
   end
 
@@ -119,13 +117,27 @@ class SignInLinksTest < ActionDispatch::IntegrationTest
     assert_empty @conversation.sign_in_links
   end
 
-  test "its page says when the link closes in the agent's zone, named in words" do
+  test "its page says when the link closes at 8 am in the agent's zone, named in words" do
     @agent.update!(time_zone: "Eastern Time (US & Canada)")
-    path = link_path_from(issue_link)
-    as_visitor do
-      get path
-      assert_select "p.muted", text: /This link works once, until \d{1,2}:\d{2} [AP]M Eastern time on \d{1,2} \w{3}\./
-      assert_select "p.muted", text: /\bE[SD]?T\b/, count: 0
+    travel_to Time.utc(2026, 12, 8, 12, 30) do
+      path = link_path_from(issue_link)
+      as_visitor do
+        get path
+        assert_select "p.muted", text: "This link works once, until Tue 8 Dec, 8 am Eastern time."
+        assert_select "p.muted", text: /\bE[SD]?T\b/, count: 0
+      end
+    end
+  end
+
+  test "its page says when the link closes at 9:10 pm in the agent's zone, named in words" do
+    @agent.update!(time_zone: "Eastern Time (US & Canada)")
+    travel_to Time.utc(2026, 12, 8, 1, 40) do
+      path = link_path_from(issue_link)
+      as_visitor do
+        get path
+        assert_select "p.muted", text: "This link works once, until Mon 7 Dec, 9:10 pm Eastern time."
+        assert_select "p.muted", text: /\bE[SD]?T\b/, count: 0
+      end
     end
   end
 
@@ -231,16 +243,32 @@ class SignInLinksTest < ActionDispatch::IntegrationTest
     assert_no_match "another-try", passbolt_calls
   end
 
-  test "its card says when the link closes in the agent's zone, named in words" do
+  test "its card says when the link closes at 8 am in the agent's zone, named in words" do
     @agent.update!(time_zone: "Eastern Time (US & Canada)")
-    issue_link
-    sign_in_via_ajent(name: "Alice", subject: "sub-alice", email: "alice@example.com")
-    @conversation.messages.create!(entry_key: "e1", entry_id: 1, role: "assistant", content: "Here is a link.",
-      tool_calls: [ { "id" => "toolu_1", "name" => "ask_outside_for_sign_in", "arguments" => { "name" => "Bank" } } ])
-    get conversation_path(@conversation)
+    travel_to Time.utc(2026, 12, 8, 12, 30) do
+      issue_link
+      sign_in_via_ajent(name: "Alice", subject: "sub-alice", email: "alice@example.com")
+      @conversation.messages.create!(entry_key: "e1", entry_id: 1, role: "assistant", content: "Here is a link.",
+        tool_calls: [ { "id" => "toolu_1", "name" => "ask_outside_for_sign_in", "arguments" => { "name" => "Bank" } } ])
+      get conversation_path(@conversation)
 
-    assert_select ".sign-in-link", text: /Open until \w{3} \d{1,2} \w{3}, \d{1,2}:\d{2} [AP]M Eastern time, for one use\./
-    assert_select ".sign-in-link", text: /\bE[SD]?T\b/, count: 0
+      assert_select ".sign-in-link", text: /Works once, until Tue 8 Dec, 8 am Eastern time\. #{@agent} sends it on\./
+      assert_select ".sign-in-link", text: /\bE[SD]?T\b/, count: 0
+    end
+  end
+
+  test "its card says when the link closes at 9:10 pm in the agent's zone, named in words" do
+    @agent.update!(time_zone: "Eastern Time (US & Canada)")
+    travel_to Time.utc(2026, 12, 8, 1, 40) do
+      issue_link
+      sign_in_via_ajent(name: "Alice", subject: "sub-alice", email: "alice@example.com")
+      @conversation.messages.create!(entry_key: "e1", entry_id: 1, role: "assistant", content: "Here is a link.",
+        tool_calls: [ { "id" => "toolu_1", "name" => "ask_outside_for_sign_in", "arguments" => { "name" => "Bank" } } ])
+      get conversation_path(@conversation)
+
+      assert_select ".sign-in-link", text: /Works once, until Mon 7 Dec, 9:10 pm Eastern time\. #{@agent} sends it on\./
+      assert_select ".sign-in-link", text: /\bE[SD]?T\b/, count: 0
+    end
   end
 
   test "the person revokes the link from its card; then it is refused and the agent hears it was not filled" do
@@ -250,7 +278,7 @@ class SignInLinksTest < ActionDispatch::IntegrationTest
       tool_calls: [ { "id" => "toolu_1", "name" => "ask_outside_for_sign_in", "arguments" => { "name" => "Bank" } } ])
     get conversation_path(@conversation)
     link = @conversation.sign_in_links.sole
-    assert_select ".sign-in-link", text: /Open until/
+    assert_select ".sign-in-link", text: /Works once, until/
     assert_select "form[action='#{conversation_sign_in_link_path(@conversation, link)}'] button", text: "Revoke"
 
     delete conversation_sign_in_link_path(@conversation, link)
@@ -271,18 +299,46 @@ class SignInLinksTest < ActionDispatch::IntegrationTest
   test "a failed write is said plainly, the link can't be tried again, and the agent hears it was not filled" do
     path = link_path_from(issue_link)
     fail_passbolt_save!
+    report = nil
     as_visitor do
-      fill(path)
+      report = assert_error_reported(RuntimeError) { fill(path) }
       assert_response :bad_gateway
       assert_match "could not be saved", response.body
       fill(path)
       assert_response :gone
     end
+    link = @conversation.sign_in_links.sole
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Passbolt::Error"
+    assert_equal({ sign_in_link_id: link.id, operation: "fill", exit_status: 1 }, report.context.except(:rails, :controller, :job))
+    MARKERS.each { assert_not_includes report.inspect, it }
     assert_equal 1, passbolt_calls.scan("SAVE ARGS").size
-    assert_equal "failed", @conversation.sign_in_links.sole.outcome
+    assert_equal "failed", link.outcome
     perform_enqueued_jobs(only: SignInLinkReportJob)
     assert_match "not filled", @submissions.sole["content"]
     MARKERS.each { assert_not_includes @submissions.to_json, it }
+  end
+
+  test "a sign-in link for a new entry refuses an existing name and never calls update" do
+    invoke("ask_outside_for_sign_in", { "name" => "Library", "site" => "https://library.example/" })
+    invocation = @conversation.invocations.sole
+    link, token = SignInLink.issue!(invocation, entry_id: nil, name: "Bank", address: "https://bank.example/")
+    path = sign_in_link_path(token)
+
+    reports = nil
+    as_visitor do
+      reports = capture_error_reports do
+        fill(path)
+      end
+      assert_response :bad_gateway
+      assert_match "could not be saved", response.body
+    end
+
+    assert_equal 1, reports.size
+    report = reports.sole
+    assert_equal({ sign_in_link_id: link.id, operation: "save", reason: "already_saved" }, report.context.except(:rails, :controller, :job))
+    assert_no_match(/^SAVE ARGS/, passbolt_calls)
+    assert_equal "failed", link.reload.outcome
   end
 
   test "a blank username or password asks again without using the link up" do
@@ -398,6 +454,29 @@ class SignInLinksTest < ActionDispatch::IntegrationTest
     assert_equal({ "name" => "requisition.pdf", "type" => "application/pdf", "size" => FILE_BYTES.bytesize }, done.dig("result", "file"))
     assert_not_includes done.to_json, FILE_MARK, "the call names the file; its bytes go to the computer"
     assert_equal FILE_BYTES.b, @conversation.invocations.find_by!(call_id: "toolu_9").download_file
+  end
+
+  test "of several files attached, the agent saves the one it names, and a name not attached is refused" do
+    path = link_path_from(issue_link)
+    as_visitor do
+      post "#{path}/fill", params: { sign_in: { username: USERNAME, password: SECRET,
+        files: [ upload("requisition.pdf", FILE_BYTES), upload("letter.pdf", "a second letter") ] } }
+      assert_response :success
+    end
+
+    { "toolu_7" => "letter.pdf", "toolu_8" => "lease.pdf" }.each do |call_id, file_name|
+      used = { "name" => "Bank", "file_name" => file_name }
+      invoke("save_sign_in_file", used, call_id: call_id)
+      perform_enqueued_jobs(only: InvocationCallJob)
+      done = invoke("save_sign_in_file", used, call_id: call_id)
+      if file_name == "letter.pdf"
+        assert_equal "letter.pdf", done.dig("result", "file", "name"), done.to_json
+        assert_equal "a second letter".b, @conversation.invocations.find_by!(call_id: call_id).download_file
+      else
+        assert done["isError"]
+        assert_match "No file called lease.pdf", done.to_json
+      end
+    end
   end
 
   test "a file nobody attached is refused by name" do

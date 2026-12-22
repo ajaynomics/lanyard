@@ -1,0 +1,12 @@
+<% if @indexable -%>
+# This install's marketing pages and its prices may be indexed
+# (APP__INDEXABLE_SITE); the app itself sends noindex, nofollow (meta and
+# X-Robots-Tag), so crawlers may fetch its pages only to read that.
+<% else -%>
+# This install is not for search engines; every page sends noindex, nofollow
+# (meta and X-Robots-Tag), so crawlers may fetch pages only to read that. An
+# install that turns on APP__INDEXABLE_SITE lets its marketing pages and prices
+# be indexed.
+<% end -%>
+User-agent: *
+Disallow:

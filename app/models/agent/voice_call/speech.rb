@@ -4,7 +4,7 @@ class Agent::VoiceCall::Speech
   BREAKS = %w[ br p li h1 h2 h3 h4 h5 h6 blockquote pre tr ].freeze
 
   def self.prepare(markdown)
-    fragment = Nokogiri::HTML5.fragment(Commonmarker.to_html(markdown.to_s))
+    fragment = Nokogiri::HTML5.fragment(Markdown.to_html(markdown.to_s))
     parts = [ +"" ]
     collect(fragment, parts)
     phrases = parts.map(&:squish).compact_blank

@@ -12,25 +12,20 @@ class Computer < ApplicationRecord
   # The sidecar reads at most this much of the notes file.
   NOTES_FILE_LIMIT = 32.kilobytes
   # Short enough for a select on a phone; NOTES says the rest under it.
-  LABELS = { "local" => "This machine", "sprites" => "A Sprite", "ssh" => "A machine over SSH",
+  LABELS = { "local" => "This machine", "sprites" => "A Sprite", "boxd" => "A boxd machine", "ssh" => "A machine over SSH",
              ConfiguredSsh::KIND => "Install-managed SSH" }.freeze
   NOTES = { "local" => "for one trusted person; not isolated", "sprites" => "its own small virtual machine",
+            "boxd" => "its own small virtual machine on boxd, with a browser and a screen its owner can watch",
             "ssh" => "a folder on a real machine, as one of its users; not isolated",
             ConfiguredSsh::KIND => "the install sets the machine, user and folder; not isolated" }.freeze
   # What the sidecar accepts (agent/ssh-computers.mjs): a host name or IPv4
   # address, a Unix user name, an absolute folder without `..`.
   SSH_HOST = /\A[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\z/i
   SSH_USER = /\A[a-z_][a-z0-9_-]{0,31}\z/
-  # Said once to the agent and to its workspace's owner when its Sprites may
-  # run an image below the install's floor (Computer::ImageFloor).
+  # Historical remake notice stripped from older transcripts by Message.without_notices.
   OLDER_IMAGE = "This computer runs an older image. Its next start brings the newer agent files, such as the new-tab fix. " \
     "Kept computers don't get them; ask the owner to remake those.".freeze
-  # How it reaches the agent: after its next message, like the other notices
-  # (Conversation::Submission#prepare_payload), and kept out of the thread's copy.
   OLDER_IMAGE_NOTICE = "\n\n<computer_image>\n#{OLDER_IMAGE}\n</computer_image>".freeze
-  # What the workspace's owner hears: the same news, in the owner's terms.
-  OLDER_IMAGE_FOR_OWNER = "Your agent's computer was made from an older version and is missing some fixes, such as " \
-    "reopening tabs after a restart. Remaking it brings it up to date, but files and sign-ins on it are not kept.".freeze
 
   belongs_to :agent
   broadcasts_refreshes_to :agent
@@ -39,13 +34,18 @@ class Computer < ApplicationRecord
   # the new agent, before either is saved.
   before_create :name_after_agent
   before_create :record_image
+  before_update :remember_kept_sprite, if: -> { will_save_change_to_provider? || will_save_change_to_state? }
+  after_update_commit :stop_kept_sprite
 
   validates :provider, inclusion: { in: ->(computer) { providers(computer.agent) } }
   validates :state, inclusion: { in: STATES }
   # The prefix of the conversations' Sprite names. A Sprite name is at most 63
   # characters, so this leaves room for "-c" and the conversation id.
   validates :name, format: { with: /\A[a-z0-9][a-z0-9-]{0,49}\z/ }, unless: -> { new_record? && name.nil? }
-  normalizes :ssh_host, :ssh_user, :folder, :ssh_browser_relay_user, :ssh_browser_relay_host, with: -> { it.strip.presence }
+  normalizes :ssh_host, :ssh_user, :folder, :ssh_browser_relay_user, :ssh_browser_relay_host, :sprite_service, with: -> { it.strip.presence }
+  # A Sprite's own Sprites service, by the name deploy gives it (agent/computers.mjs, spritesService); none is the install's.
+  validates :sprite_service, format: { with: /\A[a-z][a-z0-9]{0,31}\z/ }, allow_nil: true
+  validates :sprite_service, absence: true, unless: :sprites?
 
   encrypts_content :ssh_user, :ssh_browser_relay_user
 
@@ -108,6 +108,14 @@ class Computer < ApplicationRecord
 
   def sprites? = provider == "sprites"
 
+  # A boxd machine runs the agent's files, shell and browser like a Sprite,
+  # and a screen to watch (#watchable?), without image refresh (agent/boxd-bridge.mjs).
+  def boxd? = provider == "boxd"
+
+  # Which platform the sidecar asks, said only for boxd: Sprites is what it
+  # assumes, and what an older sidecar knows.
+  def platform = ("boxd" if boxd?)
+
   def ssh? = provider == "ssh"
 
   def configured_ssh? = provider == ConfiguredSsh::KIND
@@ -126,6 +134,11 @@ class Computer < ApplicationRecord
   # Whether its agent has a screen's browser to drive: its Sprite's, or the
   # Sprite an SSH computer keeps beside it (#retains_browser?).
   def screen? = (on? && sprites?) || retains_browser?
+
+  # Whether its owner can watch its screen (screen_link, the screen page):
+  # wherever it has a screen, and on a boxd machine that is on, which has no
+  # card or saved sign-in on its screen yet, so it is not #screen?.
+  def watchable? = screen? || (on? && boxd?)
 
   # An SSH computer of either kind keeps its agent's Sprite for the screen:
   # the shell and files run on the machine, the browser and desktop on the
@@ -237,22 +250,6 @@ class Computer < ApplicationRecord
   # SSH computer keeps for its screen. A local computer has none.
   def self.image_for(provider) = (current_image unless provider == "local")
 
-  # The images its Sprites run: each conversation's, as the Sprites platform
-  # said (Conversation::SpriteImage). Until one has said, the image the
-  # computer was made with, the oldest they can be.
-  def images = agent.conversations.with_sprite_image.distinct.pluck(:sprite_image).presence || [ image ]
-
-  # Only while it has a Sprite to run the image (#screen?), and never for one an
-  # operator marked to keep as it is: nobody is told what they chose not to fix.
-  # Images have no order (Computer::ImageFloor), so one Sprite below the floor
-  # is enough.
-  def older_image?
-    return false unless screen? && !keep_image?
-
-    floor = ImageFloor.current
-    images.any? { floor.below?(it) }
-  end
-
   # Asks the platform, through the sidecar, for the image of each of its
   # conversations' Sprites (`bin/rails computers:images`): the only report an
   # SSH computer's kept Sprite gets, since the sidecar wakes it itself only to
@@ -261,22 +258,49 @@ class Computer < ApplicationRecord
   def look_up_images
     agent.conversations.where.not(durable_id: nil).map do |conversation|
       conversation.look_up_sprite_image ? :recorded : :unknown
-    rescue DurableAssistants::PiDurable::Client::Error
+    rescue DurableAssistants::PiDurable::Client::Error => error
+      Rails.error.report(error, handled: true, context: { computer_id: id, conversation_id: conversation.id })
       :unanswered
     end.tally
   end
 
-  def untold_older_image? = image_told_at.nil? && older_image?
+  def refresh_image(client: DurableAssistants::PiDurable::Client.new, unpulled: nil)
+    SpriteRefresh.new(self, client:, unpulled:).call
+  end
 
-  # The agent has its notice; its workspace's owner hears it at the same
-  # moment, once. Only said: remaking a Sprite deletes its home folder, so it
-  # waits for the owner to ask an operator (docs/agent.md).
-  def image_told!
-    told = with_lock { image_told_at.nil? && update!(image_told_at: Time.current) }
-    return unless told && (owner = agent.workspace.owner)
+  # How every call to the sidecar about its Sprite names it: its name prefix and, on a named
+  # Sprites service, that service. The sidecar reaches a Sprite on the service its last call named,
+  # so each call says it (descriptor, Conversation, SpriteRefresh, ComputerRemovalJob).
+  def sidecar_target = { computer: name, service: sprite_service.presence }.compact
 
-    Push.deliver owner, kind: "computer", agent: agent, title: "#{agent.name}'s computer", body: OLDER_IMAGE_FOR_OWNER,
-      url: (Rails.application.routes.url_helpers.agent_section_path(agent, :computer, only_path: true) unless self_serve?), tag: "computer-image-#{id}"
+  # What ComputerRemovalJob needs to delete this computer's Sprites once the row is gone, as its
+  # arguments after the owner and agent, and its options. Every removal takes them from here, so
+  # none can leave the service out. Nil when there is no Sprite or boxd machine to remove.
+  # An SSH computer's is the Sprite it may keep for its screen (#keeps_screen_sprite?), named alone:
+  # the sidecar's DELETE removes a Sprite by name, never the SSH machine.
+  def removal_arguments
+    durable_ids = agent.conversations.pluck(:durable_id).compact
+    if sprites? || boxd? then [ [ name, durable_ids, *platform ], sidecar_target.slice(:service) ]
+    elsif keeps_screen_sprite? then [ [ name, durable_ids ], {} ]
+    end
+  end
+
+  # Whether an SSH computer of either kind may have kept its agent's Sprite beside it for the screen
+  # (#retains_browser?), made under its own name on the install's Sprites, while or before it was
+  # on, held or paused. Deleting one that was never made is fine (sprites-bridge.mjs destroy).
+  def keeps_screen_sprite?
+    (ssh? || configured_ssh?) && Computer.providers.include?("sprites") && name == Computer.named_after(agent_id)
+  end
+
+  # Whether it keeps a Sprite running for its agent: its own, on, or the one an
+  # SSH computer keeps for the screen (#retains_browser?).
+  def keeps_sprite? = (on? && sprites?) || retains_browser?
+
+  # What ComputerStopJob needs to stop its Sprites, their files kept, as its
+  # arguments after the owner and agent, and its options; nil when it keeps
+  # none, or there is no conversation of it on the sidecar.
+  def stop_arguments(durable_ids = agent.conversations.pluck(:durable_id).compact)
+    [ [ name, durable_ids ], sidecar_target.slice(:service) ] if keeps_sprite? && durable_ids.any?
   end
 
   # What the sidecar receives in the agent's definition. The notes file switch
@@ -286,22 +310,12 @@ class Computer < ApplicationRecord
   # one says idleStop, and is made to sleep when idle.
   def descriptor
     return unless on?
-    where = if sprites? then { provider: "sprites", name: name, **sprite_size, **(keep_image? ? { keepImage: true } : {}), **(self_serve? ? { idleStop: true } : {}) }
+    where = if sprites? || boxd? then { provider: provider, **sidecar_target.transform_keys(computer: :name), **sprite_size, **(keep_image? ? { keepImage: true } : {}), **(self_serve? ? { idleStop: true } : {}) }
     elsif ssh? then ssh_target.merge(provider: "ssh", **(ssh_screen_settings ? { sshScreen: ssh_screen_settings } : {}))
     elsif configured_ssh? then ConfiguredSsh.descriptor(agent)
     else { provider: "local" }
     end
     where&.merge(notesFile: notes_file)&.merge(held? ? { held: true } : {})
-  end
-
-  # The pilot is an additional target, never the conversation's default.
-  def named_computers
-    return unless on? && !held? && !self_serve? && agent_id.to_s == DurableAssistants.config(:pi_durable, :named_computer_agent_id).to_s
-
-    name = DurableAssistants.config(:pi_durable, :named_computer).to_s
-    return unless name.match?(/\A[a-z0-9][a-z0-9-]{0,49}\z/) && !name.in?(%w[ constructor prototype ])
-
-    { name => { provider: "boxd", name: name } }
   end
 
   private
@@ -343,6 +357,22 @@ class Computer < ApplicationRecord
 
     def folder_stays_put
       errors.add(:folder, "can’t use ..") if folder.to_s.split("/").include?("..")
+    end
+
+    # Turned off or switched away, it stops the Sprite it kept: stopped, never
+    # deleted (ComputerRemovalJob is for a deleted agent alone).
+    # The row as it was: attributes_in_database holds only the changed columns, so the rest are this one's,
+    # and its agent is this one's agent.
+    def remember_kept_sprite
+      before = self.class.new(attributes.merge(attributes_in_database))
+      before.association(:agent).target = agent
+      @kept_sprite = before.stop_arguments
+    end
+
+    def stop_kept_sprite
+      arguments, options = @kept_sprite
+      @kept_sprite = nil
+      ComputerStopJob.perform_later(agent, *arguments, **options) if arguments && !keeps_sprite?
     end
 
     def name_after_agent

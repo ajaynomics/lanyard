@@ -52,7 +52,8 @@ class SelfServeAssistantPageTest < ActionDispatch::IntegrationTest
 
   test "a self-serve owner's assistant page says it in the approved words, with her name and address" do
     @workspace.update!(self_serve: true)
-    get agent_path(@agent)
+    @agent.user.update!(username: "owner")
+    get agent_page_path(@agent) # with a username, its settings live under it (AgentsController#show)
 
     assert_select "#agent_identity .ui-group__help", text: "A new name keeps her conversations and her address."
     assert_select "#agent_pause .ui-group__help", text: "Pause stops her after the step she’s on. What people send her waits until you resume her."
@@ -126,5 +127,16 @@ class SelfServeAssistantPageTest < ActionDispatch::IntegrationTest
     assert_select "#delete_agent_title", text: "Delete agent"
     assert_select "#delete_agent input[type=submit][value=?]", "Delete Rosa"
     assert_select "details.settings__advanced summary", text: "Advanced"
+  end
+
+  # The approved words for Off on an agent's own page (after #1580): its requests go to others who can
+  # answer them, or stay in Needs you; not "cards still appear in the app".
+  test "an ordinary owner's page says what Off does now, in either look" do
+    { false => "Off also stops this assistant’s notifications and Needs you emails to you. Its requests for your yes go to others who can answer them, or stay in Needs you if no one else can.",
+      true => "Off also stops her notifications and Needs you emails to you. Her requests for your yes go to others who can answer them, or stay in Needs you if no one else can." }.each do |paperwork, off|
+      with_setting(:app, :paperwork_look, paperwork) { get agent_path(@agent) }
+      assert_select "#agent_notifications > .ui-group__help", { text: /\AReplies and errors always arrive quietly\. Use default follows your Notifications settings\. #{Regexp.escape(off)}\z/ }, "paperwork look: #{paperwork}"
+      assert_no_match(/cards still appear in the app/, response.body)
+    end
   end
 end

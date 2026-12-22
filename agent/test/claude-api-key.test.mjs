@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { validApiKey, apiKeyCustody, API_KEY_PROVIDER } from '../claude-api-key.mjs';
+import { validApiKey, apiKeyCustody, verifyWithAnthropic, API_KEY_PROVIDER } from '../claude-api-key.mjs';
 import { anthropicOAuthProtocol } from '../anthropic-oauth.mjs';
 import { SubscriptionCredentials, fileStorage } from '../subscription-credentials.mjs';
 import { productionModels, failureReason, modelView } from '../runtime.mjs';
@@ -73,7 +73,10 @@ test('the console\'s key routes: checked with Anthropic before it is kept, seale
       { method, headers, ...(payload ? { body: JSON.stringify(payload) } : {}) });
     return { status: response.status, data: await response.json() };
   };
-  const sealed = async () => JSON.parse(await readFile(file, 'utf8').catch(() => '{}'));
+  const sealed = async () => JSON.parse(await readFile(file, 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return '{}';
+    throw error;
+  }));
 
   assert.equal((await fetch(`http://127.0.0.1:${port}/v1/subscriptions/anthropic-api`)).status, 401);
   assert.deepEqual(await call('GET', ''), { status: 200, data: { configured: true, connected: false, version: 0, hint: null } });
@@ -82,6 +85,7 @@ test('the console\'s key routes: checked with Anthropic before it is kept, seale
   const models = await (await fetch(`http://127.0.0.1:${port}/v1/models`, { headers })).json();
   assert.ok(models.models.some(model => model.id === 'anthropic-api/claude-opus-5-5'), 'offered before a key is set');
   assert.ok(models.models.some(model => model.id === 'anthropic/claude-opus-5-5'), 'beside the subscription');
+  assert.deepEqual(models.signedIn, [], 'not signed in before a key is set');
 
   assert.deepEqual(await call('PUT', '/key', { version: 0, key: 'sk-ant-oat01-made-up-subscription-token' }),
     { status: 422, data: { error: 'invalid_api_key' } });
@@ -106,6 +110,8 @@ test('the console\'s key routes: checked with Anthropic before it is kept, seale
   const saved = await call('PUT', '/key', { version: 0, key: KEY });
   assert.deepEqual(saved, { status: 200, data: { configured: true, connected: true, version: 1, hint: 'wxyz' } });
   assert.deepEqual(await call('GET', ''), saved);
+  assert.deepEqual((await (await fetch(`http://127.0.0.1:${port}/v1/models`, { headers })).json()).signedIn, ['anthropic-api'],
+    'a saved API key is reported in signedIn');
   const raw = await readFile(file, 'utf8');
   assert.equal(raw.includes('sk-ant-'), false, 'never in the clear');
   assert.deepEqual(Object.keys(JSON.parse(raw)), ['api-key:v1:["durable-assistants","test","durable-assistants","anthropic-api"]']);
@@ -119,6 +125,8 @@ test('the console\'s key routes: checked with Anthropic before it is kept, seale
 
   assert.equal((await call('DELETE', '/key', { version: 0 })).status, 412);
   assert.deepEqual(await call('DELETE', '/key', { version: 1 }), { status: 200, data: { configured: true, connected: false, version: 2, hint: null } });
+  assert.deepEqual((await (await fetch(`http://127.0.0.1:${port}/v1/models`, { headers })).json()).signedIn, [],
+    'removing the API key clears it from signedIn');
   await assert.rejects(apiKeyCustody({ file, vaultKey: VAULT_KEY, environment: 'test' }).key(), /not set/);
 });
 
@@ -197,4 +205,15 @@ test('a run without the key stops as credential_missing, so the page can say whe
   assert.equal(failureReason({ reason: 'model_error', detail: 'Provider is not configured: anthropic-api' }), 'credential_missing');
   assert.equal(failureReason({ reason: 'model_error', detail: 'Provider is not configured: anthropic' }), 'credential_missing');
   assert.equal(failureReason({ reason: 'model_error', detail: 'overloaded' }), 'model_error');
+});
+
+test('verifyWithAnthropic logs failure class and code without leaking the API key', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+  const verdict = await verifyWithAnthropic(KEY, async () => {
+    throw Object.assign(new TypeError(`connect failed with ${KEY}`), { cause: { code: 'ECONNREFUSED' } });
+  });
+  assert.equal(verdict, 'unverified');
+  assert.ok(errors.some(line => /claude-api-key: Anthropic key verification failed \(TypeError ECONNREFUSED\)/.test(line)), errors.join('\n'));
+  assert.equal(errors.some(line => line.includes(KEY)), false, errors.join('\n'));
 });

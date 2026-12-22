@@ -8,6 +8,8 @@ require_relative "../test_helpers/voipms_test_helper"
 class SignUpCardHeldTest < ActionDispatch::IntegrationTest
   include AgentTestHelper, VoipmsTestHelper, ActiveJob::TestHelper
 
+  APP = { "User-Agent" => "Hotwire Native iOS; Turbo Native iOS; bridge-components: [button]" }.freeze
+
   setup do
     install_sidecar_settings
     install_voipms_settings
@@ -47,16 +49,35 @@ class SignUpCardHeldTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # The phone app's User-Agent is only a claim any browser can make (Turbo's hotwire_native_app?), so it skips nothing.
+  test "not signed the card, saying it is the phone app: still sent back to it from a page, and refused elsewhere" do
+    card_on do
+      sign_in_via_ajent(subject: "77", email: "marco@example.com", name: "Marco Example")
+      conversation = signed_in.starter.conversation || create_conversation(signed_in.starter)
+      submitted = stub_request(:post, %r{\A#{SIDECAR}/v1/conversations/.*/submissions}).to_return(status: 202, body: { id: 1, status: "queued" }.to_json)
+
+      [ root_path, settings_path, agent_page_path(signed_in.starter), conversation_path(conversation) ].each do |page|
+        get page, headers: APP
+        assert_redirected_to edit_sign_up_path, page
+      end
+      post conversation_submissions_path(conversation), params: { content: "Hello", request_id: "held-app" }, headers: APP, as: :json
+      assert_response :forbidden
+      assert_not_requested submitted
+
+      signed_in.update!(username: "marco")
+      get root_path, headers: APP
+      assert_response :success, "once signed, the app goes on"
+    end
+  end
+
   test "not signed the card: the card, signing out and the public pages still load" do
     card_on do
       sign_in_via_ajent(subject: "77", email: "marco@example.com", name: "Marco Example")
 
-      with_setting(:app, :legal_pages, true) do
-        with_setting(:app, :marketing_pages, true) do
-          [ edit_sign_up_path ].each do |page|
-            get page
-            assert_response :success, page
-          end
+      with_setting(:app, :legal_dir, "test/fixtures/files/legal") do
+        [ edit_sign_up_path, terms_path, privacy_path ].each do |page|
+          get page
+          assert_response :success, page
         end
       end
       delete sign_out_path
@@ -68,7 +89,7 @@ class SignUpCardHeldTest < ActionDispatch::IntegrationTest
   test "once the card is signed, the app's pages load" do
     card_on do
       sign_in_via_ajent(subject: "77", email: "marco@example.com", name: "Marco Example")
-      patch sign_up_path, params: { sign_up: { number: "6045550199", address: "12 Main Street", emergency_notice: "1", terms: "1" } }
+      patch sign_up_path, params: { sign_up: { number: "6045550199", emergency_notice: "1", terms: "1" } }
       assert_redirected_to root_path
 
       [ root_path, conversations_path, settings_path ].each do |page|

@@ -1,0 +1,12 @@
+<%# Her messages that never went, their tries spent (Conversation#unsent), each with why under it; replaced whole
+    when one more fails (Conversation#broadcast_unsent). -%>
+<%# locals: (conversation:) -%>
+<div id="<%= dom_id(conversation, :unsent) %>" class="chat__queued">
+  <% conversation.unsent.each do |submission| %>
+    <% message = Message.new(role: "user", content: submission.shown["text"]) %>
+    <%= render "ui/message", align: :end, role: "user", class: "message--queued message--unsent" do %>
+      <%= render("ui/bubble", variant: :primary) { tag.p(linked(message.said), class: "ui-bubble__text") } if message.said.present? %>
+      <%= tag.p link_support(conversation.unsent_words), class: "message__queued-state message__unsent", role: "alert" %>
+    <% end %>
+  <% end %>
+</div>

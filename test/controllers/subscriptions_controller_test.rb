@@ -11,6 +11,8 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     stub_request(:get, "#{SIDECAR}/v1/subscriptions/anthropic-api").to_return(body: { configured: true, connected: false, version: 0, hint: nil }.to_json)
     # ChatGPT borrowed from a lender: this server isn't set up for it unless a test says so.
     stub_request(:get, "#{SIDECAR}/v1/subscriptions/openai-chatgpt").to_return(status: 404, body: { error: "subscription_not_configured" }.to_json)
+    # Google AI Ultra plan: default off unless a test stubs it otherwise.
+    stub_status("google-ai-ultra")
   end
   teardown { remove_sidecar_settings }
 
@@ -33,6 +35,8 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     assert_select "#subscription_openai_codex h2", "ChatGPT subscription"
     assert_select "#api_key_anthropic_api h2", "Claude API key"
     assert_select "#subscription_openai_codex .ui-status[data-kind=off]", "Off"
+    assert_select "#subscription_google_ai_ultra h2", "Google AI Ultra plan"
+    assert_select "#subscription_google_ai_ultra button", "Sign in with Google (AI Ultra)"
     assert_select "form[action=?] input[name=version][value=7]", subscription_login_path("openai-codex")
     assert_select "form[action=?] button", subscription_login_path("openai-codex"), text: "Connect ChatGPT"
     assert_equal "no-store", response.headers["Cache-Control"]
@@ -45,6 +49,17 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     assert_select "#subscription_openai_codex", /isn’t set up for a ChatGPT subscription/
     assert_select "form[action=?]", subscription_login_path("openai-codex"), count: 0
     assert_select "form[action=?]", subscription_login_path("anthropic")
+  end
+
+  # An install with no Google OAuth client (GOOGLE_AI_ULTRA_CLIENT_ID and _SECRET) offers no such plan.
+  test "a server with no Google AI Ultra client says it isn't set up for the plan, and offers no sign-in" do
+    stub_status("anthropic")
+    stub_status("openai-codex")
+    stub_request(:get, "#{SIDECAR}/v1/subscriptions/google-ai-ultra").to_return(status: 404, body: { error: "subscription_not_configured" }.to_json)
+    get subscriptions_path
+    assert_response :success
+    assert_select "#subscription_google_ai_ultra", /This server isn’t set up for a Google AI Ultra plan\./
+    assert_select "form[action=?]", subscription_login_path("google-ai-ultra"), count: 0
   end
 
   test "a sign-in saved for another name or vault scope says it can't be opened, and to sign in again" do
@@ -121,7 +136,7 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     stub_request(:get, %r{#{SIDECAR}/v1/subscriptions/}).to_timeout
     get subscriptions_path
     assert_redirected_to root_path
-    assert_equal "The agent is not reachable right now. Try again shortly.", flash[:alert]
+    assert_equal "The agent couldn’t be reached. Send your message again in a few minutes.", flash[:alert]
   end
 
   test "the Claude-only console's old address leads here" do
@@ -137,6 +152,26 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     assert_select "#subscription_anthropic input[name='login[version]'][value=4]"
     assert_select "a[href^='https://claude.ai']", count: 0
     assert_select "#subscription_anthropic button", "Start again"
+  end
+
+  test "a sign-in whose paste time has passed shows no box to paste into, only a fresh start" do
+    stub_status("anthropic", version: 4, pending: { id: "pending-1", expiresAt: 1.minute.ago.iso8601 })
+    stub_status("openai-codex")
+    get subscriptions_path
+    assert_select "#subscription_anthropic input[name='login[id]']", count: 0
+    assert_select "#subscription_anthropic button", count: 1
+    assert_select "#subscription_anthropic button", text: "Start again", count: 0
+  end
+
+  test "a sign-in link that isn't the provider's own sign-in page is never shown" do
+    stub_status("openai-codex")
+    [ "https://claude.ai.example.net/oauth/authorize?state=s", "https://auth.openai.com/oauth/authorize?state=s" ].each do |url|
+      stub_status("anthropic", version: 4, pending: { id: "pending-1", expiresAt: 5.minutes.from_now.iso8601 }, authorizationUrl: url)
+      get subscriptions_path
+      assert_select "#subscription_anthropic input[name='login[id]'][value=pending-1]", true, url
+      assert_select "#subscription_anthropic a[href=?]", url, count: 0
+      assert_select "#subscription_anthropic button", "Start again"
+    end
   end
 
   test "connecting Claude: a fresh link once, then the pasted code completes that sign-in" do
@@ -176,6 +211,27 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     patch subscription_login_path("openai-codex"), params: { login: { version: 4, id: "pending-2", code: pasted } }
     assert_requested finish
     assert_match "ChatGPT subscription", flash[:notice]
+  end
+
+  test "connecting Google AI Ultra plan: shows pi's exact label, Unpaid Services terms, and 127.0.0.1 /oauth2callback paste" do
+    stub_status("anthropic")
+    stub_status("openai-codex")
+    stub_request(:post, "#{SIDECAR}/v1/subscriptions/google-ai-ultra/start").with(body: { version: 3 })
+      .to_return(body: status(version: 4, pending: { id: "pending-3", expiresAt: 10.minutes.from_now.iso8601 },
+        authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=s&nonce=n").to_json)
+    post subscription_login_path("google-ai-ultra"), params: { version: 3 }
+    assert_select "#subscription_google_ai_ultra a[href=?]", "https://accounts.google.com/o/oauth2/v2/auth?state=s&nonce=n", text: "Sign in with Google (AI Ultra)"
+    assert_select "#subscription_google_ai_ultra a[href=?]", "https://ai.google.dev/gemini-api/terms#unpaid-services", text: "Unpaid Services terms"
+    assert_select "#subscription_google_ai_ultra li", /copy the address your browser ends up on \(it starts with http:\/\/127\.0\.0\.1:51121\) and paste it here/
+    assert_select "#subscription_google_ai_ultra label", "Address"
+
+    pasted = "http://127.0.0.1:51121/oauth2callback?code=4%2F0Aabc&state=s"
+    finish = stub_request(:post, "#{SIDECAR}/v1/subscriptions/google-ai-ultra/finish").with(body: { version: 4, id: "pending-3", code: pasted })
+      .to_return(body: status(connected: true, version: 5).to_json)
+    patch subscription_login_path("google-ai-ultra"), params: { login: { version: 4, id: "pending-3", code: pasted } }
+    assert_requested finish
+    assert_redirected_to subscriptions_path
+    assert_match "Google AI Ultra plan", flash[:notice]
   end
 
   # Antigravity comes only through Google's own agy CLI, run as a tool:

@@ -25,8 +25,14 @@ import { basename, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const CDP = process.env.AGENT_CDP ?? 'http://127.0.0.1:9222';
-// Named only for the tests: the spawner on a Sprite passes no such variable.
-const SHARED = process.env.BROWSER_FILES ?? '/home/agent/browser-files';
+// The shared folder, the one place it takes files from: its only argument,
+// --shared <folder>, which the browser's spawner always passes and a caller
+// never can (spawner.mjs).
+const argv = process.argv.slice(2);
+if (argv.length !== 2 || argv[0] !== '--shared' || !argv[1].startsWith('/')) {
+  console.error('upload: takes one argument, --shared <folder>'); process.exit(1);
+}
+const SHARED = argv[1];
 const OWN = join(homedir(), 'uploads');
 const TAB_FILE = join(homedir(), '.visit-tab');
 const MAX_BYTES = 100 * 1024 * 1024;
@@ -35,7 +41,9 @@ const answer = (reply, code = 0) => { process.stdout.write(`${JSON.stringify(rep
 const refuse = error => answer({ ok: false, error });
 
 let asked;
-try { asked = JSON.parse(process.env.AGENT_UPLOAD ?? ''); } catch {}
+try { asked = JSON.parse(process.env.AGENT_UPLOAD ?? ''); } catch (error) {
+  if (process.env.AGENT_UPLOAD) console.error(`upload: invalid AGENT_UPLOAD (${error?.name ?? 'Error'})`);
+}
 if (typeof asked?.field !== 'string' || !asked.field.trim() || typeof asked?.path !== 'string') refuse('No field or file was given.');
 
 // The file, as this user's own copy.
@@ -48,8 +56,15 @@ async function own(path) {
   if (!info.isFile() || info.nlink !== 1 || !real.startsWith(`${realpathSync(SHARED)}/`)) refuse(notShared);
   if (info.size > MAX_BYTES) refuse(`The file is ${info.size} bytes; the most is ${MAX_BYTES}.`);
   // Earlier copies, a day after they were made: a page reads its file when its form is sent.
-  for (const old of await readdir(OWN).catch(() => [])) {
-    if (Date.now() - (await stat(join(OWN, old)).catch(() => ({ mtimeMs: Date.now() }))).mtimeMs > DAY) await rm(join(OWN, old), { recursive: true, force: true });
+  for (const old of await readdir(OWN).catch(error => {
+    if (error.code !== 'ENOENT') console.error(`upload: failed to list uploads: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
+    return [];
+  })) {
+    const info = await stat(join(OWN, old)).catch(error => {
+      if (error.code !== 'ENOENT') console.error(`upload: failed to stat old upload: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
+      return { mtimeMs: Date.now() };
+    });
+    if (Date.now() - info.mtimeMs > DAY) await rm(join(OWN, old), { recursive: true, force: true });
   }
   const dir = join(OWN, randomUUID());
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -100,7 +115,10 @@ function field(wanted) {
 
 let tab;
 try {
-  const id = (await readFile(TAB_FILE, 'utf8').catch(() => '')).trim();
+  const id = (await readFile(TAB_FILE, 'utf8').catch(error => {
+    if (error.code !== 'ENOENT') console.error(`upload: failed to read tab file: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
+    return '';
+  })).trim();
   const listed = await fetch(`${CDP}/json/list`, { signal: AbortSignal.timeout(5000) });
   if (!listed.ok) throw new Error(`status ${listed.status}`);
   tab = (await listed.json()).find(open => open.id === id && open.type === 'page' && open.webSocketDebuggerUrl);

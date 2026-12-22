@@ -61,7 +61,7 @@ export async function localCommand(spec, folder) {
   return { stdin: child.stdin, stdout, kill: () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} } };
 }
 
-export function commandConnectors({ callMs = CALL_MS, idleMs = IDLE_MS } = {}) {
+export function commandConnectors({ callMs = CALL_MS, idleMs = IDLE_MS, logError = line => console.error(line) } = {}) {
   const running = new Map();
 
   function stop(key, entry) {
@@ -78,7 +78,10 @@ export function commandConnectors({ callMs = CALL_MS, idleMs = IDLE_MS } = {}) {
     const write = message => child.stdin.write(`${JSON.stringify(message)}\n`);
     createInterface({ input: child.stdout }).on('line', line => {
       let message;
-      try { message = JSON.parse(line); } catch { return; }
+      try { message = JSON.parse(line); } catch (error) {
+        if (line.trim()) logError(`sidecar: command-connector invalid JSON on stdout: ${error.message}`);
+        return;
+      }
       if (!message || typeof message !== 'object') return;
       if (message.method === EXIT) return void (process.stderr = String(message.params?.stderr ?? '').trim());
       // The server asking us: a ping is answered, anything else refused.

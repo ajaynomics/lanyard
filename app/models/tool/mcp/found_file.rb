@@ -33,12 +33,23 @@ class Tool::Mcp::FoundFile
     def embedded?(block) = block["type"] == "resource" && block.dig("resource", "blob").is_a?(String)
 
     def embedded(resource)
-      bytes = Base64.strict_decode64(resource["blob"])
+      bytes = decode_blob(resource["blob"]) or return nil
       file = described(name_in(resource["uri"]), resource["mimeType"], bytes.bytesize)
       return file unless @invocation.agent.saves_files?
       file.merge(held: @invocation.hold_file(io: StringIO.new(bytes), filename: file[:name], content_type: file[:type]))
+    end
+
+    def decode_blob(blob)
+      Base64.strict_decode64(blob)
     rescue ArgumentError
+      report_invalid_blob
       nil
+    end
+
+    def report_invalid_blob
+      raise ArgumentError, "MCP embedded file is not valid base64", cause: nil
+    rescue ArgumentError => safe
+      Rails.error.report(safe, handled: true)
     end
 
     def linked(block) = described(block["name"].presence || name_in(block["uri"]), block["mimeType"], block["size"]).merge(link: block["uri"])

@@ -32,6 +32,40 @@ class Tool::ReadSkillTest < ActiveSupport::TestCase
     assert_nil invocation.reload.download_file, "a skill waiting for review again gives nothing"
   end
 
+  test "with a boxd computer, read_skill delivers the skill tarball to /home/agent/skills/<name>" do
+    with_setting(:pi_durable, :computers, %w[ sprites boxd ]) do
+      @agent.create_computer!(provider: "boxd", state: "on")
+      outcome = read("c-boxd")
+
+      assert_equal true, outcome[:file]
+      assert_equal "/home/agent/skills/trip/SKILL.md", outcome[:result][:location]
+      assert_equal "/home/agent/skills/trip", outcome[:result][:folder]
+      assert_equal %w[ references/a.md scripts/plan.sh ], outcome[:result][:files]
+      assert_equal @skill.tarball, @conversation.invocations.find_by!(call_id: "c-boxd").download_file
+      assert_includes @skill.invocation(nil, computer: @agent.computer), %(location="/home/agent/skills/trip/SKILL.md")
+    end
+  end
+
+  test "with an SSH computer, read_skill delivers the skill tarball under the computer's folder" do
+    @agent.create_computer!(provider: "ssh", state: "on", ssh_host: "work.example.test", ssh_user: "jordan", folder: "/home/jordan/work")
+    outcome = read("c-ssh")
+
+    assert_equal true, outcome[:file]
+    assert_equal "/home/jordan/work/skills/trip/SKILL.md", outcome[:result][:location]
+    assert_equal "/home/jordan/work/skills/trip", outcome[:result][:folder]
+    assert_equal %w[ references/a.md scripts/plan.sh ], outcome[:result][:files]
+    assert_equal @skill.tarball, @conversation.invocations.find_by!(call_id: "c-ssh").download_file
+    assert_includes @skill.invocation(nil, computer: @agent.computer), %(location="/home/jordan/work/skills/trip/SKILL.md")
+  end
+
+  test "with a computer that is off, the agent gets SKILL.md alone" do
+    @agent.create_computer!(provider: "ssh", state: "off", ssh_host: "work.example.test", ssh_user: "jordan", folder: "/home/jordan/work")
+    outcome = read("c-off")
+
+    assert_nil outcome[:file]
+    assert_match(/no computer/, outcome[:result][:note])
+  end
+
   test "without a computer the agent gets SKILL.md and the names of the files it can't have" do
     outcome = read("c1")
 

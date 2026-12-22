@@ -3,7 +3,7 @@
 # threads are a link away, on their own page (ConversationsController).
 class HomeController < ApplicationController
   def show
-    @agents = Current.user.agents.includes(:workspace).order(:id)
+    @agents = Current.user.agents.includes(:user, :conversation, workspace: :mcp_servers).order(:id)
     waits = Current.user.needs_you
     # Counted as the badge counts them (User#needs_you), each on her own card.
     @waiting = waits.map { it.conversation.agent_id }.tally

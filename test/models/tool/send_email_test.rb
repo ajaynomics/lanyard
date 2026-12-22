@@ -91,28 +91,6 @@ class Tool::SendEmailTest < ActiveSupport::TestCase
     assert_equal "<p>**Booked.**</p>", mail.html_part.decoded
   end
 
-  # Sending hours are gone ("No quiet hours"). Mail held before the deploy that removed them goes on the next
-  # sweep, whatever time it was held for, and the agent is told once. Removed in the deploy after 0 held or sending.
-  test "mail held before sending hours went goes on the next sweep, though held for later, and the agent is told once" do
-    install_sidecar_settings
-    told = stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 202, body: { id: 1 }.to_json)
-    stub_request(:get, %r{#{SIDECAR}/v1/conversations/12}).to_return(body: { status: "idle", entries: [], cursor: nil, more: false }.to_json)
-    arguments = { "to" => [ "hotel@example.net" ], "subject" => "Booking", "body" => "Two nights." }
-    assert_equal "waiting", receive("send_email", arguments, call_id: "held")[:status]
-    invocation = @conversation.invocations.sole
-    invocation.approve!(by: @alice)
-    invocation.update_columns(state: "succeeded", result: { "held" => [ "hotel@example.net" ] })
-    held = HeldEmail.create!(conversation: @conversation, invocation: invocation, send_at: 1.day.from_now)
-
-    perform_enqueued_jobs(only: HeldEmailReportJob) { 2.times { HeldEmailSweepJob.perform_now } }
-
-    assert held.reload.sent?
-    assert_equal [ "hotel@example.net" ], ActionMailer::Base.deliveries.sole.to
-    assert_requested told, times: 1
-  ensure
-    remove_sidecar_settings
-  end
-
   test "mail to anyone else waits for the person, and goes only once they allow it" do
     arguments = { "to" => [ "alice@example.com", "hotel@example.net" ], "subject" => "Booking", "body" => "Two nights." }
     assert_equal "waiting", receive("send_email", arguments, call_id: "c1")[:status]
@@ -186,6 +164,44 @@ class Tool::SendEmailTest < ActiveSupport::TestCase
     AgentMailer.delivery_method = :test
   end
 
+  test "an SMTP 550 recipient refusal reports plainly that nothing was sent without echoing server text or Bcc" do
+    arguments = { "to" => [ "alice@example.com" ], "subject" => "Trip", "body" => "Booked." }
+    commands = with_smtp_refusal("550 5.1.1 <secret-bcc@example.test>: private server detail") do
+      outcome = run_call("c550", arguments)
+      invocation = @conversation.invocations.find_by!(call_id: "c550")
+
+      assert outcome[:isError]
+      assert_equal "failed", invocation.state
+      assert_equal "not_sent", invocation.dispatch.state
+      expected = "The mail server refused the address (SMTP 550), so nothing was sent. Check the address and tell your person it was not sent."
+      assert_equal expected, invocation.error
+      assert_equal "Approved, but it failed: #{expected}", outcome.dig(:result, :error)
+      assert_no_match(/may or may not have happened|secret-bcc@example\.test|private server detail/i, outcome.dig(:result, :error))
+      assert_equal outcome, run_call("c550", arguments)
+    end
+
+    assert_equal 1, commands.count { it.start_with?("RCPT TO:") }, "refused address is not tried again"
+    assert_empty commands.select { it.start_with?("DATA") }, "no message body went over SMTP after RCPT TO 550"
+  end
+
+  test "an SMTP 554 message refusal after DATA reports plainly that nothing was sent" do
+    arguments = { "to" => [ "alice@example.com" ], "subject" => "Trip", "body" => "Booked." }
+    commands = with_smtp_refusal("554 5.7.1 Message rejected by policy", on: :data) do
+      outcome = run_call("c554", arguments)
+      invocation = @conversation.invocations.find_by!(call_id: "c554")
+
+      assert outcome[:isError]
+      assert_equal "failed", invocation.state
+      assert_equal "not_sent", invocation.dispatch.state
+      expected = "The mail server refused the message (SMTP 554), so nothing was sent. Tell your person it was not sent."
+      assert_equal expected, invocation.error
+      assert_equal "Approved, but it failed: #{expected}", outcome.dig(:result, :error)
+      assert_no_match(/may or may not have happened|Message rejected by policy/i, outcome.dig(:result, :error))
+    end
+
+    assert_equal 1, commands.count { it.start_with?("DATA") }
+  end
+
   test "a reply to a client sent as a new email is refused, naming the mail to answer" do
     received_mail("li-1@example.test", subject: "2600675 - 102 Pearl St")
     [ "Re: 2600675 - 102 Pearl St", "RE: Fwd:  2600675 - 102 pearl st " ].each_with_index do |subject, index|
@@ -245,6 +261,55 @@ class Tool::SendEmailTest < ActiveSupport::TestCase
     assert_equal [ "alice@example.com" ], ActionMailer::Base.deliveries.sole.to
   end
 
+  test "a body whose first line is a shell error is refused before sending and delivers no mail" do
+    shell_errors = [
+      "cat: can't open '/home/agent/work/drafts/body.md': No such file or directory",
+      "sh: 1: cannot open /home/agent/work/body.md: No such file",
+      "/bin/sh: 1: compose: command not found",
+      "cat: /home/agent/work/missing.txt: No such file or directory",
+      "\n  cat: can't open '/home/agent/work/body.md'"
+    ]
+
+    shell_errors.each_with_index do |body, index|
+      outcome = run_call("shell-#{index}", "to" => [ "alice@example.com" ], "subject" => "Update", "body" => body)
+      assert_equal true, outcome[:isError], body
+      assert_match(/shell error/i, outcome.dig(:result, :error))
+    end
+
+    # Refused before creating an approval card for an outside recipient too.
+    outside = receive("send_email", { "to" => [ "pat@example.test" ], "subject" => "Update",
+      "body" => shell_errors.first }, call_id: "shell-outside")
+    assert_equal "done", outside[:status]
+    assert_equal true, outside[:isError]
+
+    # Defense-in-depth: direct call past refusal still refuses without sending.
+    direct = @conversation.invocations.create!(task_id: "t-direct", call_id: "shell-direct", tool_name: "send_email",
+      arguments: { "to" => [ "alice@example.com" ], "subject" => "Update", "body" => shell_errors.first },
+      digest: "d-direct", state: "running")
+    assert_raises(Tool::Refusal) { Tool::SendEmail.new(direct).call(to: [ "alice@example.com" ], subject: "Update", body: shell_errors.first) }
+    assert_empty ActionMailer::Base.deliveries
+
+    # Ordinary emails mentioning those words on line 1 or later still send.
+    ordinary = [
+      "I can't open the PDF you sent, could you resend it?",
+      "Re the server: No such file or directory errors went away after the move.",
+      "Re: I can't open the PDF you sent.",
+      "Hi Alice,\n\ncat: can't open '/home/agent/work/body.md': No such file or directory"
+    ]
+    ordinary.each_with_index do |body, index|
+      outcome = run_call("ordinary-#{index}", "to" => [ "alice@example.com" ], "subject" => "Note #{index}", "body" => body)
+      assert_equal false, outcome[:isError], body
+    end
+    assert_equal ordinary.size, ActionMailer::Base.deliveries.size
+  end
+
+  test "a blank or whitespace-only body is refused before sending and delivers no mail" do
+    outcome = run_call("blank-body", "to" => [ "alice@example.com" ], "subject" => "Update", "body" => "   \n\t  ")
+    assert_equal true, outcome[:isError]
+    assert_match(/blank/i, outcome.dig(:result, :error))
+    assert_empty ActionMailer::Base.deliveries
+  end
+
   private
     # Whether the call waits on a card for the person.
     def carded?(call_id, arguments)
@@ -279,5 +344,61 @@ class Tool::SendEmailTest < ActiveSupport::TestCase
       receive("send_email", arguments, call_id: call_id)
       perform_enqueued_jobs(only: InvocationCallJob)
       receive("send_email", arguments, call_id: call_id)
+    end
+
+    # A real loopback SMTP server speaking enough RFC 5321 for Net::SMTP to hit
+    # a 5xx refusal at RCPT TO (:rcpt) or after DATA (:data), returning the
+    # commands received so the test can check nothing was retried or sent.
+    def with_smtp_refusal(reply, on: :rcpt)
+      commands = []
+      listener = TCPServer.new("127.0.0.1", 0)
+      listener.listen(Socket::SOMAXCONN)
+      ready = Queue.new
+      server = Thread.new do
+        ready << true
+        loop do
+          socket = listener.accept
+          begin
+            socket.write("220 smtp.example.test ESMTP\r\n")
+            while (line = socket.gets)
+              command = line.strip
+              commands << command
+              case command
+              when /\AEHLO/i then socket.write("250-smtp.example.test\r\n250 OK\r\n")
+              when /\AMAIL FROM:/i then socket.write("250 OK\r\n")
+              when /\ARCPT TO:/i then socket.write(on == :rcpt ? "#{reply}\r\n" : "250 OK\r\n")
+              when /\ADATA\z/i
+                socket.write("354 End data with <CR><LF>.<CR><LF>\r\n")
+                while (data_line = socket.gets) && data_line != ".\r\n"
+                end
+                socket.write("#{reply}\r\n")
+              when /\ARSET\z/i then socket.write("250 OK\r\n")
+              when /\AQUIT\z/i then socket.write("221 Bye\r\n"); break
+              else socket.write("500 Unknown\r\n")
+              end
+            end
+          rescue IOError, SystemCallError
+            nil
+          ensure
+            socket.close unless socket.closed?
+          end
+        end
+      rescue IOError
+        nil
+      end
+      ready.pop
+      previous_method, previous_settings = AgentMailer.delivery_method, AgentMailer.smtp_settings
+      AgentMailer.delivery_method = :smtp
+      AgentMailer.smtp_settings = { address: "127.0.0.1", port: listener.addr[1], enable_starttls_auto: false }
+      yield
+      commands
+    ensure
+      AgentMailer.delivery_method = previous_method if previous_method
+      AgentMailer.smtp_settings = previous_settings if previous_settings
+      listener&.close
+      if server && !server.join(2)
+        server.kill
+        raise "fake SMTP server thread did not stop after 2s" unless $!
+      end
     end
 end

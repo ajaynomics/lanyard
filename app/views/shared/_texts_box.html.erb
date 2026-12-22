@@ -1,0 +1,9 @@
+<%# The one box agreeing to texts (10DLC), wherever a cell is given. The approved words and hint, unticked.
+    Ticked sets ApprovalPhone#texts_agreed_at and picks If I miss something: Then text me (ApprovalPhone#text_cards_on); unticked,
+    the gate (Agent#text) sends only its code and answers. -%>
+<%# locals: (name:, id:, label_class:, input_class:, hint_class:) -%>
+<label class="<%= label_class %>" for="<%= id %>">
+  <%= check_box_tag name, "1", false, id: id, class: input_class, aria: { describedby: "#{id}_hint" } %>
+  <span>Yes, <%= DurableAssistants.config(:app, :name) %> may text me: approval requests, account notices and messages from my assistant at <%= URI(DurableAssistants.config(:app, :url).to_s).host %>. Message frequency varies. Message and data rates may apply. Reply STOP to opt out, HELP for help. We don’t share cell numbers with third parties for marketing. <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a></span>
+</label>
+<p class="<%= hint_class %>" id="<%= id %>_hint">Optional. Tick it and she’ll text you when she needs your yes, plus account notices. Reply STOP any time to end them. Leave it unticked and we’ll only text you the code you ask for and answers to texts you send.</p>

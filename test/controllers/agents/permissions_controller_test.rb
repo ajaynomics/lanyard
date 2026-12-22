@@ -27,14 +27,108 @@ class Agents::PermissionsControllerTest < ActionDispatch::IntegrationTest
     assert_select ".ui-group__help", text: /asks you first/
     with_setting(:app, :approvals, "allow") { get agent_permissions_path(@agent) }
     assert_select ".ui-group__help", text: /This install allows everything: Assistant does all of it without asking you/
-    with_setting(:app, :approve_everything, true) { get agent_permissions_path(@agent) }
-    assert_select ".ui-group__help", text: /This install approves everything: Assistant does all of it without asking you\. That includes what reaches other people or their accounts: send email\. To disconnect connector, add routine, and ask outside for sign in it still asks every time\. Each call is still recorded in its thread/
+    with_setting(:app, :approvals, "everything") { get agent_permissions_path(@agent) }
+    assert_select ".ui-group__help", text: /This install approves everything: Assistant does all of it without asking you, even delete document, disconnect connector, and add routine\. That includes what reaches other people or their accounts: send email\. To ask outside for sign in it still asks every time\. Each call is still recorded in its thread/
+  end
+
+  # Under Approve everything, a calendar delete asks only off the agent's own calendars (#1573), said in the approved words
+  # not in the list that asks every time. Every other policy still asks for each one.
+  test "where the install approves everything, a calendar delete is said apart: it asks only off its own calendars" do
+    # The calendar tools come with a calendar (Agent#calendar?, Tool::Catalog::CALENDAR), not by name.
+    @agent.update!(own_instruction_approval: false, caldav_username: "agent-1", caldav_password: "app-password")
+    with_setting(:caldav, :url, "https://caldav.example.test") do
+      assert @agent.calendar?
+      with_setting(:app, :approvals, "everything") { get agent_permissions_path(@agent) }
+      assert_select ".ui-group__help", text: /#{Regexp.escape(OWN_CALENDARS)}/, count: 1
+      assert_select ".ui-group__help", text: /To ask outside for sign in it still asks every time\./
+      assert_no_match(/calendar delete/, css_select(".ui-group__help").text)
+
+      { "allow" => /To [^.]*calendar delete[^.]* it still asks every time\./, "others" => /To [^.]*calendar delete[^.]* it still asks every time\./,
+        "ask" => /To [^.]*calendar delete[^.]* it asks every time; these are never/ }.each do |policy, still_asks|
+        with_setting(:app, :approvals, policy) { get agent_permissions_path(@agent) }
+        assert_select ".ui-group__help", { text: still_asks }, policy
+        assert_no_match(/#{Regexp.escape(OWN_CALENDARS)}/, response.body, policy)
+      end
+    end
+  end
+
+  # The approved words, as written.
+  OWN_CALENDARS = "It saves events, and deletes them on its own calendars, without asking. It asks first when an email would go to a " \
+    "guest outside your team, unless you said Always for every outside guest on it. Cancelling an event with outside guests " \
+    "always asks, and so does deleting on a calendar that isn’t its own."
+  UNSEEN_GUESTS = "If it can’t see who’s invited to an event, it asks before touching it, even if you said Always."
+  SIGN_INS = [ "With a matching sign-in listed here, your assistant fills it in without asking, unless it works for someone else. " \
+    "Without one, it asks first, unless you approve everything.",
+    "If you choose Approve everything, it also answers security questions and types passwords into the boxes it picks, " \
+    "without asking. With any other choice, those ask every time. An assistant working for someone else always asks you first.",
+    "It only fills these in on that site’s own secure pages, and only in boxes a person can see. If a password it types into " \
+    "boxes it picks shows anywhere else on the page, it clears them." ].freeze
+  WORKS_FOR = "This assistant works for Lee. It always asks you before using your saved sign-ins or keys, or asking someone outside " \
+    "your team for a sign-in, even if you approve everything. The rest follows the settings on this page."
+  WHATEVER = "Whatever you pick here, it asks before deleting email and before texting a number that isn’t a contact or teammate " \
+    "and hasn’t texted it first. Only you can approve a change to its settings. If you approve everything, free changes go ahead without asking."
+  POLICIES = %w[ everything allow others ask ].freeze
+
+  # Every help line on the page, each squished to one line, as the person reads it.
+  def help_lines = css_select(".ui-group__help").map { it.text.squish }
+
+  def with_calendar(&)
+    @agent.update!(caldav_username: "agent-1", caldav_password: "app-password")
+    with_setting(:caldav, :url, "https://caldav.example.test") { assert @agent.calendar?; yield }
+  end
+
+  test "the saved sign-ins section says, in the approved words, when a fill asks" do
+    get agent_permissions_path(@agent)
+    section = css_select("section[aria-labelledby=saved_sign_in_grants] .ui-group__help").map { it.text.squish }
+    # Three lines lead the section, then its list or its empty line (kept as it was).
+    assert_equal SIGN_INS + [ "No saved sign-ins are allowed without asking." ], section
+    assert_no_match(/exact saved sign-in on an exact HTTPS origin|named password boxes always ask/, response.body)
+  end
+
+  test "an assistant working for someone else says so first, under every policy; one working for its owner never does" do
+    POLICIES.each do |policy|
+      with_setting(:app, :approvals, policy) { get agent_permissions_path(@agent) }
+      assert_no_match(/This assistant works for/, response.body, policy)
+    end
+    @agent.update!(assignee: create_user(name: "Lee"))
+    POLICIES.each do |policy|
+      with_setting(:app, :approvals, policy) { get agent_permissions_path(@agent) }
+      assert help_lines.any? { it.start_with?(WORKS_FOR) || it.include?("everything. #{WORKS_FOR}") }, "#{policy}: #{help_lines}"
+      assert_no_match(/does all of it without asking you/, response.body, policy)
+    end
+    # What reaches other people still goes unasked for it; only the saved items line 2 names change.
+    with_setting(:app, :approvals, "everything") { get agent_permissions_path(@agent) }
+    assert help_lines.any? { it.include?("approves everything. #{WORKS_FOR} That includes what reaches other people or their accounts:") }, help_lines.inspect
+  end
+
+  test "the calendar lines are said only where everything is approved, and only for an assistant with its own calendar" do
+    with_setting(:app, :approvals, "everything") { get agent_permissions_path(@agent) }
+    assert_not help_lines.any? { it.include?(OWN_CALENDARS) || it.include?(UNSEEN_GUESTS) }, "no calendar, no calendar lines"
+    with_calendar do
+      with_setting(:app, :approvals, "everything") { get agent_permissions_path(@agent) }
+      assert_equal 1, help_lines.count { it.include?(OWN_CALENDARS) }
+      assert_equal 1, help_lines.count { it.include?(UNSEEN_GUESTS) }
+      %w[ allow others ask ].each do |policy|
+        with_setting(:app, :approvals, policy) { get agent_permissions_path(@agent) }
+        assert_not help_lines.any? { it.include?(OWN_CALENDARS) || it.include?(UNSEEN_GUESTS) }, policy
+      end
+    end
+  end
+
+  test "the page says under every policy, for an assistant assigned or not, what asks whatever is picked" do
+    [ nil, create_user(name: "Lee") ].each do |assignee|
+      @agent.update!(assignee:)
+      POLICIES.each do |policy|
+        with_setting(:app, :approvals, policy) { get agent_permissions_path(@agent) }
+        assert_equal 1, help_lines.count(WHATEVER), "#{policy}, assigned: #{assignee.present?}"
+      end
+    end
   end
 
   test "where the install approves everything it names what reaches other people unasked" do
     install_bluebubbles_settings
     @agent.update!(tool_names: @agent.tool_names | %w[ imessage_send ])
-    with_setting(:app, :approve_everything, true) { get agent_permissions_path(@agent) }
+    with_setting(:app, :approvals, "everything") { get agent_permissions_path(@agent) }
     assert_select ".ui-group__help", text: /That includes what reaches other people or their accounts: .*iMessage send/
     get agent_permissions_path(@agent)
     assert_select ".ui-group__help", text: /reaches other people/, count: 0
@@ -47,10 +141,12 @@ class Agents::PermissionsControllerTest < ActionDispatch::IntegrationTest
     install_bluebubbles_settings
     @agent.update!(tool_names: @agent.tool_names | %w[ imessage_send ])
     with_setting(:app, :approvals, "allow") { get agent_permissions_path(@agent) }
-    assert_select ".ui-group__help", text: /To iMessage send, disconnect connector, add routine, and ask outside for sign in it still asks every time\./
-    assert_select "section[aria-labelledby=saved_sign_in_grants]", text: /Without a matching grant, it asks even if the install approves everything/
-    with_setting(:app, :approve_everything, true) { get agent_permissions_path(@agent) }
-    assert_select ".ui-group__help", text: /without asking you, even iMessage send\./
+    assert_select ".ui-group__help", text: /To iMessage send, delete document, disconnect connector, add routine, and ask outside for sign in it still asks every time\./
+    assert_select "section[aria-labelledby=saved_sign_in_grants]", text: /Without one, it asks first, unless you approve everything\./
+    with_setting(:app, :approvals, "everything") { get agent_permissions_path(@agent) }
+    # Under Approve everything the steps #1583 made ask every time elsewhere run unasked too, and the page names them all
+    # only asking outside for sign in, which still asks, is left out.
+    assert_select ".ui-group__help", text: /without asking you, even iMessage send, delete document, disconnect connector, and add routine\./
   ensure
     remove_bluebubbles_settings
   end
@@ -97,7 +193,7 @@ class Agents::PermissionsControllerTest < ActionDispatch::IntegrationTest
     assert_select "#permissions li", /Forget note\s*Every time · added/
     assert_select "#permissions li", /Send email\s*With hotel@acme.example · added/
     assert_select "#permissions button[data-turbo-confirm=?]", "Ask again before send email with hotel@acme.example?", "Remove"
-    assert_select "#permissions .ui-group__help", /To change yourself, disconnect connector, add routine, and ask outside for sign in it asks every time/
+    assert_select "#permissions .ui-group__help", /To change yourself, delete document, disconnect connector, save skill, archive skill, change settings, add routine, and ask outside for sign in it asks every time/
 
     delete agent_permission_path(@agent, every)
     assert_redirected_to agent_permissions_path(@agent)

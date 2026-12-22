@@ -82,7 +82,7 @@ class RecipientAlwaysTest < ActionDispatch::IntegrationTest
   test "an every-call Permission row already stored is not honoured, even where the install allows or approves everything" do
     grant("send_email", "")
     grant("telegram_send", "")
-    [ {}, { approvals: "allow" }, { approve_everything: true } ].each do |policy|
+    [ {}, { approvals: "allow" }, { approvals: "everything" } ].each do |policy|
       with_policy(policy) do
         assert_asks receive_send("send_email", EMAIL), policy
         assert_asks receive_send("telegram_send", "chat" => GROUP, "text" => "On it."), policy
@@ -106,7 +106,7 @@ class RecipientAlwaysTest < ActionDispatch::IntegrationTest
   end
 
   test "approving everything still asks for every email under its switch; a granted Telegram chat runs" do
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert_asks receive_send("send_email", EMAIL)
       assert_asks receive_send("telegram_send", "chat" => GROUP, "text" => "On it.")
       grant("send_email", ROBIN)

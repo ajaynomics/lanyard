@@ -33,6 +33,32 @@ class RoutinesAreHerCalendarIntegrationTest < ActionDispatch::IntegrationTest
     assert_includes tools, "remove_routine"
   end
 
+  # Routines are set by task alarms on every agent. A
+  # switch kept from before, hers or her workspace's, hides none.
+  test "no switch hides add_routine, list_routines or remove_routine, and none is offered" do
+    routines = %w[ add_routine list_routines remove_routine ]
+    @agent.update_columns(disabled_tools: routines)
+    @agent.workspace.update_columns(disabled_tools: routines)
+
+    tools = @agent.reload.conversation.definition.values_at(:tools, :lookup).flatten.compact.pluck(:name)
+    routines.each { assert_includes tools, it }
+    routines.each { assert @agent.conversation.tool(it).present?, "#{it} callable" }
+    @agent.update_columns(disabled_tools: routines + %w[ waiting_messages ])
+    assert_not_includes @agent.reload.conversation.definition.values_at(:tools, :lookup).flatten.compact.pluck(:name), "waiting_messages",
+      "only routines: a hide on any other tool, one every agent has included, still holds"
+
+    get agent_section_path(@agent, :tools)
+    assert_response :success
+    routines.each { assert_select "#tool_#{it}", count: 0 }
+    assert_select ".ui-row", text: /Add routine.*Always on/m
+
+    get workspace_path(@agent.workspace)
+    assert_response :success
+    routines.each { assert_select "#workspace_disabled_#{it}", count: 0 }
+    patch workspace_tool_switches_path(@agent.workspace, tool: "add_routine", setting: "disabled_tools", on: "1")
+    assert_response :not_found
+  end
+
   test "the page of routine rows is still there" do
     get "/agents/#{@agent.id}/routines"
     assert_response :success

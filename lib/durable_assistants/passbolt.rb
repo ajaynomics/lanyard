@@ -14,7 +14,22 @@ module DurableAssistants
   module Passbolt
     # Something went wrong, in words a person or a model can read. Never
     # carries a password or what the command printed.
-    class Error < StandardError; end
+    class Error < StandardError
+      attr_reader :report_context
+
+      def initialize(message = nil, report_context: nil)
+        @report_context = report_context&.freeze
+        super(message)
+      end
+    end
+
+    # Never carry $! as cause on a reported error: raw exceptions can hold
+    # vault URIs, file paths, or secrets.
+    def self.report_safely(klass, message, context: {})
+      raise klass, message, cause: nil
+    rescue klass => safe
+      Rails.error.report(safe, handled: true, context:)
+    end
 
     # A workspace has a server of its own but no user to read it as. Nothing
     # is read anywhere: the install's server is never used in its place.
@@ -32,6 +47,7 @@ module DurableAssistants
         site = "https://#{site}" unless site.match?(%r{\A[a-z][a-z0-9+.-]*://}i)
         URI.parse(site).host&.downcase&.delete_suffix(".").presence
       rescue URI::InvalidURIError
+        Passbolt.report_safely(URI::InvalidURIError, "Saved sign-in has invalid URI")
         nil
       end
 
@@ -66,7 +82,7 @@ module DurableAssistants
     def self.url = setting(:url).presence || DurableAssistants.kamal_url("passbolt")
 
     # What is shared with the agents: names and addresses, no passwords.
-    def self.sign_ins(agent) = read(agent, "list").map { |entry| listed_sign_in(entry) }.sort_by { it.name.downcase }
+    def self.sign_ins(agent, report: true) = read(agent, "list", report:).map { |entry| listed_sign_in(entry) }.sort_by { it.name.downcase }
 
     def self.listed_sign_in(entry)
       SignIn.new(id: entry["id"], name: entry["name"].to_s, address: entry["uri"].to_s, addresses: entry["uris"], username: nil, password: nil)
@@ -79,7 +95,7 @@ module DurableAssistants
 
     # One entry with its password, its answers and its account, for the
     # browser and nothing else.
-    def self.sign_in(agent, id) = secret_entry(read(agent, "read", id: id.to_s), id: id.to_s)
+    def self.sign_in(agent, id, report: true) = secret_entry(read(agent, "read", id: id.to_s, report:), id: id.to_s)
 
     SCREEN_METADATA_UNAVAILABLE = "Saved passwords need a password manager that can check an exact item's site without reading its secret. This password manager connection cannot do that.".freeze
 
@@ -177,7 +193,7 @@ module DurableAssistants
       key = [ "vault-entry-id", holder.class.name, holder&.id, name.to_s.downcase ]
       if (id = Rails.cache.read(key))
         entry = begin
-          sign_in(holder, id)
+          sign_in(holder, id, report: false)
         rescue Error
           nil
         end
@@ -215,12 +231,13 @@ module DurableAssistants
     # argument, so passbolt-save (passbolt-save/main.go, built into the image)
     # creates it from standard input instead. A secure form (SignInLink) may
     # add an account and security answers, each {question, answer}.
-    def self.save(agent, name:, address:, username:, password:, account: nil, answers: [])
-      raise Error, "A sign-in called #{name} is already saved; ask someone to change it in the password manager." if
-        sign_ins(agent).any? { it.name.casecmp?(name.to_s) }
+    def self.save(agent, name:, address:, username:, password:, account: nil, answers: [], report: true)
+      raise Error.new("A sign-in called #{name} is already saved; ask someone to change it in the password manager.",
+        report_context: { operation: "save", reason: "already_saved" }) if
+        sign_ins(agent, report:).any? { it.name.casecmp?(name.to_s) }
       input = { name: name.to_s, uri: address.to_s, username: username.to_s, password: password.to_s,
         account: account.to_s.squish.presence, answers: answers.presence }.compact
-      execute(agent, "passbolt-save", input: input.to_json)
+      execute(agent, "passbolt-save", input: input.to_json, operation: "save")
     end
 
     # A sign-in someone outside typed into an empty entry (SignInLink).
@@ -231,7 +248,17 @@ module DurableAssistants
     # {question, answer}, join its custom fields, as answers_in reads them.
     def self.fill(agent, id, username:, password:, account: nil, answers: [])
       input = { id: id.to_s, username: username.to_s, password: password.to_s, account: account.to_s.squish, answers: answers.presence }
-      execute(agent, "passbolt-save", "fill", input: input.compact.to_json)
+      execute(agent, "passbolt-save", "fill", input: input.compact.to_json, operation: "fill")
+    end
+
+    # Updates an existing saved sign-in in place, keeping its existing sharing
+    # and permissions. Called only from the signed-in person's secure form
+    # (Conversations::Invocations::SignInsController); SignInLink and agents
+    # never call this.
+    def self.update(agent, id, username:, password:, account: nil, answers: [])
+      input = { id: id.to_s, username: username.to_s, password: password.to_s,
+        account: account.to_s.squish.presence, answers: answers.presence }.compact
+      execute(agent, "passbolt-save", "update", input: input.to_json, operation: "update")
     end
 
     # The server and user every call reaches the vault with: the first whole
@@ -271,13 +298,13 @@ module DurableAssistants
     end
     private_class_method :reachable_connection_for
 
-    def self.read(agent, operation, id: nil, connection: reachable_connection_for(agent), **screen_options)
+    def self.read(agent, operation, id: nil, connection: reachable_connection_for(agent), report: true, **screen_options)
       origin, key, passphrase = connection
       raise Error, "Saved sign-ins are not set up here." if [ origin, key, passphrase ].any?(&:blank?)
 
       case URI.parse(origin).scheme
       when "https"
-        Native.call(origin:, key: key.to_s.gsub("\\n", "\n"), passphrase:, operation:, id:, internal_hosts: internal_hosts(origin), **screen_options)
+        Native.call(origin:, key: key.to_s.gsub("\\n", "\n"), passphrase:, operation:, id:, internal_hosts: internal_hosts(origin), report:, **screen_options)
       when "http"
         case operation
         when "list"
@@ -303,21 +330,21 @@ module DurableAssistants
     end
     private_class_method :run
 
-    def self.execute(agent, *command, input: "", json: true)
+    def self.execute(agent, *command, input: "", json: true, operation: nil)
       origin, key, passphrase = reachable_connection_for(agent)
-      raise Error, "Saved sign-ins are not set up here." if [ origin, key, passphrase ].any?(&:blank?)
+      raise Error.new("Saved sign-ins are not set up here.", report_context: { operation:, reason: "not_configured" }.compact) if [ origin, key, passphrase ].any?(&:blank?)
       Dir.mktmpdir("passbolt") do |home|
         output, status = Open3.capture2(environment(home, origin, key, passphrase), *command, stdin_data: input,
           unsetenv_others: true, err: File::NULL)
-        raise Error, "The password manager could not be reached." unless status.success?
+        raise Error.new("The password manager could not be reached.", report_context: { operation:, exit_status: status.exitstatus }.compact) unless status.success?
         JSON.parse(output) if json
       end
-    rescue Errno::ENOENT
-      raise Error, "The password manager's command is not installed."
-    rescue Errno::EACCES, Errno::ENOEXEC
-      raise Error, "The password manager's command could not be run."
-    rescue JSON::ParserError
-      raise Error, "The password manager answered with something unreadable."
+    rescue Errno::ENOENT => error
+      raise Error.new("The password manager's command is not installed.", report_context: { operation:, error_class: error.class.name }.compact)
+    rescue Errno::EACCES, Errno::ENOEXEC => error
+      raise Error.new("The password manager's command could not be run.", report_context: { operation:, error_class: error.class.name }.compact)
+    rescue JSON::ParserError => error
+      raise Error.new("The password manager answered with something unreadable.", report_context: { operation:, error_class: error.class.name }.compact)
     end
     private_class_method :execute
 

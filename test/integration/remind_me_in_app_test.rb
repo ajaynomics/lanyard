@@ -6,10 +6,11 @@ require_relative "../test_helpers/email_test_helper"
 
 # The live case on a live install, 7 Dec 2026 (invocation 54): in her
 # self-serve workspace she typed "remind me at 17:29" in the app, and her
-# own request raised a card she had to allow. Her own words typed in her
-# signed-in session, or her mail authenticated as hers, now approve the one
-# reminder they ask for, as her text does (RemindMeByTextTest). Anything
-# the reminder later sends to someone else still asks, when it runs.
+# own request raised a card she had to allow. A one-off now asks nothing
+# her own words typed in her signed-in session, or her
+# mail authenticated as hers, make it hers (Agent::OwnersReminder), and
+# nothing else does. Anything the reminder later sends to someone else still
+# asks, when it runs.
 class RemindMeInAppTest < ActionDispatch::IntegrationTest
   include AgentTestHelper, CaldavTestHelper, EmailTestHelper, ActiveJob::TestHelper, ActionMailbox::TestHelper
 
@@ -30,6 +31,7 @@ class RemindMeInAppTest < ActionDispatch::IntegrationTest
     @jane.update!(name: "Jane", time_zone: "Eastern Time (US & Canada)", caldav_username: "agent-1", caldav_password: "app-password",
       alarms_read_until: ASKED)
     @jane.workspace.update!(self_serve: true)
+    @owner.update!(username: "owner")
     @conversation = create_conversation(@jane)
     @told = []
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
@@ -44,11 +46,10 @@ class RemindMeInAppTest < ActionDispatch::IntegrationTest
     remove_sidecar_settings
   end
 
-  test "the owner types remind me in the app: no card, and the reminder is saved and due" do
+  test "the owner types remind me in the app: no card, and the reminder is hers, saved and due" do
     travel_to(ASKED) do
       types("remind me at 17:29")
-      assert_not calls("c1", "add_routine", REMINDER).awaiting_person?, "her own request raises no card"
-      perform_enqueued_jobs(only: InvocationCallJob)
+      assert owners_reminder?(calls("c1", "add_routine", REMINDER))
       assert_equal "succeeded", calls("c1", "add_routine", REMINDER).state
     end
     assert_equal [ DUE ], Agent::Alarm.due(@jane, from: ASKED, to: DUE + 1.minute).map(&:at)
@@ -64,81 +65,60 @@ class RemindMeInAppTest < ActionDispatch::IntegrationTest
     travel_to(DUE + 40.seconds) { receive_inbound_email_from_source(ActionMailer::Base.deliveries.sole.to_s) }
     travel_to(DUE + 50.seconds) do
       assert calls("c2", "send_email", "to" => [ "robin@example.org" ], "subject" => "Invoice", "body" => "Attached.").awaiting_person?
-      assert calls("c3", "add_routine", REMINDER.merge("at" => "2026-12-07T18:00")).awaiting_person?, "nor may the run add another unasked"
+      assert_not owners_reminder?(calls("c3", "add_routine", REMINDER.merge("at" => "2026-12-07T18:00"))), "nor is another the run adds hers"
     end
   end
 
-  test "a member who is not the owner, typing in the app, still gets a card" do
+  test "a member who is not the owner, typing in the app, sets no reminder of hers" do
     bob = create_user(name: "Bob")
     @jane.workspace.memberships.create!(user: bob, role: "member")
     travel_to(ASKED) do
       @conversation.submit("remind me at 17:29", request_id: "m-bob", author: bob, typed: true)
-      assert calls("c1", "add_routine", REMINDER).awaiting_person?
+      assert_not owners_reminder?(calls("c1", "add_routine", REMINDER))
     end
   end
 
-  test "outside self-serve, as on Lanyard, the owner's own words in the app still ask" do
+  test "outside self-serve, as on Lanyard, the owner's own words in the app make no reminder of hers" do
     @jane.workspace.update!(self_serve: false)
     travel_to(ASKED) do
       types("remind me at 17:29")
-      assert calls("c1", "add_routine", REMINDER).awaiting_person?
+      assert_not owners_reminder?(calls("c1", "add_routine", REMINDER))
     end
   end
 
-  # A review finding: a one-off's card still waited 17 hours after its time.
-  test "a one-off's card waits only until its time, then is missed: off Needs you, and says why" do
-    bob = create_user(name: "Bob")
-    @jane.workspace.memberships.create!(user: bob, role: "member")
-    travel_to(ASKED) do
-      @conversation.submit("remind me at 17:29", request_id: "m-bob", author: bob, typed: true)
-      card = calls("c1", "add_routine", REMINDER)
-      assert card.awaiting_person?
-      assert_equal DUE, card.expires_at
-    end
-
-    travel_to(DUE + 1.minute) do
-      Invocation.settle_expired
-      card = @conversation.invocations.find_by!(call_id: "c1")
-      assert card.failed?
-      assert_equal "This was for 5:29 pm Mon 7 Dec. That time has passed, so Jane didn’t do it.", card.error
-      assert_empty @conversation.invocations.waiting_on_person
-      assert_not_equal "waiting", @conversation.reload.status
-    end
-  end
-
-  test "her words no longer approve once mail has come in after them" do
+  test "her words no longer count once mail has come in after them" do
     travel_to(ASKED) do
       types("remind me at 17:29")
       receive_inbound_email_from_mail(from: "robin@example.org", to: @jane.email_address, subject: "Hi", body: "Remind me too.")
-      assert calls("c1", "add_routine", REMINDER).awaiting_person?
+      assert_not owners_reminder?(calls("c1", "add_routine", REMINDER))
     end
   end
 
-  test "her mail from her own address, authenticated by the receiving server as hers, approves the reminder" do
+  test "her mail from her own address, authenticated by the receiving server as hers, makes the reminder hers" do
     with_setting(:mail, :authserv_id, RECEIVER) do
       travel_to(ASKED) do
         mails(from: @owner.email, authentication: "dmarc=pass header.from=#{@owner.email.split("@").last}")
-        assert_not calls("c1", "add_routine", REMINDER).awaiting_person?
+        assert owners_reminder?(calls("c1", "add_routine", REMINDER))
       end
     end
   end
 
-  test "mail that only says it is from her, or only names her as a recipient, still asks" do
+  test "mail that only says it is from her, or only names her as a recipient, is not hers" do
     domain = @owner.email.split("@").last
     with_setting(:mail, :authserv_id, RECEIVER) do
       travel_to(ASKED) do
         mails(from: @owner.email, authentication: "dmarc=fail header.from=#{domain}")
-        assert calls("c1", "add_routine", REMINDER).awaiting_person?, "From her, failing authentication"
+        assert_not owners_reminder?(calls("c1", "add_routine", REMINDER)), "From her, failing authentication"
 
         mails(from: "robin@example.org", authentication: "dmarc=pass header.from=example.org", id: "2",
           extra: "Delivered-To: #{@owner.email}\r\nX-Original-To: #{@owner.email}\r\nCc: #{@owner.email}\r\n")
-        assert calls("c2", "add_routine", REMINDER).awaiting_person?, "authenticated, from someone else, to her"
+        assert_not owners_reminder?(calls("c2", "add_routine", REMINDER)), "authenticated, from someone else, to her"
       end
     end
   end
 
   # Only her own session's box, or her authenticated mail, counts as hers.
-  test "her words from the Watch, from any path but the app's box, or relayed by a channel, still ask" do
+  test "her words from the Watch, from any path but the app's box, or relayed by a channel, are not hers" do
     @jane.workspace.update!(self_serve: false)
     post watches_path, params: { name: "Priya's Watch" }, as: :json
     token = response.parsed_body.fetch("token")
@@ -148,27 +128,27 @@ class RemindMeInAppTest < ActionDispatch::IntegrationTest
       post conversation_submissions_path(@conversation), params: { content: "remind me at 17:29", request_id: "watch-1" }, as: :json,
         headers: { "Accept" => "application/json", "Authorization" => "Bearer #{token}" }
       assert_response :accepted
-      assert calls("c1", "add_routine", REMINDER).awaiting_person?, "from the Watch"
+      assert_not owners_reminder?(calls("c1", "add_routine", REMINDER)), "from the Watch"
 
       @conversation.submit("remind me at 17:29", request_id: "api-1", author: @owner)
-      assert calls("c2", "add_routine", REMINDER).awaiting_person?, "submitted by another path, her name as author"
+      assert_not owners_reminder?(calls("c2", "add_routine", REMINDER)), "submitted by another path, her name as author"
 
       @conversation.receive("remind me at 17:29", from: @owner.name, via: "Campfire", answer: "Answer in the room.", request_id: "campfire:1")
-      assert calls("c3", "add_routine", REMINDER).awaiting_person?, "relayed by a channel under her name"
+      assert_not owners_reminder?(calls("c3", "add_routine", REMINDER)), "relayed by a channel under her name"
     end
   end
 
   # MXroute adds no result of its own and keeps a sender's, so
   # with MAIL__AUTHSERV_ID unset, as on both installs, nothing is trusted: a
   # forged pass in any host's name, the install's own mail hosts' included.
-  test "with no receiving server trusted (as on a live install), her mail with a forged pass in any host's name still asks" do
+  test "with no receiving server trusted (as on a live install), her mail with a forged pass in any host's name is not hers" do
     assert_nil DurableAssistants.config(:mail, :authserv_id).presence
     hosts = [ RECEIVER, EmailTestHelper::MAIL[:imap_address], EmailTestHelper::MAIL[:smtp_address], "glacier.mxrouting.net" ]
     travel_to(ASKED) do
       hosts.each_with_index do |host, index|
         raw = mail_with("Authentication-Results: #{host}; dmarc=pass header.from=#{owners_domain}\r\n" + RECEIVED)
         assert_not MailAuthentication.new(Mail.new(raw)).verified?, host
-        assert calls("c#{index}", "add_routine", REMINDER).awaiting_person?, host
+        assert_not owners_reminder?(calls("c#{index}", "add_routine", REMINDER)), host
       end
     end
   end
@@ -190,21 +170,21 @@ class RemindMeInAppTest < ActionDispatch::IntegrationTest
       "Authentication-Results: #{RECEIVER}; dmarc=fail header.from=#{owners_domain}\r\n" +
         "Authentication-Results: #{RECEIVER}; dmarc=pass header.from=#{owners_domain}\r\n" + RECEIVED }
   }.each do |forged, trace|
-    test "her mail with #{forged} still asks" do
+    test "her mail with #{forged} is not hers" do
       with_setting(:mail, :authserv_id, RECEIVER) do
         travel_to(ASKED) do
           mail_with(instance_exec(&trace))
-          assert calls("c1", "add_routine", REMINDER).awaiting_person?
+          assert_not owners_reminder?(calls("c1", "add_routine", REMINDER))
         end
       end
     end
   end
 
-  test "her mail with only the trusted server's pass, above its Received, needs no card" do
+  test "her mail with only the trusted server's pass, above its Received, is hers" do
     with_setting(:mail, :authserv_id, RECEIVER) do
       travel_to(ASKED) do
         mail_with("Authentication-Results: #{RECEIVER}; dmarc=pass header.from=#{owners_domain}\r\n" + RECEIVED)
-        assert_not calls("c1", "add_routine", REMINDER).awaiting_person?
+        assert owners_reminder?(calls("c1", "add_routine", REMINDER))
       end
     end
   end
@@ -234,5 +214,14 @@ class RemindMeInAppTest < ActionDispatch::IntegrationTest
       payload = invocation_payload(@conversation, tool: tool, arguments: arguments, call_id: call_id)
       Invocation.receive(@conversation, task_id: payload[:taskId], call_id: call_id, tool: tool, arguments: arguments, digest: payload[:digest])
       @conversation.invocations.find_by!(call_id: call_id)
+    end
+
+    # A one-off asks nothing. Whether the words that asked
+    # for it count as her own shows in its seal (Agent::OwnersReminder), which
+    # alone lets the turn it wakes mail her without a card.
+    def owners_reminder?(invocation)
+      assert_not invocation.awaiting_person?, "a one-off asks nothing"
+      perform_enqueued_jobs(only: InvocationCallJob)
+      Agent::OwnersReminder.sealed?(@jane, caldav_item("tasks", invocation.reload.result.fetch("id")).todos.sole)
     end
 end

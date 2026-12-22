@@ -9,6 +9,7 @@
 import { defineExtension, defineTool } from '@earendil-works/pi-durable';
 import { deskAction } from './computers.mjs';
 import { browserUpload } from './browser-upload.mjs';
+import { RETAINED_UNAVAILABLE, CHECK_COMPUTER } from './browser.mjs';
 
 export const DESKTOP_EXTENSION = 'omakase.desktop';
 // A Sprite made before AGENT-DESK keeps its old relay, which closes that
@@ -41,8 +42,8 @@ export const desktop = defineTool({
     const env = api.env;
     if (!env?.id?.startsWith('sprites:')) throw new Error('This agent\'s computer has no screen.');
     // The env's own, which wakes its Sprite first (computers.mjs), when it has one.
-    const desk = env.onDesk ?? ((action, options) => deskAction(env.id.slice('sprites:'.length), action, options));
-    let answer = await desk(args, { maxBytes: MAX_ANSWER });
+    const desk = env.onDesk ?? ((action, options, ctx) => deskAction(env.id.slice('sprites:'.length), action, options, ctx));
+    let answer = await desk(args, { maxBytes: MAX_ANSWER }, context);
     // No answer, or a failed bridge: an old relay resets the connection about
     // half the time, so both mean "try the old way".
     if (!answer) answer = await oldDesk(env, args, context);
@@ -54,9 +55,10 @@ export const desktop = defineTool({
 function picture(answer) {
   const reply = JSON.parse(answer);
   if (!reply.ok) throw new Error(reply.error || 'The screen refused the action.');
+  const mimeType = ['image/jpeg', 'image/png'].includes(reply.mime) ? reply.mime : 'image/png';
   return { output: [
     { type: 'text', text: `${reply.result} (${reply.width}x${reply.height})` },
-    { type: 'image', data: reply.image_b64, mimeType: 'image/png' }
+    { type: 'image', data: reply.image_b64, mimeType }
   ] };
 }
 
@@ -69,6 +71,9 @@ async function oldDesk(env, args, context) {
 
 // browser_upload acts on the same screen, so it goes where desktop goes.
 export const desktopExtension = defineExtension({ name: DESKTOP_EXTENSION, tools: [desktop, browserUpload] });
+// A boxd machine has the screen's browser but no desktop: browser_upload alone.
+export const BROWSER_UPLOAD_EXTENSION = 'omakase.browser-upload';
+export const browserUploadExtension = defineExtension({ name: BROWSER_UPLOAD_EXTENSION, tools: [browserUpload] });
 
 export const RETAINED_DESKTOP_EXTENSION = 'omakase.retained-desktop';
 // With the other tools that act on that screen (browser.mjs retainedVisit).
@@ -78,8 +83,8 @@ export const retainedDesktop = (targetFor, others = []) => defineExtension({ nam
   ...desktop,
   async execute(args, api, context) {
     const sprite = await targetFor(api, context);
-    const answer = await sprite.onDesk(args, { maxBytes: MAX_ANSWER });
-    if (!answer) throw new Error('The retained screen is unavailable.');
+    const answer = await sprite.onDesk(args, { maxBytes: MAX_ANSWER }, context);
+    if (!answer) throw new Error(`${RETAINED_UNAVAILABLE} Its desktop did not answer. ${CHECK_COMPUTER}`);
     return picture(answer);
   }
 }), ...others] });

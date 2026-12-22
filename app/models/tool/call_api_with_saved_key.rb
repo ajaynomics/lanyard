@@ -1,10 +1,11 @@
 # An HTTPS call to an API with a key from the vault (docs/passwords.md), for
 # a service with an API rather than a page to sign in on. Picked one by one: a
 # key acts in someone's account, so an agent has this only once a person
-# switches it on. The first call with each key asks, under every policy; the
-# person may then answer "Always" for that key. The request is
+# switches it on. The first call with each key asks, unless the workspace
+# approves everything; the person may then answer "Always" for that key. The request is
 # DurableAssistants::KeyedRequest; the model reads only the status and body.
 class Tool::CallApiWithSavedKey < Tool
+  include Tool::VaultUse
   description "Call an API over https with a key saved in the password manager. Name the saved entry (see " \
     "list_saved_sign_ins, or ask the person): the call goes only to that entry's own host, with its key as a bearer " \
     "token, and you never see the key. You get back the status and the response body."
@@ -16,7 +17,7 @@ class Tool::CallApiWithSavedKey < Tool
   argument :body, :object, required: false, description: "A JSON body, sent as application/json."
   argument :headers, :object, required: false, additional_properties: { type: "string" },
     description: "Extra headers the API needs, such as {\"cal-api-version\": \"2024-08-13\"}. Not Authorization."
-  asks :approval, even_approving_everything: true
+  asks :approval, every_time: true
   always_with_recipients
   reaches_others
   effect :external

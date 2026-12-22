@@ -8,10 +8,15 @@ class ConnectLinksController < ApplicationController
   def show
     @service = params[:service]
     @agent = Tool::LinkToConnect.agent(params[:token], @service)
-    return render(:expired, status: :not_found) unless @agent
+    # A link opens until its service is connected, however long it was made to last.
+    return render(:expired, status: :not_found) unless @agent && !connected?
     return render(:not_yours, status: :not_found) unless @agent.owned_by?(Current.user)
     return redirect_to(@agent.workspace.self_serve? ? agent_page_path(@agent) : agent_section_path(@agent, :computer)) if @service == Tool::LinkToConnect::COMPUTER
 
     @entry = DurableAssistants.config(:connectors, :gallery, @service.to_sym) or raise ActiveRecord::RecordNotFound
   end
+
+  private
+    # As the tool refuses a link for one (Tool::LinkToConnect#refusal).
+    def connected? = Tool::LinkToConnect.connected?(@agent, @service)
 end

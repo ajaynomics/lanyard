@@ -16,7 +16,10 @@ module DurableAssistants
         when "pptx" then slides(zip)
         end
       end
-    rescue Zip::Error, Nokogiri::XML::SyntaxError, TooBig
+    rescue TooBig
+      nil
+    rescue Zip::Error, Nokogiri::XML::SyntaxError => error
+      Rails.error.report(RuntimeError.new("OfficeText could not read #{kind} (#{error.class.name})"), handled: true)
       nil
     end
 

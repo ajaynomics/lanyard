@@ -1,4 +1,7 @@
 module Sidecar::ForgeFileCallbacks
+  # The sidecar gives up on an upload after this too (agent/forge-files.mjs).
+  UPLOAD_WITHIN = 60
+
   private
     def forge_mode = request.headers["X-Forge-Mode"]
 
@@ -27,7 +30,10 @@ module Sidecar::ForgeFileCallbacks
       self.response_body = Stream.new(file)
     rescue Errno::ENOENT
       head :not_found
-    rescue ForgeFiles::Invalid, IOError, SystemCallError
+    rescue ForgeFiles::Invalid
+      head :unprocessable_content
+    rescue IOError, SystemCallError => error
+      Rails.error.report(RuntimeError.new("Forge download failed (#{error.class.name})"), handled: true)
       head :unprocessable_content
     end
 
@@ -44,15 +50,16 @@ module Sidecar::ForgeFileCallbacks
       raise ForgeFiles::Invalid unless request.get_header(DurableAssistants::ForgeBody::CONTENT_TYPE) == DurableAssistants::ForgeBody::BINARY &&
         length == session.bytes.to_s
 
-      Timeout.timeout(60) do
-        session.store(request.body_stream) { ForgeFiles::Binding.check!(invocation) }
-      end
+      session.store(request.body_stream, within: UPLOAD_WITHIN) { ForgeFiles::Binding.check!(invocation) }
       head :no_content
     rescue ForgeFiles::TooLarge
       head :content_too_large
     rescue ForgeFiles::Busy
       head :conflict
-    rescue ForgeFiles::Invalid, IOError, SystemCallError, Timeout::Error
+    rescue ForgeFiles::Invalid
+      head :unprocessable_content
+    rescue IOError, SystemCallError, Timeout::Error => error
+      Rails.error.report(RuntimeError.new("Forge upload failed (#{error.class.name})"), handled: true)
       head :unprocessable_content
     end
 
@@ -63,7 +70,8 @@ module Sidecar::ForgeFileCallbacks
         while (chunk = @file.read(ForgeFiles::CHUNK_BYTES))
           yield chunk
         end
-      rescue IOError, SystemCallError
+      rescue IOError, SystemCallError => error
+        Rails.error.report(RuntimeError.new("Forge stream failed (#{error.class.name})"), handled: false)
         raise IOError, "forge_file_transfer_failed", cause: nil
       end
 

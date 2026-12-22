@@ -44,7 +44,7 @@ reactions and replies to a bubble are not built.
   sent. Only an attachment's GUID is taken, never a path on the Mac.
 - **The person approves every send,** even where the install allows
   everything (`APP__APPROVALS=allow`), unless its workspace approves
-  everything (its own policy, or `APP__APPROVE_EVERYTHING=true` as the
+  everything (its own policy, or `APP__APPROVALS=everything` as the
   install's default, docs/permissions.md), and is never offered "Always": it goes
   out in their name, to people they know (`Tool.asks every_time: true`). The
   card shows the chat's name and people, as `imessage_chats` last listed

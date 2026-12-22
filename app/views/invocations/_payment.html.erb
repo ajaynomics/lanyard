@@ -1,6 +1,6 @@
 <%# A payment by one-time card (PaymentRequest): what, to whom, where and why, and where it stands at Link. The person
     approves it in Link's app, never here; here they can only take it back while it is open. -%>
-<%# locals: (invocation:, payment:) -%>
+<%# locals: (invocation:, payment:, sheet: false) -%>
 <% at = ->(time) { tag.time l(time, format: :long), datetime: time.iso8601, data: { controller: "local-time", local_time_format_value: "long" } } %>
 <% title = case payment.state
      when "requested", "waiting" then "Approve #{payment.amount_shown} to #{payment.payee} in Link"
@@ -34,7 +34,7 @@
     <% when "canceled" %>
       Cancelled by <%= payment.decided_by %>. <%= payment.card_last4 ? "The card is closed at Link, so it can’t be charged." : "Nothing was paid." %>
     <% else %>
-      <%= payment.failure_shown %> <%= "The card is closed at Link." if payment.card_last4 %>
+      <%= payment.failure_shown %> <%= "The card is closed at Link." if payment.card_last4 && !payment.failure.to_s.include?(PaymentRequest::UNCLOSED) %>
     <% end %>
   </p>
   <% if payment.open? %>
@@ -43,7 +43,7 @@
         <%= link_to "Open in Link", payment.approval_url, class: "button", target: "_blank", rel: "noopener" %>
       <% end %>
       <%= button_to payment.approved? ? "Cancel the card" : "Cancel", conversation_invocation_payment_path(invocation.conversation, invocation),
-            method: :delete, class: "button", data: { variant: "outline", turbo_confirm: ("Cancel the card? It is closed at Link, so it can’t be charged." if payment.approved?),
+            method: :delete, params: ({ from: "approvals" } if sheet), class: "button", data: { variant: "outline", turbo_confirm: ("Cancel the card? It is closed at Link, so it can’t be charged." if payment.approved?),
               confirm_dismiss: ("Keep the card" if payment.approved?) },
             form_class: "inline" %>
     </div>

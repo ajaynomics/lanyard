@@ -117,13 +117,17 @@ class Push::AgentNotificationPreferenceTest < ActiveSupport::TestCase
     assert_equal [ @moss.email ], ActionMailer::Base.deliveries.sole.to
   end
 
-  test "Off suppresses mail without hiding the card; default still mails without a reachable device" do
+  test "Off suppresses mail, and hides the card where another member hears and can answer it; default still mails without a reachable device" do
     prefer(@aster_member, true)
     prefer(@fern_member, false)
     @moss.update!(push_needs_you: false)
     perform_enqueued_jobs(only: MailDeliveryJob) { waiting_card("1") }
     assert_equal [ @moss.email, @aster.email ].sort, ActionMailer::Base.deliveries.flat_map(&:to).sort
-    assert_equal 1, @fern.needs_you_count
+    assert_equal 0, @fern.needs_you_count, "Aster and Moss hear from Scout and can answer it (Invocation#muted_for?, #1580)"
+    [ @aster_member, @moss_member ].each { prefer(it, false) }
+    assert_equal 1, @fern.needs_you_count, "with no one else to answer it, it is still hers"
+    prefer(@aster_member, true)
+    @moss_member.set_notification_preference!(@agent, nil)
 
     ActionMailer::Base.deliveries.clear
     @moss_member.update!(sole_contact: @aster.start_agent("Other", workspace: @workspace))

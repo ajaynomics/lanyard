@@ -5,7 +5,7 @@
 # create define --json; any other subcommand refuses it as cobra does an
 # unknown flag.
 module PassboltTestHelper
-  PASSWORD = "correct-horse-battery-staple-7731"
+  PASSWORD = "example-test-pass"
   QUESTION = "What was the name of your first school?"
   ANSWER = "lighthouse-meadow-4410"
   PRIVATE_KEY = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nsynthetic\n-----END PGP PRIVATE KEY BLOCK-----"
@@ -14,6 +14,7 @@ module PassboltTestHelper
   # password: "" stands for an entry someone made with nothing saved in it
   # yet, for a person outside to fill (SignInLink).
   def install_fake_passbolt(fail: false, name: "Bank", uri: "https://bank.example/login", description: nil, password: PASSWORD, username: "maya")
+    remove_fake_passbolt
     # Under the app's own tmp, not /tmp, which a CI box may mount noexec (the CI host does).
     @passbolt_dir = Dir.mktmpdir("fake-passbolt", Rails.root.join("tmp"))
     @passbolt_calls = File.join(@passbolt_dir, "calls")
@@ -71,8 +72,8 @@ module PassboltTestHelper
   # it was told it may reach.
   def install_fake_native_vault(&answer)
     answers, @native_reads, @native_inside = @passbolt_answers, (reads = []), (inside = [])
-    @native_call = DurableAssistants::Passbolt::Native.method(:call)
-    DurableAssistants::Passbolt::Native.define_singleton_method(:call) do |origin:, key:, passphrase:, operation:, id: nil, internal_hosts: "", **screen_options|
+    @native_call ||= DurableAssistants::Passbolt::Native.method(:call)
+    DurableAssistants::Passbolt::Native.define_singleton_method(:call) do |origin:, key:, passphrase:, operation:, id: nil, internal_hosts: "", report: true, **screen_options|
       reads << [ URI(origin).host, Digest::SHA256.hexdigest("#{key}|#{passphrase}").first(16) ]
       inside << internal_hosts
       answer ? answer.call(operation, id, answers, **screen_options) : answers.fetch(operation)
@@ -82,10 +83,12 @@ module PassboltTestHelper
   def remove_fake_passbolt
     return unless @passbolt_dir
     DurableAssistants::Passbolt::Native.define_singleton_method(:call, @native_call) if @native_call
+    @native_call = nil
     McpServer::Address.resolver = @previous_resolver
     ENV["PATH"] = @previous_path
     Rails.application.config.x.passbolt.replace(@previous_passbolt)
     FileUtils.rm_rf(@passbolt_dir)
+    @passbolt_dir = nil
   end
 
   def passbolt_calls = File.exist?(@passbolt_calls) ? File.read(@passbolt_calls) : ""

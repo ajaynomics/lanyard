@@ -33,7 +33,7 @@ class TextChannelEvalTest < ActiveSupport::TestCase
     @owner = create_user(name: "Alice")
     @jane = @owner.agents.sole
     @jane.update!(name: "Jane", time_zone: "Pacific Time (US & Canada)", phone_number: "6475550123")
-    @phone = ApprovalPhone.create!(user: @owner, agent: @jane, number: CELL, confirmed_at: NOON - 1.day)
+    @phone = ApprovalPhone.create!(user: @owner, agent: @jane, number: CELL, confirmed_at: NOON - 1.day, texts_agreed_at: NOON - 1.day)
     @conversation = create_conversation(@jane)
     @told = []
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
@@ -73,19 +73,18 @@ class TextChannelEvalTest < ActiveSupport::TestCase
     assert_equal [ answer ], sent_texts.map(&:body)
   end
 
-  test "row 2d: an answer with an emoji past 70 still goes in standalone parts of at most 70, unnumbered" do
+  test "row 2d: an answer with an emoji past 70 goes whole as one MMS" do
     answer = "Done 🎉 The dentist is Friday at 10, and Sam moved to Monday morning at 9."
     travel_to(NOON) do
       texts "All set?", id: "822"
       run_ends(answer)
     end
 
-    assert_operator sent_texts.size, :>, 1
-    assert sent_texts.all? { it.body.encode(Encoding::UTF_16LE).bytesize / 2 <= 70 && !it.body.match?(%r{\A\d+/\d+ }) }
+    assert_equal [ answer ], sent_texts.map(&:body)
   end
 
   # Live on a live install: a six-line numbered answer went as seven texts, one per line, its numbers stripped.
-  test "row 2 (check 3): her owner texts and her answer is a numbered list: it arrives whole, in the fewest SMS, numbers and lines intact" do
+  test "row 2 (check 3): her owner texts and her answer is a numbered list: it arrives whole as one MMS, numbers and lines intact" do
     answer = "This week:\n1. Monday: plumber at Marc's at 9, kitchen.\n2. Tuesday: quote for the Roys' bathroom.\n" \
       "3. Wednesday: invoice sent to Ms Caron.\n4. Thursday: nothing booked.\n5. Friday: wood delivery around 2.\n6. Saturday: call back the Laval client."
     travel_to(NOON) do
@@ -95,9 +94,8 @@ class TextChannelEvalTest < ActiveSupport::TestCase
 
     plain = Message.text_body(answer)
     assert_equal answer, plain
-    assert_equal 2, sent_texts.size, "the fewest SMS: #{sent_texts.map(&:body).inspect}"
-    assert sent_texts.all? { it.to == CELL && it.from == @jane.phone_number && DurableAssistants::Voipms.sms?(it.body) }
-    assert_equal plain, sent_texts.map(&:body).join("\n"), "every line, its number and break, in order, once"
+    assert_equal 1, sent_texts.size, "one whole MMS: #{sent_texts.map(&:body).inspect}"
+    assert_equal [ [ CELL, @jane.phone_number, plain ] ], sent_texts.map { [ it.to, it.from, it.body ] }
     assert_equal (1..6).map { "#{it}." }, plain.lines.drop(1).map { it[/\A\d+\./] }
   end
 
@@ -170,35 +168,36 @@ class TextChannelEvalTest < ActiveSupport::TestCase
     remove_caldav
   end
 
-  test "hunt: a long numbered list goes back whole, in order, each part one SMS, to her owner only" do
+  test "hunt: a long numbered list goes back whole, in order, as one MMS, to her owner only" do
     answer = "Your week:\n" + (1..12).map { "#{it}. Call the #{%w[ dentist plumber bank school vet garage ].cycle.take(it).last} about the #{it.ordinalize} item" }.join("\n")
     travel_to(NOON) do
       texts "What's on my list this week?", id: "811"
       run_ends(answer)
     end
 
-    assert_operator sent_texts.size, :>, 1
-    assert sent_texts.all? { it.to == CELL && DurableAssistants::Voipms.sms?(it.body) }, sent_texts.map(&:body).inspect
+    assert_equal 1, sent_texts.size
+    assert_equal CELL, sent_texts.sole.to
     items = Message.text_body(answer).lines(chomp: true)
-    assert_equal items, sent_texts.flat_map { it.body.lines(chomp: true) }, "every line once, in order, numbers kept, none split"
-    assert_equal sent_texts.size, DurableAssistants::Voipms.parts(Message.text_body(answer), reply: true).size, "the fewest SMS"
+    assert_equal items, sent_texts.sole.body.lines(chomp: true), "every line once, in order, numbers kept, none split"
     assert_empty sent_mail
   end
 
-  test "hunt: French in and out, accents kept and the apostrophe straight, each part one SMS" do
+  test "hunt: French in and out, accents kept and the apostrophe straight, whole in one text" do
     answer = "C’est fait : j’ai réservé une table vendredi à 19 h chez Luca, près de la fenêtre. Je t’envoie la confirmation dès qu’elle arrive."
     travel_to(NOON) do
       texts "Peux-tu réserver une table vendredi à 19 h ? Merci, à bientôt !", id: "812"
       run_ends(answer)
     end
 
-    assert sent_texts.all? { it.to == CELL && DurableAssistants::Voipms.sms?(it.body) }, sent_texts.map(&:body).inspect
-    assert_equal Message.text_body(answer).tr("’", "'").split, sent_texts.flat_map { it.body.split }, "every word once, in order, accents kept"
+    assert_equal 1, sent_texts.size
+    assert_equal CELL, sent_texts.sole.to
+    assert_equal Message.text_body(answer).tr("’", "'"), sent_texts.sole.body, "every word once, in order, accents kept"
     assert_empty sent_mail
   end
 
   test "hunt: her owner answers an approval NO by text: the stranger gets nothing" do
     @jane.update!(asks_every_text: true)
+    @jane.workspace.owner.update!(when_missed: "text")
     travel_to(NOON) do
       texts "Lunch Thursday?", from: STRANGER, id: "813"
       card = calls("c-no", "send_text", "to" => STRANGER, "body" => "Thursday works.")
@@ -215,7 +214,7 @@ class TextChannelEvalTest < ActiveSupport::TestCase
     end
 
     assert @conversation.invocations.find_by!(call_id: "c-no").denied?
-    assert_outbound sms: [ { to: CELL, body: /\AAllow Jane to .+\? Reply YES \d{4} or NO\.\z/ }, { to: CELL, body: "OK, Jane won't go ahead." } ]
+    assert_outbound sms: [ { to: CELL, body: /\A[^:]+: Allow Jane to .+\? Reply YES \d{4} or NO\.\z/ }, { to: CELL, body: "OK, Jane won't go ahead." } ]
   end
 
   test "hunt: a reminder her owner texted for, moved in place by a follow-up, then cancelled: it never fires" do
@@ -259,7 +258,7 @@ class TextChannelEvalTest < ActiveSupport::TestCase
 
     assert_empty @items["tasks"].to_h, "the reminder is gone from her calendar"
     assert sent_texts.all? { it.to == CELL }, sent_texts.inspect
-    assert_equal [ "I'll remind you at 12:30.", "Moved to 1 pm.", "Cancelled." ], sent_texts.map(&:body).grep_v(/\AAllow /),
+    assert_equal [ "I'll remind you at 12:30.", "Moved to 1 pm.", "Cancelled." ], sent_texts.map(&:body).grep_v(/\A[^:]+: Allow /),
       "her three answers, once each, and no reminder text"
     assert_empty sent_mail, "no reminder mail fired"
   ensure

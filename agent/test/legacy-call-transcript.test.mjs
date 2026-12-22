@@ -187,7 +187,7 @@ test('an absent, wrong-version or changed Durable source is refused', async () =
   assert.throws(() => installUserEntryProjection(base), { code: 'ENOENT' });
   await mkdir(join(dest, 'dist/harness'), { recursive: true });
   await writeFile(join(dest, 'package.json'), '{"version":"1.6.2"}');
-  assert.throws(() => installUserEntryProjection(base), /requires pi-durable 1\.6\.1/);
+  assert.throws(() => installUserEntryProjection(base), /requires pi-durable 1\.10\.0/);
   await copyFile(join(installed, 'package.json'), join(dest, 'package.json'));
   for (const name of ['harness', 'scheduler', 'context', 'compaction'])
     await copyFile(join(installed, `dist/harness/${name}.js`), join(dest, `dist/harness/${name}.js`));

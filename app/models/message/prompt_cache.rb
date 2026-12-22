@@ -27,9 +27,6 @@ module Message::PromptCache
   # the cache, and words written to it.
   def prompt_tokens = usage.to_h.values_at("input", "cacheRead", "cacheWrite").sum(&:to_i)
 
-  # The share of that read back from the cache, from 0 to 1.
-  def cache_hit_rate = (usage["cacheRead"].to_i.fdiv(prompt_tokens) if prompt_tokens.positive?)
-
   # Whether the provider cached anything for this reply at all; one that
   # never caches has no misses to tell.
   def cached? = usage.to_h.values_at("cacheRead", "cacheWrite").sum(&:to_i).positive?

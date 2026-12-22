@@ -174,7 +174,8 @@ as the administrator, as making a bot does; without one they aren't offered.
   switches it on in that agent's Tools. Campfire has no merge, so merging is
   posting what matters in the room that stays, then deleting the other. A
   room open to everyone, the main one among them, is refused: only a person
-  deletes it, in Campfire.
+  deletes it, in Campfire. Any other room is deleted only once a person
+  allows it, every time, even where everything is approved.
 
 How to use them (when a topic gets a room, naming, the one-line announcement
 in the main room, proposing a close to the coordinator) is the skill

@@ -3,8 +3,7 @@ module Agents
   # when asked, through change_yourself). Every saved version is kept.
   class InstructionsController < ApplicationController
     include AgentSettings
-    # Not found for a self-serve owner (SettingsHelper#agent_sections).
-    before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
+    hidden_in_self_serve
     before_action :go_to_address, only: :show
 
     def show

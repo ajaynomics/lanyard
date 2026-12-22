@@ -6,19 +6,23 @@
 <%= turbo_stream_from @conversation, channel: WorkspaceStreamsChannel, data: { cursor: @conversation.last_entry_id.to_i } %>
 <%# A connector that breaks or recovers redraws the Connectors button. -%>
 <%= turbo_stream_from Current.user, :connectors %>
-<%= tag.div class: "chat-layout", style: sidebar_width_style, data: { controller: "panel", action: "turbo:before-cache@document->panel#closeNow" } do %>
-  <dialog id="agents_panel" class="chat-panel" aria-label="Agents" data-panel-target="dialog"
+<%# Show assistant work (Settings › You): one broadcast draws the thread for every member, so the page says this
+    person's choice and the stylesheet hides what is marked .work for them. -%>
+<%= tag.div class: "chat-layout", style: sidebar_width_style,
+      data: { show_work: Current.user.show_work?, controller: "panel sidebar-resize", sidebar_resize_min_value: sidebar_widths.min, sidebar_resize_max_value: sidebar_widths.max,
+              action: "turbo:before-cache@document->panel#closeNow keydown@document->sidebar-resize#shortcut" } do %>
+  <dialog id="agents_panel" class="chat-panel" aria-label="<%= @agent.workspace.self_serve? ? "Your assistant" : "Agents" %>" data-panel-target="dialog"
           data-action="click->panel#closeOnBackdrop cancel->panel#cancel turbo:click->panel#closeNow pointerdown->panel#grab pointermove->panel#drag pointerup->panel#release pointercancel->panel#release">
     <%= render "conversations/sidebar", agent: @agent, groups: @groups, current: @conversation.root || @conversation %>
   </dialog>
   <%# The sidebar's edge, on a wide screen: drag it, or focus it and use the arrow keys, to set the sidebar's width. -%>
   <div class="chat-layout__resize" role="separator" aria-orientation="vertical" aria-controls="agents_panel" aria-label="Resize the agents list"
        tabindex="0" title="Drag to resize; double-click to reset" aria-valuemin="<%= sidebar_widths.min * 16 %>" aria-valuemax="<%= sidebar_widths.max * 16 %>"
-       data-controller="sidebar-resize" data-sidebar-resize-min-value="<%= sidebar_widths.min %>" data-sidebar-resize-max-value="<%= sidebar_widths.max %>"
+       data-sidebar-resize-target="edge"
        data-action="pointerdown->sidebar-resize#grab pointermove->sidebar-resize#drag pointerup->sidebar-resize#release pointercancel->sidebar-resize#release lostpointercapture->sidebar-resize#release dblclick->sidebar-resize#reset keydown->sidebar-resize#key"></div>
 
   <div class="chat" data-controller="message-scroller stream-guard echo"
-       data-action="turbo:submit-start->echo#show turbo:before-frame-render->message-scroller#hold turbo:frame-render->message-scroller#restore">
+       data-action="turbo:submit-start->echo#show turbo:submit-start->message-scroller#follow turbo:before-frame-render->message-scroller#hold turbo:frame-render->message-scroller#restore">
     <header class="chat__header">
       <%# A phone goes back to its list, as Messages does. Wider, but below the sidebar's width, Agents opens it as a
           side panel, from the left as a way back does. Wider still, the sidebar is the way back (layout.css). -%>
@@ -28,6 +32,11 @@
               data-action="panel#open">
         <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
         Agents
+      </button>
+      <button type="button" class="button chat__sidebar-toggle" data-variant="ghost" data-size="icon"
+              aria-label="Hide sidebar" aria-controls="agents_panel" aria-expanded="true" title="Toggle sidebar (⌘\)"
+              data-sidebar-resize-target="toggle" data-action="sidebar-resize#toggle">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
       </button>
       <div class="chat__heading">
         <%= agent_avatar @agent %>
@@ -55,7 +64,9 @@
         <% elsif attention.positive? %>
           <%# No Tools in a self-serve workspace: the badge goes to the thread's Connect step, or her connectors when it offers none. -%>
           <% badge = "#{attention} #{attention == 1 ? "needs" : "need"} you" %>
-          <%= link_to Conversation::Opening.new(@agent).connect_offer ? "##{dom_id(@conversation, :connect)}" : workspace_connectors_path(@agent.workspace),
+          <% opening ||= Conversation::Opening.new(@agent) %>
+          <% connect_offer = opening.connect_offer if connect_offer.nil? %>
+          <%= link_to connect_offer ? "##{dom_id(@conversation, :connect)}" : workspace_connectors_path(@agent.workspace),
                 id: "connectors_badge", class: "button", data: { variant: "outline", size: "sm", **item.("Connections (#{badge})", "exclamationmark.circle") } do %>
             Connections <span class="connectors-badge">· <%= badge %></span>
           <% end %>
@@ -82,8 +93,12 @@
     <div class="chat__viewport" role="log" aria-live="polite" data-message-scroller-target="viewport"
          data-controller="clean-copy" data-action="copy->clean-copy#copy">
       <div id="messages" class="chat__messages" data-conversation-id="<%= @conversation.id %>" data-message-scroller-target="messages" data-controller="reveal thread-times reading" data-reading-url-value="<%= conversation_reading_path(@conversation) %>" data-reading-unseen-value="<%= @fetched_ahead %>" data-action="click->reveal#toggle">
-        <% if @page.messages.empty? || (!@page.earlier && Conversation::Opening.new(@agent).connect_offer) %>
-          <%= render "conversations/empty", conversation: @conversation %>
+        <% if @page.messages.empty? || !@page.earlier %>
+          <% opening ||= Conversation::Opening.new(@agent) %>
+          <% connect_offer = opening.connect_offer if connect_offer.nil? %>
+          <% if @page.messages.empty? || connect_offer %>
+            <%= render "conversations/empty", conversation: @conversation, opening: opening, offer: connect_offer %>
+          <% end %>
         <% end %>
         <%= render "conversations/page", page: @page %>
       </div>
@@ -92,6 +107,7 @@
             compaction_failure_reason: @conversation.compaction_failure_reason %>
       <%= render "conversations/queued", conversation: @conversation, items: @conversation.queued %>
       <%= render "conversations/held_problem", conversation: @conversation %>
+      <%= render "conversations/unsent", conversation: @conversation %>
     </div>
 
     <%# Jump to latest floats just above the status line and composer, so nothing of theirs lies under it. -%>

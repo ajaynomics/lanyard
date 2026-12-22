@@ -66,17 +66,19 @@ class ConcourseAgent::Join
       raise DurableAssistants::Concourse::Client::Error.new("This join no longer matches where it started. Start again.", status: 200)
     end
 
-    grant = DurableAssistants::Concourse::Connect.redeem(code: code.to_s, redirect_uri: self.class.redirect_uri, code_verifier: verifier)
+    grant = DurableAssistants::Concourse::Connect.redeem(code: code.to_s, redirect_uri: self.class.redirect_uri, code_verifier: verifier, agent_id: agent_id)
     organization = grant.dig("agent", "organization")
     if (joined = agent.concourse_agents.find_by(organization: organization))&.joined?
       retire(grant)
       raise DurableAssistants::Concourse::Client::Error.new("#{agent} is in #{organization} already, as #{joined.handle}, so nothing changed.", status: 200)
     end
+    retired = nil
     concourse_agent = begin
       ConcourseAgent.transaction do
         # The agent could have moved, or the joiner lost access, while Concourse answered.
         joiner.agents.lock.find_by!(id: agent_id, workspace_id: workspace_id)
         credential = { handle: grant["path"], client_id: grant["client_id"], client_secret: grant["client_secret"], status: grant.dig("agent", "status") }
+        retired = { client_id: joined.client_id, client_secret: joined.client_secret, organization: joined.organization, handle: joined.handle, address: joined.to_s } if joined&.declined?
         (joined ? replace(joined, credential) : agent.concourse_agents.create!(organization: organization, **credential)).tap do |identity|
           identity.approve_or_ask(joiner)
         end
@@ -85,6 +87,7 @@ class ConcourseAgent::Join
       retire(grant)
       raise DurableAssistants::Concourse::Client::Error.new("#{agent} joined Concourse but could not be saved here, so it was taken off again. Start again.", status: 200)
     end
+    retire_declined!(retired, agent:, organization:) if retired
     concourse_agent.check
     concourse_agent
   end
@@ -92,16 +95,23 @@ class ConcourseAgent::Join
   private
     def cache_key = [ "concourse-join", agent_id, workspace_id, Digest::SHA256.hexdigest(state) ]
 
-    # A declined agent is retired on Concourse before its credential is
-    # forgotten; a disconnected one is retired already. Where it had read to
-    # and its push belonged to the old credential.
+    # Where it had read to and its push belonged to the old credential; retiring
+    # a declined identity runs after commit so SQLite never locks on Concourse.
     def replace(old, credential)
-      DurableAssistants::Concourse::Client.retire(client_id: old.client_id, client_secret: old.client_secret, address: old.to_s) if old.declined?
       old.update!(**credential, cursor: nil, push_token: nil, checked_at: nil, check_error: nil)
       old
     end
 
+    def retire_declined!(retired, agent:, organization:)
+      DurableAssistants::Concourse::Client.retire!(**retired.except(:address))
+    rescue DurableAssistants::Concourse::Client::Error => error
+      raise DurableAssistants::Concourse::Client::Error.new(
+        "#{agent} joined #{organization}, but its earlier declined identity #{retired[:address]} could not be retired on Concourse (#{error.message}). An owner can retire it on Concourse's website.",
+        status: error.status, reason: error.reason
+      )
+    end
+
     def retire(grant)
-      DurableAssistants::Concourse::Client.retire(client_id: grant["client_id"], client_secret: grant["client_secret"], address: grant.dig("agent", "address"))
+      DurableAssistants::Concourse::Client.retire(client_id: grant["client_id"], client_secret: grant["client_secret"], address: grant.dig("agent", "address"), agent_id: agent_id)
     end
 end

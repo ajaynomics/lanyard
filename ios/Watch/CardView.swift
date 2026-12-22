@@ -4,7 +4,12 @@ import SwiftUI
 /// "Allowed" or "Declined" only when Rails confirms it.
 struct CardView: View {
     @EnvironmentObject private var inbox: Inbox
-    let card: Card
+    /// The card as Rails last described it: a refusal carries it as it is now.
+    @State private var card: Card
+
+    init(card: Card) {
+        _card = State(initialValue: card)
+    }
 
     @State private var asked: Decision?
     @State private var outcome: DecisionOutcome?
@@ -38,9 +43,11 @@ struct CardView: View {
         case .decided(let decided):
             Text(decided.decision == "approve" ? "Allowed." : "Declined.").foregroundStyle(.green)
         case .refused(.changed, _):
-            Text("This changed since it was shown. Go back and refresh to read it again.").foregroundStyle(.orange)
+            Text("This changed since it was shown. Read it again above before answering.").foregroundStyle(.orange)
         case .refused(.phoneOnly, _):
             Text("Too long to allow here. Answer it on your iPhone.").foregroundStyle(.orange)
+        case .refused(.notTheApprover, _):
+            Text("Only the owner can answer this.").foregroundStyle(.orange)
         case .refused(.answeredOrExpired, let current):
             Text(current.decision.map { "Already answered: \($0 == "approve" ? "allowed" : "declined")." } ?? "This has expired.")
                 .foregroundStyle(.orange)
@@ -57,7 +64,7 @@ struct CardView: View {
 
     @ViewBuilder private var actions: some View {
         switch outcome {
-        case .decided, .refused:
+        case .decided, .refused(.answeredOrExpired, _):
             EmptyView()
         case .unconfirmed:
             // The same answer and version again: Rails records it once.
@@ -65,12 +72,18 @@ struct CardView: View {
                 Button("Check again") { decide(asked) }.disabled(inFlight)
             }
         default:
-            if card.small {
+            // Rails says what this person may do (Invocation::Card): no button
+            // it would refuse.
+            if card.mayAllow {
                 Button("Allow once") { decide(.approve) }.disabled(inFlight)
+            } else if card.small {
+                Text("Only the owner can allow this.").font(.footnote)
             } else {
-                Text("Allow this on your iPhone.").font(.footnote)
+                Text(card.mayDecline ? "Allow this on your iPhone." : "Answer this on your iPhone.").font(.footnote)
             }
-            Button("Decline", role: .destructive) { decide(.deny) }.disabled(inFlight)
+            if card.mayDecline {
+                Button("Decline", role: .destructive) { decide(.deny) }.disabled(inFlight)
+            }
         }
     }
 
@@ -82,6 +95,8 @@ struct CardView: View {
             let transport = await Rails.send(.decide(conversationId: card.conversationId, invocationId: card.id,
                                                      decision: decision, version: card.version))
             let decided = DecisionOutcome(transport, asked: decision)
+            // What Rails refused it as: the card as it is now, to answer again.
+            if case .refused(_, let current) = decided { card = current }
             outcome = decided
             inFlight = false
             decided.haptic.play()

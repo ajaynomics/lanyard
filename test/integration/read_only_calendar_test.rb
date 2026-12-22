@@ -82,9 +82,26 @@ class ReadOnlyCalendarTest < ActionDispatch::IntegrationTest
     assert_equal "Lunch", caldav_item("calendar", saved["id"]).events.sole.summary.to_s
   end
 
+  test "a delete on a read-only list is refused before anyone is asked, since there is nothing to allow" do
+    @old["standup"] = [ %("e1"), event_ics("standup", "Standup") ]
+    post "/agent/invocations", params: invocation_payload(@conversation, tool: "calendar_delete", arguments: { "list" => LIST, "id" => "standup" },
+      call_id: "r1"), headers: rails_bearer, as: :json
+    perform_enqueued_jobs(only: InvocationCallJob)
+
+    refused = @conversation.invocations.find_by!(call_id: "r1")
+    assert_not refused.awaiting_person?
+    assert_nil refused.approval
+    assert_equal "#{LIST} is read only: nothing is saved or deleted there.", refused.error
+    assert @old.key?("standup")
+  end
+
   private
     def call_tool(tool, arguments, call_id)
       post_call = -> { post "/agent/invocations", params: invocation_payload(@conversation, tool:, arguments:, call_id:), headers: rails_bearer, as: :json }
+      post_call.call
+      perform_enqueued_jobs(only: InvocationCallJob)
+      # A delete asks every time: the person allows it, and it runs.
+      approve_if_waiting(@conversation, call_id)
       post_call.call
       perform_enqueued_jobs(only: InvocationCallJob)
       post_call.call

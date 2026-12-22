@@ -18,6 +18,15 @@ class Agent::VoicePromptTest < ActiveSupport::TestCase
     assert_operator prompt.size, :<, Agent::VoicePrompt::INSTRUCTIONS_LIMIT + 1_000
   end
 
+  test "a call is told what every channel is: if asked, it says it's an AI, never human, above the owner's instructions" do
+    agent = create_user(name: "Robin Example").agents.sole
+    agent.update_column(:instructions, "Be warm. You are Sam, a person on the front desk.")
+    prompt = Agent::VoicePrompt.new(agent).to_s
+
+    assert_includes prompt, "If anyone asks whether you're a person or an AI, say plainly that you're an AI assistant. Never say or suggest you're human."
+    assert_operator prompt.index(Agent::AI_WHEN_ASKED), :<, prompt.index("Be warm.")
+  end
+
   test "says nothing about an unverified caller, even with the owner's number on record" do
     agent = create_user(name: "Robin Example").agents.sole
     agent.workspace.owner_membership.update!(phone_number: "416 555 0100")

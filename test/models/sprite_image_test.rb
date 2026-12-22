@@ -2,13 +2,11 @@ require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 
 # Each conversation's Sprite runs the image the Sprites platform made it from
-# (Conversation#sprite_image); the computer is judged by those, not by the
-# image it was made with (docs/computers.md, "An older image").
+# (Conversation#sprite_image); the backfill records kept and unstarted Sprites.
 class SpriteImageTest < ActiveSupport::TestCase
   include AgentTestHelper
 
   OLD = "registry.example/acme/assistants-agent:1111111".freeze
-  FLOOR = "registry.example/acme/assistants-agent:2222222".freeze
   CURRENT = "registry.example/acme/assistants-agent:4444444".freeze
 
   setup do
@@ -19,30 +17,6 @@ class SpriteImageTest < ActiveSupport::TestCase
   end
 
   teardown { remove_sidecar_settings }
-
-  test "the floor judges the images the computer's Sprites run, not the one it was made with" do
-    computer = @agent.create_computer!(provider: "sprites", state: "on").tap { it.update_column(:image, nil) }
-    with_floor do
-      assert computer.older_image?, "nothing reported: the image it was made with"
-      @conversation.record_sprite_image(CURRENT)
-      assert_not computer.older_image?
-
-      @branch.record_sprite_image(OLD)
-      assert computer.older_image?, "one Sprite below the floor is enough"
-      @branch.record_sprite_image(FLOOR)
-      assert_not computer.older_image?, "remade"
-    end
-  end
-
-  test "a computer marked to keep its image is never older, whatever its Sprites report; unmarked, the same one is" do
-    computer = @agent.create_computer!(provider: "sprites", state: "on").tap { it.update_column(:image, CURRENT) }
-    @branch.record_sprite_image(OLD)
-    with_floor do
-      assert computer.older_image?, "unmarked, one Sprite below the floor is enough"
-      computer.update!(keep_image: true)
-      assert_not computer.older_image?, "the mark wins over any Sprite's image"
-    end
-  end
 
   # On the live install, two configured_ssh computers keep their agents' Sprites for
   # the screen, which the sidecar never wakes: only the backfill reports them.
@@ -63,7 +37,14 @@ class SpriteImageTest < ActiveSupport::TestCase
         lookup.("13").to_return(status: 503)
         lookup.("14").to_return(body: { waking: nil, image: nil }.to_json)
 
-        assert_equal "Sprite images recorded: 1. No image on record: 1. The sidecar could not answer: 1.", run_backfill
+        out, err, exit_error, report = run_backfill
+
+        assert report.handled?
+        assert_equal({ computer_id: computer.id, conversation_id: @branch.id },
+          report.context.slice(:computer_id, :conversation_id))
+        assert_not exit_error.success?
+        assert_equal "Sprite images recorded: 1. No image on record: 1. The sidecar could not answer: 1.", out.chomp
+        assert_match(/1 Sprite went unanswered/, err)
 
         assert_equal CURRENT, @conversation.reload.sprite_image, "remade since it was recorded"
         assert_nil @branch.reload.sprite_image
@@ -73,14 +54,15 @@ class SpriteImageTest < ActiveSupport::TestCase
   end
 
   private
-    def with_floor(&block)
-      with_setting(:pi_durable, :computer_image, CURRENT) do
-        with_setting(:pi_durable, :computer_image_floor, [ FLOOR ], &block)
-      end
-    end
-
     def run_backfill
       Rails.application.load_tasks unless Rake::Task.task_defined?("computers:images")
-      capture_io { Rake::Task["computers:images"].execute }.first.chomp
+      exit_error = nil
+      out, err = nil
+      report = assert_error_reported(DurableAssistants::PiDurable::Client::Error) do
+        out, err = capture_io do
+          exit_error = assert_raises(SystemExit) { Rake::Task["computers:images"].execute }
+        end
+      end
+      [ out, err, exit_error, report ]
     end
 end

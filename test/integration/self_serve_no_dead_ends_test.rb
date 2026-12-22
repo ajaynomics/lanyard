@@ -14,7 +14,7 @@ class SelfServeNoDeadEndsTest < ActionDispatch::IntegrationTest
   end
 
   test "her link to connect a computer opens her assistant's page" do
-    get connect_link_path("computer", @agent.signed_id(purpose: "connect_computer"))
+    get connect_link_path("computer", Tool::LinkToConnect.token(@agent, "computer"))
 
     assert_redirected_to agent_page_path(@agent)
   end

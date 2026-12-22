@@ -53,13 +53,20 @@ class MailIdler
   # within REFRESH, one taken away is let go, and one whose thread is gone is
   # started again.
   def run
+    outage = PollingOutage.new("mail_idler")
     until @stopped.set?
       begin
         refresh
+        outage.recover
       rescue StandardError => problem
         # A database that cannot be read now must not end the idler: the next
         # pass tries again, and the minute's read covers the boxes meanwhile.
-        Rails.logger.warn("Mail idler: the boxes could not be read (#{problem.class.name})")
+        outage.report(
+          problem,
+          severity: :error,
+          context: { component: "mail_idler" },
+          log: "Mail idler: the boxes could not be read (#{problem.class.name})"
+        )
       end
       @stopped.wait(@refresh)
     end

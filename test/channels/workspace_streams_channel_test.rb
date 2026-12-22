@@ -144,6 +144,65 @@ class WorkspaceStreamsChannelTest < ActionCable::Channel::TestCase
     assert subscription.rejected?
   end
 
+  test "a list's page hears, on subscribing, of a reply saved after it was drawn" do
+    conversation = saved_thread
+    conversation.read!
+    branch = conversation.branches.create!(agent: conversation.agent, request_id: "branch-1", durable_id: "branch-1")
+    other_agent = @alice.personal_workspace.agents.create!(user: @alice, name: "Private", instructions: "Help.", model: Agent.models.first)
+    other = create_conversation(other_agent)
+    drawn = Workspace::Group.of(@bob, only: @shared).sole.list_cursor
+    save_entry(conversation, 3, "Saved between drawing the list and listening", role: "assistant")
+    save_entry(branch, 1, "Branch reply in the same workspace", role: "assistant")
+    save_entry(other, 1, "Private reply in another workspace", role: "assistant")
+
+    stub_connection current_user: @bob
+    subscribe signed_stream_name: @stream, replied: drawn
+
+    assert subscription.confirmed?
+    assert_equal 1, transmissions.size
+    assert_includes transmissions.first, "target=\"row_conversation_#{conversation.id}\""
+    assert_includes transmissions.first, 'data-standing="unread"'
+    assert_includes transmissions.first, "Saved between drawing the list and listening"
+    assert_not_includes transmissions.join, "row_conversation_#{branch.id}"
+    assert_not_includes transmissions.join, "row_conversation_#{other.id}"
+  end
+
+  test "a list's page with every reply is told nothing on subscribing" do
+    saved_thread
+    drawn = Workspace::Group.of(@bob, only: @shared).sole.list_cursor
+
+    stub_connection current_user: @bob
+    subscribe signed_stream_name: @stream, replied: drawn
+
+    assert subscription.confirmed?
+    assert_empty transmissions
+  end
+
+  test "a list cursor never leaks rows to someone outside the workspace" do
+    saved_thread
+
+    stub_connection current_user: create_user(name: "Sam")
+    subscribe signed_stream_name: @stream, replied: 0
+
+    assert subscription.rejected?
+    assert_empty transmissions
+  end
+
+  test "an absurd list cursor is clamped to 0..now instead of raising" do
+    conversation = saved_thread
+
+    stub_connection current_user: @bob
+    subscribe signed_stream_name: @stream, replied: "9" * 30
+    assert subscription.confirmed?
+    assert_empty transmissions
+    unsubscribe
+
+    subscribe signed_stream_name: @stream, replied: "-#{"9" * 30}"
+    assert subscription.confirmed?
+    assert_equal 1, transmissions.size
+    assert_includes transmissions.first, "target=\"row_conversation_#{conversation.id}\""
+  end
+
   private
     def saved_thread
       agent = @shared.agents.create!(user: @alice, name: "Shared", instructions: "Help.", model: Agent.models.first)

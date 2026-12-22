@@ -57,7 +57,7 @@ class Workspace::Import::Check
     def here(table, columns)
       connection = table.model.connection
       @run.ids(table.name).values.each_slice(BATCH).flat_map do |ids|
-        connection.select_rows("SELECT id, #{columns.map { connection.quote_column_name(it) }.join(", ")} FROM #{connection.quote_table_name(table.name)} WHERE id IN (#{ids.map { Integer(it) }.join(", ")})")
+        connection.select_rows("SELECT id, #{columns.map { connection.quote_column_name(it) }.join(", ")} FROM #{connection.quote_table_name(table.model.table_name)} WHERE id IN (#{ids.map { Integer(it) }.join(", ")})")
       end.map { |id, *values| [ id, *columns.zip(values).map { |column, value| table.encrypted?(column) ? table.plaintext(column, value) : value } ] }
     end
 

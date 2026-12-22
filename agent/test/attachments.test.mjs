@@ -79,11 +79,14 @@ test('a missing file, a folder, one too large, or too much together: refused, an
   }
 });
 
-test('a file Rails would not take stops the call', async () => {
+test('a file Rails would not take stops the call', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
   const { api } = computer({ '/a': new Uint8Array(2) });
   const result = await uploadFiles(async () => { throw new Error('rails_callback_failed'); }, call(['/a']), FILES, api, {});
   assert.equal(result.isError, true);
   assert.match(text(result), /\/a could not be handed over, so nothing was sent/);
+  assert.ok(errors.some(line => /attachments:.*send_email.*Error: rails_callback_failed/.test(line)), errors.join('\n'));
 });
 
 // Through the forwarder (agent/extensions.mjs): the files go first, and a

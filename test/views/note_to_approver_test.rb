@@ -65,14 +65,14 @@ class NoteToApproverTest < ActionView::TestCase
       assert_not_includes mail.html_part.decoded, text
     end
 
-    @agent.notes.remember("old", "x")
+    @agent.memory_lines.remember("old", "x")
     forget = { "key" => "old", "note_to_approver" => "You asked me to clear this yesterday." }
     receive("forget_note", forget, call_id: "c2")
     @conversation.invocations.find_by!(call_id: "c2").approve!(by: @alice)
     outcome = receive("forget_note", forget, call_id: "c2")
 
     assert_equal({ forgotten: "old" }, outcome[:result], "ForgetNote#call takes key: alone, so a note passed on would raise")
-    assert_nil @agent.notes.find_by(key: "old")
+    assert_nil @agent.memory_lines.current.find_by(key: "old")
   end
 
   # Allow binds the card the person saw, note included: a run whose note differs

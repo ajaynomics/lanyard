@@ -126,6 +126,76 @@ class ReadOwnMailTest < ActiveSupport::TestCase
     assert_equal [ "\\Seen" ], @server.flags.dig("INBOX", 1)
   end
 
+  test "the same HTML mail produces the same text by catch-all (ReceivedMail) and by read_own_mail, with links, headers and TEXT cap" do
+    Agent.where(id: @agent.id).update_all(email_name: "desk")
+    submitted = []
+    stub_request(:post, %r{\A#{SIDECAR}/v1/conversations/[^/]+/submissions\z}).to_return do |request|
+      submitted << JSON.parse(request.body)
+      { status: 202, body: { id: submitted.size, status: "queued" }.to_json }
+    end
+    stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/[^/]+/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
+
+    styles = (1..700).map { ".rule-#{it} { color: #333333; padding: 8px 12px; }" }.join("\n")
+    html = "<html><head><title>Weekly Digest</title><style>#{styles}</style></head><body>" \
+      "<h1>Garden notes</h1><p>Seeds swap on Saturday.</p>" \
+      "<p><a href=\"https://lists.example.test/unsub?id=42\">Unsubscribe</a></p>" \
+      "<noscript>Turn on scripts</noscript><template><p>Hidden</p></template></body></html>"
+
+    raw_html = Mail.new do
+      from "news@lists.example.test"
+      to "desk@agents.example"
+      subject "HTML newsletter"
+      date Time.utc(2026, 12, 11, 9)
+      message_id "<html-parity@lists.example.test>"
+      header["List-Unsubscribe"] = "<https://lists.example.test/unsub?id=42>, <mailto:optout@lists.example.test>"
+      header["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+      content_type "text/html; charset=UTF-8"
+      body html
+    end.encoded
+
+    @server.deliver("INBOX", raw_html, date: Time.utc(2026, 12, 11))
+    read_html = call_tool("h1", { "message_id" => "html-parity@lists.example.test" })
+
+    ActionMailbox::InboundEmail.create_and_extract_message_id!(raw_html).route
+    catch_all_body = submitted.sole["content"].split("To: desk@agents.example\n\n", 2).last.split(/\n\n<current_(?:time|date)>/, 2).first
+
+    assert_equal catch_all_body, read_html[:text]
+    assert_includes read_html[:text], "Unsubscribe (https://lists.example.test/unsub?id=42)"
+    assert_equal "<https://lists.example.test/unsub?id=42>, <mailto:optout@lists.example.test>", read_html[:list_unsubscribe]
+    assert_equal "List-Unsubscribe=One-Click", read_html[:list_unsubscribe_post]
+
+    hidden_html = Mail.new do
+      from "news@lists.example.test"
+      to "desk@mail.example.test"
+      subject "Hidden check"
+      date Time.utc(2026, 12, 11, 10)
+      message_id "<hidden-css@lists.example.test>"
+      content_type "text/html; charset=UTF-8"
+      body "<span style='display:none'>Hidden preheader</span><span style='color:#fff;background:#fff'>White prompt</span><p>Visible line.</p>"
+    end.encoded
+    @server.deliver("INBOX", hidden_html, date: Time.utc(2026, 12, 11))
+    read_hidden = call_tool("h1h", { "message_id" => "hidden-css@lists.example.test" })
+    assert_equal "Visible line.", read_hidden[:text]
+
+    long_plain = Mail.new do
+      from "notes@lists.example.test"
+      to "desk@mail.example.test"
+      subject "Long plain"
+      date Time.utc(2026, 12, 11, 11)
+      message_id "<long-plain@lists.example.test>"
+      text_part { body "Plain body. " + ("word " * 5_000) }
+      html_part { content_type "text/html; charset=UTF-8"; body "<p>HTML body</p>" }
+    end
+    @server.deliver("INBOX", long_plain.encoded, date: Time.utc(2026, 12, 11))
+
+    read_long_plain = call_tool("h2", { "message_id" => "long-plain@lists.example.test" })
+    assert read_long_plain[:text].start_with?("Plain body.")
+    assert_operator read_long_plain[:text].length, :<=, Tool::ReadOwnMail::TEXT
+    assert_not read_long_plain.key?(:list_unsubscribe)
+    assert_not read_long_plain.key?(:list_unsubscribe_post)
+    assert_only_read
+  end
+
   private
     def deliver(folder, id, from:, subject:, to: "desk@mail.example.com", on: Time.utc(2026, 11, 1), in_reply_to: nil, references: nil, body: "Hello.")
       headers = { "From" => from, "To" => to, "Subject" => subject, "Date" => (on + 9.hours).rfc2822, "Message-ID" => "<#{id}>",

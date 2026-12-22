@@ -22,9 +22,11 @@ class CommandsTest < ApplicationSystemTestCase
       .to_return(body: { status: "idle", failure: nil, pendingInputs: [] }.to_json)
     stub_entries(HISTORY)
     @conversation.sync!
-    @sent = []
-    stub_request(:post, "#{SIDECAR}/v1/conversations/20/submissions").with { @sent << words(JSON.parse(it.body)["content"]) }
-      .to_return(status: 202, body: { id: 3 }.to_json)
+    @sent = Queue.new
+    stub_request(:post, "#{SIDECAR}/v1/conversations/20/submissions").to_return { |request|
+      @sent << words(JSON.parse(request.body)["content"])
+      { status: 202, body: { id: 3 }.to_json }
+    }
   end
   teardown do
     remove_sidecar_settings
@@ -110,8 +112,8 @@ class CommandsTest < ApplicationSystemTestCase
     box.send_keys(:enter)
     assert_selector "#messages > [data-pending]", text: "/re"
     assert_equal "", box.value
-    wait_until { @sent.any? }
-    assert_equal [ "/re" ], @sent
+    assert_equal "/re", take_request(@sent, "the /re submission")
+    assert_empty @sent
   end
 
   test "/sweep opens one waiting card in the thread without sending a message" do
@@ -236,8 +238,9 @@ class CommandsTest < ApplicationSystemTestCase
     box.send_keys("/skill:trip to Lisbon", :enter)
     assert_selector "#messages > [data-role=user] .message__skill", text: "Skill: trip"
     assert_no_selector "#messages > [data-pending]"
-    wait_until { @sent.any? }
-    assert_equal [ %(<skill name="trip" location="skill:trip">\nAsk where first.\n</skill>\n\nto Lisbon) ], @sent
+    assert_equal %(<skill name="trip" location="skill:trip">\nAsk where first.\n</skill>\n\nto Lisbon),
+      take_request(@sent, "the skill submission")
+    assert_empty @sent
 
     visit conversation_path(@conversation)
     find("#composer textarea").send_keys(:up)
@@ -251,14 +254,18 @@ class CommandsTest < ApplicationSystemTestCase
     box = find("#composer textarea")
     assert_equal "Half a thought", box.value
 
+    request_id = find("#composer_request_id", visible: :all).value
     box.send_keys(:enter)
-    assert_selector "#messages > [data-pending]", text: "Half a thought"
+    assert_equal "Half a thought", take_request(@sent, "the draft")
+    assert_selector "#composer_request_id:not([value='#{request_id}'])", visible: :all
     refresh
     assert_equal "", find("#composer textarea").value
 
+    page.execute_script("localStorage.setItem('draft:pending:#{@conversation.id}', JSON.stringify([{ text: 'In flight', request_id: 'r1' }]))")
     find("#composer textarea").send_keys("Another")
     click_on "Sign out"
     assert_nil page.evaluate_script("localStorage.getItem('draft:#{@conversation.id}')")
+    assert_nil page.evaluate_script("localStorage.getItem('draft:pending:#{@conversation.id}')")
   end
 
   private

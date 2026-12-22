@@ -48,11 +48,11 @@ class LateRequestsTest < ApplicationSystemTestCase
         visit conversation_path(conversation)
         assert_selector "#composer textarea"
         page.execute_script(<<~JS)
-          setTimeout(() => {
+          window.__sendLate = () => {
             const form = document.querySelector("#composer"), data = new FormData(form)
             data.set(form.querySelector("textarea").name, "Late")
-            fetch(form.action, { method: "POST", body: data, headers: { Accept: "text/vnd.turbo-stream.html" } })
-          }, 300)
+            return fetch(form.action, { method: "POST", body: data, headers: { Accept: "text/vnd.turbo-stream.html" } })
+          }
         JS
       end
 
@@ -63,10 +63,17 @@ class LateRequestsTest < ApplicationSystemTestCase
     end
     Minitest::Runnable.runnables.delete(sending)
 
-    # WebMock holding still after it forgets, as a slow teardown would: a send
-    # the page starts then is recorded, and counted against the next test.
+    # Trigger the page's send right after WebMock forgets: if teardown has not
+    # already left the page, this request reaches Rails and WebMock after reset.
     reset = WebMock.method(:reset!)
-    WebMock.define_singleton_method(:reset!) { reset.call.tap { sleep 1 } }
+    WebMock.define_singleton_method(:reset!) do
+      reset.call
+      Capybara.current_session.evaluate_async_script(<<~JS)
+        const done = arguments[0]
+        if (window.__sendLate) window.__sendLate().finally(() => done(true))
+        else done(true)
+      JS
+    end
     result = begin
       sending.new("test_sends_late").run
     ensure

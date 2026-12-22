@@ -1,0 +1,13 @@
+<?xml version='1.0' encoding='utf-8'?>
+<multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><response><href>/fixture/events/tool-event.ics</href><propstat><prop><getetag>"837a5ded46fdc24000b20a5ec35414cac89b3b069364daa387c5f2bb00723262"</getetag><C:calendar-data>BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Synthetic Fixture//EN
+BEGIN:VEVENT
+UID:tool-event
+DTSTART:20261120T150000Z
+DTEND:20261120T160000Z
+DTSTAMP:20261120T000000Z
+SUMMARY:Original synthetic item
+END:VEVENT
+END:VCALENDAR
+</C:calendar-data></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>

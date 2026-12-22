@@ -139,12 +139,19 @@ class SendEmailFilesInSentTest < ActiveSupport::TestCase
 
   test "the Sent folder refuses the copy: the mail still went, and the log says so without the message" do
     @sent_box.refuses_append = true
-    log = capture_log { @outcome = run_call("c1", MAIL) }
+    report = nil
+    log = capture_log do
+      report = assert_error_reported(RuntimeError) { @outcome = run_call("c1", MAIL) }
+    end
 
     assert_not @outcome[:isError], @outcome.inspect
     assert_equal({ sent: [ "alice@example.com" ], messageId: TakingServer.taken.sole[/^Message-ID: <([^>]+)>/i, 1] }, @outcome[:result])
     assert_match(/Mail account #{@account.id}: sent mail not filed in Sent \(Net::IMAP::NoResponseError\)/, log)
     assert_no_match(/Two nights|alice@example\.com|over quota/, log)
+    assert report.handled
+    assert_includes report.error.message, "Net::IMAP::NoResponseError"
+    assert_equal @account.id, report.context[:mail_account_id]
+    assert_no_match(/Two nights|alice@example\.com|over quota/, report.inspect)
   end
 
   # Its mailbox's server takes the connection and never answers: the copy
@@ -152,15 +159,21 @@ class SendEmailFilesInSentTest < ActiveSupport::TestCase
   # counts as sent.
   HungImapTestHelper::STOPS.each do |stop|
     test "its mailbox's server takes the connection and never answers (#{stop}): the call gives up at its limits, sent, and the log says the copy wasn't filed" do
-      outcome, log = against_hung_imap(IMAP, stop, original_new: @original_new) do |server|
+      outcome, log, report = against_hung_imap(IMAP, stop, original_new: @original_new) do |server|
         @account.update!(imap_port: server.port)
-        log = capture_log { @outcome = run_call("c1", MAIL) }
-        [ @outcome, log ]
+        reported = nil
+        captured = capture_log do
+          reported = assert_error_reported(RuntimeError) { @outcome = run_call("c1", MAIL) }
+        end
+        [ @outcome, captured, reported ]
       end
 
       assert_not outcome[:isError], outcome.inspect
       assert_equal({ sent: [ "alice@example.com" ], messageId: TakingServer.taken.sole[/^Message-ID: <([^>]+)>/i, 1] }, outcome[:result])
       assert_match(/Mail account #{@account.id}: sent mail not filed in Sent \((Net::OpenTimeout|IO::TimeoutError)\)/, log)
+      assert report.handled
+      assert_match(/Net::OpenTimeout|IO::TimeoutError/, report.error.message)
+      assert_equal @account.id, report.context[:mail_account_id]
     end
   end
 
@@ -194,6 +207,30 @@ class SendEmailFilesInSentTest < ActiveSupport::TestCase
 
     assert_equal 1, TakingServer.taken.size
     assert_empty @opened
+  end
+
+  test "an unexpected RuntimeError in filing sent mail reports by class and still succeeds the send" do
+    singleton = DurableAssistants::Email.singleton_class
+    singleton.alias_method :original_file_sent_for_test, :file_sent
+    singleton.define_method(:file_sent) { |*| raise RuntimeError, "unexpected disk glitch for alice@example.com" }
+
+    report = nil
+    log = capture_log do
+      report = assert_error_reported(RuntimeError) { @outcome = run_call("c1", MAIL) }
+    end
+
+    assert_not @outcome[:isError], @outcome.inspect
+    assert_equal [ "alice@example.com" ], @outcome[:result][:sent]
+    assert_match(/Mail account #{@account.id}: sent mail not filed in Sent \(RuntimeError\)/, log)
+    assert report.handled
+    assert_includes report.error.message, "RuntimeError"
+    assert_equal({ mail_account_id: @account.id }, report.context.except(:rails, :controller, :job))
+    assert_no_match(/Two nights|alice@example\.com|unexpected disk glitch/, report.inspect)
+  ensure
+    if singleton.method_defined?(:original_file_sent_for_test)
+      singleton.alias_method :file_sent, :original_file_sent_for_test
+      singleton.remove_method :original_file_sent_for_test
+    end
   end
 
   private

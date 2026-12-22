@@ -247,6 +247,36 @@ class GmailReplyGrantsTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "replying reports Google API errors to Rails.error without PII while falling back to a card" do
+    stub_request(:get, "#{GMAIL}/threads/t1").with(query: hash_including("format" => "metadata"))
+      .to_return(status: 503, body: { error: { message: "unavailable" } }.to_json)
+
+    call = nil
+    report = assert_error_reported(DurableAssistants::Google::Error) do
+      call = invoke(REPLY)
+    end
+    assert_card call
+    assert report.handled
+    assert_equal({ gmail_reply_grant_id: @grant.id, mcp_server_id: @connector.id, agent_id: @conversation.agent_id },
+      report.context.except(:rails, :job))
+  end
+
+  test "replying fails closed without reporting SignInNeeded or Mail::Field::ParseError" do
+    thread_with(from: ADDRESS)
+    orig = DurableAssistants::Google::Gmail.method(:recipient_mail)
+    DurableAssistants::Google::Gmail.define_singleton_method(:recipient_mail) do |**|
+      raise Mail::Field::ParseError.new("To", "bad", "unparseable")
+    end
+    begin
+      assert_no_error_reported { assert_nil @grant.replying(REPLY) }
+    ensure
+      DurableAssistants::Google::Gmail.define_singleton_method(:recipient_mail, orig)
+    end
+
+    @connector.update!(oauth_tokens: {})
+    assert_no_error_reported { assert_nil @grant.replying(REPLY) }
+  end
+
   private
     def gmail(name, workspace: @owner.personal_workspace)
       workspace.mcp_servers.create!(name: name, user: @owner, **McpServer.gallery_attributes("gmail"), tools: [], refreshed_at: Time.current,

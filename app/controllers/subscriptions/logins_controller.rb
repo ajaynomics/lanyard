@@ -1,6 +1,6 @@
 # One sign-in to a subscription: start makes a fresh, one-use link; update
 # completes it with what the owner pastes back (Claude's code, or the address
-# ChatGPT's sign-in ends on). Neither the link nor the paste is stored or
+# ChatGPT's or Google AI Ultra plan's sign-in ends on). Neither the link nor the paste is stored or
 # logged here.
 class Subscriptions::LoginsController < ApplicationController
   include SubscriptionConsole

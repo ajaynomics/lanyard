@@ -107,7 +107,9 @@ class Agent::VoiceCall::EndCall
       DurableAssistants::Live.hangup(@key, @session_id) do |stage|
         Rails.logger.info("Voice call #{@call.id} hangup stage=#{stage} reason=#{@reason}")
       end
-    rescue DurableAssistants::Live::Error
+    rescue DurableAssistants::Live::Error => error
+      Rails.logger.warn("Voice call #{@call.id} hangup failed: #{error.class.name}")
+      Rails.error.report(error, handled: true, context: { voice_call_id: @call.id })
       stop
     end
 

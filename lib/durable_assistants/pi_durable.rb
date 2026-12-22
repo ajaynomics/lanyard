@@ -51,6 +51,16 @@ module DurableAssistants
         def unanswered? = category == "no_answer"
       end
 
+      # The sidecar isn't there: its socket is gone, nothing listens on it, or the old container, stopping, answers
+      # 503 not_ready and passes nothing on (bin/agent-container), as while a deploy swaps it. Nothing was sent.
+      # One known kind, so the report groups as one issue (GlitchTip 2281); still an Error, still a 503.
+      class Unavailable < Error; end
+
+      # Above the sidecar's worst-case running rebase (120s stop + 300s rebase + 120s start).
+      REBASE_READ_TIMEOUT = 600
+      # Above the bridge's 120 s stop (agent/computers.mjs, stopSprite).
+      STOP_READ_TIMEOUT = 150
+
       # With `carry` ({ store:, conversationId: }), another install's thread,
       # which the sidecar reads from a copy of that install's store: given time.
       def conversation(access, request_id, carry: nil)
@@ -90,6 +100,12 @@ module DurableAssistants
 
       def post_phone_report(access, id, request_id:, content:)
         request("POST", "#{path(id)}/phone-reports", access, { requestId: request_id, content: }, 4.kilobytes, 5)
+      end
+
+      # A text the app already sent for the agent (Conversation#record_sent_text), kept as its
+      # sender's entry, once per request id: it starts no run and sends nothing.
+      def post_sent_text(access, id, request_id:, content:, sender:)
+        request("POST", "#{path(id)}/sent-texts", access, { requestId: request_id, content:, author: { sender: } }, 4.kilobytes, 5)
       end
 
       # A run again on the thread as it stands, when its newest stopped because
@@ -199,15 +215,21 @@ module DurableAssistants
 
       # The deploy creates this socket only after the new sidecar is ready.
       # A new socket must not inherit the earlier process's cached models.
+      # None for a moment during a deploy's swap is no error (bin/agent-container); the catalogue's own read then
+      # rides that gap out, and reports one that lasts.
       def models_cache_generation
         _, base, unix = transport
         return unless unix
 
         stat = File.stat(base.path)
         [ stat.dev, stat.ino, stat.ctime.to_i, stat.ctime.nsec ].join("-")
-      rescue SystemCallError
+      rescue Errno::ENOENT
         "socket-unavailable"
-      rescue Error
+      rescue SystemCallError => error
+        Rails.error.report(error, handled: true)
+        "socket-unavailable"
+      rescue Error => error
+        Rails.error.report(error, handled: true)
         nil
       end
 
@@ -271,15 +293,38 @@ module DurableAssistants
 
       # Whether opening the conversation's screen would bring its computer back from
       # cold storage: {"waking" => "cold"} or {"waking" => nil}. A lookup;
-      # nothing wakes. `computer` is the agent's Sprite name prefix.
-      def computer(access, id, computer:)
-        request("GET", "#{path(id)}/computer", access, computer: computer)
+      # nothing wakes. `computer` is the agent's Sprite name prefix and `service` its
+      # named Sprites service, if any (Computer#sidecar_target), as for each call below.
+      def computer(access, id, computer:, service: nil)
+        request("GET", "#{path(id)}/computer", access, { computer:, service: }.compact)
       end
 
       # Deletes the conversation's Sprite and its disk, for a deleted agent.
-      # One already gone is fine.
-      def remove_computer(access, id, computer:)
-        request("DELETE", "#{path(id)}/computer", access, computer: computer)
+      # One already gone is fine. `platform` is "boxd" for a boxd machine
+      # (Computer#platform), unsaid for a Sprite.
+      def remove_computer(access, id, computer:, platform: nil, service: nil)
+        request("DELETE", "#{path(id)}/computer", access, { computer:, platform:, service: }.compact)
+      end
+
+      # The conversation's agent was deleted: its work stops now and every row of it goes at the sidecar's next
+      # start (agent/forget.mjs). 404 once it is gone.
+      def forget(access, id)
+        request("DELETE", path(id), access)
+      end
+
+      # Deleted agents' conversations still waiting for that start: { "waiting" => n, "since" => iso8601 }.
+      def forgotten
+        request("GET", "/v1/forgotten", nil)
+      end
+
+      # Stops the conversation's Sprite, its files kept (ComputerStopJob): `{ "stopped" => false }` for
+      # one not running. 409 while its work still runs there.
+      def stop_computer(access, id, computer:, service: nil)
+        request("POST", "#{path(id)}/computer/stop", access, { computer:, service: }.compact, 1.megabyte, STOP_READ_TIMEOUT)
+      end
+
+      def rebase_computer(access, id, computer:, image:, service: nil)
+        request("POST", "#{path(id)}/computer/rebase", access, { computer:, image:, service: }.compact, 1.megabyte, REBASE_READ_TIMEOUT)
       end
 
       # The agent's screen: a websocket to the sidecar, which wakes the
@@ -290,12 +335,14 @@ module DurableAssistants
       # made (Computer#descriptor): an ordinary screen says only true, a
       # retained one (no `computer`) either way, since unsaid there leaves
       # them alone. `idle_stop` makes it a Sprite that sleeps when idle
-      # (Computer#self_serve?). Yields the open connection; runs in the
-      # request's fiber under Falcon.
-      def screen(access, id, computer:, size: nil, keep_image: nil, idle_stop: nil, ssh_screen: nil, &block)
+      # (Computer#self_serve?). `platform` is "boxd" for a boxd machine
+      # (Computer#platform), unsaid for a Sprite and a retained screen. Yields
+      # the open connection; runs in the request's fiber under Falcon.
+      def screen(access, id, computer:, size: nil, keep_image: nil, idle_stop: nil, ssh_screen: nil, service: nil, platform: nil, &block)
         token, base, unix = transport
         query = { actorId: access.actor_id, workspaceId: access.workspace_id, computer: computer, size: size,
-                  keepImage: (computer ? (true if keep_image) : keep_image), idleStop: (true if computer && idle_stop) }.compact
+                  keepImage: (computer ? (true if keep_image) : keep_image), idleStop: (true if computer && idle_stop),
+                  service: (service if computer), platform: (platform if computer) }.compact
         query.merge!(sshScreen: true, screenBinding: ssh_screen) if ssh_screen
         query = URI.encode_www_form(query)
         url = "#{unix ? "http://sidecar.local" : "#{base.scheme}://#{base.host}:#{base.port}"}#{path(id)}/screen?#{query}"
@@ -367,6 +414,8 @@ module DurableAssistants
           http.open_timeout = 2
           http.read_timeout = read_timeout
           http.write_timeout = 3
+          # Asked once: Net::HTTP would send a GET again after a read timeout, holding the caller twice as long.
+          http.max_retries = 0
           return stream(http, message, &chunks) if chunks
           response = http.request(message)
           refuse_failure(response)
@@ -379,6 +428,8 @@ module DurableAssistants
           # asker has gone (agent/server.mjs never cancels one), so it may have
           # acted on it all the same: unlike a refusal, this is no proof it did not.
           raise Error.new(503, "no_answer")
+        rescue Errno::ENOENT, Errno::ECONNREFUSED
+          raise Unavailable
         rescue JSON::ParserError, URI::InvalidURIError, IOError, SystemCallError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError, Net::OpenTimeout
           raise Error
         end
@@ -393,7 +444,10 @@ module DurableAssistants
 
         def refuse_failure(response)
           status = response.code.to_i
-          raise Error.new([ 400, 401, 403, 404, 409, 412, 413, 422, 429, 503 ].include?(status) ? status : 502, category_of(response)) unless status.between?(200, 299)
+          return if status.between?(200, 299)
+          category = category_of(response)
+          raise Unavailable.new(status, category) if status == 503 && category == "not_ready"
+          raise Error.new([ 400, 401, 403, 404, 409, 412, 413, 422, 429, 503 ].include?(status) ? status : 502, category)
         end
 
         def category_of(response)

@@ -35,6 +35,47 @@ class MailAuthentication::DkimTest < ActiveSupport::TestCase
     assert_not verified?(fixture("relaxed"), addresses: [ "someone@agents.example" ])
   end
 
+  test "a DNS timeout or broken public key reports and returns false" do
+    answer_txt({}, failing: true)
+    timeout_report = assert_error_reported(RuntimeError) { assert_not verified?(fixture("relaxed")) }
+    assert timeout_report.handled
+    assert_includes timeout_report.error.message, "Resolv::ResolvTimeout"
+
+    answer_txt({ "fixture._domainkey.agents.example" => "v=DKIM1; k=rsa; p=#{Base64.strict_encode64('not-a-key')}",
+      "_dmarc.agents.example" => "v=DMARC1; p=none" })
+    key_report = assert_error_reported(RuntimeError) { assert_not verified?(fixture("relaxed")) }
+    assert key_report.handled
+    assert_includes key_report.error.message, "OpenSSL::PKey::PKeyError"
+    refute_includes key_report.error.message, "not-a-key"
+  end
+
+  test "an unexpected ArgumentError or NoMethodError in verification reports by class and returns false without leaking header text" do
+    original_open = Resolv::DNS.method(:open)
+
+    Resolv::DNS.define_singleton_method(:open) { |*| raise ArgumentError, "secret header From: alice@example.com" }
+    arg_report = assert_error_reported(RuntimeError) { assert_not verified?(fixture("relaxed")) }
+    assert arg_report.handled
+    assert_includes arg_report.error.message, "ArgumentError"
+    refute_includes arg_report.error.message, "secret header"
+
+    Resolv::DNS.define_singleton_method(:open) { |*| raise NoMethodError, "secret header nil" }
+    nomethod_report = assert_error_reported(RuntimeError) { assert_not verified?(fixture("relaxed")) }
+    assert nomethod_report.handled
+    assert_includes nomethod_report.error.message, "NoMethodError"
+    refute_includes nomethod_report.error.message, "secret header"
+  ensure
+    Resolv::DNS.define_singleton_method(:open, original_open) if original_open
+  end
+
+  test "a UTF-8-tagged raw source with invalid bytes answers false instead of raising ArgumentError" do
+    mail = Mail.new(fixture("relaxed").sub("DKIM fixture.", "DKIM \xFF fixture.".b))
+    mail.raw_source.force_encoding(Encoding::UTF_8)
+    assert_equal Encoding::UTF_8, mail.raw_source.encoding
+    assert_not mail.raw_source.valid_encoding?
+
+    assert_not MailAuthentication::Dkim.new(mail, addresses: [ ASSISTANT ]).verified?
+  end
+
   private
     def fixture(canon) = FIXTURES.join("#{canon}.eml").binread
     def verified?(raw, addresses: [ ASSISTANT ]) = MailAuthentication::Dkim.new(Mail.new(raw), addresses:).verified?

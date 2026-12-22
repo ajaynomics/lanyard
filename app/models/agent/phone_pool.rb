@@ -5,9 +5,8 @@ module Agent::PhonePool
     # A self-serve agent with no number yet: the pool or an order still owes it one (PhoneNumberSweepJob).
     scope :waiting_for_number, -> { where(phone_number: nil).joins(:workspace).where(workspaces: { self_serve: true }) }
 
-    after_create :assign_pool_number, if: -> { workspace.self_serve? && phone_number.nil? }
-    # After the pool: a new agent still without a number may be ordered one, once its person is ready.
-    after_create_commit :order_number, if: -> { phone_number.nil? && PhoneNumberOrder.on? && ready_for_number? }
+    # Only once its person is ready for one: a sign-in alone holds none of the pool (take_spare_number takes it at the card).
+    after_create :assign_pool_number, if: -> { workspace.self_serve? && phone_number.nil? && ready_for_number? }
   end
 
   # A number costs money and can't be given back, so a self-serve agent,
@@ -44,21 +43,69 @@ module Agent::PhonePool
   # refill never sees it still spare. False, and logged, with none to give.
   def take_spare_number
     return false unless ready_for_number?
+    return true if assign_pool_number
 
     number = PhoneNumberOrder.take_spare(self)
     ActiveRecord.after_all_transactions_commit { PhoneNumberOrderJob.perform_later(nil, nil) } if PhoneNumberOrder.on?
     return claim_pool_number(number) if number
 
-    Rails.logger.info "Agent #{id}: no spare number; one is ordered for it"
+    if PhoneNumberOrder.on?
+      Rails.logger.info "Agent #{id}: no spare number; one is ordered for it"
+    else
+      ask_for_number_by_hand
+    end
     false
   end
 
+  # Said once to the install's alert list (ALERTS__EMAILS) when ordering is
+  # off and no spare is left: a person is waiting on a number given by hand.
+  class NumberNeeded < StandardError; end
+
+  # A number an admin gives this agent from the console, landing as an
+  # order's does (PhoneNumberOrder#finish): its call routing updated to
+  # VOIPMS__HAND_ROUTING when configured, its texts turned on at the
+  # install's callback, so replies reach it, and any spare row of it taken
+  # out of the pool, so no later sign-up is given it; then taken as an
+  # ordered number is (#take_ordered_number). Anything but ten digits, a
+  # number another agent has, or an install with no callback is refused, loudly.
+  def take_number_by_hand(number)
+    number = number.to_s
+    raise ArgumentError, "A number by hand is ten digits, area code first, like 6505550142" unless number.match?(Agent::PHONE_NUMBER)
+    raise ArgumentError, "#{number} is another agent's" if Agent.where.not(id:).exists?(phone_number: number) # tenancy-ok: a number belongs to one agent install-wide
+    # A Telnyx number's calls and texts are set in Telnyx (docs/phone.md): voip.ms doesn't hold it.
+    # It is given only once it has its own profile (Agent.number_ready? says why).
+    if DurableAssistants::Telnyx.number?(number)
+      raise ArgumentError, "#{number} has no Telnyx messaging profile of its own yet: run bin/rails telnyx:profiles CONFIRM=yes first" unless Agent.number_ready?(number)
+    else
+      callback = PhoneNumberOrder.sms_callback or raise ArgumentError, "Set VOIPMS__SMS_TOKEN (32 characters or more) and APP__URL first"
+      routing = DurableAssistants::Voipms.setting(:hand_routing)
+      DurableAssistants::Voipms.route_calls(number, routing:) if routing
+      DurableAssistants::Voipms.enable_sms(number, callback:)
+    end
+    PhoneNumberOrder.taken_by_hand(number, self)
+    take_ordered_number(number) or raise ArgumentError, "#{number} is another agent's"
+  end
+
   private
+    # Once per agent while the cache keeps it; a lost entry tells again, never no one.
+    def ask_for_number_by_hand
+      return unless Rails.cache.write("number_by_hand/#{id}", true, unless_exist: true)
+
+      message = "Agent #{id} needs a number assigned by hand"
+      Rails.logger.warn "#{message}: ordering is off and no spare is left"
+      Rails.error.report NumberNeeded.new(message), handled: true, severity: :warning
+      DurableAssistants.config(:alerts, :emails, default: []).each { AlertMailer.number_needed(self, to: it).deliver_later }
+    end
+
+    # True with a number from the install's pools: a Telnyx spare (telnyx.pool)
+    # with its own profile first (claim_pool_number), then voip.ms's (voipms.pool).
+    # With no Telnyx numbers ready, voip.ms's alone.
     def assign_pool_number
-      pool = DurableAssistants.config(:voipms, :pool, default: []).map(&:to_s).grep(Agent::PHONE_NUMBER).uniq
-      return if pool.any? { claim_pool_number(it) }
+      pool = [ *DurableAssistants::Telnyx.pool, *DurableAssistants.config(:voipms, :pool, default: []) ].map(&:to_s).grep(Agent::PHONE_NUMBER).uniq
+      return true if pool.any? { claim_pool_number(it) }
 
       Rails.logger.info "Agent #{id}: phone pool is #{pool.empty? ? "empty" : "exhausted"}"
+      false
     end
 
     # One ordered near the person, where the request came from (PhoneNumberOrder).
@@ -71,7 +118,10 @@ module Agent::PhonePool
       end
     end
 
+    # False for a Telnyx number with no profile of its own: Agent.number_ready?, the rule
+    # the model's validation keeps, which update_column below skips.
     def claim_pool_number(number)
+      return false unless Agent.number_ready?(number)
       return false if Agent.exists?(phone_number: number) # tenancy-ok: a number can belong to only one agent across the install
 
       # The unique index decides who wins. A savepoint lets a lost claim try

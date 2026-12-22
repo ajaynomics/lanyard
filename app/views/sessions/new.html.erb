@@ -3,8 +3,13 @@
 
 <section class="sign-in sign-in--door">
   <%= sign_in_mark %>
-  <%# In the office's paperwork (APP__PAPERWORK_LOOK) the door speaks of her, and the install's line gives way to it. -%>
-  <% if paperwork_look? %>
+  <%# Turned away onto the waitlist (SessionsController::WAITLISTED): only that, with no welcome and no way in yet. -%>
+  <% waitlisted = flash[:alert] == SessionsController::WAITLISTED %>
+  <% if waitlisted %>
+    <h1>You’re on the waitlist.</h1>
+    <p class="sign-in__lede">We’ll email you when you’re in.</p>
+  <% elsif paperwork_look? %>
+    <%# In the office's paperwork (APP__PAPERWORK_LOOK) the door speaks of her, and the install's line gives way to it. -%>
     <h1>Your assistant is at her desk.</h1>
     <p class="sign-in__lede">Sign in to see what she’s done, brief her, or hand her a new job.</p>
   <% else %>
@@ -14,7 +19,14 @@
     <p class="sign-in__small"><%= link_to "Send it again", DurableAssistants::Oidc.confirmation_url %></p>
   <% end %>
   <% line = ("#{app_description} " unless paperwork_look?) %>
-  <% if native_sign_in_app? && sign_in_offered? %>
+  <% if waitlisted %>
+    <%# Still signed in at the provider: Check again signs in once more, which lets them in once an admin has
+        (WaitlistMailer.admitted); Sign out ends that sign-in, as SessionsController#destroy does, for another account. -%>
+    <%= button_to "Check again", ajent_auth_path, data: { turbo: false }, class: "button sign-in__door" %>
+    <% if (sign_out = DurableAssistants::Oidc.sign_out_url(returning_to: root_url)) %>
+      <p class="sign-in__small"><%= link_to "Sign out", sign_out %></p>
+    <% end %>
+  <% elsif native_sign_in_app? && sign_in_offered? %>
     <%# The phone app opens this in its own browser sheet, where every way of signing in works (NativeSignIn). -%>
     <p class="sign-in__small"><%= line %>Sign in with your <%= DurableAssistants::Oidc.label %> account.</p>
     <%= link_to "Continue with #{DurableAssistants::Oidc.label}", new_native_sign_in_path, class: "button sign-in__door" %>
@@ -27,7 +39,7 @@
   <%# Someone new signs in the same way, then signs the card (SignUp), which sign-in brings them back to. The card
       itself sends a signed-out visitor back here, so this starts the provider's sign-in, asking it to
       open its sign-up (prompt=create), never links to the card. -%>
-  <% if SignUp.on? && DurableAssistants::Oidc.configured? && !native_sign_in_app? %>
+  <% if SignUp.on? && DurableAssistants::Oidc.configured? && !native_sign_in_app? && !waitlisted %>
     <div class="sign-in__new">New here? <%= button_to "Hire yours →", ajent_auth_path, params: { prompt: "create" }, data: { turbo: false }, form: { class: "sign-in__new-form" }, class: "sign-in__new-link" %></div>
   <% end %>
   <% if Rails.env.development? %>

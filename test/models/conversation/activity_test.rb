@@ -1,5 +1,6 @@
 require "test_helper"
 require_relative "../../test_helpers/agent_test_helper"
+require_relative "../../test_helpers/push_test_helper"
 
 # Attention and execution apart (Conversation::Activity): a card waiting on
 # the person says nothing about whether the agent's own run is going, and
@@ -7,6 +8,7 @@ require_relative "../../test_helpers/agent_test_helper"
 # that tells them apart: the parent can finish while they wait.
 class Conversation::ActivityTest < ActiveSupport::TestCase
   include AgentTestHelper
+  include PushTestHelper
   include ActionCable::TestHelper
   include ActiveJob::TestHelper
 
@@ -71,6 +73,10 @@ class Conversation::ActivityTest < ActiveSupport::TestCase
     assert_equal "needs_you", @conversation.standing, "the card is what the person must act on first"
     html = ApplicationController.render(partial: "conversations/status", locals: { conversation: @conversation })
     assert_includes html, "Waiting for you · stopped:"
+    @conversation.update_column(:failure, Conversation::Failure::MONTHLY_LIMIT)
+    html = ApplicationController.render(partial: "conversations/status", locals: { conversation: @conversation })
+    assert_includes html, "Waiting for you · Your assistant has used this month’s free early access and is paused until the 1st.", "whole words, no stopped: in front"
+    @conversation.update_column(:failure, "model_error")
 
     denied.update!(state: "denied")
     assert_equal %w[ waiting error ], standing
@@ -139,17 +145,20 @@ class Conversation::ActivityTest < ActiveSupport::TestCase
   # is recorded only as status "running". The sweep asks about it, and its end
   # is told as any run's.
   test "a run the release before started, recorded only in status, is swept and its end told" do
+    install_push_settings
+    subscribe(@agent.user)
     @conversation.messages.create!(entry_key: "a1", entry_id: 1, role: "assistant", content: "Booked.")
     @conversation.update_columns(status: "running", execution_status: "idle")
     assert_includes Conversation.where(execution_status: %w[ running unknown ]).or(Conversation.where(status: "running")), @conversation
     stub_request(:get, %r{#{SIDECAR}/v1/conversations/12(\?.*)?\z}).to_return(body: { status: "idle" }.to_json)
-    told = []
-    @conversation.define_singleton_method(:notify) { |_member, **notice| told << notice[:kind] }
 
     @conversation.settle(execution: "idle")
 
-    assert_equal %w[ reply ], told
+    notices = enqueued_jobs.select { it["job_class"] == "Push::DeliveryJob" }.map { ActiveJob::Arguments.deserialize(it["arguments"]).second }
+    assert_equal %w[ reply ], notices.pluck(:kind)
     assert_equal %w[ idle idle ], standing
+  ensure
+    remove_push_settings
   end
 
   test "only a first accepted send marks the run; a cached acceptance retried after the run ended never revives it" do

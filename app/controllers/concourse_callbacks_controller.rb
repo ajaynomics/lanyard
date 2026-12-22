@@ -27,6 +27,7 @@ class ConcourseCallbacksController < ApplicationController
       redirect_to agent_section_path(agent, :channels), notice: joined(agent, concourse_agent)
     end
   rescue DurableAssistants::Concourse::Client::Error => problem
+    Rails.error.report(RuntimeError.new("Concourse join callback failed (#{problem.class.name})"), handled: true, context: { agent_id: agent.id, reason: problem.reason })
     redirect_to agent_section_path(agent, :channels), alert: problem.message
   end
 

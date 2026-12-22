@@ -3,13 +3,13 @@
     {
       "warning_type": "Cross-Site Scripting",
       "warning_code": 4,
-      "fingerprint": "153e0e4a145b04f81a87656d73858e92213c8027cabaae53a7eb7307c1bdb401",
+      "fingerprint": "9af7f8b04cb9e8f951ca1773fbd11a9cd9b9d7211970f2b44a6899bfe4e2e787",
       "check_name": "LinkToHref",
       "message": "Potentially unsafe model attribute in `link_to` href",
       "file": "app/views/subscriptions/_subscription.html.erb",
-      "line": 24,
+      "line": 64,
       "link": "https://brakemanscanner.org/docs/warning_types/link_to_href",
-      "code": "link_to(\"Open #{Subscription.new.service}'s sign-in page\", Subscription.new.authorization_url, :target => \"_blank\", :rel => \"noopener noreferrer\", :class => \"button\")",
+      "code": "link_to(Subscription.new.sign_in_link_label, Subscription.new.authorization_url, :target => \"_blank\", :rel => \"noopener noreferrer\", :class => \"button\")",
       "render_path": [
         {
           "type": "controller",

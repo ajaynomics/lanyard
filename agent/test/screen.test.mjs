@@ -7,12 +7,13 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createServer as createTcpServer, connect } from 'node:net';
 import { createServer } from '../server.mjs';
-import { spritesStandIn } from './sprites-stand-in.mjs';
+import { logOnFailure, spritesStandIn } from './sprites-stand-in.mjs';
 import { privateDir, eventually } from './processes.mjs';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { digest } from '../state.mjs';
 import { railsStandIn, definition } from './rails-stand-in.mjs';
 import { scriptedProvider, fauxAssistantMessage as message, fauxToolCall as call } from './scripted-provider.mjs';
+import { tuneSpritesBridges } from '../computers.mjs';
 
 const SIDECAR_TOKEN = 'sidecar-token-0123456789';
 
@@ -160,15 +161,16 @@ test('visit_website refuses an opted-in guest and does not touch SSH, a retained
 async function setup(t, { grant = () => ({}), guest = false, sshPort, responses = [message('hi')], guestFiles = false } = {}) {
   const root = await privateDir('omakase-screen-');
   const websockify = await fakeWebsockify();
-  const api = await spritesStandIn(root, { guestEnv: { SPRITE_SCREEN_PORT: String(websockify.port) }, guestFiles });
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_KEEPALIVE_MS: '100' });
+  const api = await spritesStandIn(root, { relayArgs: ['--screen-port', String(websockify.port)], guestFiles });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  t.after(tuneSpritesBridges({ keepAliveMs: '100' }));
   const cwd = await privateDir('omakase-screen-bot-');
   const machine = guest ? { ...await guestSsh(websockify, sshPort), port: websockify.port } : undefined;
   const rails = railsStandIn();
   const app = await createServer({ storePath: join(cwd, 'state.sqlite'), sidecarToken: SIDECAR_TOKEN, railsToken: 'rails-token-0123456789',
     sprites: { token: api.token, image: api.image }, ssh: machine?.config }, {
     ...scriptedProvider(responses), authorize: async scope => ({ actorId: scope.actorId, workspaceId: scope.workspaceId, allowed: true, cwd, ...grant(scope, machine) }),
-    invoke: rails.invoke, onComputerLog: () => {} });
+    invoke: rails.invoke, onComputerLog: logOnFailure(t) });
   const { port } = await app.listen(0);
   t.after(async () => { await app.close(); await api.close(); await websockify.close(); });
   const { id } = await app.runtime.create({ actorId: 'alice', workspaceId: 'one', requestId: 'create' });
@@ -176,10 +178,7 @@ async function setup(t, { grant = () => ({}), guest = false, sshPort, responses 
   return { api, websockify, port, id, path, name: `ss-b6-c${id}`, guest: machine, rails, runtime: app.runtime };
 }
 
-// Quarantined: flaky on main (the first open's answer was not HTTP/1.1 101 at :189, on f4a05f27's SQLite leg). Owner:
-// core, hunting its cause after computers :404, which removes this skip.
-test('the screen pipe needs the bearer and the owner, wakes the Sprite, rewrites the path, pipes bytes and keeps the Sprite awake while open',
-  { skip: 'quarantined: flaky on main (first open not 101); owner core' }, async t => {
+test('the screen pipe needs the bearer and the owner, wakes the Sprite, rewrites the path, pipes bytes and keeps the Sprite awake while open', async t => {
   const f = await setup(t);
 
   assert.match((await upgrade(f.port, f.path, { token: null })).got, /^HTTP\/1.1 401/);
@@ -274,19 +273,19 @@ test('a Sprite whose disk is in cold storage is reported as cold without waking 
   const calls = pattern => f.api.log.filter(line => pattern.test(line)).length;
 
   // An agent's first screen: there is no Sprite yet, so nothing to bring back.
-  assert.deepEqual(await ask(), { status: 200, body: { waking: null, image: null } });
+  assert.deepEqual(await ask(), { status: 200, body: { waking: null, state: 'missing', image: null, lastActiveAt: null } });
   assert.equal(f.api.sprites.size, 0, 'a lookup creates nothing');
 
   const running = await upgrade(f.port, f.path);
   running.socket.destroy();
-  assert.deepEqual((await ask()).body, { waking: null, image: f.api.image });
+  assert.deepEqual((await ask()).body, { waking: null, state: 'running', image: f.api.image, lastActiveAt: null });
   await f.api.stop(f.name);
-  assert.deepEqual((await ask()).body, { waking: null, image: f.api.image }, 'stopped is not cold');
+  assert.deepEqual((await ask()).body, { waking: null, state: 'stopped', image: f.api.image, lastActiveAt: null }, 'stopped is not cold');
 
   await f.api.cold(f.name);
   const starts = () => calls(new RegExp(`^POST /v1/sprites/${f.name}/start$`));
   const before = starts();
-  assert.deepEqual(await ask(), { status: 200, body: { waking: 'cold', image: f.api.image } });
+  assert.deepEqual(await ask(), { status: 200, body: { waking: 'cold', state: 'cold', image: f.api.image, lastActiveAt: null } });
   assert.equal(starts(), before, 'a lookup wakes nothing');
 
   // The same start that wakes a stopped Sprite brings the disk back.
@@ -294,7 +293,7 @@ test('a Sprite whose disk is in cold storage is reported as cold without waking 
   assert.match(woken.got, /^HTTP\/1.1 101/);
   assert.equal(starts(), before + 1);
   assert.equal(f.api.sprites.get(f.name).state, 'running');
-  assert.deepEqual((await ask()).body, { waking: null, image: f.api.image });
+  assert.deepEqual((await ask()).body, { waking: null, state: 'running', image: f.api.image, lastActiveAt: null });
   woken.socket.destroy();
 
   assert.equal((await ask(query, null)).status, 401);
@@ -372,10 +371,21 @@ test('the relay refuses a screen connection without the secret', async t => {
 test('a deleted agent\'s Sprite is deleted with its disk, by Rails with the bearer and the owner, and deleting it again is fine', async t => {
   const f = await setup(t);
   const query = 'actorId=alice&workspaceId=one&computer=ss-b6';
+  let lastFetch = null;
+  t.after(() => {
+    if (!t.passed) t.diagnostic(`screen DELETE context: port=${f.port} last=${JSON.stringify(lastFetch)}`);
+  });
   const remove = async (q = query, token = SIDECAR_TOKEN) => {
-    const response = await fetch(`http://127.0.0.1:${f.port}/v1/conversations/${f.id}/computer?${q}`,
-      { method: 'DELETE', headers: token ? { authorization: `Bearer ${token}` } : {} });
-    return { status: response.status, body: await response.json() };
+    const url = `http://127.0.0.1:${f.port}/v1/conversations/${f.id}/computer?${q}`;
+    lastFetch = { url, error: null };
+    try {
+      const response = await fetch(url, { method: 'DELETE', headers: token ? { authorization: `Bearer ${token}` } : {} });
+      lastFetch = { url, status: response.status };
+      return { status: response.status, body: await response.json() };
+    } catch (error) {
+      lastFetch = { url, error: error.message, causeCode: error.cause?.code ?? null, causeMessage: error.cause?.message ?? null };
+      throw error;
+    }
   };
   const running = await upgrade(f.port, f.path);
   running.socket.destroy();

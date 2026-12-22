@@ -14,14 +14,7 @@ class NativeAppTest < ApplicationSystemTestCase
   APP = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 " \
         "Hotwire Native iOS; Turbo Native iOS; bridge-components: []"
 
-  driven_by :selenium, using: :headless_chrome, screen_size: [ 390, 844 ], options: { name: :native_app } do |options|
-    chromium = ENV.fetch("CHROME_BIN") { %w[/usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome /usr/bin/google-chrome-stable].find { |path| File.executable?(path) } }
-    options.binary = chromium if chromium
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--user-agent=#{APP}")
-    options.add_emulation(device_metrics: { width: 390, height: 844, pixelRatio: 3, touch: true })
-  end
+  emulate_native_app APP
 
   setup do
     install_sidecar_settings
@@ -372,9 +365,7 @@ class NativeAppTest < ApplicationSystemTestCase
     # What Rails kept of each Turn on, once the page's post has landed.
     def assert_attempts(expected)
       attempts = -> { @agent.user.push_attempts.order(:id).pluck(:outcome, :code) }
-      Timeout.timeout(Capybara.default_max_wait_time) { sleep 0.05 until attempts.() == expected }
-    rescue Timeout::Error
-      assert_equal expected, attempts.()
+      wait_until("push attempts #{expected.inspect}") { attempts.() == expected }
     end
 
     def with_apns(&block)

@@ -69,8 +69,13 @@ class Push::SubscriptionTest < ActiveSupport::TestCase
     stub_request(:post, "#{ENDPOINT}-2").to_return(status: 404)
     stub_request(:post, "#{ENDPOINT}-3").to_return(status: 503)
 
-    deliveries = [ gone, unknown, down ].map { it.deliver({ title: "Iris" }) }
-    assert_equal [ [ :expired, "HTTP 410" ], [ :expired, "HTTP 404" ], [ :failed, "HTTP 503" ] ], deliveries.map { [ it.outcome, it.reason ] }
+    assert_no_error_reported do
+      assert_equal [ :expired, "HTTP 410" ], gone.deliver({ title: "Iris" }).then { [ it.outcome, it.reason ] }
+      assert_equal [ :expired, "HTTP 404" ], unknown.deliver({ title: "Iris" }).then { [ it.outcome, it.reason ] }
+    end
+    delivery = nil
+    assert_error_reported(WebPush::Error) { delivery = down.deliver({ title: "Iris" }) }
+    assert_equal [ :failed, "HTTP 503" ], [ delivery.outcome, delivery.reason ]
 
     assert_equal [ down ], @robin.push_subscriptions.reload.to_a
   end

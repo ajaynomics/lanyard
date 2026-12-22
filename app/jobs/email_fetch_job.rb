@@ -13,7 +13,10 @@ class EmailFetchJob < ApplicationJob
   limits_concurrency key: "email_fetch"
 
   def perform
-    CatchAllFetchJob.perform_later if DurableAssistants::Email.inbox?
+    if DurableAssistants::Email.inbox?
+      CatchAllFetchJob.perform_later
+      CatchAllFetchJob.check_stall
+    end
     Agent::MailAccount.reading.includes(:agent).find_each do |account| # tenancy-ok: every agent's own inbox, each read as that agent
       MailAccountFetchJob.perform_later(account) if account.reads_inbox?
     end

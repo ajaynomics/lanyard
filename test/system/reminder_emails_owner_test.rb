@@ -27,6 +27,7 @@ class ReminderEmailsOwnerTest < ApplicationSystemTestCase
     @agent = @owner.agents.sole
     @agent.update!(name: "Wren", time_zone: EASTERN, caldav_username: "agent-1", caldav_password: "app-password", alarms_read_until: Time.current)
     @agent.workspace.update!(self_serve: true)
+    @agent.user.update!(username: "mara")
     @conversation = create_conversation(@agent)
     stub_sidecar
     @due = 2.hours.from_now.in_time_zone(EASTERN).change(sec: 0)

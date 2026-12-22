@@ -31,7 +31,12 @@ module Agent::Pausable
     ConversationHoldingJob.set(wait: 5.seconds).perform_later(conversation)
     begin
       conversation.hold_queued
+    rescue Conversation::Holding::PullBackRefused => error
+      # Said by hold_queued; the job above meets it again and reports it, so not reported twice.
+      Rails.logger.warn "Conversation #{conversation.id} not given back its waiting messages: #{error.category}"
     rescue DurableAssistants::PiDurable::Client::Error => error
+      Rails.error.report(RuntimeError.new("Agent pause could not hold queued messages (#{error.class.name})"),
+        handled: true, context: { agent_id: id, conversation_id: conversation.id })
       Rails.logger.warn "Conversation #{conversation.id} not yet given back its waiting messages: #{error.category}"
     end
     conversation.broadcast_row

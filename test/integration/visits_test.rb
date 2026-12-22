@@ -41,7 +41,7 @@ class VisitsTest < ActionDispatch::IntegrationTest
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 202, body: { id: 1 }.to_json)
     post conversation_submissions_path(conversation), params: { content: "Plant the tomatoes in May", request_id: "m-1" }
 
-    agent.notes.remember("old", "x")
+    agent.memory_lines.remember("old", "x")
     payload = invocation_payload(conversation, tool: "forget_note", arguments: { "key" => "old" }, call_id: "c1")
     Invocation.receive(conversation, task_id: payload[:taskId], call_id: "c1", tool: "forget_note", arguments: { "key" => "old" }, digest: payload[:digest])
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/wakes").to_return(body: { rung: true }.to_json)

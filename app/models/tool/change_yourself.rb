@@ -26,9 +26,7 @@ class Tool::ChangeYourself < Tool
     } }, description: "Literal, non-overlapping replacements against the same saved text. Not with instructions."
   argument :scope, :string, required: false, enum: %w[ yourself workspace ],
     description: "\"yourself\" (the default) for your instructions, \"workspace\" for the workspace's shared ones."
-  # "Always" would let mail or a page the agent read rewrite it unseen.
-  asks :approval, always: false
-  changes_itself
+  include Tool::SelfEdit
 
   # Providers won't accept oneOf at the top of a tool schema.
   def self.errors_for(values)
@@ -37,10 +35,7 @@ class Tool::ChangeYourself < Tool
     values.key?("edits") ^ values.key?("instructions") ? [] : [ "Give either edits or instructions, not both or neither." ]
   end
 
-  def asks = (super if every_time? || invocation.awaiting_person?)
-
-  def every_time? = workspace? || agent.asks_own_instruction_change?
-  def even_approving_everything? = every_time?
+  def every_time? = workspace? || super
 
   def approver = (agent.workspace.owner if workspace?)
 
@@ -66,12 +61,7 @@ class Tool::ChangeYourself < Tool
   end
 
   def call(**)
-    # An unanswered card or an old claim must not run as an unasked change.
-    approval = invocation.approval
-    approved = invocation.approved? && approval&.decision == "approve"
-    unasked = invocation.pending? && approval.nil? && !every_time?
-    raise Refusal, Proposal::STALE unless approved || unasked
-
+    approval = allowed!(Proposal::STALE)
     warning = Proposal.apply!(invocation, approval: approval)
     { instructions: "saved", warning: warning }.compact
   end

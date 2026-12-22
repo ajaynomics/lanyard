@@ -39,19 +39,19 @@ class OneTitlePerCardTest < ActionDispatch::IntegrationTest
     assert_equal @title, @conversation.waiting_for
   end
 
-  test "Needs you never adds a raw machine time after a card's title" do
-    at = 1.week.from_now.strftime("%Y-%m-%dT%H:%M") # a fixed date stops waiting once it has passed
+  # A one-off asks nothing now, so its raw time has no card to follow.
+  test "Needs you never adds a raw machine time after a card's title: a one-off has no card at all" do
+    at = 1.week.from_now.strftime("%Y-%m-%dT%H:%M")
     arguments = { "at" => at, "prompt" => "Wake Jane." }
     payload = invocation_payload(@conversation, tool: "add_routine", arguments: arguments, call_id: "routine_1")
     Invocation.receive(@conversation, task_id: payload[:taskId], call_id: payload[:callId], tool: "add_routine", arguments: arguments, digest: payload[:digest])
     routine = @conversation.invocations.find_by!(call_id: "routine_1")
-    assert routine.awaiting_person?, "a routine waits for the person"
+    assert_not routine.awaiting_person?, "a one-off waits for nobody"
 
     get approvals_path
 
-    preview = css_select("##{ActionView::RecordIdentifier.dom_id(routine, :waiting)} .conversation-row__preview").text
-    assert preview.start_with?(Invocation::Card.new(routine).title), preview
-    assert_not_includes preview, at
+    assert_empty css_select("##{ActionView::RecordIdentifier.dom_id(routine, :waiting)}")
+    assert_not_includes response.body, at
     assert_includes css_select("##{ActionView::RecordIdentifier.dom_id(@invocation, :waiting)} .conversation-row__preview").text, " · 4165550199", "other details still show"
   end
 
@@ -72,11 +72,29 @@ class OneTitlePerCardTest < ActionDispatch::IntegrationTest
     assert_no_match(/add routine/i, response.body)
   end
 
+  test "Needs you tells two cards apart by a detail the title doesn't already say, never the title again or a raw time" do
+    question = receive_call("ask_person", { "question" => "Which day suits?", "options" => [ "Monday", "Tuesday" ] }, call_id: "ask_1")
+    event = receive_call("calendar_save_event", { "start" => "2026-11-24T15:00", "title" => "Site visit", "list" => "calendar", "invite" => [ "lee@example.net" ] },
+      call_id: "event_1")
+    assert event.awaiting_person?, "inviting a guest waits for the person"
+
+    get approvals_path
+    preview = ->(invocation) { css_select("##{ActionView::RecordIdentifier.dom_id(invocation, :waiting)} .conversation-row__preview").text }
+    assert_equal "Which day suits? · Monday Tuesday", preview.(question)
+    assert_equal "#{Invocation::Card.new(event).title} · Site visit", preview.(event)
+  end
+
   private
     def ask_to_text(to, body, call_id:)
       arguments = { "to" => to, "body" => body }
       payload = invocation_payload(@conversation, tool: "send_text", arguments: arguments, call_id: call_id)
       Invocation.receive(@conversation, task_id: payload[:taskId], call_id: payload[:callId], tool: "send_text", arguments: arguments, digest: payload[:digest])
+      @conversation.invocations.find_by!(call_id: payload[:callId])
+    end
+
+    def receive_call(tool, arguments, call_id:)
+      payload = invocation_payload(@conversation, tool: tool, arguments: arguments, call_id: call_id)
+      Invocation.receive(@conversation, task_id: payload[:taskId], call_id: payload[:callId], tool: tool, arguments: arguments, digest: payload[:digest])
       @conversation.invocations.find_by!(call_id: payload[:callId])
     end
 end

@@ -26,15 +26,15 @@
     <div class="handle__field">
       <span aria-hidden="true">@</span>
       <%= form.text_field :username, required: true, maxlength: 30, autocomplete: "username", autocapitalize: "none",
-            spellcheck: false, aria: { describedby: "username_check" }, data: { handle_target: "input", action: "handle#check" } %>
+            spellcheck: false, aria: { describedby: "username_status" }, data: { handle_target: "input", action: "handle#check" } %>
     </div>
     <%# Filled in by the browser (handle_controller), for the agent's time zone on the first claim. -%>
     <%= hidden_field_tag :time_zone, nil, id: nil, data: { handle_target: "zone" } %>
     <%= turbo_frame_tag "username_check", data: { handle_target: "frame" } do %>
       <% if (error = Current.user.errors.messages_for(:username).first) %>
-        <p class="handle__status field__error" role="status">@<%= Current.user.username %> <%= error %></p>
+        <p id="username_status" class="handle__status field__error" role="status">@<%= Current.user.username %> <%= error %></p>
       <% elsif Current.user.username %>
-        <p class="handle__status handle__status--free" role="status">✓ Yours</p>
+        <p id="username_status" class="handle__status handle__status--free" role="status">✓ Yours</p>
       <% end %>
       <% if (suggestions = (Current.user.username_suggestions - [ Current.user.username ]).first(3)).any? %>
         <p class="handle__chips">

@@ -30,7 +30,15 @@ class McpServer::WikiUpdate
 
     { "success" => true, **metadata }
   rescue JSON::ParserError
+    report_invalid_json
     nil
   end
   private_class_method :compact_receipt
+
+  def self.report_invalid_json
+    raise JSON::ParserError, "Wiki update response is not valid JSON", cause: nil
+  rescue JSON::ParserError => safe
+    Rails.error.report(safe, handled: true)
+  end
+  private_class_method :report_invalid_json
 end

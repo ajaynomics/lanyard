@@ -39,7 +39,6 @@ class AttachingFilesTest < ApplicationSystemTestCase
   end
 
   test "the paperclip takes a .docx: a chip before sending, the path in what the agent reads, and a chip that downloads it after" do
-    skip "Quarantined: flaky, never-settles class: the form stayed form[aria-busy] past the wait after the .docx upload (docs/flaky-tests.md)"
     visit conversation_path(@conversation)
     assert_selector "label.composer__attach[title='Attach pictures or files']"
 

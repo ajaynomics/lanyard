@@ -71,6 +71,59 @@ class CheckCoreImagesTest < Minitest::Test
     refute_includes output, canary
   end
 
+  def test_failing_docker_save_surfaces_exit_status_without_stderr_paths
+    Dir.mktmpdir("core-images-docker-fail") do |dir|
+      bin = File.join(dir, "bin")
+      FileUtils.mkdir_p(bin)
+      secret_path = "/secret/path/foo"
+      File.write(File.join(bin, "docker"), "#!/bin/sh\necho '#{secret_path}' >&2\nexit 42\n", perm: 0o755)
+      out, err, status = Open3.capture3({ "PATH" => "#{bin}:/usr/bin:/bin" },
+        "python3", File.join(ROOT, "bin/check-core-images"), APP, chdir: dir, unsetenv_others: true)
+      combined = out + err
+
+      refute status.success?
+      assert_includes combined, "docker exited 42"
+      refute_includes combined, secret_path
+    end
+  end
+
+  def test_failing_source_paths_surfaces_git_exit_status_without_stderr_paths
+    Dir.mktmpdir("core-images-git-fail") do |dir|
+      bin = File.join(dir, "bin")
+      FileUtils.mkdir_p(bin)
+      secret_repo = "/secret/repo/path"
+      File.write(File.join(bin, "git"), "#!/bin/sh\necho '#{secret_repo}' >&2\nexit 128\n", perm: 0o755)
+      out, err, status = Open3.capture3({ "PATH" => "#{bin}:/usr/bin:/bin" },
+        "python3", File.join(ROOT, "bin/check-core-images"), "--source-paths", chdir: dir, unsetenv_others: true)
+      combined = out + err
+
+      refute status.success?
+      assert_includes combined, "git exited 128"
+      refute_includes combined, secret_repo
+    end
+  end
+
+  def test_unexpected_bug_in_check_image_propagates_instead_of_being_masked
+    script = <<~PY
+      import importlib.machinery, importlib.util, sys
+      path = sys.argv[1]
+      loader = importlib.machinery.SourceFileLoader("check_core_images", path)
+      spec = importlib.util.spec_from_loader("check_core_images", loader)
+      mod = importlib.util.module_from_spec(spec)
+      loader.exec_module(mod)
+      def boom(_image):
+          raise RuntimeError("bug")
+      mod.check_image = boom
+      mod.main(["registry.example.com/example/core:revision"])
+    PY
+    out, err, status = Open3.capture3("python3", "-c", script, File.join(ROOT, "bin/check-core-images"), unsetenv_others: true)
+    combined = out + err
+
+    refute status.success?
+    assert_includes combined, "RuntimeError: bug"
+    refute_includes combined, "could not read Docker image archive"
+  end
+
   private
     # Runs the real script against a stand-in docker that only answers save.
     def check(images = {})

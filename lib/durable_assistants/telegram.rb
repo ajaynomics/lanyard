@@ -47,7 +47,7 @@ module DurableAssistants
     def self.download(token, path)
       raise Error, "Telegram named the file oddly, so it wasn't fetched." unless path.to_s.match?(FILE_PATH)
       file = Tempfile.new("telegram", binmode: true)
-      Net::HTTP.start(HOST, 443, use_ssl: true, open_timeout: TIMEOUT, read_timeout: FILE_TIMEOUT) do |http|
+      Net::HTTP.start(HOST, 443, nil, use_ssl: true, open_timeout: TIMEOUT, read_timeout: FILE_TIMEOUT) do |http|
         http.request(Net::HTTP::Get.new("/file/bot#{checked(token)}/#{path}")) do |response|
           raise Error, "Telegram answered HTTP #{response.code} for the file." unless response.is_a?(Net::HTTPSuccess)
           response.read_body { file.write(it) }
@@ -68,8 +68,13 @@ module DurableAssistants
       raise ArgumentError, "Telegram's #{method} is not something this app asks for" unless METHODS.include?(method)
       post = Net::HTTP::Post.new("/bot#{checked(token)}/#{method}", "Content-Type" => "application/json")
       post.body = params.to_json
-      response = Net::HTTP.start(HOST, 443, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(post) }
-      answer = JSON.parse(response.body.to_s) rescue nil
+      response = Net::HTTP.start(HOST, 443, nil, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(post) }
+      answer = begin
+        JSON.parse(response.body.to_s)
+      rescue JSON::ParserError
+        Rails.error.report(JSON::ParserError.new("Telegram response is not valid JSON"), handled: true)
+        nil
+      end
       return answer["result"] if response.is_a?(Net::HTTPSuccess) && answer.is_a?(Hash) && answer["ok"] == true
       why = answer.is_a?(Hash) && answer["description"].is_a?(String) ? answer["description"].truncate(200) : "HTTP #{response.code}"
       # A client error is Telegram refusing it; anything else may have been done.

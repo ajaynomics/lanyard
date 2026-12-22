@@ -21,10 +21,12 @@ require "net/imap"
 module Agent::MailAccount::Inbox
   extend ActiveSupport::Concern
 
+  class EmptyMessage < StandardError; end
+
   # What a server or the network may raise; said in our words, never its own,
   # which could echo what it was sent.
   REFUSED = [ Net::IMAP::NoResponseError, Net::IMAP::BadResponseError ].freeze
-  UNREACHABLE = [ Net::IMAP::Error, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError, Timeout::Error ].freeze
+  UNREACHABLE = [ Net::IMAP::Error, *DurableAssistants::Email::TRANSIENT ].freeze
   # What a mailbox only read reads, unless its owner names others: the
   # server's own names for them, as its mail program shows them.
   FOLDERS = "INBOX, Sent, Drafts"
@@ -47,29 +49,34 @@ module Agent::MailAccount::Inbox
 
   def fetch_inbox
     return unless reads_inbox?
-    box = imap_mailbox
-    if read_only?
-      folder_list.each do |name|
-        @reading = name
-        read_folder(box, name, folders.find_or_create_by!(name: name))
+    PollingOutage.new("mail_account/#{id}").ride_out(DurableAssistants::Email::TRANSIENT) do
+      box = imap_mailbox
+      if read_only?
+        folder_list.each do |name|
+          @reading = name
+          read_folder(box, name, folders.find_or_create_by!(name: name))
+        end
+      else
+        read_folder(box, "INBOX", self)
       end
-    else
-      read_folder(box, "INBOX", self)
+      update_columns(inbox_error: nil)
+    rescue *DurableAssistants::Email::TRANSIENT => problem
+      Rails.logger.warn("Mail account #{id}: inbox not read (#{problem.class.name})")
+      update_columns(inbox_error: problem_in_words(problem))
+      raise
+    rescue Agent::MailAccount::SignInError, *UNREACHABLE => problem
+      Rails.logger.warn("Mail account #{id}: inbox not read (#{problem.class.name})")
+      update_columns(inbox_error: problem_in_words(problem))
     end
-    update_columns(inbox_error: nil)
-  rescue Agent::MailAccount::SignInError, *UNREACHABLE => problem
-    Rails.logger.warn("Mail account #{id}: inbox not read (#{problem.class.name})")
-    update_columns(inbox_error: problem_in_words(problem))
   end
 
   # Whether a user name signs in to this very box on its incoming server: its
   # address, or the user name its own saved sign-in holds. A sign-in it can't
-  # read now is no box it reads either (Workspace::MailDomain#fetch_catch_all).
+  # read now raises SignInError: that can't say it isn't the box, so the
+  # caller refuses (Workspace::MailDomain#refuse_an_agents_own_mailbox!).
   def signs_in_as?(user_name)
     wanted = user_name.to_s.strip.downcase
     address == wanted || (reads_inbox? && sign_in.username.to_s.strip.downcase == wanted)
-  rescue Agent::MailAccount::SignInError
-    false
   end
 
   # Where the sending account's INBOX got to, in its own columns as before;
@@ -102,7 +109,16 @@ module Agent::MailAccount::Inbox
       validity, after, read_at = state.place
       validity, last = DurableAssistants::Email.fetch(after: after, validity: validity, mailbox: box, folder: name,
         since: read_at || started) do |current, uid, raw|
-        take(Mail.new(raw), raw, name)
+        if raw.nil? || raw.empty?
+          Rails.logger.warn("Mail account #{id}: skipped message UID #{uid} with no body")
+          Rails.error.report(
+            EmptyMessage.new("Mail account skipped message with no body"),
+            handled: true,
+            context: { mail_account_id: id, uid: uid }
+          )
+        else
+          take(Mail.new(raw), raw, name)
+        end
         state.place!(current, uid)
       end
       state.place!(validity, last, started)

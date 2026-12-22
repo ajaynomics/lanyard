@@ -11,6 +11,8 @@ class Current < ActiveSupport::CurrentAttributes
   # install has an owner (ACCESS__OWNER_EMAIL), whom everyone signs in as:
   # admission and the admins' console go by who signed in, not by the owner.
   attribute :email
+  # Keep the layout and the sidebar on the same snapshot as cards expire.
+  attribute :needs_you
   # Where the request came from, as the proxy says (PhoneNumberOrder::Place),
   # for a number near the person.
   attribute :place

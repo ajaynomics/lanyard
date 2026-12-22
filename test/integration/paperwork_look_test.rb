@@ -29,17 +29,18 @@ class PaperworkLookTest < ActionDispatch::IntegrationTest
     assert_select "meta[name=theme-color][content='#faf6ee']"
 
     tokens = Rails.application.assets.load_path.find("tokens.css").content
+    brand = Rails.application.assets.load_path.find("brand.css").content
     paperwork = tokens[/:root\.paperwork \{.*?\n\}/m]
     assert paperwork, "tokens.css sets the paperwork look's tokens on :root.paperwork"
     { "--background" => "#faf6ee", "--card" => "#fffdf8", "--foreground" => "#1d211e", "--border" => "#e4ddcf", "--muted-foreground" => "#5d655f" }.each do |token, value|
       assert_includes paperwork, "#{token}: #{value};"
     end
     %w[ Atkinson\ Hyperlegible\ Next Redaction ].each { assert_includes paperwork, %("#{it}") }
-    assert_no_match(/JetBrains/, tokens)
+    assert_no_match(/JetBrains/, tokens + brand)
 
     %w[ atkinson-hyperlegible-next-var redaction-bold ].each do |font|
       assert Rails.application.assets.load_path.find("#{font}.woff2"), "#{font}.woff2 is served by the app itself"
-      assert_includes tokens, %[url("#{font}.woff2")]
+      assert_includes brand, %[url("#{font}.woff2")]
     end
   end
 

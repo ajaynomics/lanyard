@@ -138,3 +138,23 @@ test('a sidecar lends only a grant of its own, from the moment it listens', asyn
   const signedOut = await get(socketPath, LEND_PATH, `Bearer ${SECRET}`);
   assert.deepEqual(signedOut, { status: 503, body: { error: 'subscription_unavailable', lender: 'acme' } });
 });
+
+test('subscription lending logs lend, invalid JSON and borrow errors without leaking secrets or tokens', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+  const grant = ownGrant();
+  grant.custody.accessToken = async () => { throw new Error(`unavailable_${SECRET}`); };
+  const socketPath = await lend(t, grant);
+  assert.equal((await get(socketPath, LEND_PATH, `Bearer ${SECRET}`)).status, 503);
+  assert.ok(errors.some(line => /subscription-lending: lend failed for anthropic \(Error\)/.test(line)), errors.join('\n'));
+
+  errors.length = 0;
+  const garbled = join(await privateDir('lend-err-'), 'garbled.sock');
+  const babbler = http.createServer((_req, response) => response.end(`not-json-${SECRET}`)).listen(garbled);
+  await once(babbler, 'listening');
+  t.after(() => babbler.close());
+  await assert.rejects(borrowedCustody({ socketPath: garbled, secret: SECRET }).accessToken(), /no fallback/);
+  assert.ok(errors.some(line => /subscription-lending: invalid lender JSON for anthropic \(HTTP 200: SyntaxError\)/.test(line)), errors.join('\n'));
+  assert.ok(errors.some(line => /subscription-lending: borrow failed for anthropic \(Error\)/.test(line)), errors.join('\n'));
+  assert.equal(errors.some(line => line.includes(SECRET)), false, errors.join('\n'));
+});

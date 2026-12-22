@@ -193,6 +193,27 @@ class SavedSignInsTest < ActionDispatch::IntegrationTest
     assert_equal "waiting", attested_sign_in("toolu_after_revoke")["status"]
   end
 
+  test "another account with the owner's address, or the owner's session from before their address changed, cannot revoke a grant" do
+    native_screen_vault
+    @alice.update!(email: "operator@example.com")
+    workspace = Workspace.make(name: "Team", owner: @alice)
+    @agent.update!(workspace: workspace)
+    grant = grant_exact_sign_in
+    revoke = agent_saved_sign_in_grant_path(@agent, grant)
+    twin = create_user(name: "Twin", email: @alice.email)
+    workspace.memberships.create!(user: twin, role: "member")
+
+    sign_in_as(twin, email: @alice.email)
+    delete revoke
+    assert_response :forbidden
+
+    sign_in_as(@alice)
+    @alice.update!(email: "renamed@example.com")
+    delete revoke
+    assert_response :forbidden
+    assert grant.reload.persisted?
+  end
+
   test "legacy clients, named password fields and security questions keep their ordinary approval" do
     native_screen_vault
     grant_exact_sign_in
@@ -203,6 +224,31 @@ class SavedSignInsTest < ActionDispatch::IntegrationTest
       assert_equal "waiting", begin_exact_sign_in("toolu_ineligible_#{index}", arguments: { "name" => "Bank", **arguments })["status"]
       assert_nil @conversation.invocations.find_by!(call_id: "toolu_ineligible_#{index}").saved_sign_in_check
     end
+    assert_equal seen, @vault_requests
+  end
+
+  test "a call to another tool never starts the screen check, even when the sidecar asks for one" do
+    native_screen_vault
+    post "/agent/invocations", params: invocation_payload(@conversation, tool: "forget_note", arguments: { "key" => "trip" }, call_id: "toolu_note")
+      .merge(screenSignIn: true), headers: rails_bearer, as: :json
+
+    assert_equal "waiting", response.parsed_body["status"]
+    assert_nil response.parsed_body["challenge"]
+    assert_nil @conversation.invocations.find_by!(call_id: "toolu_note").saved_sign_in_check
+  end
+
+  test "a pinned card past its time grants no Always and reads nothing from the vault" do
+    native_screen_vault
+    assert_equal "waiting", attested_sign_in("toolu_1")["status"]
+    invocation = @conversation.invocations.sole
+    seen = @vault_requests.dup
+
+    travel_to invocation.expires_at + 1.second do
+      sign_in_as(@alice)
+      post conversation_invocation_approval_path(@conversation, invocation), params: { decision: "approve", always: "saved_sign_in" }
+    end
+
+    assert_empty @agent.saved_sign_in_grants
     assert_equal seen, @vault_requests
   end
 
@@ -292,10 +338,15 @@ class SavedSignInsTest < ActionDispatch::IntegrationTest
     assert_equal "done", cleared["status"]
 
     @screen_read_vault_user = OTHER_VAULT_USER
-    redeem_exact_sign_in(cleared, call_id: "toolu_original_account")
+    invocation = @conversation.invocations.find_by!(call_id: "toolu_original_account")
+    report = assert_error_reported(RuntimeError) { redeem_exact_sign_in(cleared, call_id: "toolu_original_account") }
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Passbolt::Error"
+    assert_equal invocation.id, report.context[:invocation_id]
+    assert_not_includes report.inspect, PASSWORD
     assert_response :bad_gateway
     assert_not_includes response.body, PASSWORD
-    assert_not @conversation.invocations.find_by!(call_id: "toolu_original_account").result.key?("filled")
+    assert_not invocation.reload.result.key?("filled")
     assert_equal 0, screen_secret_reads
   end
 
@@ -583,7 +634,7 @@ class SavedSignInsTest < ActionDispatch::IntegrationTest
       assert_not_includes invoke("sign_in_with_saved_password", { "name" => "Bank" }).to_json, "12345"
       assert_not_includes DurableAssistants::Passbolt.sign_in(@agent, SCREEN_ENTRY).inspect, "12345"
     end
-    assert_not_includes log, "12345"
+    assert_not_includes without_uuids(log), "12345"
   end
 
   # A site's form to set a new password (an API password, say) has a box for it
@@ -684,7 +735,7 @@ class SavedSignInsTest < ActionDispatch::IntegrationTest
       assert done["fill"]
 
       post "/agent/sign_ins", params: redeem(screen_check: nil), headers: rails_bearer, as: :json
-      assert_equal({ "host" => "bank.example", "answers" => [ { "question" => QUESTION, "answer" => ANSWER } ] }, response.parsed_body)
+      assert_equal({ "site" => "https://bank.example/login", "answers" => [ { "question" => QUESTION, "answer" => ANSWER } ] }, response.parsed_body)
       post "/agent/sign_ins", params: redeem(screen_check: nil), headers: rails_bearer, as: :json
       assert_response :gone
 
@@ -910,6 +961,101 @@ class SavedSignInsTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # Under Approve everything a saved sign-in is used unasked. A fill that needed no card is redeemed only while its own workspace still approves everything, read again
+  # at fill time; no stored flag, no new grant.
+  test "where its workspace approves everything a checked screen sign-in fills with no card" do
+    native_screen_vault
+    @agent.workspace.update!(approval_policy: "everything")
+
+    check_exact_sign_in(begin_exact_sign_in)
+    assert_equal "done", response.parsed_body["status"]
+    invocation = @conversation.invocations.sole
+    assert_nil invocation.approval, "no card"
+    assert_nil invocation.saved_sign_in_check["grant"], "and no grant"
+
+    cleared = begin_exact_sign_in
+    redeem_exact_sign_in(cleared)
+    assert_response :ok
+    assert_equal PASSWORD, response.parsed_body["password"]
+    redeem_exact_sign_in(cleared)
+    assert_response :gone, "once"
+    assert_equal 1, screen_secret_reads
+  end
+
+  test "a fill that needed no card is refused when its workspace stops approving everything before the fill" do
+    native_screen_vault
+    @agent.workspace.update!(approval_policy: "everything")
+    check_exact_sign_in(begin_exact_sign_in)
+    assert_equal "done", response.parsed_body["status"]
+    cleared = begin_exact_sign_in
+
+    @agent.workspace.update!(approval_policy: "others")
+    redeem_exact_sign_in(cleared)
+    assert_response :gone
+    assert_equal 0, screen_secret_reads, "the vault is never read"
+  end
+
+  test "another workspace that approves everything clears nothing here: the fill waits for a card and gives no password" do
+    native_screen_vault
+    elsewhere = Workspace.create!(name: "Elsewhere", approval_policy: "everything")
+    elsewhere.memberships.create!(user: @alice, role: "owner")
+    create_user(name: "Robin").personal_workspace.update!(approval_policy: "everything")
+
+    check_exact_sign_in(begin_exact_sign_in)
+    assert_equal "waiting", response.parsed_body["status"]
+    assert @conversation.invocations.sole.awaiting_person?
+
+    post "/agent/sign_ins", params: redeem, headers: rails_bearer, as: :json
+    assert_response :gone
+    assert_equal 0, screen_secret_reads
+  end
+
+  # Approve everything covers the workspace's own saved sign-ins, not an assignee using the
+  # owner's; an assigned agent's fill keeps its card, which only the owner answers (Tool::VaultUse#approver).
+  test "an assigned agent's fill still waits for the owner's card where its workspace approves everything" do
+    native_screen_vault
+    @agent.workspace.update!(approval_policy: "everything")
+    robin = create_user(name: "Robin")
+    @agent.update_columns(assignee_id: robin.id)
+
+    check_exact_sign_in(begin_exact_sign_in)
+    assert_equal "waiting", response.parsed_body["status"]
+    invocation = @conversation.invocations.sole
+    assert invocation.awaiting_person?
+    assert invocation.approvable_by?(@alice)
+    assert_not invocation.approvable_by?(robin)
+    assert_equal 0, screen_secret_reads
+  end
+
+  test "a fill that needed no card is refused when its agent is assigned before the fill" do
+    native_screen_vault
+    @agent.workspace.update!(approval_policy: "everything")
+    check_exact_sign_in(begin_exact_sign_in)
+    assert_equal "done", response.parsed_body["status"]
+    cleared = begin_exact_sign_in
+
+    @agent.update_columns(assignee_id: create_user(name: "Robin").id)
+    redeem_exact_sign_in(cleared)
+    assert_response :gone
+    assert_equal 0, screen_secret_reads, "the vault is never read"
+  end
+
+  test "where its workspace approves everything a security question is answered with no card, and not once it stops" do
+    arguments = { "name" => "Bank", "step" => "security_question" }
+    @agent.workspace.update!(approval_policy: "everything")
+    invoke("sign_in_with_saved_password", arguments)
+    assert_not @conversation.invocations.sole.awaiting_person?, "no card"
+    perform_enqueued_jobs(only: InvocationCallJob)
+    invoke("sign_in_with_saved_password", arguments)
+
+    @agent.workspace.update!(approval_policy: "others")
+    post "/agent/sign_ins", params: redeem(screen_check: nil), headers: rails_bearer, as: :json
+    assert_response :gone
+    @agent.workspace.update!(approval_policy: "everything")
+    post "/agent/sign_ins", params: redeem(screen_check: nil), headers: rails_bearer, as: :json
+    assert_response :ok
+  end
+
   test "on an install that allows everything no password can be collected before approval" do
     with_setting(:app, :approvals, "allow") do
       assert_equal "waiting", invoke("sign_in_with_saved_password", { "name" => "Bank" })["status"]
@@ -987,7 +1133,7 @@ class SavedSignInsTest < ActionDispatch::IntegrationTest
 
   test "a sign-in typed into a card that doesn't ask for one is refused before anything reaches the vault" do
     sign_in_as(@alice)
-    @agent.notes.remember("old", "x")
+    @agent.memory_lines.remember("old", "x")
     invoke("forget_note", { "key" => "old" }, call_id: "toolu_note")
     approval = @conversation.invocations.find_by!(call_id: "toolu_note")
     post conversation_invocation_sign_in_path(@conversation, approval), params: { sign_in: { username: "maya", password: PASSWORD } }
@@ -1004,20 +1150,181 @@ class SavedSignInsTest < ActionDispatch::IntegrationTest
     assert_no_match(/^SAVE /, passbolt_calls, "nothing was written to the vault")
   end
 
-  test "a name already saved is refused and nothing is written; declining tells the agent so" do
+  test "a name already saved updates in place keeping sharing and shows updating copy on the form" do
+    sign_in_as(@alice)
+    invoke("ask_for_sign_in", { "name" => "Library", "site" => "https://library.example/" }, call_id: "toolu_new")
+    new_invocation = @conversation.invocations.find_by!(call_id: "toolu_new")
+    new_card = Nokogiri::HTML(ApplicationController.render(partial: "invocations/invocation", locals: { invocation: new_invocation }))
+    assert_not_includes new_card.text, "Updating your saved sign-in for"
+
+    invoke("ask_for_sign_in", { "name" => "bank", "site" => "https://bank.example/" }, call_id: "toolu_existing")
+    invocation = @conversation.invocations.find_by!(call_id: "toolu_existing")
+    card = Nokogiri::HTML(ApplicationController.render(partial: "invocations/invocation", locals: { invocation: }))
+    assert_includes card.text, "Updating your saved sign-in for bank"
+
+    get approval_path(invocation)
+    assert_includes response.body, "Updating your saved sign-in for bank"
+
+    assert_no_error_reported do
+      post conversation_invocation_sign_in_path(@conversation, invocation),
+        params: { sign_in: { username: "maya-updated", password: PASSWORD } }
+    end
+    assert_redirected_to conversation_path(@conversation)
+    assert_match(/^SAVE ARGS update$/, passbolt_calls)
+    assert_match %(SAVE INPUT {"id":"7f0c","username":"maya-updated","password":"#{PASSWORD}"}), passbolt_calls
+    assert_no_match(/^SAVE ARGS $/, passbolt_calls)
+    assert invocation.reload.approved?
+
+    done = invoke("ask_for_sign_in", { "name" => "bank", "site" => "https://bank.example/" }, call_id: "toolu_existing")
+    assert_equal({ "status" => "done", "result" => { "saved" => "bank", "site" => "https://bank.example/" }, "isError" => false }, done)
+  end
+
+  test "declining a sign-in request tells the agent so and writes nothing" do
     sign_in_as(@alice)
     invoke("ask_for_sign_in", { "name" => "bank", "site" => "https://bank.example/" })
     invocation = @conversation.invocations.sole
-    post conversation_invocation_sign_in_path(@conversation, invocation), params: { sign_in: { username: "u", password: PASSWORD } }
-    assert_match "already saved", flash[:alert]
-    assert_no_match "SAVE", passbolt_calls
-    assert invocation.reload.awaiting_person?
 
     post conversation_invocation_approval_path(@conversation, invocation), params: { decision: "approve" }
     assert invocation.reload.awaiting_person?, "a sign-in is approved only by saving it"
 
     post conversation_invocation_approval_path(@conversation, invocation), params: { decision: "deny" }
     assert invoke("ask_for_sign_in", { "name" => "bank", "site" => "https://bank.example/" })["isError"]
+    assert_no_match(/^SAVE /, passbolt_calls)
+  end
+
+  test "a failed passbolt-save update reports once with operation update and exit status" do
+    sign_in_as(@alice)
+    invoke("ask_for_sign_in", { "name" => "bank", "site" => "https://bank.example/" })
+    invocation = @conversation.invocations.sole
+    fail_passbolt_save!
+
+    reports = capture_error_reports do
+      post conversation_invocation_sign_in_path(@conversation, invocation),
+        params: { sign_in: { username: "maya-secret-user", password: PASSWORD } }
+    end
+
+    assert_equal 1, reports.size
+    report = reports.sole
+    assert report.handled
+    assert_equal({ invocation_id: invocation.id, operation: "update", exit_status: 1 }, report.context.except(:rails, :controller, :job))
+    [ "maya-secret-user", PASSWORD ].each { assert_not_includes report.inspect, it }
+    assert invocation.reload.awaiting_person?
+  end
+
+  test "an ambiguous existing name refuses update and reports ambiguous_name; a failing vault lookup still renders the card" do
+    sign_in_as(@alice)
+    invoke("ask_for_sign_in", { "name" => "bank", "site" => "https://bank.example/" })
+    invocation = @conversation.invocations.sole
+    Rails.application.config.x.passbolt[:url] = "https://vault.example.test"
+    install_fake_native_vault do |operation, *|
+      operation == "list" ? [ { "id" => "7f0c", "name" => "Bank", "uri" => "https://bank.example" },
+        { "id" => "8a1d", "name" => "bank", "uri" => "https://bank.example" } ] : {}
+    end
+
+    reports = capture_error_reports do
+      post conversation_invocation_sign_in_path(@conversation, invocation),
+        params: { sign_in: { username: "maya-secret-user", password: PASSWORD } }
+    end
+    assert_equal 1, reports.size
+    assert_equal({ invocation_id: invocation.id, operation: "update", reason: "ambiguous_name" },
+      reports.sole.context.except(:rails, :controller, :job))
+    assert_match "More than one item", flash[:alert]
+    assert_no_match(/^SAVE ARGS/, passbolt_calls)
+
+    install_fake_native_vault { |*| raise DurableAssistants::Passbolt::Error, "down" }
+    assert_no_error_reported do
+      card = Nokogiri::HTML(ApplicationController.render(partial: "invocations/invocation", locals: { invocation: }))
+      assert_includes card.text, "Save a sign-in for"
+      assert_not_includes card.text, "Updating your saved sign-in for"
+    end
+  end
+
+  test "a reserved sign-in name is refused by ask_for_sign_in, saved_sign_in_exists?, and SignInsController#create" do
+    sign_in_as(@alice)
+    # Create an open ask_for_sign_in card first, then mark the name reserved (as if reserved later or replayed).
+    invoke("ask_for_sign_in", { "name" => "bank", "site" => "https://bank.example/" }, call_id: "toolu_pre_reserved")
+    open_invocation = @conversation.invocations.find_by!(call_id: "toolu_pre_reserved")
+    @agent.workspace.update!(campfire_vault_entry: "Bank")
+
+    # 1. Tool::AskForSignIn refuses a reserved name before any card is shown.
+    refused = invoke("ask_for_sign_in", { "name" => "bank", "site" => "https://bank.example/" }, call_id: "toolu_reserved")
+    assert_equal "done", refused["status"]
+    assert refused["isError"]
+    assert_match "saved from a chat card", refused.to_json
+    assert_not @conversation.invocations.find_by!(call_id: "toolu_reserved").awaiting_person?
+
+    # 2. saved_sign_in_exists? returns false without calling Passbolt.
+    File.write(@passbolt_calls, "")
+    assert_not open_invocation.saved_sign_in_exists?
+    assert_equal "", passbolt_calls
+
+    # 3. SignInsController#create refuses before touching Passbolt and reports closed safe context once.
+    reports = capture_error_reports do
+      post conversation_invocation_sign_in_path(@conversation, open_invocation),
+        params: { sign_in: { username: "maya-secret-user", password: PASSWORD } }
+    end
+    assert_equal "", passbolt_calls
+    assert_equal 1, reports.size
+    report = reports.sole
+    assert report.handled
+    assert_equal({ invocation_id: open_invocation.id, operation: "update", reason: "reserved_name" },
+      report.context.except(:rails, :controller, :job))
+    [ "bank", "Bank", "maya-secret-user", PASSWORD ].each { assert_not_includes report.inspect, it }
+    assert_match "saved from a chat card", flash[:alert]
+    assert open_invocation.reload.awaiting_person?
+  end
+
+  test "a failed https save reports once with closed safe native context" do
+    sign_in_as(@alice)
+    invoke("ask_for_sign_in", { "name" => "Library", "site" => "https://library.example/" })
+    invocation = @conversation.invocations.sole
+    Rails.application.config.x.passbolt[:url] = "https://vault.example.test"
+    original_dlopen = Fiddle.method(:dlopen)
+    original_function_new = Fiddle::Function.method(:new)
+    fake_handle = { "ProductVaultRead" => Object.new }
+    fake_function = Struct.new(:code) { def call(*) = code }.new(-1)
+    Fiddle.define_singleton_method(:dlopen) { |_| fake_handle }
+    Fiddle::Function.define_singleton_method(:new) { |*| fake_function }
+
+    reports = capture_error_reports do
+      post conversation_invocation_sign_in_path(@conversation, invocation),
+        params: { sign_in: { username: "maya-secret-user", password: PASSWORD } }
+    end
+
+    assert_equal 1, reports.size
+    report = reports.sole
+    assert report.handled
+    assert_instance_of RuntimeError, report.error
+    assert_equal(
+      { invocation_id: invocation.id, operation: "list", error_class: "DurableAssistants::Passbolt::Native::BadReply", return_length: -1 },
+      report.context.except(:rails, :controller, :job)
+    )
+    [ "maya-secret-user", PASSWORD, PRIVATE_KEY, PASSPHRASE, "vault.example.test" ].each do |marker|
+      assert_not_includes report.inspect, marker
+    end
+    assert invocation.reload.awaiting_person?
+  ensure
+    Fiddle.define_singleton_method(:dlopen, original_dlopen)
+    Fiddle::Function.define_singleton_method(:new, original_function_new)
+  end
+
+  test "a failed passbolt-save command reports once with operation and exit status" do
+    sign_in_as(@alice)
+    invoke("ask_for_sign_in", { "name" => "Library", "site" => "https://library.example/" })
+    invocation = @conversation.invocations.sole
+    fail_passbolt_save!
+
+    reports = capture_error_reports do
+      post conversation_invocation_sign_in_path(@conversation, invocation),
+        params: { sign_in: { username: "maya-secret-user", password: PASSWORD } }
+    end
+
+    assert_equal 1, reports.size
+    report = reports.sole
+    assert report.handled
+    assert_equal({ invocation_id: invocation.id, operation: "save", exit_status: 1 }, report.context.except(:rails, :controller, :job))
+    [ "maya-secret-user", PASSWORD ].each { assert_not_includes report.inspect, it }
+    assert invocation.reload.awaiting_person?
   end
 
   test "another person cannot answer the request" do

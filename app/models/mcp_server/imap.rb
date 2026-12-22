@@ -119,8 +119,9 @@ class McpServer::Imap
       ensure
         close(imap)
       end
-    rescue McpServer::Address::Refused, Net::IMAP::ByeResponseError, Net::IMAP::ResponseParseError, Net::OpenTimeout, Timeout::Error,
-           SocketError, SystemCallError, OpenSSL::SSL::SSLError, IOError => failure
+    rescue Net::OpenTimeout
+      raise McpServer::Unreachable, "Could not reach #{@server}: IMAP server timed out opening the connection.", cause: nil
+    rescue McpServer::Address::Refused, Net::IMAP::ResponseParseError, *DurableAssistants::Email::TRANSIENT => failure
       raise McpServer::Unreachable, "Could not reach #{@server}: #{failure.message}".truncate(300)
     end
 

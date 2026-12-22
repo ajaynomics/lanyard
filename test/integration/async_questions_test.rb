@@ -81,6 +81,17 @@ class AsyncQuestionsTest < ActionDispatch::IntegrationTest
     assert_no_match(/\\"|"selections"|"text"/, said, "no escaped quotes or JSON in what the person reads back")
   end
 
+  # An auth code he pasted into a card reached his agent as [masked].
+  test "a written answer with a code or a password in it reaches the agent whole" do
+    said = "my bank password is Hunter2!x9, the code is 482913, key sk-ant-api03-FakeExample0000MadeUp1111"
+    question_id = invoke("ask_person", ASK.except("options"), call_id: "toolu_c").dig("result", "question_id")
+    perform_enqueued_jobs { post conversation_invocation_answer_path(@conversation, question_id), params: { answer: { text: said } } }
+
+    told = words(@submissions.sole["content"])
+    assert_match(/\n\n#{Regexp.escape(said)}$/, told)
+    assert_no_match "[masked]", told
+  end
+
   test "a withdrawn question's card disappears and can't be answered" do
     question_id = invoke("ask_person", ASK, call_id: "toolu_q").dig("result", "question_id")
 
@@ -154,7 +165,7 @@ class AsyncQuestionsTest < ActionDispatch::IntegrationTest
 
   test "withdraw_question is looked up, not declared, and adds nothing to what an agent declares" do
     assert_includes @conversation.lookup_tools.map(&:tool_name), "withdraw_question"
-    assert_not @conversation.declares?("withdraw_question")
+    assert_not_includes @conversation.tools.map(&:tool_name), "withdraw_question"
     assert_not_includes Tool::Catalog::CORE, "withdraw_question"
     count = @agent.tool_count
     @agent.update!(tool_names: @agent.tool_names - [ "ask_person" ])
@@ -163,11 +174,9 @@ class AsyncQuestionsTest < ActionDispatch::IntegrationTest
   end
 
   test "a question is no approval: one asked without waiting asks even where the install allows everything" do
-    with_setting(:app, :approvals, "allow") do
-      with_setting(:app, :approve_everything, true) do
-        invoke("ask_person", ASK, call_id: "toolu_q")
-        assert @conversation.invocations.sole.answerable?
-      end
+    with_setting(:app, :approvals, "everything") do
+      invoke("ask_person", ASK, call_id: "toolu_q")
+      assert @conversation.invocations.sole.answerable?
     end
   end
 

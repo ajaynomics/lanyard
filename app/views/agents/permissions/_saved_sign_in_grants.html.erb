@@ -1,6 +1,10 @@
 <section class="ui-group" aria-labelledby="saved_sign_in_grants">
   <h2 class="ui-group__title" id="saved_sign_in_grants">Saved sign-in grants</h2>
-  <p class="ui-group__help">Only the workspace owner can allow this agent to fill an exact saved sign-in on an exact HTTPS origin without asking. Without a matching grant, it asks even if the install approves everything. Security questions and named password boxes always ask.</p>
+  <%# A grant's fill (Invocation::SavedSignIn#redeemable?), unasked under Approve everything
+      (#unasked?, #1585), never unasked for an assistant working for someone else (Tool::VaultUse). -%>
+  <p class="ui-group__help">With a matching sign-in listed here, your assistant fills it in without asking, unless it works for someone else. Without one, it asks first, unless you approve everything.</p>
+  <p class="ui-group__help">If you choose Approve everything, it also answers security questions and types passwords into the boxes it picks, without asking. With any other choice, those ask every time. An assistant working for someone else always asks you first.</p>
+  <p class="ui-group__help">It only fills these in on that site’s own secure pages, and only in boxes a person can see. If a password it types into boxes it picks shows anywhere else on the page, it clears them.</p>
   <% grants = agent.saved_sign_in_grants.where(workspace_id: agent.workspace_id).order(:id) %>
   <% if grants.any? %>
     <ul class="ui-group__rows">

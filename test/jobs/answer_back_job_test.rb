@@ -29,9 +29,9 @@ class AnswerBackJobTest < ActiveSupport::TestCase
   test "a run whose only call was screen_link texts the approved line, then the bare link" do
     called "screen_link", { "link" => LINK, "expiresAt" => 10.minutes.from_now.iso8601 }
 
-    with_setting(:oidc, :name, "Example") { answer_back }
+    with_setting(:oidc, :name, "Acorn") { answer_back }
 
-    assert_equal [ "Here's my screen. Open it within 10 minutes, signed in to Example.", LINK ], texts_in(@texts)
+    assert_equal [ "Here's my screen. Open it within 10 minutes, signed in to Acorn.", LINK ], texts_in(@texts)
     assert texts_in(@texts).all? { it.length <= 70 }
   end
 
@@ -49,13 +49,13 @@ class AnswerBackJobTest < ActiveSupport::TestCase
 
     answer_back
 
-    assert_equal DurableAssistants::Voipms.parts(WORDS, reply: true), texts_in(@texts)
+    assert_equal [ [ "sendMMS", WORDS ] ], @texts.map { it.values_at("method", "message") }
   end
 
   test "a run with no screen link texts her own words" do
     answer_back
 
-    assert_equal DurableAssistants::Voipms.parts(WORDS, reply: true), texts_in(@texts)
+    assert_equal [ [ "sendMMS", WORDS ] ], @texts.map { it.values_at("method", "message") }
   end
 
   # Live on a live install: a 10-line reply went as ten texts over 95 seconds, one a line, an approval's ask landed among
@@ -69,12 +69,12 @@ class AnswerBackJobTest < ActiveSupport::TestCase
     assert_equal lines, texts_in(@texts).sole, "its lines and numbers whole"
   end
 
-  test "a reply's parts all go from its one job, none queued to go later" do
+  test "a long reply goes as one whole MMS with no pause, and screen link sends both items from one job" do
     words = (1..12).map { "Point #{it} is about the quote for Thursday's job." }.join(" ")
     assert_no_enqueued_jobs { AnswerBackJob.perform_now(@submission, Message.new(role: "assistant", content: words)) }
 
-    assert_operator texts_in(@texts).size, :>, 1
-    assert_equal [ DurableAssistants::Voipms::PART_GAP ] * (texts_in(@texts).size - 1), @voipms_pauses
+    assert_equal [ [ "sendMMS", words ] ], @texts.map { it.values_at("method", "message") }
+    assert_empty @voipms_pauses
   end
 
   # The parts of a reply go back to back from one job; an approval's ask for the same agent waits for that job.
@@ -88,14 +88,41 @@ class AnswerBackJobTest < ActiveSupport::TestCase
   end
 
   # A text that can't go is hers to know of, as a send_text refused is: she can send it by email, or say so.
-  test "an answer back past one SMS in a part sends nothing and tells her thread once that it didn't go" do
-    answer_back "Here’s your link: https://example.com/#{"a" * 200}"
+  test "an answer back past one SMS with a long link goes whole as one MMS; one expanding past TEXT_LIMIT tells her thread once" do
+    link_reply = "Here's your link: https://example.com/#{"a" * 200}"
+    answer_back link_reply
+    assert_equal [ [ "sendMMS", link_reply ] ], @texts.map { it.values_at("method", "message") }
+    assert_empty reports
+
+    @texts.clear
+    answer_back("…" * 700)
 
     assert_empty texts_in(@texts)
     told = reports
     assert_equal 1, told.size
     assert_match "was not sent", told.sole
-    assert_match "longer than one text", told.sole
+    assert_match "too long for a text", told.sole
+  end
+
+  # Telnyx takes fewer characters a text than voip.ms (Telnyx::TEXT_LIMIT):
+  # a long answer from a Telnyx number is cut to that, and goes.
+  test "a long answer back from a Telnyx number is cut to Telnyx's 1,600 characters and goes" do
+    previous = Rails.application.config.x.telnyx.dup
+    Rails.application.config.x.telnyx.merge!(api_key: "SyntheticTelnyxKeyForTests", pool: [ @agent.phone_number ])
+    telnyx = []
+    stub_request(:post, "https://api.telnyx.com/v2/messages").to_return do |request|
+      telnyx << JSON.parse(request.body)["text"]
+      { status: 200, body: { data: { id: "out-#{telnyx.size}" } }.to_json }
+    end
+
+    answer_back "x" * 1700
+
+    assert_equal [ "#{"x" * 1597}..." ], telnyx
+    assert_equal 1600, telnyx.sole.length
+    assert_empty reports
+    assert_empty texts_in(@texts)
+  ensure
+    Rails.application.config.x.telnyx.replace(previous) if previous
   end
 
   test "an answer back voip.ms refuses every time tells her thread once that it didn't go, after its tries" do
@@ -107,14 +134,37 @@ class AnswerBackJobTest < ActiveSupport::TestCase
     assert_match "was not sent", reports.sole
   end
 
-  test "an answer back whose later part was refused tells her thread once that it may or may not have gone" do
+  test "an answer back whose later item was refused tells her thread once that part 1 went and the rest was refused" do
+    called "screen_link", { "link" => LINK, "expiresAt" => 10.minutes.from_now.iso8601 }
     sent = 0
     @texts = stub_voipms { (sent += 1) == 1 ? { status: "success", sms: 1 } : { status: "sms_failed" } }
 
-    answer_back WORDS * 2
+    report = assert_error_reported(DurableAssistants::Voipms::Error) { answer_back }
 
-    assert_equal 1 + Conversation::AnswerBack::TRIES, texts_in(@texts).size, "the first part once; the refused second, up to its tries"
-    assert_match "may or may not have gone", reports.sole
+    assert report.handled
+    assert_not report.error.exhausted?
+    assert_equal 1, report.error.sent_parts
+    assert_equal 1 + Conversation::AnswerBack::TRIES, texts_in(@texts).size, "the first item once; the refused second, up to its tries"
+    assert_match(/1 of the parts of your answer texted back to #{CELL} went, and the rest was refused: .*sms_failed/, reports.sole)
+  end
+
+  test "limit_reached on part 2 of an answer back reports a refused Error and notes the refusal to the agent without retrying" do
+    called "screen_link", { "link" => LINK, "expiresAt" => 10.minutes.from_now.iso8601 }
+
+    with_local_voipms({ status: "success", sms: 1 }, { status: "limit_reached" }, { status: "limit_reached" }, { status: "limit_reached" }) do |requests|
+      report = assert_error_reported(DurableAssistants::Voipms::Error) { answer_back }
+
+      assert report.handled
+      assert report.error.exhausted?
+      assert report.error.partial?
+      assert_equal 1, report.error.sent_parts
+      assert_equal [ :refused, "limit_reached" ], [ report.error.reason, report.error.status ]
+      assert_equal 2, requests.size, "part 1 once, part 2 once; no retries after limit_reached"
+      assert_equal 1, reports.size
+      assert_match(/1 of the parts of your answer texted back to #{CELL} went, and the rest was refused: .*limit_reached/, reports.sole)
+      assert_includes reports.sole, "texts can't go until tomorrow"
+      assert_no_match(/may or may not have gone/, reports.sole)
+    end
   end
 
   private

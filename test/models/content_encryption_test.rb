@@ -26,12 +26,12 @@ class ContentEncryptionTest < ActiveSupport::TestCase
     Dispatch => { sender: "sender@example.test" },
     Document::Version => { body: "Écrire 🐈" },
     Document => { title: "Private canvas title" },
-    HeldEmail => { error: "Synthetic send failure" },
     Helper => { task: "Private task", answer: "Private answer", calls: [ { "text" => "Private result" } ], messages: [ { "text" => "Private message" } ] },
     Invocation => { result: { "text" => "Private result" }, preview: { "to" => "recipient@example.test" } },
     McpServer => { tools: [ { "description" => "Private tool" } ], refresh_error: "Synthetic connector detail", args: [ "--private" ],
       oauth_state: "made-up-oauth-state", url: "https://connector.example.test/private", command: "example-private-command" },
     Note => { key: "private-note" },
+    MemoryLine => { key: "private-memory" },
     PaymentRequest => { payee: "Test payee", checkout_url: "https://checkout.example.test/private", reason: "Private reason",
       approval_url: "https://checkout.example.test/approve", decided_by: "Test person", failure: "Synthetic payment detail" },
     Prompt => { description: "Private description", body: "Private prompt" },
@@ -45,6 +45,7 @@ class ContentEncryptionTest < ActiveSupport::TestCase
     Skill::BundledFile => { content: "script\x00\xFF".b },
     Skill => { description: "Private résumé", body: "Private skill" },
     TelegramBot => { chats: { "-123" => "Private chat" } },
+    TelegramMessage => { files: [ "BQACAgQAAx0-made-up-file-id-0123456789abcdef" ] },
     User => { name: "Test person" },
     Workflow::Step => { task: "Private task", context: "Private context", answer: "Private answer", reason: "Private reason" },
     Workflow => { name: "Private workflow", steps: [ { "task" => "Private step" } ], context: "Private context" },
@@ -60,11 +61,12 @@ class ContentEncryptionTest < ActiveSupport::TestCase
 
   # Bodies of what a person and their assistant say, by message, email, text,
   # Telegram and note: sealed on every write, and still read as plaintext from
-  # a row written before (SealContentBodiesJob seals those) or by a process on
-  # the release before, which writes plaintext.
+  # a row written before or by a process on the release before, which writes
+  # plaintext.
   SEALED_CONTENT = {
     Message => { content: "Private message", thinking: "Private reasoning", calls: [ { "text" => "Private output" } ], sender: "Message sender" },
     Note => { body: "Remember this" },
+    MemoryLine => { body: "Remember this too" },
     TelegramMessage => { sender: "Test sender", text: "Private Telegram message" }
   }.freeze
 
@@ -95,8 +97,7 @@ class ContentEncryptionTest < ActiveSupport::TestCase
     Agent::VoiceCall::Report => { transcript: "Synthetic caller words", summary: "Synthetic call summary",
       diagnostics: { "generations" => { "41" => { "speech" => [ 42, 1 ] } } } },
     Invocation => { saved_sign_in_check: { "challenge" => "ab" * 32 } },
-    OutboundCall => { purpose: "Synthetic call purpose", transcript: [ { "at" => 0, "speaker" => "other", "words" => "Synthetic words" } ] },
-    User => { address: "100 Queen St W, Toronto, ON M5H 2N2" }
+    OutboundCall => { purpose: "Synthetic call purpose", transcript: [ { "at" => 0, "speaker" => "other", "words" => "Synthetic words" } ] }
   }.freeze
 
   # A model declaring content, as the models do once each is listed above.
@@ -161,6 +162,7 @@ class ContentEncryptionTest < ActiveSupport::TestCase
         assert_equal value, record[column], column
         record.public_send("#{column}_will_change!")
       end
+      next if record.readonly? # a memory line is never saved again
       record.save!(validate: false)
       samples.each { |column, value| assert_plaintext value, record, column }
     end
@@ -181,6 +183,7 @@ class ContentEncryptionTest < ActiveSupport::TestCase
         assert_equal value, record[column], column
         record.public_send("#{column}_will_change!")
       end
+      next if record.readonly? # a memory line is never saved again
       record.save!(validate: false)
       samples.each { |column, value| assert sealed?(raw(record, column)), "#{model}.#{column} is sealed when saved again" }
     end
@@ -215,7 +218,7 @@ class ContentEncryptionTest < ActiveSupport::TestCase
 
   test "exact lookups find deterministic values a sealing release wrote" do
     pairs = SAMPLES.flat_map { |model, samples| samples.filter_map { |column, value| [ model, column, value ] if encryption(model, column).deterministic? } }
-    assert_equal 11, pairs.size
+    assert_equal 12, pairs.size
     pairs.each do |model, column, value|
       record = example(model)
       store(record, column, seal(model, column, value))
@@ -248,10 +251,10 @@ class ContentEncryptionTest < ActiveSupport::TestCase
   test "search, previews and documents read sealed and plaintext notes, messages and titles" do
     agent = create_user.agents.sole
     conversation = create_conversation(agent)
-    sealed = agent.notes.create!(key: "sealed-note", body: "Rare sealed words")
-    store(sealed, :key, seal(Note, :key, "sealed-note"))
-    store(sealed, :body, seal(Note, :body, "Rare sealed words"))
-    plain = agent.notes.create!(key: "plain-note", body: "made-up")
+    sealed = agent.memory_lines.remember("sealed-note", "Rare sealed words")
+    store(sealed, :key, seal(MemoryLine, :key, "sealed-note"))
+    store(sealed, :body, seal(MemoryLine, :body, "Rare sealed words"))
+    plain = agent.memory_lines.remember("plain-note", "made-up")
     store(plain, :body, "Rare plain words") # as a row from before sealing
     assert_equal %w[ plain-note sealed-note ], call(conversation, "list_notes", query: "rare")[:notes].pluck(:key).sort
     assert_equal "Rare sealed words", call(conversation, "list_notes", query: "sealed-note")[:notes].first[:body]
@@ -340,7 +343,6 @@ class ContentEncryptionTest < ActiveSupport::TestCase
       when "Workspace::MailDomain" then { workspace_id: example(Workspace).id, domain: "example.test", smtp_host: "mail.example.test", vault_entry: "mail" }
       when "Answer" then { invocation_id: example(Invocation).id, decided_by_id: example(User).id }
       when "Dispatch" then { invocation_id: example(Invocation).id, key: "test-dispatch", tool_name: "test_tool", fingerprint: "fingerprint" }
-      when "HeldEmail" then { invocation_id: example(Invocation).id, conversation_id: example(Conversation).id, send_at: Time.current }
       when "Helper" then { conversation_id: example(Conversation).id, call_id: "helper" }
       when "Message" then { conversation_id: example(Conversation).id, entry_id: 1, entry_key: "1", role: "user" }
       when "Share" then { user_id: example(User).id }
@@ -348,6 +350,7 @@ class ContentEncryptionTest < ActiveSupport::TestCase
       when "Workspace::Import" then { workspace_id: example(Workspace).id, source_digest: "digest", source_version: "20261120020000" }
       when "Agent::Revision" then { agent_id: example(Agent).id, model: "local/stand-in" }
       when "Document", "Note" then { agent_id: example(Agent).id }
+      when "MemoryLine" then { agent_id: example(Agent).id, kind: "note" }
       when "Document::Version" then { document_id: example(Document).id, number: 1, author: "person" }
       when "Prompt", "Skill" then { agent_id: example(Agent).id, name: "test-command" }
       when "Routine" then { agent_id: example(Agent).id, schedule: "0 * * * *" }

@@ -17,9 +17,14 @@ module Agents
       if moved
         manager = @agent.manager
         @notice = manager ? "#{@agent} now reports to #{manager}." : "#{@agent} is now at the top level."
-        respond_to do |format|
-          format.turbo_stream
-          format.html { redirect_to conversations_path, status: :see_other, notice: @notice }
+        if turbo_frame_request?
+          respond_to do |format|
+            format.turbo_stream
+            format.html { redirect_to conversations_path, status: :see_other, notice: @notice }
+          end
+        else
+          flash[:notice] = @notice
+          refresh_or_redirect_to conversations_path, status: :see_other
         end
       elsif @agent.errors.any?
         @agent.parent_id = @agent.parent_id_in_database

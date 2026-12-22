@@ -38,6 +38,23 @@ class ApprovalSettingsHistoryTest < ActionDispatch::IntegrationTest
     assert_select "#approval_changes time[datetime='#{@now.iso8601}']", count: 1
   end
 
+  test "a change names the verified address it was made under, and a person since deleted as such" do
+    # Signed in again elsewhere under a new address, the person's older session still carries the address it verified.
+    @owner.update!(email: "renamed@example.com")
+    patch agent_path(@agent), params: { agent: { asks_every_email: "1" } }
+    member = create_user(name: "Orchard Member", email: "member@example.com")
+    @workspace.memberships.create!(user: member, role: "member")
+    sign_in_via_ajent(subject: member.oidc_sub, email: member.email, name: member.name)
+    patch agent_path(@agent), params: { agent: { asks_every_email: "0" } }
+    member.destroy!
+
+    sign_in_via_ajent(email: "renamed@example.com", name: "Orchard Owner")
+    get agent_permissions_path(@agent)
+    assert_select "#approval_changes li", count: 2
+    assert_select "#approval_changes li", text: /Off → On.*operator@example\.com/m
+    assert_select "#approval_changes li", text: /On → Off.*Deleted person/m
+  end
+
   test "unchanged, invalid, locked and unrelated saves create no history" do
     assert_no_difference -> { @workspace.approval_changes.count } do
       patch agent_path(@agent), params: { agent: { asks_every_email: "0", asks_every_text: "1" } }

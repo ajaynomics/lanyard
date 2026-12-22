@@ -10,8 +10,6 @@ class Skill::BundledFile < ApplicationRecord
 
   validates :path, presence: true, uniqueness: { scope: :skill_id }
 
-  def text? = Skill::Folder.text?(content)
-
   # Git's name for these bytes, as a tree on GitHub lists them: an update
   # fetches only the files whose name changed (Skill::Github).
   def git_sha = Skill::Folder.git_sha(content)

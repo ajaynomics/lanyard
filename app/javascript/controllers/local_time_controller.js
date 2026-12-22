@@ -3,15 +3,32 @@ import { Controller } from "@hotwired/stimulus"
 // A <time> in the reader's own zone and words, as Messages writes it:
 // "Today 9:41 AM", "Yesterday 9:41 AM", "Tuesday 9:41 AM", "Nov 2, 9:41 AM".
 // "short" is a list's (ConversationsHelper#list_time): "now", "4m", "3h", "Tue", "Nov 4", "11/4/25".
+const liveShort = new Set()
+let ticker
+
+const tickShort = () => {
+  if (document.hidden) return
+  for (const controller of liveShort) controller.render()
+}
+
 export default class extends Controller {
   static values = { format: String }
 
   connect() {
     this.render()
-    if (this.formatValue === "short") this.ticker = setInterval(() => this.render(), 30_000)
+    if (this.formatValue === "short") {
+      liveShort.add(this)
+      ticker ||= setInterval(tickShort, 30_000)
+    }
   }
 
-  disconnect() { clearInterval(this.ticker) }
+  disconnect() {
+    liveShort.delete(this)
+    if (liveShort.size === 0 && ticker) {
+      clearInterval(ticker)
+      ticker = null
+    }
+  }
 
   render() {
     const at = new Date(this.element.getAttribute("datetime"))

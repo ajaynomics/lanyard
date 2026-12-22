@@ -8,8 +8,12 @@ module Conversation::Archivable
     scope :active, -> { where(archived_at: nil) }
   end
 
+  # Its Sprite stops, its files kept, and wakes at its next message; work still
+  # running there is untouched (ComputerStopJob).
   def archive
     update!(archived_at: Time.current)
+    arguments, options = agent.computer&.stop_arguments([ durable_id ].compact)
+    ComputerStopJob.perform_later(agent, *arguments, **options) if arguments
   end
 
   # Every message, the person's or anyone's (Conversation#submit), unarchives,

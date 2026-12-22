@@ -31,7 +31,7 @@ class ConversationsController < ApplicationController
       format.json do
         agents = reach.conversations.threads.active.includes(:agent).sorted_by("recent").limit(Conversation::PER_PAGE)
         render json: { agents: agents.map { { conversation_id: it.id, name: it.agent.to_s } },
-          approvals: reach.invocations.waiting_for_approval.map { Invocation::Card.new(it) } }
+          approvals: reach.invocations.waiting_for_approval.map { Invocation::Card.new(it, person: Current.user) } }
       end
     end
   end
@@ -48,7 +48,7 @@ class ConversationsController < ApplicationController
     # Opened, it is read. Turbo fetching it ahead of a click is not opening it,
     # but the click then shows that page without asking again, so the page
     # reads it once shown (reading_controller).
-    @fetched_ahead = request.headers["X-Sec-Purpose"] == "prefetch"
+    @fetched_ahead = prefetch_request?
     @conversation.read! unless @fetched_ahead
     @page = Conversation::Page.new(@conversation)
     @groups = Workspace::Group.of(Current.user)
@@ -68,7 +68,7 @@ class ConversationsController < ApplicationController
 
       key = "agents_lens_#{Current.user.id}"
       requested = params[:lens].presence_in(LENSES)
-      if requested && !turbo_frame_request? && request.headers["X-Sec-Purpose"] != "prefetch" && !params[:workspace_id]
+      if requested && !turbo_frame_request? && !prefetch_request? && !params[:workspace_id]
         cookies.permanent[key] = { value: requested, httponly: true, same_site: :lax }
       end
       requested || cookies[key].presence_in(LENSES) || "cards"

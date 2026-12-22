@@ -1,6 +1,7 @@
 <%# The address holds the search, sort and filter. The results change without replacing the field. In the phone app
     its own search bar types into the field (native--search); without that component the field stays (native.css). -%>
 <%# locals: (list:, search_agents:) -%>
+<%= javascript_import_module_tag "filters" %>
 <%= form_with url: conversations_path, method: :get, class: "conversation-filters", role: "search",
       data: { controller: "filters native--search", action: "submit->filters#cancelSearch native--search:queried->native--search#type",
         turbo_frame: "agent_results", turbo_action: "advance" } do |form| %>

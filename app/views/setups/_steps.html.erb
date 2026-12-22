@@ -1,0 +1,14 @@
+<%# Where she is in setup (SetupsController): this step's number, and every step as a short list, done ones marked.
+    One step alone needs neither. -%>
+<%# locals: (steps:, step:) -%>
+<% if steps.size > 1 %>
+  <% content_for :head, stylesheet_link_tag("setup") %>
+  <nav class="setup__progress" aria-label="Setup">
+    <p class="setup__count">Step <%= step + 1 %> of <%= steps.size %></p>
+    <ol class="setup__steps">
+      <% steps.each_with_index do |name, index| %>
+        <%= tag.li name, data: { done: (true if index < step) }, aria: { current: ("step" if index == step) } %>
+      <% end %>
+    </ol>
+  </nav>
+<% end %>

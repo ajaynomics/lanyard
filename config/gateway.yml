@@ -4,6 +4,9 @@
 # gateway's models, which no other workspace's agents use.
 <% ids = Rails.app.creds.option(:gateway, :workspace_ids).to_s.split(",").map(&:strip).compact_blank.uniq %>
 <% raise ArgumentError, "GATEWAY__WORKSPACE_IDS must be workspace ids, comma-separated, or blank" unless ids.all? { it.match?(/\A[1-9][0-9]{0,18}\z/) } %>
+<% header = (ENV["GATEWAY_HEADER"].presence || "apikey").strip %>
+<% raise ArgumentError, "GATEWAY_HEADER must be a valid header name, never x-api-key or Authorization" unless header.match?(/\A[a-z0-9-]{1,64}\z/i) && !header.downcase.in?(%w[ x-api-key authorization ]) %>
 shared:
   # Blank: none.
   workspace_ids: <%= ids.to_json %>
+  header: <%= header.to_json %>

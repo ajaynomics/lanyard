@@ -57,6 +57,7 @@ class Conversation::Handover
       held.each_index.map { said(answer[it].to_h) }
     rescue DurableAssistants::PiDurable::Client::Error, KeyError => error
       Rails.logger.warn("#{@task.capitalize} files not saved for conversation #{@conversation.id}: #{error.class.name} #{error.try(:category)}")
+      Rails.error.report(error, handled: true, context: { conversation_id: @conversation.id, task: @task })
       held.map { { "saved" => nil, "note" => unreachable(error.try(:category)) } }
     end
 

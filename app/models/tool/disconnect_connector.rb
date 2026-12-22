@@ -1,13 +1,13 @@
 # Signs one of the agent's connectors out, as its page's Sign out does
 # (Connectors::SignInsController): its tokens go, its settings stay, and a
-# link from link_to_connect connects it again. It cuts the owner off from a
-# service of theirs, so the owner approves every one, never "Always", even
-# where the install approves everything.
+# link from link_to_connect connects it again. Any person who may answer the
+# agent's cards approves every one, never "Always", unless the workspace
+# approves everything, where it runs unasked.
 class Tool::DisconnectConnector < Tool
   description "Disconnect one of your connectors: its sign-in ends and its tools go until your owner connects it again " \
-    "(link_to_connect). Your owner approves it first, every time."
+    "(link_to_connect). A person approves it first, every time, unless your workspace approves everything."
   argument :name, :string, min_length: 1, max_length: 200, description: "The connector's name, as your tools name it (mcp__<name>__...)."
-  asks :approval, even_approving_everything: true
+  asks :approval, every_time: true
 
   def refusal
     connector = self.connector

@@ -13,6 +13,9 @@ class FakeAjent
   URLS = %r{\Ahttps?://www\.example\.com/(\.well-known/openid-configuration|oidc/)}
 
   attr_accessor :claims
+  # The nonce the ID token carries, when a test needs it to be another
+  # sign-in's than the one the code was asked for with.
+  attr_accessor :token_nonce
 
   def initialize(sub: "sub-maya", email: "operator@example.com", name: "Maya", email_verified: true)
     oidc = Rails.application.config.x.oidc
@@ -74,7 +77,7 @@ class FakeAjent
       return json({ error: "invalid_grant", error_description: "PKCE failed" }, 400) unless challenge == grant["code_challenge"]
 
       now = Time.current.to_i
-      id_token = JSON::JWT.new(iss: @issuer, sub: @claims[:sub], aud: @client_id, iat: now, exp: now + 300, nonce: grant["nonce"])
+      id_token = JSON::JWT.new(iss: @issuer, sub: @claims[:sub], aud: @client_id, iat: now, exp: now + 300, nonce: token_nonce || grant["nonce"])
       id_token.kid = "sub-key-1"
       access_token = "token-#{@counter += 1}"
       @access[access_token] = true

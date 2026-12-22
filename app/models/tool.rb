@@ -35,8 +35,10 @@ class Tool
     # "others"): what goes out in the person's own name, as an iMessage from
     # their phone.
     # even_approving_everything: true when it asks even where the workspace's
-    # policy approves everything (Workspace::ApprovalPolicy): a routine, a
-    # connector's mail send and event delete (McpServer::Google).
+    # policy approves everything (Workspace::ApprovalPolicy): there only an
+    # outside message, an invitation and what one person
+    # alone may allow still ask, and a connector's mail send
+    # and event delete (McpServer::Google).
     def asks(kind = nil, always: true, every_time: false, even_approving_everything: false)
       return @asks unless kind
       every_time ||= even_approving_everything
@@ -164,6 +166,8 @@ class Tool
   # Whether its card shows what the call will do, fetched from outside, rather
   # than its arguments, and binds the approval to it (Invocation#fetch_preview).
   def previews? = false
+  # Whether Allow waits until the preview loads and carries a digest.
+  def preview_required? = previews?
 
   # Whether a person answers first; a tool may decide by its arguments (Tool::SendEmail).
   def asks = self.class.asks
@@ -189,10 +193,6 @@ class Tool
   def even_approving_everything? = self.class.even_approving_everything?
   def always_with_recipients? = self.class.always_with_recipients?
   def reaches_others? = self.class.reaches_others?
-  # Whether this call reaches someone outside the workspace, which asks under
-  # "Ask before what reaches other people": what reaches others, unless the
-  # tool knows this call stays inside (Tool::ConcourseSend).
-  def reaches_outsiders? = reaches_others?
   def changes_itself? = self.class.changes_itself?
   def sets_routines? = self.class.sets_routines?
   def always_label = "Always with #{recipients.to_sentence}"

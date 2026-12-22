@@ -27,8 +27,7 @@ cannot reach another account's paths.
 
 With her own mailbox (docs/email.md, "Her own mailbox"), her account is
 on the mail host instead: her mailbox's address (`agent-<id>@MAIL__DOMAIN`)
-and password, at her home `MXROUTE__CALDAV_URL`
-(`https://dav.mxroute.com/%{address}/` unless set). One calendar there holds
+and password, at her home `https://dav.mxroute.com/<address>/`. One calendar there holds
 her events and reminders, made with the mailbox (MKCALENDAR); one there
 already (MXroute answers 409) is kept. `CALDAV__URL` need not be set for her.
 
@@ -176,8 +175,9 @@ a saved sign-in, as for its own server.
   read-only server alone gives the agent the calendar tools.
 - **Nothing is written there.** `calendar_save_event`, `calendar_save_task`
   and `calendar_delete` refuse a read-only list before anything is read or
-  sent, and the client (`DurableAssistants::Caldav::ReadOnly`) refuses a save
-  or delete there whatever asks.
+  sent (a delete before anyone is asked to allow it), and the client
+  (`DurableAssistants::Caldav::ReadOnly`) refuses a save or delete there
+  whatever asks.
 - **How far it reaches, and the password,** as for its own server
   (`Caldav::Home`); its saved sign-in is never filled into a browser.
 - One read-only server per host, since its lists are named for it.
@@ -190,14 +190,14 @@ a saved sign-in, as for its own server.
 | `calendar_find` | Events between two times (two weeks from now by default), or tasks by whether they're done and when they're due, in one list or all; optionally only those mentioning some words. An event shows whether it is free or busy; a task, its place and whether it fires on arriving or leaving. Each shows its alarms at a time: so many minutes before or after its start, end or (a task) due time, or at a moment, with the alarm's action. |
 | `calendar_save_event` | Adds an event, or changes one: only what the agent names changes. Repeats, a reminder, attendees, free or busy. |
 | `calendar_save_task` | Adds a task, or changes, completes or reopens one. A reminder at a time, a reminder on arriving at or leaving a saved place, or both. |
-| `calendar_delete` | Deletes an event (a repeating one entirely) or a task. |
+| `calendar_delete` | Deletes an event (a repeating one entirely) or a task, once the person allows it ("What asks first"). |
 
 Times are in the agent's time zone (its Settings) unless the agent gives an
 offset, and are written with that zone, so a weekly event keeps its hour
 across a change of daylight saving time. A date alone is all day.
 
 The server expands a repeating event into its occurrences within the range
-asked for; Rails expands only what it does not (alarms, below). Changing or deleting by id
+asked for, except for the alarm read, which Rails expands itself (alarms, below). Changing or deleting by id
 acts on the whole series. Radicale before 3.9.0 matches a non-repeating event
 with a time zone by its local time read as UTC, so `calendar_find` asks for 14
 hours more on each side and keeps what overlaps the range itself
@@ -208,8 +208,8 @@ hours more on each side and keeps what overlaps the range itself
 A reminder that comes due on an event or a task in a list the agent **owns**
 is mailed to the agent's own address: "Reminder:" and the item's title as the
 subject, and when it starts or is due, its notes and its id and list in the
-body. It comes from the install's do-not-reply address (`MAIL__ALARMS_FROM`, else
-`no-reply@MAIL__DOMAIN`), through the install's SMTP server, never from the
+body. It comes from the install's do-not-reply address
+(`no-reply@MAIL__DOMAIN`), through the install's SMTP server, never from the
 agent's own address, whose mail is dropped as its own. It carries a token the
 install signs for that agent alone (`X-Agent-Alarm`), so mail dressed as an
 alarm, from any sender or with any Message-ID, is automated mail like any
@@ -243,6 +243,13 @@ with no address to mail gets no alarms.
   alarm that fired then went, so a failed send is retried alone. Its
   first read starts then. After downtime it reads back at most a day, and
   what came due more than ten minutes ago arrives in one message.
+- **One slow list.** Each list is read on its own, with the 15-second
+  timeout. One the server does not answer in time holds back only its own
+  alarms: it keeps the moment it is read again from (`alarm_lists_held`),
+  the log says so at error level (agent, list and error class), and every
+  other list's alarms still go and move `alarms_read_until` on. When it
+  answers again, its alarms since then go, still at most a day back. A held
+  list's older alarm never moves `alarms_read_until` back.
 - **Once.** A read of an agent at a time. A message's Message-ID is the
   alarm's own, keyed on the `VALARM` (its UID, else its place on the item)
   and the occurrence it fires for (its `RECURRENCE-ID`, else its start): each
@@ -257,9 +264,13 @@ with no address to mail gets no alarms.
   keep "no alarm" and how `calendar_save_task` keeps `alarm_minutes: -1`,
   fires nothing, and a task carrying one is not reminded at its due time. A
   task that is done or cancelled, or a cancelled event, reaches nobody, and
-  a reminder for a place fires there, not at a time (above).
-- **Repeats.** The server expands a repeating event into its occurrences. A
-  repeat it leaves alone, as it does a task's, is expanded here (IceCube),
+  a reminder for a place fires there, not at a time (above). The task read
+  asks the server for open tasks only (no `COMPLETED` property, RFC 4791
+  7.8.9), so a task list's finished history is skipped at the server rather
+  than read on every run.
+- **Repeats.** The alarm read asks for events as stored, not expanded by the
+  server (one list's expansion took 30 s, past the 15-second read). Every
+  repeat, an event's or a task's, is expanded here (IceCube),
   without its `EXDATE`s; an occurrence moved to an item of its own
   (`RECURRENCE-ID`) fires at its new time only. An item may start at most
   eight days after its alarm.
@@ -329,8 +340,8 @@ at its first comma, so the stored place keeps its latitude and loses its
 longitude. An install running it mounts a small patch
 (`test/radicale/sitecustomize.py`) on Radicale's `PYTHONPATH`. A place
 without both is not learned. `test/integration/radicale_location_test.rb`
-checks the round trip against a throwaway Radicale when `RADICALE_URL` is set;
-it says how to start one.
+checks the round trip against recorded Radicale 3.8.0 responses
+(`test/fixtures/files/radicale/location/`).
 
 ## What asks first
 
@@ -349,9 +360,14 @@ To know who that is, the event is read before anyone is asked; if it cannot
 be read, the call asks anyway.
 
 An event with no guests, a task, and an event someone else organises mail
-nobody, so they ask nothing and run at once, as everything else in the
-agent's own calendars and its linked calendar does. `APP__APPROVALS=allow`
-lets it all run.
+nobody, so adding or changing one asks nothing and runs at once, as everything
+else in the agent's own calendars and its linked calendar does.
+`APP__APPROVALS=allow` lets that run.
+
+**Every delete asks the person, every time**, even where everything is
+approved, as a Google connector's deletes do (`McpServer::Google::EVERY_TIME`):
+a task, an event with no guests and an event someone else organises too. One
+that cancels with guests says so on its card.
 
 ## Invitations
 

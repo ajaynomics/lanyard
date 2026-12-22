@@ -29,7 +29,8 @@ Cancel where the path configuration says `close: cancel` (a form, `/new` and
 A page that fails shows the app's own error screen (`ErrorScreen`) with Try
 again, which loads it afresh; only a 401 opens the sign-in sheet
 (`SessionGate`). Fresh tabs whose first page neither loads nor fails within 15
-seconds get the same screen (`FirstVisitWatch`).
+seconds get the same screen (`FirstVisitWatch`), which goes if the page loads
+after all.
 Only the selected tab loads until another is chosen. A pushed thread hides
 the tab bar, so its composer sits at the foot.
 
@@ -59,6 +60,16 @@ through the `session` component (`native/session_controller`, event
 cookies, tells the Watch and starts its tabs afresh, whose first page's 401
 opens the sign-in sheet. A sign-out that never reached Rails tells the app
 nothing: the person is still signed in, and sees so.
+
+The provider's session is the sign-in sheet's, in Safari's cookies, which the
+app's web view cannot reach, so Rails cannot end it from the web view. Before
+the fresh tabs, the app opens the same sheet at `/native_sign_out/new`
+(`NativeSignIn.signOut`), which goes on to the provider's logout with this
+app's client and comes back to `/native_sign_out`, which hands the sheet back to
+the app (`<scheme>://signed-out`). The next sign-in then asks for the
+provider's password. iOS asks first, in its own alert, as it does for signing
+in; if the person declines, or the provider cannot be reached, only the app is
+signed out.
 
 The statuses change in their sheets, in iOS's Settings or on the Watch, so the
 page follows `Current.user, :settings`, which a notifications token, a reported
@@ -167,7 +178,7 @@ component (`html[data-bridge-components]`).
 | `bridge--menu` | core | A thread's actions as the bar's menu |
 | `bridge--share` | core | Share link, from that menu |
 | `bridge--form` | core | A form's submit in the sheet's bar |
-| `bridge--toast` | the app's (`NoticeComponent`), in place of core's | Flash messages as native toasts VoiceOver reads and UI tests find |
+| `bridge--toast` | the app's (`NoticeComponent`), in place of core's, from the app's controller (`native/toast_controller`), which sends the flash's kind | Flash messages as native toasts VoiceOver reads and UI tests find: a notice goes after four seconds, an alert stays until tapped, as on the web |
 | `bridge--haptic` | core | A haptic on each answer and toast |
 | `alert` (from `native.js`) | core | `data-turbo-confirm` as iOS's own alert |
 | `bridge--notification-token` | Pro, or the app's fallback | Turning on notifications (Settings, Notifications) |
@@ -219,9 +230,9 @@ already use the approved brand AppIcon. A push does not set a different icon,
 and this app has no notification extension.
 
 In browsers, the service worker supplies a color notification icon and a
-separate transparent monochrome badge image. `APP__WEB_PUSH_ICON=ak` selects
-the approved brand mark for both, independent of the app's display name.
-Without that explicit setting, the color image stays in the install's accent
+separate transparent monochrome badge image. `APP__ICON=ak`, the setting that
+makes the app's icon the approved brand mark, selects it for both,
+independent of the app's display name. Without it, the color image stays in the install's accent
 and the badge uses the default mark. The Web Badging API count and manifest
 are unchanged. Some platforms, including Apple devices, choose the installed
 web app icon themselves. These surfaces are not yet checked on device.
@@ -287,7 +298,9 @@ The web's Web Push stays for browsers. The app uses Apple's push service:
    card: the version the notice named, never a long card allowed, never
    Always. What Rails confirms says nothing; anything else is a notice of
    its own, "Not done", whose tap opens the card or the thread
-   (`docs/design.md`, "A notice's buttons").
+   (`docs/design.md`, "A notice's buttons"). A confirmed decision sets the
+   icon's badge from the count of cards still waiting that Rails' answer
+   carries (`waiting`), or one fewer without it, with no page loaded.
 3. The app's Sign out (`DELETE /sign_out.json`, `phone=forget`) revokes the
    Watch's tokens and forgets this phone's device token.
 

@@ -154,7 +154,9 @@ class CalendarInvitesTest < ActionDispatch::IntegrationTest
     invocation = @conversation.invocations.find_by!(call_id: "c2")
     assert invocation.awaiting_person?, "a delete that mails an outside guest waits"
     assert_equal [ GUEST ], invocation.recipients
-    assert_equal "Delete Site visit and email a cancellation to #{GUEST}?", invocation.approval_title
+    assert_equal "Delete “Site visit” and email a cancellation to #{GUEST}?", invocation.approval_title
+    perform_enqueued_jobs(only: InvocationPreviewJob)
+    assert_equal [ GUEST ], invocation.reload.preview.fetch("guests"), "the card keeps who the cancellation goes to"
     assert_empty ActionMailer::Base.deliveries
     assert_equal 1, @items["calendar"].size, "and the event is still there"
 
@@ -162,6 +164,155 @@ class CalendarInvitesTest < ActionDispatch::IntegrationTest
     run_call("c2", "calendar_delete", "list" => "calendar", "id" => saved[:id])
     assert_empty @items["calendar"]
     assert_equal "Cancelled: Site visit", ActionMailer::Base.deliveries.sole.subject
+  end
+
+  # A delete on one of the agent's own lists goes as its workspace's policy says; on a
+  # list it only shares, or one whose owner can't be told, it asks every time, even where everything is approved.
+  test "a delete with no guests on her own list runs unasked where everything is approved, and mails nobody" do
+    @agent.workspace.update!(approval_policy: "everything")
+    saved = save("c1", EVENT)[:result][:saved]
+
+    run_call("c2", "calendar_delete", "list" => "calendar", "id" => saved[:id])
+
+    assert_not @conversation.invocations.find_by!(call_id: "c2").awaiting_person?, "no card under Approve everything"
+    assert_empty @items["calendar"]
+    assert_empty ActionMailer::Base.deliveries, "nobody to cancel with"
+  end
+
+  test "a delete on her own list still waits under a policy that asks, as that policy says" do
+    [ [ "others", "c2" ], [ nil, "c3" ] ].each do |policy, call_id|
+      @agent.workspace.update!(approval_policy: policy)
+      saved = save("c1#{call_id}", EVENT)[:result][:saved]
+
+      assert_equal "waiting", run_call(call_id, "calendar_delete", "list" => "calendar", "id" => saved[:id])[:status], "policy #{policy.inspect}"
+      assert @items["calendar"].key?(saved[:id]), "the event is still there under #{policy.inspect}"
+    end
+  end
+
+  test "a delete on a list shared with her, or one named that isn't hers, waits for a person, even where everything is approved" do
+    @agent.workspace.update!(approval_policy: "everything")
+    share_caldav_list("robin-tasks")
+    caldav_put("robin-tasks", "t1", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VTODO\r\nUID:t1\r\nSUMMARY:Robin's errand\r\nEND:VTODO\r\nEND:VCALENDAR\r\n".dup)
+
+    assert_equal "waiting", run_call("c1", "calendar_delete", "list" => "robin-tasks", "id" => "t1")[:status]
+    assert_equal "waiting", run_call("c2", "calendar_delete", "list" => "not-a-list", "id" => "t1")[:status]
+    assert @items["robin-tasks"].key?("t1"), "Robin's task is still there"
+  end
+
+  test "a delete on her own list waits, even where everything is approved, when the server can't say whose lists are whose" do
+    @agent.workspace.update!(approval_policy: "everything")
+    saved = save("c1", EVENT)[:result][:saved]
+    stub_request(:propfind, %r{\A#{Regexp.escape(CaldavTestHelper::URL)}}).to_return(status: 503)
+
+    assert_equal "waiting", run_call("c2", "calendar_delete", "list" => "calendar", "id" => saved[:id])[:status]
+    assert @items["calendar"].key?(saved[:id]), "the event is still there"
+  end
+
+  # Under Approve everything a save or a delete that emails a guest outside the workspace asks,
+  # as an outside message does; one that emails nobody outside it runs unasked. An Always with that guest still covers it.
+  test "where everything is approved, a save that invites a guest outside the workspace waits for a person; inviting only her runs" do
+    @agent.workspace.update!(approval_policy: "everything")
+
+    assert_equal "waiting", run_call("c1", "calendar_save_event", EVENT.merge("invite" => [ GUEST ]))[:status]
+    assert @conversation.invocations.find_by!(call_id: "c1").awaiting_person?
+    assert_empty ActionMailer::Base.deliveries, "no invitation yet"
+
+    run_call("c2", "calendar_save_event", EVENT.merge("title" => "Desk time", "invite" => [ @maya.email ]))
+    assert_not @conversation.invocations.find_by!(call_id: "c2").awaiting_person?, "a member of the workspace is no outside guest"
+  end
+
+  test "where everything is approved, a delete on her own list that cancels with a guest outside the workspace waits for a person" do
+    @agent.workspace.update!(approval_policy: "everything")
+    saved = save("c1", EVENT.merge("invite" => [ GUEST ]))[:result][:saved]
+    ActionMailer::Base.deliveries.clear
+
+    assert_equal "waiting", run_call("c2", "calendar_delete", "list" => "calendar", "id" => saved[:id])[:status]
+    assert_equal [ GUEST ], @conversation.invocations.find_by!(call_id: "c2").recipients
+    assert_equal 1, @items["calendar"].size, "the event is still there"
+    assert_empty ActionMailer::Base.deliveries
+  end
+
+  # Guests that can't be read may be outside ones, so where everything is approved the call asks, as
+  # Tool::Inviting#asks already does, rather than running and mailing them unasked.
+  test "where everything is approved and the event can't be read, a change naming nobody new and a delete on her own list wait" do
+    @agent.workspace.update!(approval_policy: "everything")
+    saved = save("c1", EVENT.merge("invite" => [ GUEST ]))[:result][:saved]
+    ActionMailer::Base.deliveries.clear
+    stub_request(:get, %r{\A#{Regexp.escape(CaldavTestHelper::URL)}/.*\.ics\z}).to_return(status: 503)
+
+    assert_equal "waiting", run_call("c2", "calendar_save_event", { "list" => "calendar", "id" => saved[:id], "start" => "2026-11-24T16:00" })[:status]
+    assert_equal "waiting", run_call("c3", "calendar_delete", "list" => "calendar", "id" => saved[:id])[:status]
+    assert_empty ActionMailer::Base.deliveries
+    assert @items["calendar"].key?(saved[:id]), "the event is still there"
+  end
+
+  # Pins today's behaviour.
+  # A delete is never "Always" (Tool::CalendarDelete asks even where everything is approved), so an Always with a guest,
+  # given on a save, never covers cancelling with them.
+  test "where everything is approved, an Always with an outside guest on a save does not cover a delete that cancels with them" do
+    @agent.workspace.update!(approval_policy: "everything")
+    saved = save("c1", EVENT.merge("invite" => [ GUEST ]), always: "recipient")[:result][:saved]
+    assert @agent.permissions.exists?(tool_name: "calendar_save_event", recipient: GUEST), "the Always with that guest was kept"
+    ActionMailer::Base.deliveries.clear
+
+    assert_equal "waiting", run_call("c2", "calendar_delete", "list" => "calendar", "id" => saved[:id])[:status]
+    assert_equal [ GUEST ], @conversation.invocations.find_by!(call_id: "c2").recipients
+    assert @items["calendar"].key?(saved[:id]), "the event is still there"
+    assert_empty ActionMailer::Base.deliveries
+  end
+
+  # Guests that can't be read may be outside ones, so where everything is approved the call asks whatever was
+  # granted, an Always with a guest or an Always for every save (Tool::Inviting#mails_outside?).
+  test "where everything is approved and the event can't be read, a change waits despite an Always with its guest and an Always for every save" do
+    @agent.workspace.update!(approval_policy: "everything")
+    first = save("c1", EVENT.merge("invite" => [ GUEST ]), always: "recipient")[:result][:saved]
+    second = save("c2", EVENT.merge("title" => "Walkthrough", "invite" => [ "kim@example.org" ]), always: "agent")[:result][:saved]
+    assert @agent.permissions.exists?(tool_name: "calendar_save_event", recipient: GUEST)
+    assert @agent.permissions.exists?(tool_name: "calendar_save_event", recipient: "")
+    ActionMailer::Base.deliveries.clear
+    stub_request(:get, %r{\A#{Regexp.escape(CaldavTestHelper::URL)}/.*\.ics\z}).to_return(status: 503)
+
+    [ [ "c3", first ], [ "c4", second ] ].each do |call_id, saved|
+      assert_equal "waiting", run_call(call_id, "calendar_save_event", { "list" => "calendar", "id" => saved[:id], "start" => "2026-11-24T16:00" })[:status], call_id
+    end
+    assert_empty ActionMailer::Base.deliveries
+  end
+
+  # Under any other policy an Always for every save is a person's Always for every save: Agent#allows? reaches it, and
+  # Tool::Inviting#mails_outside? reads nothing outside Approve everything, so a change to an event that can't be read
+  # runs unasked.
+  test "where the install asks before anything, an Always for every save runs a change to an event that can't be read" do
+    with_setting(:app, :approvals, "ask") do
+      @agent.workspace.update!(approval_policy: nil)
+      saved = save("c1", EVENT.merge("invite" => [ GUEST ]), always: "agent")[:result][:saved]
+      assert @agent.permissions.exists?(tool_name: "calendar_save_event", recipient: "")
+      stub_request(:get, %r{\A#{Regexp.escape(CaldavTestHelper::URL)}/.*\.ics\z}).to_return(status: 503)
+
+      run_call("c2", "calendar_save_event", { "list" => "calendar", "id" => saved[:id], "start" => "2026-11-24T16:00" })
+      invocation = @conversation.invocations.find_by!(call_id: "c2")
+      assert_not invocation.awaiting_person?, "the Always for every save covers it"
+      assert_nil invocation.approval, "no one was asked"
+    end
+  end
+
+  test "where the install allows everything, a save that invites a guest outside the workspace still runs unasked, as before" do
+    with_setting(:app, :approvals, "allow") do
+      @agent.workspace.update!(approval_policy: nil)
+      run_call("c1", "calendar_save_event", EVENT.merge("invite" => [ GUEST ]))
+    end
+
+    assert_not @conversation.invocations.find_by!(call_id: "c1").awaiting_person?
+    assert_equal [ GUEST ], ActionMailer::Base.deliveries.sole.to
+  end
+
+  test "where everything is approved, an Always with an outside guest covers the next change to that event" do
+    @agent.workspace.update!(approval_policy: "everything")
+    saved = save("c1", EVENT.merge("invite" => [ GUEST ]), always: "recipient")[:result][:saved]
+    ActionMailer::Base.deliveries.clear
+
+    run_call("c2", "calendar_save_event", { "list" => "calendar", "id" => saved[:id], "start" => "2026-11-24T16:00" })
+    assert_not @conversation.invocations.find_by!(call_id: "c2").awaiting_person?
+    assert_equal [ GUEST ], ActionMailer::Base.deliveries.sole.to
   end
 
   test "an Always with that guest covers the next change, which then sends unasked" do
@@ -176,20 +327,20 @@ class CalendarInvitesTest < ActionDispatch::IntegrationTest
     assert_equal [ GUEST ], ActionMailer::Base.deliveries.sole.to
   end
 
-  test "an event with no guests changes and is deleted without asking, and mails nobody" do
+  test "an event with no guests changes without asking, is deleted once allowed, and mails nobody" do
     saved = run_call("c1", "calendar_save_event", EVENT)[:result][:saved]
     assert_nil @conversation.invocations.find_by!(call_id: "c1").asks
 
     run_call("c2", "calendar_save_event", "list" => "calendar", "id" => saved[:id], "title" => "Site visit, moved")
     assert_nil @conversation.invocations.find_by!(call_id: "c2").asks
-    run_call("c3", "calendar_delete", "list" => "calendar", "id" => saved[:id])
-    assert_nil @conversation.invocations.find_by!(call_id: "c3").asks
+    delete_event("c3", saved[:id])
+    assert_equal "approve", @conversation.invocations.find_by!(call_id: "c3").approval&.decision, "it waited for the person"
 
     assert_empty ActionMailer::Base.deliveries
     assert_empty @items["calendar"]
   end
 
-  test "an event someone else organises mails nobody and asks nothing" do
+  test "an event someone else organises mails nobody; it changes unasked and is deleted once allowed" do
     caldav_put "calendar", "theirs-1", <<~ICS.gsub("\n", "\r\n")
       BEGIN:VCALENDAR
       VERSION:2.0
@@ -211,7 +362,12 @@ class CalendarInvitesTest < ActionDispatch::IntegrationTest
     assert_match "ORGANIZER:mailto:chair@example.org", @items["calendar"]["theirs-1"].last
 
     run_call("c2", "calendar_delete", "list" => "calendar", "id" => "theirs-1")
-    assert_nil @conversation.invocations.find_by!(call_id: "c2").asks
+    waiting = @conversation.invocations.find_by!(call_id: "c2")
+    assert waiting.awaiting_person?
+    assert_empty waiting.recipients
+    waiting.approve!(by: @maya)
+    run_call("c2", "calendar_delete", "list" => "calendar", "id" => "theirs-1")
+    assert_not @items["calendar"].key?("theirs-1")
     assert_empty ActionMailer::Base.deliveries, "someone else's meeting is never mailed about from here"
   end
 
@@ -330,6 +486,30 @@ class CalendarInvitesTest < ActionDispatch::IntegrationTest
     assert_match(/wasn't sent again/, done[:result][:invited][:notSent].to_s + done[:result][:invited][:why].to_s)
   end
 
+  test "the same save again sends nothing after another calendar app reorders the guests" do
+    other = "sam@example.org"
+    saved = save("c1", EVENT.merge("invite" => [ GUEST, other ]))[:result][:saved]
+    stored = caldav_item("calendar", saved[:id])
+    event = stored.events.sole
+    event.attendee = event.attendee.reverse
+    caldav_put("calendar", saved[:id], stored.to_ical)
+
+    done = save("c2", EVENT.merge("id" => saved[:id], "invite" => [ GUEST, other ]))
+
+    assert_equal 1, ActionMailer::Base.deliveries.size, "the guests are invited once"
+    assert_match(/wasn't sent again/, done[:result][:invited][:notSent].to_s + done[:result][:invited][:why].to_s)
+  end
+
+  test "making an event repeat invites its guests again" do
+    saved = save("c1", EVENT.merge("invite" => [ GUEST ]))[:result][:saved]
+    ActionMailer::Base.deliveries.clear
+
+    done = save("c2", EVENT.merge("id" => saved[:id], "invite" => [ GUEST ], "repeat" => "FREQ=WEEKLY;BYDAY=TU"))
+
+    assert_equal [ GUEST ], done[:result][:invited][:sent]
+    assert_match "RRULE:FREQ=WEEKLY;BYDAY=TU", calendar_part(ActionMailer::Base.deliveries.sole).decoded
+  end
+
   test "an agent whose only mail is its address here invites from it, and a guest's answer to it comes back" do
     @account.destroy!
     @agent.reload
@@ -380,6 +560,28 @@ class CalendarInvitesTest < ActionDispatch::IntegrationTest
     assert_not_includes @items["calendar"].values.sole.last, "ORGANIZER"
   end
 
+  test "an SMTP 550 refusal saves the event and says plainly that no invitation was emailed" do
+    refusing = Class.new do
+      def initialize(_settings = {}) = nil
+      def settings = {}
+      def deliver!(_mail) = raise(Net::SMTPFatalError, "550 5.1.1 <secret-bcc@example.test>: Recipient address rejected")
+    end
+    ActionMailer::Base.add_delivery_method :refusing_invite, refusing
+    previous = AgentMailer.delivery_method
+    AgentMailer.delivery_method = :refusing_invite
+
+    done = save("c1", EVENT.merge("invite" => [ GUEST ]))
+
+    assert_not done[:isError]
+    assert_equal "Site visit", done[:result][:saved][:title]
+    assert_equal [ GUEST ], done[:result][:invited][:notSent]
+    assert_equal "The mail server refused the address (SMTP 550), so no invitation was emailed. Check the address and tell your person it was not sent.",
+      done[:result][:invited][:why]
+    assert_no_match(/secret-bcc@example\.test|Recipient address rejected/i, done[:result][:invited][:why])
+  ensure
+    AgentMailer.delivery_method = previous if previous
+  end
+
   test "only Gmail inbox provenance lets Google's receiver result apply a reply, never a result below the boundary" do
     saved = save("c1", EVENT.merge("invite" => [ GUEST ]))[:result][:saved]
     uid = "#{saved[:id]}@durable-assistants"
@@ -411,7 +613,86 @@ class CalendarInvitesTest < ActionDispatch::IntegrationTest
     assert_match "was not applied because the sender could not be verified.", @told.last["content"]
   end
 
+  test "an unexpected error applying a calendar answer is not swallowed silently" do
+    @agent.define_singleton_method(:caldav) { raise RuntimeError, "unexpected bug" }
+    raw = DKIM_PASS + RECEIVED + reply_mail(:apple, uid: "ev-1@durable-assistants", from: GUEST, partstat: "ACCEPTED")
+
+    with_setting(:mail, :authserv_id, RECEIVER) do
+      assert_raises(RuntimeError) { deliver(raw) }
+    end
+  end
+
+  test "a calendar answer failure in external lookup is reported to Rails.error while the mail still arrives" do
+    @agent.define_singleton_method(:caldav) { raise DurableAssistants::Passbolt::Error, "vault offline" }
+    raw = DKIM_PASS + RECEIVED + reply_mail(:apple, uid: "ev-2@durable-assistants", from: GUEST, partstat: "ACCEPTED")
+
+    reported = with_setting(:mail, :authserv_id, RECEIVER) do
+      capture_errors { deliver(raw) }
+    end
+
+    assert_equal 1, @told.size
+    matches = reported.select { it[:error].is_a?(DurableAssistants::Passbolt::Error) }
+    assert_equal 1, matches.size
+    entry = matches.sole
+    assert_equal true, entry[:handled]
+    assert_equal :warning, entry[:severity]
+    assert_equal({ agent_id: @agent.id }, entry[:context].slice(:agent_id))
+  end
+
+  test "a non-404 CalDAV failure while reading an event's guests reports to Rails.error while 404 does not" do
+    assert_no_error_reported do
+      receive("c-missing", "calendar_delete", { "list" => "calendar", "id" => "missing-event" })
+    end
+
+    stub_request(:get, "#{CaldavTestHelper::URL}/agent-1/calendar/broken-event.ics")
+      .to_return(status: 503, body: "unavailable")
+    report = assert_error_reported(RuntimeError) do
+      receive("c-broken", "calendar_delete", { "list" => "calendar", "id" => "broken-event" })
+    end
+
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Caldav::Error"
+    assert_equal({ agent_id: @agent.id }, report.context.except(:rails, :controller, :job))
+  end
+
+  # GlitchTip 2572 (Lanyard): a delete of a task already gone was reported from its card's preview
+  # (Tool::CalendarDelete::Summary), as #1493's unlisted calendar was. A missing item is no fault: the card
+  # says it can't show it, the agent hears the server's answer, and nothing is reported. A server fault still is.
+  test "a delete of a task already gone draws its card and answers the agent, and reports nothing" do
+    assert_no_error_reported do
+      assert_equal "waiting", run_call("c-gone", "calendar_delete", "list" => "tasks", "id" => "gone-task")[:status]
+      perform_enqueued_jobs(only: InvocationPreviewJob)
+    end
+    invocation = @conversation.invocations.find_by!(call_id: "c-gone")
+    assert_equal "Couldn’t read this calendar item, so its details aren’t shown.", invocation.reload.preview.fetch("unavailable")
+
+    invocation.approve!(by: @maya)
+    outcome = nil
+    assert_no_error_reported { outcome = run_call("c-gone", "calendar_delete", "list" => "tasks", "id" => "gone-task") }
+    assert_equal({ status: "done", result: { error: "Approved, but it failed: No item gone-task in tasks." }, isError: true }, outcome)
+  end
+
+  test "a delete's card still reports a calendar server's fault" do
+    stub_request(:get, "#{CaldavTestHelper::URL}/agent-1/tasks/broken-task.ics").to_return(status: 503, body: "unavailable")
+    run_call("c-broken-card", "calendar_delete", "list" => "tasks", "id" => "broken-task")
+
+    assert_error_reported(DurableAssistants::Caldav::Error) { perform_enqueued_jobs(only: InvocationPreviewJob) }
+  end
+
   private
+    def capture_errors
+      reported = []
+      subscriber = Struct.new(:events) do
+        def report(error, handled:, severity:, context:, source: nil)
+          events << { error: error, handled: handled, severity: severity, context: context }
+        end
+      end.new(reported)
+      Rails.error.subscribe(subscriber)
+      yield
+      reported
+    ensure
+      Rails.error.unsubscribe(subscriber) if subscriber
+    end
     def calendar_part(mail) = mail.all_parts.find { it.mime_type == "text/calendar" }
 
     def deliver(raw) = ReceivedMail.new(Mail.new(raw), message_id: "r-#{SecureRandom.hex(4)}@example.net").deliver_to(@agent)

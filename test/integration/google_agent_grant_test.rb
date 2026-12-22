@@ -11,7 +11,7 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
   GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
   PROFILE = "#{GMAIL}/profile"
   CONTENT = %r{https://gmail\.googleapis\.com/gmail/v1/users/me/(?!profile\b)}
-  SCOPE = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose"
+  SCOPE = "https://www.googleapis.com/auth/gmail.modify"
   FETCH = { "Sec-Fetch-Site" => "same-origin", "Origin" => "null" }.freeze
 
   setup do
@@ -36,12 +36,12 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
     @workspace.update!(self_serve: true)
     @connector = @agent.reload.conversation.mcp_servers.create!(**McpServer.gallery_attributes(:gmail),
       user: @member, name: "self_serve_gmail", enabled: false)
-    assert_equal SCOPE, @connector.oauth_scope
     assert GoogleAccountStart.may_bind_agent?(@connector, by: @owner)
 
     complete(spend(issue))
     assert_equal 200, @visitor.response.status
     assert @connector.reload.gmail_granted_to?(@agent.conversation)
+    assert_equal SCOPE, @connector.oauth_scope, "a grant to the agent reads and drafts only"
   end
 
   test "an unspent link expires and a successful link works only once" do
@@ -215,7 +215,7 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
     assert_not_requested :post, TOKEN
     assert_not_requested :get, PROFILE
 
-    [ SCOPE.split.first, "#{SCOPE} openid" ].each do |scope|
+    [ "https://www.googleapis.com/auth/gmail.readonly", "#{SCOPE} openid" ].each do |scope|
       exchange_stub(query, scope: scope)
       assert_equal 422, callback(query)
       assert_nil @connector.reload.oauth_tokens
@@ -360,9 +360,43 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
     get conversation_connectors_path(@agent.conversation)
     assert_response :success
     refute_includes response.body, MAILBOX
+    travel 1.second # a revocation a second later is a change, which the connector, held there, still takes
     assert @agent.move_to(@workspace, by: @owner)
     assert_raises(McpServer::SignInNeeded) { search }
     assert_not_requested :any, CONTENT
+  end
+
+  test "an existing agent-bound Gmail grant with legacy readonly+compose scope stays valid, ok, search-only, and callable" do
+    legacy_scope = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose"
+    @connector.update!(
+      enabled: true,
+      oauth_scope: legacy_scope,
+      oauth_tokens: { "access_token" => "synthetic-legacy-access", "refresh_token" => "synthetic-legacy-refresh",
+        "scope" => legacy_scope, "expires_at" => 1.hour.from_now.to_i, "signed_in_at" => 1 },
+      refreshed_at: Time.current,
+      gmail_grant: { "agent_id" => @agent.id, "conversation_id" => @agent.conversation.id,
+        "workspace_id" => @workspace.id, "email" => MAILBOX, "granted_at" => Time.current.iso8601 }
+    )
+
+    [ false, true ].each_with_index do |self_serve, index|
+      @workspace.update!(self_serve: self_serve)
+      grant = @workspace.mcp_servers.find(@connector.id)
+
+      assert grant.gmail_grant?
+      assert grant.gmail_granted_to?(@agent.conversation)
+      assert grant.valid?, grant.errors.full_messages.to_sentence
+      assert_equal "ok", grant.status
+      assert_equal "ok", grant.status(@agent.conversation)
+      assert_equal [ "search_threads" ], grant.listing.pluck("name")
+
+      search_stub = stub_request(:get, %r{#{GMAIL}/threads\?})
+        .with(headers: { "Authorization" => "Bearer synthetic-legacy-access" })
+        .to_return(body: { threads: [] }.to_json)
+      result = grant.call_tool("search_threads", { query: "from:alex@example.test" }, conversation: @agent.conversation)
+      assert_equal([], result.fetch("structuredContent").fetch("threads"))
+      assert_requested search_stub, times: index + 1
+      assert_raises(McpServer::SignInNeeded) { grant.call_tool("archive_threads", { thread_ids: [ "t1" ] }, conversation: @agent.conversation) }
+    end
   end
 
   test "an unchanged older Gmail gallery connector can still issue a search-only grant" do
@@ -376,7 +410,7 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
     configs = [
       { enabled: true },
       { enabled: false, oauth_client: { "client_id" => "local-client", "client_secret" => "fake-secret" } },
-      { oauth_client: nil, oauth_scope: SCOPE.split.first },
+      { oauth_client: nil, oauth_scope: "https://www.googleapis.com/auth/gmail.readonly" },
       McpServer.gallery_attributes(:calendar)
     ]
     configs.each do |changes|
@@ -387,6 +421,47 @@ class GoogleAgentGrantTest < ActionDispatch::IntegrationTest
     end
     assert_not_requested :post, TOKEN
     assert_not_requested :get, PROFILE
+  end
+
+  # GrantRefused is an Unauthorized (lib/durable_assistants/google.rb:33): a
+  # granted Gmail's renewal refused reaches each caller as a sign-in to redo,
+  # never as Google's raw refusal.
+  test "a granted Gmail whose renewal Google refuses asks for a sign-in from search, a draft's preview and a sent lookup" do
+    scope = McpServer::GmailGrant::SEARCH_SCOPE
+    refused = stub_request(:post, TOKEN).with(body: hash_including("grant_type" => "refresh_token"))
+      .to_return(status: 400, body: { error: "invalid_grant" }.to_json)
+    @connector.update!(enabled: true, oauth_scope: scope,
+      oauth_tokens: { "access_token" => "synthetic-expired-access", "refresh_token" => "synthetic-refused-refresh",
+        "scope" => scope, "expires_at" => 1.hour.ago.to_i, "signed_in_at" => 1 },
+      gmail_grant: { "agent_id" => @agent.id, "conversation_id" => @agent.conversation.id,
+        "workspace_id" => @workspace.id, "email" => MAILBOX, "granted_at" => Time.current.iso8601 })
+    google = McpServer::Google.new(@connector.reload)
+
+    assert_raises(McpServer::SignInNeeded) { search }
+    assert_raises(McpServer::SignInNeeded) { google.preview("send_draft", { "draft_id" => "d1" }) }
+    assert_raises(McpServer::SignInNeeded) { google.sent_id("<m1@example.test>") }
+    assert_requested refused, at_least_times: 1
+    assert_not_requested :any, CONTENT
+  end
+
+  # A lapsed grant is expected, not an error: the delete card falls back and
+  # nothing goes to the error tracker. A real Google error still does.
+  test "a granted Gmail's delete card falls back without reporting the sign-in it lacks" do
+    scope = McpServer::GmailGrant::SEARCH_SCOPE
+    @connector.update!(enabled: true, oauth_scope: scope,
+      oauth_tokens: { "access_token" => "synthetic-access", "refresh_token" => "synthetic-refresh",
+        "scope" => scope, "expires_at" => 1.hour.from_now.to_i, "signed_in_at" => 1 },
+      gmail_grant: { "agent_id" => @agent.id, "conversation_id" => @agent.conversation.id,
+        "workspace_id" => @workspace.id, "email" => MAILBOX, "granted_at" => Time.current.iso8601 })
+    google = McpServer::Google.new(@connector.reload, conversation: @agent.conversation, tool: "trash_threads")
+
+    card = nil
+    assert_no_error_reported { card = google.preview("trash_threads", { "thread_ids" => [ "t1" ] }) }
+
+    assert_equal McpServer::Google.delete_fallback("trash_threads", { "thread_ids" => [ "t1" ] }), card
+    assert_raises(McpServer::SignInNeeded) { google.preview("send_draft", { "draft_id" => "d1" }) }
+    assert_not_requested :post, TOKEN
+    assert_not_requested :any, CONTENT
   end
 
   private

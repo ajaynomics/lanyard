@@ -37,11 +37,6 @@ class Tool::ConcourseSend < Tool
   def every_time? = onto_bridge? || super
   def even_approving_everything? = onto_bridge? || super
 
-  # A send on a network the install names inside (APP__INSIDE_CONCOURSE_NETWORKS)
-  # reaches only its own agents, so under "Ask before what reaches other people"
-  # it doesn't ask. A bridge is never inside.
-  def reaches_outsiders? = !inside_network?
-
   # A guarded send has its destination resolved before the card can be answered.
   def refusal
     if asks_every_send?
@@ -61,7 +56,9 @@ class Tool::ConcourseSend < Tool
     fingerprint = Dispatch.fingerprint(self.class.tool_name, channel.organization, to, task_id, text)
     refuse_repeat(to, fingerprint)
     # Recorded before Concourse is asked; a call that has one already was tried, and never sends again.
-    dispatch = Dispatch.record(invocation, tool_name: self.class.tool_name, sender: channel.organization, fingerprint: fingerprint) or
+    # Each new recipient counts against a self-serve workspace's daily allowance (Workspace::OutboundContact).
+    dispatch = Dispatch.record(invocation, tool_name: self.class.tool_name, sender: channel.organization, fingerprint: fingerprint,
+      recipients: [ "concourse:#{channel.organization}/#{to}" ]) or
       return tried(invocation.reload_dispatch, to)
     result = deliver(channel, to, text, earlier)
     unless result["status"]
@@ -142,12 +139,6 @@ class Tool::ConcourseSend < Tool
       earlier = linked_task(task_id, direction: "outbound") if task_id
       raise Refusal, "Task #{task_id} was sent to #{earlier.peer}, not #{to}." if earlier && earlier.peer != to
       [ earlier, earlier ? network_of(earlier) : network(name) ]
-    end
-
-    # On a network the install names inside, and not across a bridge.
-    def inside_network?
-      channel = sending_channel
-      channel.present? && !channel.bridge? && channel.organization.in?(DurableAssistants.config(:app, :inside_concourse_networks, default: []))
     end
 
     def onto_bridge? = sending_channel&.bridge? || false

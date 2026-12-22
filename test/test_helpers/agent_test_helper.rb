@@ -45,6 +45,15 @@ module AgentTestHelper
 
   # The person's connectors made core for the agent, as its Tools' switch does
   # (Agent::CoreConnector): a new one is looked up until then.
+  # A text to anyone but a member or someone who texted the agent before
+  # always asks (Tool::SendText). These make a number one or the other.
+  def member_contact!(workspace, number, user: workspace.owner) = workspace.memberships.find_by!(user:).update!(phone_number: number)
+
+  def texted_before(agent, from)
+    agent.conversation.submissions.create!(request_id: "text:#{agent.id}:from-#{from}", input_digest: "d", payload_digest: "d",
+      definition_digest: "d", context: { "channel" => "Text", "sender" => from })
+  end
+
   def make_core(agent, *connectors)
     connectors.each { agent.core_connectors.create!(mcp_server: it) }
     agent.reload
@@ -60,8 +69,9 @@ module AgentTestHelper
   # The client needs only the two ids it puts on the wire.
   def synthetic_access = Struct.new(:actor_id, :workspace_id).new("alice", "one")
 
-  # What was sent, without the date a thread is told once a day (Conversation#date_note).
-  def words(content) = content.to_s.sub(Conversation::DATE_NOTE, "")
+  # What was sent, without the date a thread is told once a day (Conversation#date_note)
+  # or when a typed message was written (Conversation.typed_at).
+  def words(content) = content.to_s.sub(Conversation::DATE_NOTE, "").sub(Conversation::TYPED_AT, "").sub(Conversation::NOW_AT, "")
 
   def rails_bearer(token = RAILS_TOKEN)
     { "Authorization" => "Bearer #{token}" }

@@ -591,7 +591,9 @@ class VoiceWebhookTest < ActionDispatch::IntegrationTest
       events.call(closed("remote_hangup"), clock)
     end
 
-    perform_enqueued_jobs { deliver signed_offer(caller: "14165550100") }
+    assert_error_reported(DurableAssistants::Live::Error) do
+      perform_enqueued_jobs { deliver signed_offer(caller: "14165550100") }
+    end
     assert_equal "caller_request", @agent.voice_calls.sole.end_call_reason
     assert_equal "accepted", @agent.voice_calls.sole.outcome
     VoiceAnswerJob.perform_now(@agent.voice_calls.sole)
@@ -641,13 +643,17 @@ class VoiceWebhookTest < ActionDispatch::IntegrationTest
       raise DurableAssistants::Live::Error, "Lost the call's events (ConnectionError)" unless calls.key?(session_id)
       calls[session_id].each(&block)
     end
-    perform_enqueued_jobs do
-      deliver
-      deliver event(session: "live_quiet", id: "evt_quiet"), delivery: "quiet"
-      deliver event(session: "live_lost", id: "evt_lost"), delivery: "lost"
+    report = assert_error_reported(DurableAssistants::Live::Error) do
+      perform_enqueued_jobs do
+        deliver
+        deliver event(session: "live_quiet", id: "evt_quiet"), delivery: "quiet"
+        deliver event(session: "live_lost", id: "evt_lost"), delivery: "lost"
+      end
     end
 
     cut, quiet, lost = @agent.voice_calls.order(:id).map(&:post_call_report)
+    assert report.handled
+    assert_equal lost.voice_call_id, report.context[:voice_call_id]
     assert_equal "Caller: Are you there?", cut.transcript
     assert cut.incomplete?
     assert_nil quiet.transcript
@@ -981,7 +987,7 @@ class VoiceWebhookTest < ActionDispatch::IntegrationTest
     assert_nil call.pending_report_workspace_id
     assert_equal target.id, call.post_call_report.workspace_id
     refute removed
-    refute_predicate target.reload, :deletable?
+    assert_nil target.reload.deletion_confirmation(by: owner, verified_email: owner.email)
     assert_equal destination, @agent.reload.workspace
     assert_empty @reports
   ensure
@@ -1007,7 +1013,7 @@ class VoiceWebhookTest < ActionDispatch::IntegrationTest
     assert_equal %w[ unknown unknown ], @agent.voice_calls.order(:id).pluck(:outcome)
     assert @agent.reload.move_to(owner.personal_workspace, by: owner)
     assert_equal [ original.id, original.id ], @agent.voice_calls.order(:id).pluck(:pending_report_workspace_id)
-    refute_predicate original.reload, :deletable?
+    assert_nil original.reload.deletion_confirmation(by: owner, verified_email: owner.email)
     assert_empty @attached, "an accept that may not have happened is not listened to"
     assert_empty @submissions
     assert_equal 0, Agent::VoiceCall::Report.count
@@ -1032,7 +1038,7 @@ class VoiceWebhookTest < ActionDispatch::IntegrationTest
     assert_nil @agent.voice_calls.sole.post_call_report
     assert_nil @agent.voice_calls.sole.pending_report_workspace_id
     assert @agent.reload.move_to(owner.personal_workspace, by: owner)
-    assert_predicate original.reload, :deletable?
+    assert original.reload.deletion_confirmation(by: owner, verified_email: owner.email)
     assert_empty @attached
     assert_equal [ "Voice accept stage=attempted caller_verified=false tools=none",
       "Voice accept stage=refused caller_verified=false tools=none" ], accept_trace(output)
@@ -1060,6 +1066,18 @@ class VoiceWebhookTest < ActionDispatch::IntegrationTest
     deliver event(id: "evt_other"), delivery: "other", status: :conflict
     assert_requested reject, times: 2
     assert_not_requested :post, "#{LIVE}/live_fixture/reject"
+  end
+
+  test "Live::Error in VoiceAnswerJob and VoiceWebhooksController turn_away reports to Rails.error" do
+    stub_request(:post, "#{LIVE}/live_answer_fail/accept").to_return(status: 503)
+    assert_error_reported(DurableAssistants::Live::Error) do
+      perform_enqueued_jobs(only: VoiceAnswerJob) { deliver signed_offer(caller: "14165550100", label: "answer_fail"), delivery: "answer_fail" }
+    end
+
+    stub_request(:post, "#{LIVE}/live_reject_fail/reject").to_return(status: 503)
+    assert_error_reported(DurableAssistants::Live::Error) do
+      with_setting(:voice, :agent_id, 0) { deliver event(session: "live_reject_fail", id: "evt_reject_fail"), status: :not_found }
+    end
   end
 
   private

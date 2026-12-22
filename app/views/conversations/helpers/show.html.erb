@@ -1,0 +1,18 @@
+<% content_for :title, "#{@helper.task.to_s.squish.truncate(48)} · #{@agent}" %>
+<% turbo_refreshes_with method: :morph, scroll: :preserve %>
+
+<%= turbo_stream_from @conversation, "helper_#{@helper.id}", channel: WorkspaceStreamsChannel %>
+<%= tag.div class: "chat-layout", style: sidebar_width_style,
+      data: { controller: "panel sidebar-resize", sidebar_resize_min_value: sidebar_widths.min, sidebar_resize_max_value: sidebar_widths.max,
+              action: "turbo:before-cache@document->panel#closeNow keydown@document->sidebar-resize#shortcut" } do %>
+  <dialog id="agents_panel" class="chat-panel" aria-label="Agents" data-panel-target="dialog"
+          data-action="click->panel#closeOnBackdrop cancel->panel#cancel turbo:click->panel#closeNow pointerdown->panel#grab pointermove->panel#drag pointerup->panel#release pointercancel->panel#release">
+    <%= render "conversations/sidebar", agent: @agent, groups: @groups, current: @conversation.root || @conversation, current_helper: @helper %>
+  </dialog>
+  <div class="chat-layout__resize" role="separator" aria-orientation="vertical" aria-controls="agents_panel" aria-label="Resize the agents list"
+       tabindex="0" title="Drag to resize; double-click to reset" aria-valuemin="<%= sidebar_widths.min * 16 %>" aria-valuemax="<%= sidebar_widths.max * 16 %>"
+       data-sidebar-resize-target="edge"
+       data-action="pointerdown->sidebar-resize#grab pointermove->sidebar-resize#drag pointerup->sidebar-resize#release pointercancel->sidebar-resize#release lostpointercapture->sidebar-resize#release dblclick->sidebar-resize#reset keydown->sidebar-resize#key"></div>
+
+  <%= render "conversations/helpers/thread", helper: @helper %>
+<% end %>

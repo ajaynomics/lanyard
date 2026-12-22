@@ -1,6 +1,7 @@
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai/models';
-import { ApiError, App, MessageEntry, digest, requiredString, scopeMatches } from './state.mjs';
+import { ApiError, App, MessageEntry, digest, requiredString, scopeMatches, validAuthor } from './state.mjs';
 import { validRouteName } from './claude-routes.mjs';
+import { formatError } from './error-code.mjs';
 
 export const PHONE_SUMMARY_BODY_BYTES = 256 * 1024;
 export const PHONE_REPORT_BODY_BYTES = 32 * 1024;
@@ -48,9 +49,6 @@ async function boundedFetch(url, options) {
 }
 
 async function completePhoneSummary({ models, model, transcript, thinkingLevel, accessToken, signal }) {
-  // SDK debug output can include the body before our guarded fetch runs.
-  const sdkLog = model.api === 'anthropic-messages' ? process.env.ANTHROPIC_LOG : process.env.OPENAI_LOG;
-  if (sdkLog?.trim().toLowerCase() === 'debug') return {};
   const apiKey = accessToken && await accessToken();
   if (accessToken && !apiKey) return {};
   signal.throwIfAborted();
@@ -72,6 +70,9 @@ async function completePhoneSummary({ models, model, transcript, thinkingLevel, 
     onProviderStreamEvent: event => { blocked ||= Boolean(providerBlockedSummary(event)); },
     ...(accessToken ? { apiKey } : {})
   });
+  if (!blocked && !signal.aborted && reply?.stopReason === 'error' && !/refus|filter|safety/i.test(reply.rawStopReason ?? '')) {
+    throw Object.assign(new Error('phone_summary_provider_error'), { code: 'provider_error' });
+  }
   if (blocked || reply?.role !== 'assistant' || reply.stopReason !== 'stop' || /refus|filter|safety/i.test(reply.rawStopReason ?? '') ||
       reply.provider !== model.provider || reply.model !== model.id || (reply.responseModel && reply.responseModel !== model.id) ||
       !Array.isArray(reply.content) || reply.content.some(block => !['text', 'thinking'].includes(block.type))) return {};
@@ -81,19 +82,29 @@ async function completePhoneSummary({ models, model, transcript, thinkingLevel, 
   return plainText(summary, SUMMARY_BYTES) && !transcript.includes(summary) ? { summary } : {};
 }
 
-function withinDeadline(work) {
+function withinDeadline(work, { logError = line => console.error(line), requestId } = {}) {
   const controller = new AbortController();
-  let timer;
+  let timer, timedOut = false;
   const deadline = new Promise(resolve => {
-    timer = setTimeout(() => { controller.abort(); resolve({}); }, DEADLINE_MS);
+    timer = setTimeout(() => {
+      timedOut = true;
+      logError(`sidecar: ERROR: phone summary ${requestId ?? 'unknown'} timed out after ${DEADLINE_MS}ms`);
+      controller.abort();
+      resolve({});
+    }, DEADLINE_MS);
   });
-  return Promise.race([work(controller.signal).catch(() => ({})), deadline]).finally(() => {
+  return Promise.race([work(controller.signal).catch(error => {
+    if (!timedOut && error?.message !== 'paused_by_owner' && error?.message !== 'access_denied') {
+      logError(`sidecar: ERROR: phone summary ${requestId ?? 'unknown'} failed: ${formatError(error)}`);
+    }
+    return {};
+  }), deadline]).finally(() => {
     clearTimeout(timer);
     controller.abort();
   });
 }
 
-export function phoneReports({ harness, context, access, checkPermission, models, routeModel, claude }) {
+export function phoneReports({ harness, context, access, checkPermission, models, routeModel, claude, logError = line => console.error(line) }) {
   return {
     async phoneSummary(id, input) {
       const { app, conversation } = await access(id, input);
@@ -130,28 +141,45 @@ export function phoneReports({ harness, context, access, checkPermission, models
         if (current.cwd !== app.cwd) return {};
         await checkPermission(current);
         return signal.aborted ? {} : answer;
-      });
+      }, { logError, requestId: input.requestId });
     },
 
+    // A finished call's notice to the thread (Agent::VoiceCall::Report, OutboundCall).
     async phoneReport(id, input) {
       const { conversation } = await access(id, input);
       fields(input, ['content']);
-      const key = digest(requiredString(input.requestId, 'request'));
-      if (!plainText(input.content, REPORT_BYTES)) throw new ApiError(422, 'invalid_content');
-      const signature = digest(input.content);
-      return harness.commit(async tx => {
-        const doc = await tx.doc(App, conversation.id);
-        if (!scopeMatches(doc, input)) throw new ApiError(404, 'not_found');
-        doc.phoneReports ??= {};
-        if (doc.phoneReports[key]) {
-          if (doc.phoneReports[key] !== signature) throw new ApiError(409, 'request_conflict');
-        } else {
-          await tx.appendEntry(conversation.id, { kind: MessageEntry.kind,
-            model: [{ role: 'user', content: input.content, timestamp: Date.now() }], data: { requestId: input.requestId } });
-          doc.phoneReports[key] = signature;
-        }
-        return {};
-      }, context);
+      return appendOnce(conversation, input, 'phoneReports', {}, () => digest(input.content));
+    },
+
+    // A text the app already sent for the agent (Conversation#record_sent_text): kept as
+    // its agent's, once per request id. It starts no run and sends nothing.
+    async sentText(id, input) {
+      const { conversation } = await access(id, input);
+      fields(input, ['content', 'author']);
+      if (typeof input.requestId !== 'string' || !/^sent-text:[!-~]{1,200}$/.test(input.requestId)) throw new ApiError(422, 'invalid_request');
+      const author = validAuthor(input.author);
+      if (!author?.sender) throw new ApiError(422, 'invalid_author');
+      return appendOnce(conversation, input, 'sentTexts', { author }, () => digest(JSON.stringify([input.content, author.sender])));
     }
   };
+
+  // One message entry per request id; the same id again with other words is refused.
+  async function appendOnce(conversation, input, ledger, extra, sign) {
+    const key = digest(requiredString(input.requestId, 'request'));
+    if (!plainText(input.content, REPORT_BYTES)) throw new ApiError(422, 'invalid_content');
+    const signature = sign();
+    return harness.commit(async tx => {
+      const doc = await tx.doc(App, conversation.id);
+      if (!scopeMatches(doc, input)) throw new ApiError(404, 'not_found');
+      doc[ledger] ??= {};
+      if (doc[ledger][key]) {
+        if (doc[ledger][key] !== signature) throw new ApiError(409, 'request_conflict');
+      } else {
+        await tx.appendEntry(conversation.id, { kind: MessageEntry.kind,
+          model: [{ role: 'user', content: input.content, timestamp: Date.now() }], data: { requestId: input.requestId, ...extra } });
+        doc[ledger][key] = signature;
+      }
+      return {};
+    }, context);
+  }
 }

@@ -148,7 +148,33 @@ class ComposerFilesTest < ActionDispatch::IntegrationTest
     assert_response :success
     content = @submissions.sole["content"]
     assert_equal %w[ text image ], content.pluck("type")
-    assert_match "- brief.pdf (application/pdf, 9 Bytes): saved at #{FOLDER}/brief.pdf", content.first["text"]
+    assert_match "- brief.pdf (application/pdf, 9 Bytes): saved at #{FOLDER}/brief.pdf\n- dot.png (image/png, 70 Bytes): saved at #{FOLDER}/dot.png", content.first["text"]
+    assert_equal 1, @saves.size, "the file and the picture are saved together, once"
+  end
+
+  # A photo sent in the chat reached the model but never the agent's computer, so the agent
+  # couldn't attach it to Slack or an email. It is saved there as a file is, and still goes to the model as a picture.
+  test "a picture sent in the chat is saved on the agent's computer and named with its path, and still goes as a picture" do
+    png = Base64.strict_decode64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+    post conversation_submissions_path(@conversation), params: { content: "Post this to Slack", request_id: "m-photo",
+      images: [ upload(png, "image/png", "receipt.png") ] }, as: :turbo_stream
+    assert_response :success
+
+    save = @saves.sole
+    assert_equal [ { "name" => "receipt.png", "type" => "image/png", "size" => png.bytesize, "held" => 0 } ], save["files"]
+    post "/agent/files", params: fetch(save, index: 0), headers: rails_bearer, as: :json
+    assert_equal png, response.body.b, "the sidecar reads the picture's bytes back, whole"
+
+    content = @submissions.sole["content"]
+    assert_equal [ "text", "image" ], content.pluck("type"), "the model still sees the picture"
+    assert_equal Base64.strict_encode64(png), content.last["data"]
+    assert_match "Post this to Slack", content.first["text"]
+    assert_match "- receipt.png (image/png, 70 Bytes): saved at #{FOLDER}/receipt.png", content.first["text"]
+
+    @entries << { "id" => "e-1", "entryId" => 1, "role" => "user", "content" => content, "requestId" => "m-photo",
+      "author" => { "userId" => @agent.user_id.to_s } }
+    @conversation.sync!
+    assert_empty @conversation.messages.sole.files, "the bubble shows the picture once, not again as a file"
   end
 
   test "a file over the limit is refused in the composer, in plain words, and nothing is saved or sent" do
@@ -168,6 +194,26 @@ class ComposerFilesTest < ActionDispatch::IntegrationTest
     end
 
     assert_equal 1, @saves.size
+  end
+
+  test "handover sidecar failures report the error while still handing the message on with not saved notes" do
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/files").to_return(status: 503, body: { category: "down" }.to_json)
+    report = assert_error_reported(DurableAssistants::PiDurable::Client::Error) do
+      post conversation_submissions_path(@conversation), params: { content: "Here", request_id: "m-down",
+        files: [ upload(DOCX, WORD, "Q3 plan.docx") ] }, as: :turbo_stream
+    end
+    assert report.handled?
+    assert_response :success
+    assert_includes words(@submissions.last["content"]), "not saved: your computer could not be reached."
+
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/files").to_return(status: 200, body: "{}")
+    report = assert_error_reported(KeyError) do
+      post conversation_submissions_path(@conversation), params: { content: "Here", request_id: "m-malformed",
+        files: [ upload(DOCX, WORD, "Q3 plan.docx") ] }, as: :turbo_stream
+    end
+    assert report.handled?
+    assert_response :success
+    assert_includes words(@submissions.last["content"]), "not saved: your computer could not be reached."
   end
 
   private

@@ -9,7 +9,18 @@
   </header>
   <p class="muted settings__address"><%= @connector.command? ? [ @connector.command, *@connector.args ].join(" ").truncate(160) : @connector.url %></p>
 
-  <% if @connector.needs_attention? %>
+  <% if @connector.held? %>
+    <div class="settings__problem" role="status">
+      <p><%= held_reason @connector %>. No assistant uses it. <%= @connector.user %>’s sign-in and key stay saved, unused, and it comes back on if <%= @connector.user %> rejoins.</p>
+    </div>
+    <% if @connector.deletable_by?(Current.user) %>
+      <div class="page__actions">
+        <%= button_to "Delete", connector_path(@connector), method: :delete, class: "button", form_class: "inline",
+              data: { variant: "destructive", size: "sm", turbo_confirm: "Delete #{@connector.name}? #{@connector.user}’s sign-in and key for it are deleted too." } %>
+      </div>
+    <% end %>
+  <% else %>
+    <% if @connector.needs_attention? %>
     <div class="settings__problem" role="alert">
       <p><%= @connector.refresh_error.presence || "#{@connector.name} needs you to sign in." %></p>
       <%= render "connectors/fix", connector: @connector %>
@@ -46,10 +57,6 @@
       Each agent’s Tools say which.<%= " The install decides this one." if @connector.install_entry&.key?(:loaded) %>
     </p>
   </section>
-
-  <% if (picker = @connector.picker) && Current.user == @connector.user %>
-    <%= render "connectors/picker", connector: @connector, picker: picker %>
-  <% end %>
 
   <% if @connector.google == :gmail && Current.user == @connector.workspace.owner %>
     <%= render "connectors/gmail_reply_grants", connector: @connector %>
@@ -106,4 +113,5 @@
             data: { variant: "destructive", size: "sm", turbo_confirm: "Remove #{@connector.name}? Its tools go from the next message." } %>
     <% end %>
   </div>
+  <% end %>
 </article>

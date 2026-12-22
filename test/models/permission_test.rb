@@ -19,8 +19,8 @@ class PermissionTest < ActiveSupport::TestCase
   teardown { remove_email_settings }
 
   test "always for this agent: every later call of the tool runs unasked, until the person removes it" do
-    @agent.notes.remember("old", "x")
-    @agent.notes.remember("older", "y")
+    @agent.memory_lines.remember("old", "x")
+    @agent.memory_lines.remember("older", "y")
     asking = receive("forget_note", { "key" => "old" }, call_id: "c1")
     assert_equal %w[ agent ], asking.always_choices
 
@@ -46,7 +46,7 @@ class PermissionTest < ActiveSupport::TestCase
     assert send_email("c2", "Hotel@ACME.example").running?
     assert send_email("c3", "hotel@acme.example", "robin@elsewhere.example").awaiting_person?
     assert send_email("c4", "robin@elsewhere.example").awaiting_person?
-    @agent.notes.remember("old", "x")
+    @agent.memory_lines.remember("old", "x")
     assert receive("forget_note", { "key" => "old" }, call_id: "c5").awaiting_person?, "a recipient's Always is for its own tool"
   end
 
@@ -81,7 +81,7 @@ class PermissionTest < ActiveSupport::TestCase
 
   test "where the install approves everything, no call waits for a card, not even one that asks every time; a question still waits" do
     @agent.update!(own_instruction_approval: false)
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert receive("change_yourself", { "instructions" => "Be Sam." }, call_id: "c1").succeeded?
       assert send_email("c2", "hotel@acme.example").running?
       assert receive("ask_person", { "question" => "Window or aisle?" }, call_id: "c3").awaiting_person?

@@ -82,7 +82,10 @@ async function fakeChromium(t, personsTabs = ['person-1', 'person-2']) {
         const visibility = fake.front === id ? ['visible', true] : fake.visible.has(id) ? ['visible', false] : ['hidden', false];
         const url = tabs.get(id).url;
         reply({ result: { value: params.contextId ? [url, ...visibility, new URL(url).origin] : visibility } });
-      } else if (method === 'Runtime.evaluate') reply({ result: { value: JSON.stringify({ url: tabs.get(id).url, title: `Title of ${tabs.get(id).url}`, text: 'Hello' }) } });
+      } else if (method === 'Runtime.evaluate') {
+        fake.read = params.expression;
+        reply({ result: { value: JSON.stringify({ url: tabs.get(id).url, title: `Title of ${tabs.get(id).url}`, text: 'Hello', ...fake.page }) } });
+      }
       else if (method === 'Page.getLayoutMetrics') reply({ cssVisualViewport: { clientWidth: 1280, clientHeight: 700 } });
       // A big window: the picture is about 100 KB at full size and shrinks with the scale and quality asked for.
       else if (method === 'Page.captureScreenshot') {
@@ -114,8 +117,18 @@ const TAB = { url: 'about:blank#visit_website' };
 test('a visit opens its page as a tab in the screen\'s window and brings it to the front; the same site reuses it, another site gets its own', async t => {
   const home = await privateDir('omakase-visit-');
   const chromium = await fakeChromium(t);
+  let lastVisit = null;
+  const runVisit = async url => {
+    lastVisit = { url, ...(await visit(home, chromium.url, url)) };
+    return lastVisit;
+  };
+  t.after(() => {
+    if (!t.passed) {
+      t.diagnostic(`visit fixture context: cdp=${chromium.url} requests=${JSON.stringify(chromium.requests)} navigations=${JSON.stringify(chromium.navigations)} lastVisit=${JSON.stringify(lastVisit ? { url: lastVisit.url, code: lastVisit.code, stderr: lastVisit.stderr } : null)}`);
+    }
+  });
 
-  const first = await visit(home, chromium.url, 'https://one.example/');
+  const first = await runVisit('https://one.example/');
   assert.equal(first.code, 0, first.stderr);
   assert.deepEqual(JSON.parse(first.stdout), { title: 'Title of https://one.example/', text: 'Hello', screenshot: '/9j/' });
   assert.deepEqual(chromium.created, [TAB], 'one tab, in the screen\'s window');
@@ -126,13 +139,13 @@ test('a visit opens its page as a tab in the screen\'s window and brings it to t
   assert.match(proof, /^[a-f0-9]{64}$/);
 
   chromium.front = 'person-1';
-  const second = await visit(home, chromium.url, 'https://www.one.example/more');
+  const second = await runVisit('https://www.one.example/more');
   assert.equal(second.code, 0, second.stderr);
   assert.equal(chromium.created.length, 1, 'the same site, the same tab');
   assert.equal(chromium.front, 'agent-1', 'brought to the front again');
   assert.notEqual(await readFile(join(home, '.visit-payment-tab'), 'utf8'), proof, 'the same tab now shows a different checkout document');
 
-  const third = await visit(home, chromium.url, 'https://two.example/');
+  const third = await runVisit('https://two.example/');
   assert.equal(third.code, 0, third.stderr);
   assert.deepEqual(chromium.created, [TAB, TAB], 'another site, another tab');
   assert.equal(await readFile(join(home, '.visit-tab'), 'utf8'), 'agent-2');
@@ -140,7 +153,7 @@ test('a visit opens its page as a tab in the screen\'s window and brings it to t
   assert.deepEqual(chromium.navigations, [['agent-1', 'https://one.example/'], ['agent-1', 'https://www.one.example/more'], ['agent-2', 'https://two.example/']]);
   assert.equal(chromium.tabs.get('agent-1').url, 'https://www.one.example/more', 'the first site keeps its tab');
 
-  const back = await visit(home, chromium.url, 'https://one.example/again');
+  const back = await runVisit('https://one.example/again');
   assert.equal(back.code, 0, back.stderr);
   assert.equal(chromium.created.length, 2, 'back on the first site, its own tab again');
   assert.deepEqual(chromium.navigations.at(-1), ['agent-1', 'https://one.example/again']);
@@ -150,6 +163,22 @@ test('a visit opens its page as a tab in the screen\'s window and brings it to t
   assert.equal(chromium.tabs.size, 4);
   assert.equal(chromium.tabs.get('person-1').url, 'https://person.example/');
   assert.equal(chromium.requests.some(line => /\/json\/close/.test(line)), false);
+});
+
+// The page's own HTTP status, from the page's navigation entry, goes with its title (browser.mjs says a block).
+test('a visit reports the page\'s HTTP status beside its title; none when the page gives none', async t => {
+  const home = await privateDir('omakase-visit-');
+  const chromium = await fakeChromium(t);
+
+  chromium.page = { status: 403 };
+  const refused = await visit(home, chromium.url, 'https://example.com/a');
+  assert.equal(refused.code, 0, refused.stderr);
+  assert.deepEqual(JSON.parse(refused.stdout), { title: 'Title of https://example.com/a', text: 'Hello', screenshot: '/9j/', status: 403 });
+  assert.match(chromium.read, /performance\.getEntriesByType\("navigation"\)\[0\]\?\.responseStatus/);
+
+  chromium.page = { status: 'not a number' };
+  const none = await visit(home, chromium.url, 'https://example.com/b');
+  assert.deepEqual(JSON.parse(none.stdout), { title: 'Title of https://example.com/b', text: 'Hello', screenshot: '/9j/' });
 });
 
 test('a visit does not leave payment proof when focus changes while it takes the screenshot', async t => {
@@ -353,4 +382,146 @@ test('a big window never makes the output longer than the harness reads: the pic
     (error, stdout) => resolve({ error, stdout })));
   assert.ok(big.stdout.length < 60_000, `output was ${big.stdout.length} characters`);
   assert.doesNotThrow(() => JSON.parse(big.stdout));
+});
+
+test('visit logs tab ask errors, layout metrics failure and TAB_FILE write failure without leaking query strings', async t => {
+  const home = await privateDir('omakase-visit-err-');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(join(home, '.visit-tab'));
+  let port;
+  const server = createServer((request, response) => {
+    if (request.url === '/json/version') return void response.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/b` }));
+    if (request.url === '/json/list') {
+      return void response.end(JSON.stringify([
+        { id: 'broken-tab', type: 'page', url: 'https://other.example/?secret_q=1', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/broken-tab` },
+        { id: 'agent-1', type: 'page', url: 'https://one.example/?token=secret-query', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/agent-1` }
+      ]));
+    }
+    response.writeHead(404).end();
+  });
+  const sockets = new WebSocketServer({ server });
+  sockets.on('connection', (socket, request) => {
+    const id = request.url.split('/').pop();
+    if (id === 'broken-tab') return void socket.terminate();
+    socket.on('message', raw => {
+      const { id: call, method, params } = JSON.parse(raw);
+      const reply = result => socket.send(JSON.stringify({ id: call, result }));
+      if (method === 'Target.createTarget') reply({ targetId: 'agent-1' });
+      else if (method === 'Page.getNavigationHistory') reply({ currentIndex: 0, entries: [{ url: 'https://one.example/' }] });
+      else if (method === 'Page.navigate') {
+        socket.send(JSON.stringify({ method: 'Page.frameNavigated', params: { frame: { id: 'f', loaderId: 'l', url: params.url } } }));
+        reply({ frameId: 'f', loaderId: 'l' });
+        socket.send(JSON.stringify({ method: 'Page.loadEventFired', params: {} }));
+      } else if (method === 'Page.getLayoutMetrics') {
+        socket.send(JSON.stringify({ id: call, error: { message: 'layout_metrics_boom' } }));
+      } else if (method === 'Runtime.evaluate' && /visibilityState/.test(params.expression)) {
+        reply({ result: { value: params.contextId ? ['https://one.example/?token=secret-query', 'visible', true, 'https://one.example'] : ['visible', true] } });
+      } else if (method === 'Runtime.evaluate') {
+        reply({ result: { value: JSON.stringify({ url: 'https://one.example/?token=secret-query', title: 'Ok', text: 'Hi' }) } });
+      } else if (method === 'Page.captureScreenshot') reply({ data: '/9j/' });
+      else reply({});
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  port = server.address().port;
+  t.after(() => new Promise(resolve => { sockets.close(); server.close(resolve); server.closeAllConnections?.(); }));
+  const result = await visit(home, `http://127.0.0.1:${port}`, 'https://one.example/?token=secret-query');
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /visit: tab Runtime\.evaluate failed:/);
+  assert.match(result.stderr, /visit: Page\.getLayoutMetrics failed:.*layout_metrics_boom/);
+  assert.match(result.stderr, /visit: failed to write tab file:/);
+  assert.doesNotMatch(result.stderr, /secret-query|secret_q/);
+});
+
+test('visit logs Browser.getWindowForTarget, close tab, and non-ENOENT TAB_FILE read failures', async t => {
+  const home = await privateDir('omakase-visit-win-err-');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(join(home, '.visit-tab'));
+  let port;
+  const server = createServer((request, response) => {
+    if (request.url === '/json/version') return void response.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/b` }));
+    if (request.url === '/json/list') {
+      return void response.end(JSON.stringify([
+        { id: 'person-1', type: 'page', url: 'https://bank.example/?secret_q=1', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/person-1` },
+        { id: 'old-own', type: 'page', url: 'about:blank', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/old-own` },
+        { id: 'bad-win', type: 'page', url: 'https://other.example/', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/bad-win` }
+      ]));
+    }
+    if (request.url === '/json/close/old-own') return void request.socket.destroy();
+    response.writeHead(404).end();
+  });
+  const sockets = new WebSocketServer({ server });
+  sockets.on('connection', (socket, request) => {
+    const id = request.url.split('/').pop();
+    socket.on('message', raw => {
+      const { id: call, method, params } = JSON.parse(raw);
+      const reply = result => socket.send(JSON.stringify({ id: call, result }));
+      if (method === 'Browser.getWindowForTarget') {
+        if (params.targetId === 'bad-win') return void socket.send(JSON.stringify({ id: call, error: { message: 'window_boom' } }));
+        return void reply({ windowId: params.targetId === 'old-own' ? 2 : 1 });
+      }
+      if (method === 'Page.getNavigationHistory') {
+        return void reply({ currentIndex: 0, entries: [{ url: id === 'old-own' ? 'about:blank#visit_website' : 'https://bank.example/' }] });
+      }
+      if (method === 'Target.createTarget') return void reply({ targetId: 'old-own' });
+      if (method === 'Runtime.evaluate' && /visibilityState/.test(params.expression)) {
+        return void reply({ result: { value: params.contextId ? ['https://one.example/?token=secret-query', 'visible', true, 'https://one.example'] : [id === 'person-1' ? 'visible' : 'hidden', id === 'person-1'] } });
+      }
+      if (method === 'Page.navigate') {
+        socket.send(JSON.stringify({ method: 'Page.frameNavigated', params: { frame: { id: 'f', loaderId: 'l', url: params.url } } }));
+        reply({ frameId: 'f', loaderId: 'l' });
+        socket.send(JSON.stringify({ method: 'Page.loadEventFired', params: {} }));
+      } else if (method === 'Runtime.evaluate') {
+        reply({ result: { value: JSON.stringify({ url: 'https://one.example/?token=secret-query', title: 'Ok', text: 'Hi' }) } });
+      } else if (method === 'Page.captureScreenshot') reply({ data: '/9j/' });
+      else reply({});
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  port = server.address().port;
+  t.after(() => new Promise(resolve => { sockets.close(); server.close(resolve); server.closeAllConnections?.(); }));
+  const result = await visit(home, `http://127.0.0.1:${port}`, 'https://one.example/?token=secret-query');
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /visit: failed to read tab file:.*EISDIR/);
+  assert.match(result.stderr, /visit: Browser\.getWindowForTarget failed.*window_boom/);
+  assert.match(result.stderr, /visit: close tab failed/);
+  assert.doesNotMatch(result.stderr, /secret-query|secret_q/);
+});
+
+test('visit logs checkout verification failures without leaking checkout origin or query values', async t => {
+  const home = await privateDir('omakase-visit-checkout-err-');
+  let port;
+  const url = 'https://shop.example.test/checkout?session=secret-checkout-token';
+  const server = createServer((request, response) => {
+    if (request.url === '/json/version') return void response.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/b` }));
+    if (request.url === '/json/list') return void response.end(JSON.stringify([{ id: 'tab-1', type: 'page', url, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/tab-1` }]));
+    response.writeHead(404).end();
+  });
+  const sockets = new WebSocketServer({ server });
+  sockets.on('connection', socket => socket.on('message', raw => {
+    const { id: call, method, params } = JSON.parse(raw);
+    const reply = result => socket.send(JSON.stringify({ id: call, result }));
+    if (method === 'Target.createTarget') reply({ targetId: 'tab-1' });
+    else if (method === 'Page.navigate') {
+      socket.send(JSON.stringify({ method: 'Page.frameNavigated', params: { frame: { id: 'f', loaderId: 'l', url } } }));
+      reply({ frameId: 'f', loaderId: 'l' });
+      socket.send(JSON.stringify({ method: 'Page.loadEventFired', params: {} }));
+    } else if (method === 'Page.getFrameTree') {
+      reply({ frameTree: { frame: { id: 'f', loaderId: 'l' } } });
+    } else if (method === 'Page.createIsolatedWorld') {
+      socket.send(JSON.stringify({ id: call, error: { message: 'isolated_world_denied' } }));
+    } else if (method === 'Runtime.evaluate' && /visibilityState/.test(params.expression)) {
+      reply({ result: { value: ['visible', true] } });
+    } else if (method === 'Runtime.evaluate') {
+      reply({ result: { value: JSON.stringify({ url, title: 'Checkout', text: 'Pay' }) } });
+    } else if (method === 'Page.captureScreenshot') reply({ data: '/9j/' });
+    else reply({});
+  }));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  port = server.address().port;
+  t.after(() => new Promise(resolve => { sockets.close(); server.close(resolve); server.closeAllConnections?.(); }));
+  const result = await visit(home, `http://127.0.0.1:${port}`, url);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /visit: checkout verification failed \(Error\)/);
+  assert.doesNotMatch(result.stderr, /secret-checkout-token|shop\.example\.test/);
 });

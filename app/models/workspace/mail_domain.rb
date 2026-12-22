@@ -28,6 +28,10 @@ class Workspace::MailDomain < ApplicationRecord
 
   # Its catch-all box is also an agent's own mailbox.
   class SharedMailbox < StandardError; end
+  # Or may be: an agent's mailbox on its server has a sign-in that can't be read.
+  class UncheckedMailbox < SharedMailbox; end
+
+  class EmptyMessage < StandardError; end
 
   HOST = Agent::MailAccount::HOST
   UNREACHABLE = [ *Agent::MailAccount::Inbox::REFUSED, *Agent::MailAccount::Inbox::UNREACHABLE ].freeze
@@ -84,15 +88,34 @@ class Workspace::MailDomain < ApplicationRecord
   # The first read starts now. Why a read failed is kept, in our words.
   def fetch_catch_all
     return unless reads_catch_all?
-    started = Time.current
-    box = imap_mailbox
-    validity, last = DurableAssistants::Email.fetch(after: inbox_last_uid, validity: inbox_validity, mailbox: box, since: inbox_read_at || started) do |current, uid, raw|
-      ActionMailbox::InboundEmail.create_and_extract_message_id!(raw)
-      update_columns(inbox_validity: current, inbox_last_uid: uid)
+    PollingOutage.new("workspace_mail_domain/#{id}").ride_out(DurableAssistants::Email::TRANSIENT) do
+      started = Time.current
+      box = imap_mailbox
+      validity, last = DurableAssistants::Email.fetch(after: inbox_last_uid, validity: inbox_validity, mailbox: box, since: inbox_read_at || started) do |current, uid, raw|
+        if raw.blank?
+          Rails.logger.warn("Workspace #{workspace_id}'s mail domain: skipped message UID #{uid} with no body (#{EmptyMessage.name})")
+          Rails.error.report(
+            EmptyMessage.new("Workspace mail domain skipped message with no body"),
+            handled: true,
+            context: { mail_domain_id: id, workspace_id: workspace_id, uid: uid }
+          )
+        else
+          ActionMailbox::InboundEmail.create_and_extract_message_id!(raw)
+        end
+        update_columns(inbox_validity: current, inbox_last_uid: uid)
+      end
+      update_columns(inbox_validity: validity, inbox_last_uid: last, inbox_read_at: started, inbox_error: nil)
+    rescue *DurableAssistants::Email::TRANSIENT => problem
+      Rails.logger.warn("Workspace #{workspace_id}'s mail domain: catch-all not read (#{problem.class.name})")
+      update_columns(inbox_error: problem_in_words(problem))
+      raise
+    rescue SignInError, *UNREACHABLE => problem
+      Rails.logger.warn("Workspace #{workspace_id}'s mail domain: catch-all not read (#{problem.class.name})")
+      update_columns(inbox_error: problem_in_words(problem))
     end
-    update_columns(inbox_validity: validity, inbox_last_uid: last, inbox_read_at: started, inbox_error: nil)
-  rescue SignInError, SharedMailbox, *UNREACHABLE => problem
+  rescue SharedMailbox => problem
     Rails.logger.warn("Workspace #{workspace_id}'s mail domain: catch-all not read (#{problem.class.name})")
+    Rails.error.report(RuntimeError.new("Workspace catch-all shares an agent mailbox (#{problem.class.name})"), handled: true, severity: :warning, context: { workspace_id: workspace_id, mail_domain_id: id })
     update_columns(inbox_error: problem_in_words(problem))
   end
 
@@ -120,11 +143,17 @@ class Workspace::MailDomain < ApplicationRecord
     # whoever it names. Only the vault knows the catch-all's user name, so this
     # is asked at each read, not on save. Every workspace's agents, since an
     # address is the install's.
+    # An agent's sign-in that can't be read now can't say it isn't this box, so
+    # the catch-all is refused then too, never read on a guess. Its words name neither that agent nor its entry, which may be
+    # another workspace's.
     def refuse_an_agents_own_mailbox!(user_name)
       same_server = Agent::MailAccount.reading.where("lower(imap_host) = ?", imap_host.downcase) # tenancy-ok: one box is one box, whichever workspace's agent reads it
       return unless same_server.includes(:agent).any? { it.signs_in_as?(user_name) }
       raise SharedMailbox, "This catch-all is also an agent's own mailbox, so it is not read: that agent would see every other agent's mail. " \
         "Give the domain a catch-all mailbox no agent owns (docs/email.md)."
+    rescue Agent::MailAccount::SignInError
+      raise UncheckedMailbox, "An agent's mailbox on this server has a saved sign-in that can't be read now, so this catch-all can't be told " \
+        "apart from it and is not read. Fix that sign-in, or give the domain a catch-all mailbox no agent owns (docs/email.md).", cause: nil
     end
 
     def problem_in_words(problem)

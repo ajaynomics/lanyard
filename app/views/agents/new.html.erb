@@ -26,21 +26,23 @@
     <% end %>
     <%# The address follows the name until the person types their own; both are fixed once the agent is made. -%>
     <% chosen = params.dig(:agent, :email_name).presence %>
-    <div class="field" data-controller="address-preview" data-address-preview-url-value="<%= agents_address_path %>"
+    <%# Its person's .handle@ stays fixed beside the field where its address is under the handle (Agent#address_under_handle?). -%>
+    <% draft = Agent.new(user: Current.user, workspace: @workspace) %>
+    <div class="field" data-controller="address-preview" data-address-preview-url-value="<%= agents_address_path(workspace_id: @workspace.id) %>"
          data-address-preview-chosen-value="<%= chosen.present? %>">
       <%= form.label :name %>
       <%= form.text_field :name, required: true, maxlength: 200, autofocus: true, class: "input", autocomplete: "off",
             aria: { describedby: "agent_address_hint" }, data: { address_preview_target: "name", action: "input->address-preview#preview" } %>
-      <% if Current.workspace.agents_mail? %>
+      <% if @workspace.agents_mail? %>
         <%= form.label :email_name, "Address" %>
         <div class="address-field">
-          <%= form.text_field :email_name, value: chosen || (Agent.email_name_for(form.object.name, Current.user) if form.object.name.present?),
+          <%= form.text_field :email_name, value: chosen || (draft.email_slug(Agent.email_name_for(form.object.name, Current.user)) if form.object.name.present?),
                 maxlength: 64, class: "input", autocomplete: "off", autocapitalize: "none", spellcheck: false, placeholder: "address",
                 aria: { describedby: "agent_address_hint" }, data: { address_preview_target: "address", action: "input->address-preview#choose" } %>
-          <span class="address-field__domain">@<%= Current.workspace.agents_mail_domain %></span>
+          <span class="address-field__domain"><%= draft.address_suffix %>@<%= @workspace.agents_mail_domain %></span>
         </div>
       <% end %>
-      <%= render "agents/address", name: form.object.name.to_s, email_name: chosen %>
+      <%= render "agents/address", name: form.object.name.to_s, email_name: chosen, workspace: @workspace %>
     </div>
     <div class="field">
       <%= form.label :title, "Title (optional)" %>

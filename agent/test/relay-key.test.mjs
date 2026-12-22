@@ -10,11 +10,10 @@ import test from 'node:test';
 import { createHmac, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
-import { wakeSprite, deskAction } from '../computers.mjs';
+import { wakeSprite, deskAction, tuneSpritesBridges } from '../computers.mjs';
 import { guestBatches } from '../guest-files.mjs';
-import { spritesStandIn } from './sprites-stand-in.mjs';
+import { logOnFailure, spritesStandIn } from './sprites-stand-in.mjs';
 import { privateDir } from './processes.mjs';
-import { quarantinedBridgeCrash } from './quarantine.mjs';
 
 const ENVIRONMENT = '/etc/sprite/environment';
 const VERSION = '/opt/agent/.guest-version';
@@ -41,9 +40,9 @@ function relayTakes({ ip, port }, key) {
   });
 }
 
-test('a computer whose relay refuses its key gets the current one at its start, restarts once, and never says it', async t => quarantinedBridgeCrash(t, async () => {
+test('a computer whose relay refuses its key gets the current one at its start, restarts once, and never says it', async t => {
   const api = await spritesStandIn(await privateDir('omakase-relay-key-'), { guestFiles: true });
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_IDLE_MS: '400' });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
   t.after(() => api.close());
   const name = 'rk-b1-c1';
   const key = createHmac('sha256', api.token).update(`agent sprite relay ${name}`).digest('hex');
@@ -73,12 +72,12 @@ test('a computer whose relay refuses its key gets the current one at its start, 
   await wakeSprite(name, undefined, { guestFiles: true });
   assert.equal(api.batches.filter(batch => batch.name === name).length, 1, 'nothing more written');
   assert.deepEqual(since(api, again, /^POST .*\/(start|stop)$/), [`POST /v1/sprites/${name}/start`]);
-}));
+});
 
 // A kept computer made under another token: an older server.js and version,
 // which a kept image keeps, and the old key; stopped.
-async function keptSprite(api, name) {
-  await wakeSprite(name);
+async function keptSprite(api, name, onLog) {
+  await wakeSprite(name, undefined, { onLog });
   const { files } = api.sprites.get(name);
   files.set('/opt/agent/server.js', { content: Buffer.from('// an older desktop server\n'), mode: 420, owner: 'root:root' });
   files.set(VERSION, { content: Buffer.from('an older version\n'), mode: 420, owner: 'root:root' });
@@ -98,19 +97,20 @@ function assertRekeyedOnly(api, name, mark) {
   return key;
 }
 
-test('a kept computer whose relay refuses its key gets the current one at a plain wake, its guest files left alone', async t => quarantinedBridgeCrash(t, async () => {
+test('a kept computer whose relay refuses its key gets the current one at a plain wake, its guest files left alone', async t => {
   const api = await spritesStandIn(await privateDir('omakase-relay-key-kept-'), { guestFiles: true });
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_IDLE_MS: '400' });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
   t.after(() => api.close());
   const name = 'rk-b1-c2';
-  await keptSprite(api, name);
+  const said = logOnFailure(t);
+  await keptSprite(api, name, said);
   const mark = api.log.length;
-  await wakeSprite(name);
+  await wakeSprite(name, undefined, { onLog: said });
   const key = assertRekeyedOnly(api, name, mark);
   assert.equal(await relayTakes(api.sprites.get(name), key), true, 'its relay takes the current key');
-}));
+});
 
-test('a kept computer beside an SSH one gets the current key when a desktop action starts it, then acts', async t => quarantinedBridgeCrash(t, async () => {
+test('a kept computer beside an SSH one gets the current key when a desktop action starts it, then acts', async t => {
   const devtools = createServer((request, response) => response.writeHead(404).end('Not found'));
   await listen(devtools);
   t.after(() => close(devtools));
@@ -118,9 +118,9 @@ test('a kept computer beside an SSH one gets the current key when a desktop acti
   await listen(desk);
   t.after(() => close(desk));
   const api = await spritesStandIn(await privateDir('omakase-relay-key-desk-'), { guestFiles: true,
-    guestEnv: { SPRITE_DESK_PORT: String(desk.address().port), PI_DESKTOP_TOKEN: 'd'.repeat(64) } });
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_IDLE_MS: '400',
-    SPRITES_CDP_PORT: String(devtools.address().port), SPRITES_SCREEN_WAIT_MS: '15000' });
+    guestEnv: { PI_DESKTOP_TOKEN: 'd'.repeat(64) }, relayArgs: ['--desk-port', String(desk.address().port)] });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  t.after(tuneSpritesBridges({ cdpPort: String(devtools.address().port), screenWaitMs: '15000' }));
   t.after(() => api.close());
   const name = 'rk-b1-c3';
   await keptSprite(api, name);
@@ -129,4 +129,40 @@ test('a kept computer beside an SSH one gets the current key when a desktop acti
   const answer = await deskAction(name, { action: 'screenshot' }, { existing: true });
   assert.match(answer, /"result":"captured"/);
   assertRekeyedOnly(api, name, mark);
-}));
+});
+
+// A relay its key cannot be checked on is said, never taken for one that took
+// the key: the wake fails, naming why, and nothing is written (#764).
+async function unreachableWake(t, name, front, env = {}) {
+  const api = await spritesStandIn(await privateDir('omakase-relay-key-unreachable-'), { guestFiles: true, front: asked => asked === name ? front : 'relays' });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, ...env });
+  t.after(() => api.close());
+  await keptSprite(api, name);
+  await assert.rejects(wakeSprite(name), { message: new RegExp(`^sprites-bridge: RelayUnreachable: ${name}'s relay `) });
+  assert.equal(api.sprites.get(name).files.get(ENVIRONMENT).content.toString('utf8'), environment(OLD_KEY), 'nothing written');
+  assert.deepEqual(api.batches.filter(batch => batch.name === name), []);
+}
+
+test('a kept computer whose relay drops every connection fails its wake in seconds, its key unwritten', { timeout: 30000 }, async t =>
+  unreachableWake(t, 'rk-d1-c1', 'drops'));
+
+test('a kept computer whose relay refuses every connection fails its wake once the relay has had 30 s to bind', { timeout: 60000 }, async t =>
+  unreachableWake(t, 'rk-d1-c2', 'refuses'));
+
+test('a kept computer reached through the platform, whose connect never answers, fails its wake in seconds', { timeout: 30000 }, async t =>
+  unreachableWake(t, 'rk-d1-c3', 'holds', { SPRITES_RELAY: 'connect' }));
+
+// One that takes the connection and never answers took the key, as a refusal
+// is a hang-up at once: the wake goes on, writes nothing, and says so.
+test('a kept computer whose relay holds the key check open is woken as it is, and the wake says so', { timeout: 30000 }, async t => {
+  const name = 'rk-d1-c4';
+  const api = await spritesStandIn(await privateDir('omakase-relay-key-held-'), { guestFiles: true, front: asked => asked === name ? 'holds' : 'relays' });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  t.after(() => api.close());
+  await keptSprite(api, name);
+  const said = [];
+  await wakeSprite(name, undefined, { onLog: line => said.push(line) });
+  assert.equal(api.sprites.get(name).files.get(ENVIRONMENT).content.toString('utf8'), environment(OLD_KEY));
+  assert.deepEqual(api.batches.filter(batch => batch.name === name), []);
+  assert.deepEqual(said, [`sprites-bridge: ${name}'s relay took its key but sent nothing in 15 s\n`]);
+});

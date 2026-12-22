@@ -1,8 +1,8 @@
-// Which platform makes the microVM computers is a setting, as Active Job's
-// queue adapter is: COMPUTER_ADAPTER names agent/<adapter>-bridge.mjs, the
-// command-line bridge every wake, state, destroy, screen and browser call
-// runs. Unset, it is sprites, as before. A name with no bridge stops the
-// sidecar at start, saying which, rather than failing at a person's first wake.
+// Each microVM's platform (Rails' Computer#provider) names
+// agent/<platform>-bridge.mjs, the command-line bridge every wake, state,
+// destroy, screen and browser call runs. Unnamed, it is sprites. A name with
+// no bridge stops the sidecar at start, saying which, rather than failing at
+// a person's first wake.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { join, dirname } from 'node:path';
@@ -16,8 +16,9 @@ test('unset, the computers run through the Sprites bridge', () => {
   assert.equal(computerBridge(''), join(AGENT, 'sprites-bridge.mjs'));
 });
 
-test('COMPUTER_ADAPTER names the bridge', () => {
+test('the platform names the bridge', () => {
   assert.equal(computerBridge('sprites'), join(AGENT, 'sprites-bridge.mjs'));
+  assert.equal(computerBridge('boxd'), join(AGENT, 'boxd-bridge.mjs'));
 });
 
 test('an adapter with no bridge stops the start, naming it', () => {

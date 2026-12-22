@@ -5,8 +5,7 @@ module Agents
     # version has files, the skill waits for review again (Skill::Review).
     class UpdatesController < ApplicationController
       include AgentSettings
-      # Not found for a self-serve owner (SettingsHelper#agent_sections).
-      before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
+      hidden_in_self_serve
       before_action { @skill = @agent.skills.find(params[:skill_id]) }
       before_action { head :not_found unless @skill.github? }
 

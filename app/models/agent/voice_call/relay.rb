@@ -60,8 +60,9 @@ class Agent::VoiceCall::Relay
     return if polls.blank?
 
     @report.record_diagnostics(polls, &method(:diagnostic_submissions))
-  rescue StandardError
+  rescue StandardError => error
     Rails.logger.warn("Voice diagnostics stage=persistence_failed")
+    Rails.error.report(error, handled: true, context: { voice_call_id: @call.id })
     nil
   end
 
@@ -92,21 +93,20 @@ class Agent::VoiceCall::Relay
       end
 
       request_id = "call:#{@call.session_id}:#{item["call_id"]}"
+      receiving = true
+      trace("submission_attempted")
+      receipt = conversation.receive(question, from: Agent::VoiceCall::FROM, via: Agent::VoiceCall::VIA,
+        request_id:, when_busy: "reject", trusted: true, voice_call: @call, phone_current: current)
+      receiving = false
+      trace(receipt ? "submission_confirmed" : "submission_refused")
+      return UNAVAILABLE unless receipt
+
+      id = receipt.fetch("id")
+      binding = DiagnosticSubmission.new(member.id, conversation.id, request_id, id)
       Async::Task.current.with_timeout(@wait.to_f) do
-        receiving = true
-        trace("submission_attempted")
-        receipt = conversation.receive(question, from: Agent::VoiceCall::FROM, via: Agent::VoiceCall::VIA,
-          request_id:, when_busy: "reject", trusted: true, voice_call: @call, phone_current: current)
-        receiving = false
-        trace(receipt ? "submission_confirmed" : "submission_refused")
-        if receipt
-          id = receipt.fetch("id")
-          binding = DiagnosticSubmission.new(member.id, conversation.id, request_id, id)
-          reply(conversation, current, binding, evidence)
-        end
+        reply(conversation, current, binding, evidence)
       end || UNAVAILABLE
     rescue Async::TimeoutError
-      trace("submission_unknown") if receiving
       current&.call ? NO_ANSWER : UNAVAILABLE
     rescue JSON::ParserError
       trace("invalid_arguments")
@@ -116,6 +116,7 @@ class Agent::VoiceCall::Relay
         unknown = problem.is_a?(DurableAssistants::PiDurable::Client::Error) && (problem.unanswered? || problem.status >= 500)
         trace(unknown ? "submission_unknown" : "submission_refused")
       end
+      Rails.error.report(problem, handled: true, context: { voice_call_id: @call.id, stage: receiving ? "submission" : "reply" })
       UNAVAILABLE
     end
 

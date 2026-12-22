@@ -4,4 +4,4 @@
     open page keeps it right. -%>
 <%# The phone app shows the same count on its Needs you tab, named by its id among the tabs Rails serves
     (PathConfiguration::TABS), and on its icon (native/tab_badge_controller). -%>
-<span id="app_badge" hidden data-controller="badge native--tab-badge" data-badge-count-value="<%= count %>" data-native--tab-badge-tab-value="needs-you"></span>
+<span id="app_badge" hidden data-controller="badge native--tab-badge" data-badge-count-value="<%= count %>" data-native--tab-badge-count-value="<%= count %>" data-native--tab-badge-tab-value="needs-you"></span>

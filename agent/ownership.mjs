@@ -2,6 +2,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { realpath, mkdir } from 'node:fs/promises';
 import { dirname, basename, join, resolve } from 'node:path';
 
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
+const isLockContention = error => error?.code === 'ERR_SQLITE_ERROR' &&
+  Number.isInteger(error.errcode) && ((error.errcode & 0xff) === SQLITE_BUSY || (error.errcode & 0xff) === SQLITE_LOCKED);
+
 // This separate DELETE-journal database is a kernel-held lock, not a lease.
 // Hold it before the main Durable WAL database is opened for writing.
 // The kernel releases it when the owner exits, including SIGKILL; there is no
@@ -21,9 +26,10 @@ export async function ownStore(path) {
     lock.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE');
     lock.exec('CREATE TABLE IF NOT EXISTS ownership (singleton INTEGER PRIMARY KEY CHECK(singleton=1))');
     lock.exec('INSERT OR IGNORE INTO ownership VALUES (1)');
-  } catch {
+  } catch (error) {
     lock.close();
-    throw new Error('store_already_owned');
+    if (isLockContention(error)) throw new Error('store_already_owned', { cause: error });
+    throw error;
   }
   let closed = false;
   return { storePath, release() {

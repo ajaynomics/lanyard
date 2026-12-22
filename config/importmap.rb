@@ -1,6 +1,7 @@
 # Pin npm packages by running ./bin/importmap
 
 pin "application"
+pin "cable_handshake"
 pin "@hotwired/turbo-rails", to: "turbo.min.js"
 pin "@hotwired/stimulus", to: "stimulus.min.js"
 pin "@hotwired/stimulus-loading", to: "stimulus-loading.js"
@@ -20,8 +21,18 @@ pin_all_from "app/javascript/screen", under: "screen", preload: false
 pin "share", preload: false
 # Making a picture ready to send (pictures.js), loaded when one is added.
 pin "pictures", preload: false
-# The marketing site's pages' controllers, each page loading its own (site/home.js).
-pin_all_from "app/javascript/site", under: "site", preload: false
+# Leaving long text unsaved asks first (unsaved.js), loaded only with Settings, workspace instructions and the canvas.
+pin "unsaved", preload: false
+# Keeps typing in a working helper's Message box across morphs, loaded with Settings or the form itself.
+pin "keeps_typing", preload: false
+# The agents list's search and filter bar (filters.js), loaded only on conversations/index.
+pin "filters", preload: false
+# The phone app's sign-in sheet auto-submit (auto_submit.js), loaded only on native_sign_ins/new.
+pin "auto_submit", preload: false
+# Workaround for hotwired/turbo#1585 (unreleased) and Visit#cancel leaving html[aria-busy] set;
+# loaded outside the first-load preload so it adds nothing to the preload budget.
+pin "turbo_cancel_busy", preload: false
+
 # The phone app's bridge (docs/native-app.md): Hotwire Native's, Bridge Components' Stimulus controllers (MIT;
 # their native halves are in the app) and the app's own (app/javascript/native). Only the app loads them (native.js).
 pin "native", preload: false

@@ -15,6 +15,7 @@ import { createProvider } from '@earendil-works/pi-ai/models';
 import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
 import { DEFAULT_APPLICATION, fileStorage, seal, unseal } from './subscription-credentials.mjs';
+import { formatError } from './error-code.mjs';
 
 export const API_KEY_PROVIDER = 'anthropic-api';
 const MODELS_URL = 'https://api.anthropic.com/v1/models';
@@ -37,7 +38,8 @@ export async function verifyWithAnthropic(key, fetch = globalThis.fetch) {
       headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' } });
     await response.body?.cancel();
     return response.ok ? 'ok' : response.status === 401 || response.status === 403 ? 'invalid' : 'unverified';
-  } catch {
+  } catch (error) {
+    console.error(`claude-api-key: Anthropic key verification failed (${error?.name ?? 'Error'}${error?.cause?.code ? ` ${error.cause.code}` : ''})`);
     return 'unverified';
   }
 }
@@ -46,10 +48,10 @@ export async function verifyWithAnthropic(key, fetch = globalThis.fetch) {
 // same file as the subscriptions' grants. Each change names the version it
 // saw, as theirs do.
 export class ApiKeyCredentials {
-  #storage; #vaultKey; #namespace; #verify;
+  #storage; #vaultKey; #namespace; #verify; #log;
   #tail = Promise.resolve();
-  constructor({ storage, vaultKey, scope, verify = verifyWithAnthropic }) {
-    this.#storage = storage; this.#vaultKey = vaultKey; this.#verify = verify;
+  constructor({ storage, vaultKey, scope, verify = verifyWithAnthropic, log = line => console.error(line) }) {
+    this.#storage = storage; this.#vaultKey = vaultKey; this.#verify = verify; this.#log = log;
     const fields = [scope?.application, scope?.environment, scope?.principal, scope?.provider];
     this.#namespace = fields.every(field => typeof field === 'string' && /^[a-z0-9-]{1,64}$/.test(field))
       ? 'api-key:v1:' + JSON.stringify(fields) : null;
@@ -61,7 +63,10 @@ export class ApiKeyCredentials {
     const result = this.#tail.then(work);
     this.#tail = result.then(() => undefined, () => undefined);
     // Storage or crypto failures never carry a record or the key out.
-    return result.catch(() => { throw Error(CUSTODY); });
+    return result.catch(error => {
+      this.#log(`claude-api-key: custody operation failed (${formatError(error)})`);
+      throw Error(CUSTODY);
+    });
   }
   async #read(tx) {
     const sealed = await tx.get(this.#namespace);
@@ -128,8 +133,8 @@ export class ApiKeyCredentials {
   }
 }
 
-export function apiKeyCustody({ file, vaultKey, environment, application = DEFAULT_APPLICATION, verify }) {
-  return new ApiKeyCredentials({ storage: fileStorage(file), vaultKey, verify,
+export function apiKeyCustody({ file, vaultKey, environment, application = DEFAULT_APPLICATION, verify, log }) {
+  return new ApiKeyCredentials({ storage: fileStorage(file), vaultKey, verify, log,
     scope: { application, environment, principal: application, provider: API_KEY_PROVIDER } });
 }
 

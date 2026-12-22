@@ -65,4 +65,18 @@ class Agent::LinkedCalendarTest < ActiveSupport::TestCase
     assert_equal "/123/calendars/family/", @agent.linked_calendar
     assert_equal [ "https://caldav.example.com/123/calendars/family/" ], @agent.linked_calendar_collections.map(&:to_s)
   end
+
+  test "invalid server URIs fail validation cleanly while unexpected URI errors raise" do
+    @agent.assign_attributes(linked_calendar_server: "https://caldav.example.com/bad server", linked_calendar: "family", linked_calendar_entry: "Family")
+    assert_not @agent.valid?
+    assert_match "https", @agent.errors[:linked_calendar].to_sentence
+
+    @agent.assign_attributes(linked_calendar_server: "https://caldav.example.com", linked_calendar: "family", linked_calendar_entry: "Family")
+    orig = URI.method(:parse)
+    URI.define_singleton_method(:parse) { |*| raise RuntimeError, "uri bug" }
+    error = assert_raises(RuntimeError) { @agent.valid? }
+    assert_equal "uri bug", error.message
+  ensure
+    URI.define_singleton_method(:parse, orig) if orig
+  end
 end

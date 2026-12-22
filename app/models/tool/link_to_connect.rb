@@ -1,16 +1,19 @@
-# A link the agent sends her owner, by text or email, to connect one of their
-# services or attach a computer of their own. It is a short token for the
-# agent and that service (ConnectLinksController), so nothing is kept for it, and it
+# A link for an agent's owner to connect one of their services or attach a
+# computer of their own. The app sends it to the owner alone, by text to their
+# confirmed phone, else by email from the install, not from her mailbox, where
+# her mail tools would read it; and the model hears only where it went: never
+# the link, which it could pass to anyone. It is a short token for the agent
+# and that service (ConnectLinksController), so nothing is kept for it, and it
 # opens only for her workspace's owner, signed in: on the one Connect button
 # the chat offers (conversations/_empty), or on her computer's settings. The
 # owner still signs in to the service themselves, so it asks no one first.
 class Tool::LinkToConnect < Tool
-  LASTS = 3.days
+  LASTS = 30.minutes
   COMPUTER = "computer"
 
-  description "Get a link for your owner to connect one of their services (such as gmail, calendar or drive), or to attach " \
-    "a computer of their own (\"computer\"). Send it to them yourself by text or email. It opens only for them, signed in, " \
-    "and lasts 3 days. They sign in to the service themselves; you never see their password."
+  description "Send your owner a link to connect one of their services (such as gmail, calendar or drive), or to attach " \
+    "a computer of their own (\"computer\"). The app texts it to their phone, or emails it, itself; you never see the link. " \
+    "It opens only for them, signed in, and lasts 30 minutes. They sign in to the service themselves; you never see their password."
   argument :service, :string, min_length: 1, max_length: 40, description: "The service's short name, such as gmail, or computer."
 
   # Gallery entries one Connect button adds (config/connectors.yml): not a
@@ -23,17 +26,23 @@ class Tool::LinkToConnect < Tool
     end
   end
 
-  def self.purpose(service) = "connect_#{service}"
+  # Named apart from the links that lasted three days, so none of those opens.
+  def self.purpose(service) = "connect_link_#{service}"
 
   # Short enough to text whole with words around it (SignedToken): a signed id was over 200 characters.
   def self.token(agent, service) = SignedToken.generate(purpose(service), agent.id, expires_in: LASTS)
 
   # The agent a live `token` was made for, for `service`; nil for one lapsed, changed or made for another service.
-  # A link sent as her signed id, before links were short, still opens while it lasts: drop that after one deploy.
   def self.agent(token, service)
     id = SignedToken.verify(token, purpose(service))
-    return Agent.find_by(id: id) if id # tenancy-ok: the agent the link was signed for; its page checks the owner
-    Agent.find_signed(token, purpose: "connect_#{service}") # tenancy-ok: the signed id is the old link's whole claim
+    Agent.find_by(id: id) if id # tenancy-ok: the agent the link was signed for; its page checks the owner
+  end
+
+  def self.connected?(agent, service)
+    thread = agent.conversation&.mcp_servers&.find_by(name: service)
+    return thread.signed_in? && !thread.gmail_grant? && !thread.resignable_google_link? && !thread.outgrown_scope? if thread&.enabled?
+
+    agent.workspace.mcp_servers.global.find_by(name: service)&.then { it.enabled? && it.signed_in? && !it.outgrown_scope? } || false
   end
 
   def refusal
@@ -42,15 +51,48 @@ class Tool::LinkToConnect < Tool
       "A computer can't be attached here yet." if agent.workspace.self_serve?
     elsif !service.in?(self.class.services(agent.workspace))
       "There is no #{service} to connect here. You can send a link for: #{[ *self.class.services(agent.workspace), COMPUTER ].join(", ")}."
-    elsif agent.workspace.mcp_servers.global.find_by(name: service)&.signed_in?
+    elsif self.class.connected?(agent, service)
       "#{service} is already connected."
     end
   end
 
   def call(service:)
     raise Refusal, refusal if refusal
-    token = self.class.token(agent, service)
-    path = Rails.application.routes.url_helpers.connect_link_path(service, token)
-    { link: URI.join(DurableAssistants.config(:app, :url).to_s, path).to_s, expiresAt: LASTS.from_now.iso8601 }
+    { sent: send_to_owner(self.class.link(agent, service), service), expiresAt: LASTS.from_now.iso8601 }
   end
+
+  # The link itself, for the owner's eyes only. Gmail, Calendar and Drive connect on her thread with no sign-in to the
+  # app (Agent::GmailConnect); any other service, and any where that can't be, on the page the chat's button opens.
+  def self.link(agent, service)
+    google = Agent::GmailConnect.link_for(agent, service, lasts: LASTS)
+    return google if google
+    path = Rails.application.routes.url_helpers.connect_link_path(service, token(agent, service))
+    URI.join(DurableAssistants.config(:app, :url).to_s, path).to_s
+  end
+
+  private
+    def owner = agent.workspace.owner
+
+    # By text where the owner's phone is confirmed and can be texted, as a Google start's link is
+    # (Connectors::GoogleAccountStartsController#text_link); else by email.
+    def send_to_owner(link, service)
+      phone = owner.approval_phone&.then { it.number if it.textable? }
+      if phone && textable?(phone)
+        return "Sent the link to your phone" if agent.text(to: phone, body: link).present?
+      end
+      raise Refusal, "There is no phone or email to send it to." unless owner.email.present? && ApplicationMailer.delivers?
+      WorkspaceMailer.connect_link(agent.workspace, link, subject: "Connect #{label(service)}").deliver_later
+      "Sent the link to your email"
+    rescue DurableAssistants::Carrier::Unconfirmed
+      raise Refusal, "The text may not have gone. Ask your owner whether it came before sending another."
+    end
+
+    def textable?(phone)
+      agent.texts? && Agent::PHONE_NUMBER.match?(agent.phone_number) && Agent::PHONE_NUMBER.match?(phone) &&
+        !agent.workspace.barred_member(agent, [ phone ]) && !agent.texts_stopped?(phone)
+    end
+
+    def label(service)
+      service == COMPUTER ? "a computer" : DurableAssistants.config(:connectors, :gallery, service.to_sym)&.dig(:label) || service
+    end
 end

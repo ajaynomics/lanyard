@@ -191,6 +191,88 @@ class NotificationsTest < ApplicationSystemTestCase
     assert_text "Add to Home Screen"
   end
 
+  test "when turning notifications on or off fails at the server, the page shows an alert instead of reloading as if it worked" do
+    fake_push_service
+    visit settings_notifications_path
+    assert_selector "#notifications[data-state=off]"
+
+    page.execute_script(<<~JS, push_subscriptions_path)
+      const target = arguments[0]
+      window.__noReload = true
+      const origFetch = window.fetch.bind(window)
+      window.__origFetch = origFetch
+      window.fetch = (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url
+        if (init?.method === "POST" && url?.includes(target)) {
+          return Promise.resolve(new Response("", { status: 500 }))
+        }
+        return origFetch(input, init)
+      }
+    JS
+
+    find("label[for=notifications_switch]").click
+    assert_selector "#flash .flash[role=alert]", text: "Couldn’t turn on notifications. Try again. If it still fails, write to support@example.com."
+    assert_selector "#flash .flash[role=alert] a[href='mailto:support@example.com']", text: "support@example.com"
+    assert_selector "#notifications[data-state=off]"
+    assert_not find("#notifications_switch", visible: :all).checked?
+    assert_not find("#notifications_switch", visible: :all).disabled?
+    assert_equal true, page.evaluate_script("window.__noReload")
+
+    page.execute_script("window.fetch = window.__origFetch")
+    find("label[for=notifications_switch]").click
+    assert_selector "#notifications[data-state=on]"
+
+    page.execute_script(<<~JS, push_subscriptions_path)
+      const target = arguments[0]
+      window.__noReload = true
+      const origFetch = window.fetch.bind(window)
+      window.fetch = (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url
+        if (init?.method === "DELETE" && url?.includes(`${target}/`)) {
+          return Promise.resolve(new Response("", { status: 500 }))
+        }
+        return origFetch(input, init)
+      }
+    JS
+
+    find("label[for=notifications_switch]").click
+    assert_selector "#flash .flash[role=alert]", text: "Couldn’t turn off notifications. Try again. If it still fails, write to support@example.com."
+    assert_selector "#flash .flash[role=alert] a[href='mailto:support@example.com']", text: "support@example.com"
+    assert_selector "#notifications[data-state=on]"
+    assert find("#notifications_switch", visible: :all).checked?
+    assert_not find("#notifications_switch", visible: :all).disabled?
+    assert_equal true, page.evaluate_script("window.__noReload")
+  end
+
+  test "when the browser denies notification permission from the switch, the page shows the blocked alert" do
+    before_each_page <<~JS
+      let permission = "default"
+      Object.defineProperty(Notification, "permission", { get: () => permission })
+      Notification.requestPermission = async () => (permission = "denied")
+      navigator.serviceWorker.getRegistration = async () => null
+    JS
+    visit settings_notifications_path
+    assert_selector "#notifications[data-state=off]"
+
+    find("label[for=notifications_switch]").click
+    assert_selector "#flash .flash[role=alert]",
+      text: "Your browser is blocking notifications from this site. Allow them in your browser’s settings, then turn this on again."
+    assert_selector "#notifications[data-state=blocked]"
+  end
+
+  test "a failed service worker registration logs the error name" do
+    before_each_page <<~JS
+      window.__swErrors = []
+      const origError = console.error.bind(console)
+      console.error = (...args) => { window.__swErrors.push(args.join(" ")); origError(...args) }
+      navigator.serviceWorker.register = () => Promise.reject(new DOMException("blocked", "SecurityError"))
+    JS
+
+    visit conversations_path
+    wait_until("service worker registration error logged") { page.evaluate_script("window.__swErrors.length") >= 1 }
+    assert_includes page.evaluate_script("window.__swErrors.join(' ')"), "SecurityError"
+  end
+
   private
     def choices = %w[ push_messages push_needs_you push_errors ].map { find("##{it}", visible: :all) }
 

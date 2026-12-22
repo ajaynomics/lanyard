@@ -36,7 +36,7 @@ class SecretsPrintingTest < ActiveSupport::TestCase
   end
 
   test "every service's settings print without their secrets, and still read them" do
-    with_setting(:voice, :api_key, "voice-key-0123") do
+    with_setting(:voice, :api_key, "voice-key-0123") do # gitleaks:allow
       assert_not_includes DurableAssistants.config(:voice).inspect, "voice-key-0123"
       assert_not_includes Rails.application.config.x.voice.to_s, "voice-key-0123"
       assert_equal "voice-key-0123", DurableAssistants.config(:voice, :api_key)

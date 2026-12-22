@@ -21,7 +21,11 @@ class TelegramBot::Update
     [ from["first_name"], from["last_name"] ].compact_blank.join(" ").squish.presence || from["username"].presence || "someone"
   end
 
-  def sent_at = (Time.at(Integer(@message["date"])) rescue nil)
+  def sent_at
+    Time.at(Integer(@message["date"]))
+  rescue ArgumentError, TypeError
+    nil
+  end
 
   def words = (@message["text"].presence || @message["caption"]).to_s
 
@@ -54,10 +58,13 @@ class TelegramBot::Update
     from.is_a?(Hash) && from["is_bot"] == true && from["username"].to_s.casecmp?(username)
   end
 
-  def text
+  def text(message_id: nil)
     return words if files.empty?
-    listed = files.map { "- #{it[:name]} (#{it[:type]}, #{size(it[:size])}), file id #{it[:id]}" }
-    [ words.presence, "Attached, not yet saved:\n#{listed.join("\n")}\nTo save one on your computer, use telegram_file with its file id." ].compact.join("\n\n")
+    listed = files.each_with_index.map do |file, index|
+      handle = message_id ? ", file #{TelegramMessage.file_handle(message_id, index)}" : ""
+      "- #{file[:name]} (#{file[:type]}, #{size(file[:size])})#{handle}"
+    end
+    [ words.presence, "Attached, not yet saved:\n#{listed.join("\n")}\nTo save one on your computer, use telegram_file with its file handle." ].compact.join("\n\n")
   end
 
   # Each file it carries, the largest size of a photo only.
@@ -72,6 +79,8 @@ class TelegramBot::Update
       found.compact
     end
   end
+
+  def file_ids = files.pluck(:id)
 
   private
     def described(file, name, type)
@@ -88,7 +97,8 @@ class TelegramBot::Update
       return "" unless offset && length && offset >= 0 && length >= 0
       words.encode(Encoding::UTF_16LE).byteslice(offset * 2, length * 2).to_s.force_encoding(Encoding::UTF_16LE)
         .encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: "")
-    rescue EncodingError
+    rescue EncodingError => error
+      Rails.error.report(error, handled: true)
       ""
     end
 end

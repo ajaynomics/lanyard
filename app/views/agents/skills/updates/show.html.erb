@@ -33,7 +33,7 @@
         <details class="skill-file" open>
           <summary class="skill-file__summary">
             <code><%= change.path %></code>
-            <span class="ui-status" data-kind="<%= { "added" => "connected", "removed" => "error", "changed" => "attention" }[change.status] %>"><span class="ui-status__dot"></span><%= change.status.capitalize %></span>
+            <%= render "ui/status", text: change.status.capitalize, kind: { "added" => "connected", "removed" => "error", "changed" => "attention" }[change.status] %>
             <% if change.note %><span class="skill-file__size"><%= change.note %></span><% end %>
           </summary>
           <% if change.lines %>

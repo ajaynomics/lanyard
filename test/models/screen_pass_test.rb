@@ -40,12 +40,31 @@ class ScreenPassTest < ActiveSupport::TestCase
   # The relay ends the moment its pass does, not only when the page closes.
   test "a relay watched by a pass is cut once the pass ends" do
     pass, = ScreenPass.issue!(@conversation, by: @owner)
-    browser = Class.new { attr_reader :closed; def read = sleep(10); def write(*) = nil; def flush = nil; def close = @closed = true }.new
-    computer = Class.new { def read = sleep(10); def write(*) = nil; def flush = nil }.new
+    parked, both_reading, hold = 0, Async::Condition.new, Async::Condition.new
+    wait_for_stop = -> do
+      parked += 1
+      both_reading.signal if parked == 2
+      hold.wait
+    end
+    browser = Class.new do
+      attr_reader :closed
+      define_method(:read, &wait_for_stop)
+      def write(*) = nil
+      def flush = nil
+      def close = @closed = true
+    end.new
+    computer = Class.new do
+      define_method(:read, &wait_for_stop)
+      def write(*) = nil
+      def flush = nil
+    end.new
     relay = Object.new.extend(ScreenRelay)
 
     Sync do |task|
-      task.async { sleep 0.05; pass.end! }
+      task.async do
+        both_reading.wait until parked == 2
+        pass.end!
+      end
       task.with_timeout(3) { relay.send(:relay, browser, computer, check_every: 0.02) { pass.reload.live? } }
     end
     assert browser.closed

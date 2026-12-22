@@ -23,6 +23,7 @@ import { railsStandIn, definition, LOCAL_COMPUTER } from './rails-stand-in.mjs';
 import { spritesStandIn } from './sprites-stand-in.mjs';
 import { scriptedProvider, fauxAssistantMessage as message, fauxToolCall as call } from './scripted-provider.mjs';
 import { privateDir } from './processes.mjs';
+import { tuneSpritesBridges } from '../computers.mjs';
 
 const scope = { actorId: 'alice', workspaceId: 'one' };
 // 128 KB of made-up mail as one line of JSON, as Rails or a saved answer has it.
@@ -158,8 +159,9 @@ async function onScreen(t, script, shots) {
   // The screen's browser, up: a desktop action on the Sprite its wake just made waits for it.
   const devtools = createServer((_request, response) => response.writeHead(404).end('Not found'));
   await new Promise(resolve => devtools.listen(0, '127.0.0.1', resolve));
-  const api = await spritesStandIn(root, { guestEnv: { SPRITE_DESK_PORT: String(desk.port), PI_DESKTOP_TOKEN: bearer } });
-  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_CDP_PORT: String(devtools.address().port) });
+  const api = await spritesStandIn(root, { guestEnv: { PI_DESKTOP_TOKEN: bearer }, relayArgs: ['--desk-port', String(desk.port)] });
+  spritesEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  t.after(tuneSpritesBridges({ cdpPort: String(devtools.address().port) }));
   t.after(async () => { await api.close(); await desk.close(); await new Promise(resolve => { devtools.close(resolve); devtools.closeAllConnections?.(); }); });
   return runScript(t, script, { computer: { provider: 'sprites', name: 'ss-b7' }, spritesConfig: { sprites: { token: api.token, image: api.image } } });
 }
@@ -272,9 +274,50 @@ test('a result under the limit is left as it was, for a script and for the model
   assert.equal(await afterTool(async () => env, { id: 'c3', name: 'desktop', arguments: {} }, shot), undefined);
 });
 
-test('with no computer the result still comes back as valid JSON, its size and its start, saying it was not saved', async () => {
+test('with no computer the result still comes back as valid JSON, its size and its start, saying it was not saved', async t => {
   const reply = JSON.parse((await afterTool(async () => undefined, NESTED, answer(SIXTY))).output[0].text);
   assert.deepEqual([reply.over_limit, reply.path, reply.bytes], [true, null, Buffer.byteLength(SIXTY)]);
   assert.ok(SIXTY.startsWith(reply.preview));
   assert.match(reply.note, /no computer/);
+
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+  const failed = JSON.parse((await afterTool(async () => { throw new Error('sprite_lookup_boom'); }, NESTED, answer(SIXTY))).output[0].text);
+  assert.equal(failed.path, null);
+  assert.ok(errors.some(line => /whole-results:.*note.*Error: sprite_lookup_boom/.test(line)), errors.join('\n'));
+});
+
+test('a codemode turn with three ok calls and a failing bash projects all four into messages.calls', { timeout: 60000 }, async t => {
+  const cwd = await privateDir('omakase-codemode-calls-');
+  const script = [
+    "await tools.note({ key: 'one' });",
+    "await tools.note({ key: 'two' });",
+    "await tools.note({ key: 'three' });",
+    "await tools.bash({ command: 'sleep 30' });"
+  ].join('\n');
+  const provider = scriptedProvider([
+    message(call('codemode', { code: script }, { id: 'toolu_cm' }), { stopReason: 'toolUse' }),
+    message('done')
+  ]);
+  const runtime = await createRuntime(
+    { storePath: join(cwd, 'state.sqlite'), execution: 'trusted-local-single-tenant', limits: { bashTimeoutMs: 1000 } },
+    { ...provider, authorize: async requested => ({ ...requested, allowed: true, cwd }),
+      invoke: async request => ({ status: 'done', isError: false, result: { saved: request.arguments.key } }), onComputerLog: () => {} }
+  );
+  t.after(() => runtime.close());
+  const { id } = await runtime.create({ ...scope, requestId: 'create' });
+  const sub = await runtime.submit(id, { ...scope, requestId: 'go', content: 'go', definition: definition({ computer: LOCAL_COMPUTER }) });
+  assert.equal((await (await runtime.harness.submission(sub.id, ctx)).wait(ctx)).status, 'done');
+  const result = (await runtime.entries(id, scope)).entries.find(entry => entry.role === 'toolResult');
+  assert.equal(result.isError, true);
+  assert.equal(result.callCount, 4);
+  assert.deepEqual(result.calls.map(c => [c.callId, c.name, c.status]), [
+    ['c1', 'note', 'done'],
+    ['c2', 'note', 'done'],
+    ['c3', 'note', 'done'],
+    ['c4', 'bash', 'failed']
+  ]);
+  assert.deepEqual(result.calls[0].arguments, { key: 'one' });
+  assert.deepEqual(result.calls[3].arguments, { command: 'sleep 30' });
+  assert.match(result.calls[3].output, /bash timed out after 1 second\. Run long commands in the background/);
 });

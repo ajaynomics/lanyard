@@ -22,7 +22,7 @@ class Agent::PauseTest < ActiveSupport::TestCase
   # its own id (agent/test/pause.test.mjs proves the real one does this).
   class Inbox
     attr_reader :read, :queue
-    attr_accessor :busy, :lose_next, :down, :before_submit, :refuse, :fail_once
+    attr_accessor :busy, :lose_next, :down, :gone, :token_refused, :before_submit, :refuse, :refuse_as, :fail_once
 
     def initialize
       @ids, @queue, @read, @withdrawn, @next, @busy = {}, [], [], [], 30, true
@@ -60,13 +60,16 @@ class Agent::PauseTest < ActiveSupport::TestCase
     @submissions = stub_request(:post, "#{base}/submissions").to_return do |request|
       next unavailable if @inbox.down
       next { status: @inbox.fail_once.tap { @inbox.fail_once = nil }, body: { error: "unauthorized" }.to_json } if @inbox.fail_once
-      next { status: 422, body: { error: "tool_limit" }.to_json } if JSON.parse(request.body)["requestId"] == @inbox.refuse
+      next { status: 422, body: { error: @inbox.refuse_as || "tool_limit" }.to_json } if JSON.parse(request.body)["requestId"] == @inbox.refuse
       answer = @inbox.submit(JSON.parse(request.body))
       raise Net::ReadTimeout if @inbox.lose_next && !(@inbox.lose_next = false)
       { status: 202, body: answer.to_json }
     end
     stub_request(:get, base).with(query: hash_including({})).to_return do
-      @inbox.down ? unavailable : { body: { status: "running", queued: @inbox.queue }.to_json }
+      next unavailable if @inbox.down
+      next { status: 404, body: { error: "not_found" }.to_json } if @inbox.gone
+      next { status: @inbox.token_refused, body: { error: "unauthorized" }.to_json } if @inbox.token_refused
+      { body: { status: "running", queued: @inbox.queue }.to_json }
     end
     stub_request(:delete, %r{\A#{base}/queued/\d+}).to_return { |request| { body: @inbox.withdraw(request.uri.path.split("/").last).to_json } }
     stub_request(:get, %r{\A#{base}/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
@@ -325,25 +328,36 @@ class Agent::PauseTest < ActiveSupport::TestCase
     assert_not @agent.reload.resuming?
   end
 
-  test "any error while resuming is tried again a minute on, and the resume ends" do
+  test "an unexpected non-sidecar error while resuming raises into Solid Queue instead of retrying forever" do
     @inbox.busy = false
     @agent.pause
     %w[ A-1 B-2 ].each { say(it) }
     @agent.resume
-    @inbox.before_submit = ->(_) { @inbox.before_submit = nil; raise ArgumentError, "unexpected" }
+    @inbox.before_submit = ->(_) { raise ArgumentError, "unexpected" }
     clear_enqueued_jobs
 
     streams = capture_turbo_stream_broadcasts(@conversation) do
-      freeze_time do
-        ConversationHoldingJob.perform_now(@conversation)
-        assert_enqueued_with job: ConversationHoldingJob, args: [ @conversation ], at: 1.minute.from_now
-      end
+      assert_raises(ArgumentError) { ConversationHoldingJob.perform_now(@conversation) }
     end
-    assert streams.any? { it.to_html.include?("Trying again in a minute") }, "the person sees why it is still resuming"
-    perform_enqueued_jobs
+    assert_no_enqueued_jobs only: ConversationHoldingJob
+    assert streams.any? { it.to_html.include?("Something went wrong") }, "the person sees something went wrong"
+  end
 
-    assert_equal %w[ A-1 B-2 ], @inbox.read.map { it[/[A-C]-\d/] }
-    assert_not @agent.reload.resuming?
+  test "on a self-serve install, an error while resuming is said in the self-serve lines: a snag, or not answering" do
+    @agent.workspace.update!(self_serve: true)
+    @agent.update!(name: "Iris")
+    @inbox.busy = false
+    @agent.pause
+    say("A-1")
+    @agent.resume
+    @inbox.before_submit = ->(_) { @inbox.before_submit = nil; raise ArgumentError, "unexpected" }
+    snag = capture_turbo_stream_broadcasts(@conversation) { assert_raises(ArgumentError) { ConversationHoldingJob.perform_now(@conversation) } }
+    @inbox.fail_once = 401
+    down = capture_turbo_stream_broadcasts(@conversation) { ConversationHoldingJob.perform_now(@conversation) }
+
+    assert snag.any? { it.text.include?("Iris hit a snag. Trying again in a minute.") }, snag.map(&:to_html).join
+    assert down.any? { it.text.include?("Iris isn’t answering right now. Trying again in a minute.") }, down.map(&:to_html).join
+    assert (snag + down).none? { it.text.include?("haven’t gone out yet") }
   end
 
   test "a message that comes while resuming adds no job: the one resuming sends it" do
@@ -373,6 +387,25 @@ class Agent::PauseTest < ActiveSupport::TestCase
     assert_requested(:post, "#{SIDECAR}/v1/conversations/12/submissions", times: 1) { JSON.parse(it.body)["requestId"] == "campfire:B-2" }
     assert streams.any? { it.to_html.match?(/A held message wasn.t sent: This agent has more tools/) }, streams.map(&:to_html).join
     assert_no_enqueued_jobs only: ConversationHoldingJob
+  end
+
+  # The approved words: a curly ’, and her assistant's name as she gave it after the colon.
+  test "on a self-serve install, a held message refused for her computer is said by her assistant's name, as she gave it" do
+    @agent.workspace.update!(self_serve: true)
+    @agent.update!(name: "myBot")
+    @inbox.busy = false
+    @agent.pause
+    %w[ A-1 B-2 ].each { say(it) }
+    @inbox.refuse, @inbox.refuse_as = "campfire:B-2", "computer_unavailable"
+    @agent.resume
+
+    streams = with_setting(:app, :support_address, "help@office.example") do
+      capture_turbo_stream_broadcasts(@conversation) { perform_enqueued_jobs }
+    end
+
+    assert_equal %w[ A-1 ], @inbox.read.map { it[/[A-C]-\d/] }
+    assert streams.any? { it.text.include?("A held message wasn’t sent: myBot’s computer isn’t available. Write to help@office.example for help.") },
+      streams.map(&:to_html).join
   end
 
   test "a 401 while resuming is the app's token, not the message: nothing is set aside, it stays resuming, and it is tried again" do
@@ -461,6 +494,198 @@ class Agent::PauseTest < ActiveSupport::TestCase
     @agent.reload.resume
     perform_enqueued_jobs
     assert_equal %w[ R-1 R-1 ], @inbox.read.map { it[/R-1/] }, "read twice: once by the run the pause refused, once after"
+  end
+
+  test "pause reports to Rails.error when pulling back queued sidecar sends fails" do
+    @inbox.down = true
+
+    report = assert_error_reported(RuntimeError) { @agent.pause }
+
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::PiDurable::Client::Error"
+    assert_equal({ agent_id: @agent.id, conversation_id: @conversation.id }, report.context.except(:rails, :controller, :job))
+  end
+
+  # A resume whose pull-back is refused for good is never stranded "resuming". What Rails holds is
+  # only what the sidecar never took, so it goes; what waits in the sidecar stays there and is never sent again.
+  test "a resume the sidecar refuses for good to show still sends what is held, once, says so and reports it; nothing waiting in the sidecar goes twice" do
+    @agent.update!(name: "Iris")
+    say("Q-1")
+    assert_equal 1, @inbox.queue.size, "Q-1 waits in the busy sidecar"
+    @inbox.gone = true
+    assert_no_error_reported { @agent.pause }
+    say("A-1")
+    @agent.resume
+    clear_enqueued_jobs
+
+    queued_ids = @inbox.queue.map { it["id"] }
+    sidecar_kept = @conversation.submissions.where.not(accepted_at: nil).select { it.receipt.to_h["id"].to_s.in?(queued_ids) }.map(&:request_id)
+    held = @conversation.held.map(&:request_id)
+    assert_equal [ "campfire:Q-1" ], sidecar_kept
+    assert_equal [ "campfire:A-1" ], held
+    assert_empty held & sidecar_kept, "what Rails holds and what waits in the sidecar are apart"
+
+    report = nil
+    streams = capture_turbo_stream_broadcasts(@conversation) do
+      with_setting(:app, :support_address, "help@office.example") do
+        report = assert_error_reported(Conversation::Holding::PullBackRefused) { ConversationHoldingJob.perform_now(@conversation) }
+      end
+    end
+
+    assert report.handled
+    assert_equal 404, report.error.status
+    assert_no_enqueued_jobs only: ConversationHoldingJob
+    assert streams.any? { it.text.strip == "Messages waiting for Iris couldn’t be taken back. Write to help@office.example for help." },
+      streams.map(&:to_html).join
+    assert_not @agent.reload.resuming?, "not stranded resuming"
+    assert_not @agent.paused?
+    assert_empty @conversation.held
+    submissions = "#{SIDECAR}/v1/conversations/12/submissions"
+    assert_requested(:post, submissions, times: 1) { JSON.parse(it.body)["requestId"] == "campfire:A-1" }
+    assert_requested(:post, submissions, times: 1) { JSON.parse(it.body)["requestId"].start_with?("campfire:Q-1") }
+    assert_equal %w[ Q-1 A-1 ], @inbox.queue.map { it["text"][/[QA]-1/] }, "each once, in the order sent"
+  end
+
+  # The resume goes on past a pull-back refused for good, and what it says stays said.
+  # Sending what is held must not replace the sentence with nothing a moment later.
+  test "a resume past a pull-back refused for good leaves her sentence beside the list once what is held has gone" do
+    @agent.update!(name: "Iris")
+    say("Q-1")
+    @inbox.gone = true
+    @agent.pause
+    say("A-1")
+    @agent.resume
+    clear_enqueued_jobs
+
+    streams = capture_turbo_stream_broadcasts(@conversation) do
+      with_setting(:app, :support_address, "help@office.example") { ConversationHoldingJob.perform_now(@conversation) }
+    end
+
+    assert_not @agent.reload.resuming?, "what is held went"
+    problems = streams.select { it["target"] == ActionView::RecordIdentifier.dom_id(@conversation, :held_problem) }
+    assert_operator problems.size, :>=, 1, streams.map(&:to_html).join
+    assert_equal "Messages waiting for Iris couldn’t be taken back. Write to help@office.example for help.", problems.last.text.strip
+  end
+
+  # The copy is made before the withdrawal. A withdrawal refused for good leaves the original waiting in
+  # the sidecar, so its copy must not stay held, or the resume would send it a second time.
+  test "a withdrawal the sidecar refuses for good keeps no held copy: the resume sends what is held, never the one still waiting there" do
+    say("Q-1")
+    stub_request(:delete, %r{\A#{SIDECAR}/v1/conversations/12/queued/\d+}).to_return(status: 404, body: { error: "not_found" }.to_json)
+    assert_no_error_reported { @agent.pause }
+    say("A-1")
+    assert_equal [ "campfire:A-1" ], @conversation.held.map(&:request_id), "no copy of Q-1, which still waits in the sidecar"
+    @agent.resume
+    clear_enqueued_jobs
+
+    assert_error_reported(Conversation::Holding::PullBackRefused) { ConversationHoldingJob.perform_now(@conversation) }
+
+    assert_not @agent.reload.resuming?
+    submissions = "#{SIDECAR}/v1/conversations/12/submissions"
+    assert_not_requested(:post, submissions) { JSON.parse(it.body)["requestId"] == "campfire:Q-1:held" }
+    assert_requested(:post, submissions, times: 1) { JSON.parse(it.body)["requestId"] == "campfire:A-1" }
+    assert_equal %w[ Q-1 A-1 ], @inbox.queue.map { it["text"][/[QA]-1/] }, "each once, in the order sent"
+  end
+
+  test "a withdrawal that fails for now keeps its held copy, and the next pull-back withdraws the original under it: sent once" do
+    say("Q-1")
+    down = stub_request(:delete, %r{\A#{SIDECAR}/v1/conversations/12/queued/\d+}).to_return(status: 503, body: { error: "unavailable" }.to_json)
+    assert_error_reported(RuntimeError) { @agent.pause }
+    assert_equal [ "campfire:Q-1:held" ], @conversation.held.map(&:request_id), "kept for the next pull-back"
+
+    remove_request_stub(down)
+    @inbox.busy = false
+    @agent.resume
+    perform_enqueued_jobs
+
+    assert_not @agent.reload.resuming?
+    assert_requested(:post, "#{SIDECAR}/v1/conversations/12/submissions", times: 1) { JSON.parse(it.body)["requestId"] == "campfire:Q-1:held" }
+    assert_empty @inbox.queue, "the original was withdrawn"
+    assert_equal 1, @inbox.read.count { it.include?("Q-1") }
+  end
+
+  test "pausing a thread the sidecar refuses for good to show still pauses and says so without a support address where none is set; its job reports it" do
+    @agent.update!(name: "Iris")
+    @inbox.gone = true
+
+    streams = capture_turbo_stream_broadcasts(@conversation) do
+      with_setting(:app, :support_address, Conversation::AnswerBack::NO_SUPPORT_ADDRESS) do
+        assert_no_error_reported { @agent.pause }
+      end
+    end
+
+    assert @agent.reload.paused?
+    assert streams.any? { it.text.strip == "Messages waiting for Iris couldn’t be taken back." }, streams.map(&:to_html).join
+    assert_enqueued_with(job: ConversationHoldingJob, args: [ @conversation ])
+  end
+
+  # A refusal for good is refused again by the job the pause enqueued first, 5 s later,
+  # which reports it. The pause must not report it as well.
+  test "a pause whose pull-back is refused for good is reported once, by its job, not by the pause as well" do
+    @inbox.gone = true
+
+    reports = capture_error_reports do
+      @agent.pause
+      travel 5.seconds
+      perform_enqueued_jobs only: ConversationHoldingJob
+    end
+
+    assert @agent.reload.paused?
+    assert_equal [ "Conversation::Holding::PullBackRefused" ], reports.map { it.error.class.name }
+    assert_equal 404, reports.first.error.status
+    assert reports.first.handled
+  end
+
+  test "a sidecar that stays unreachable is tried again each minute and reported once, at the first failed try" do
+    @inbox.busy = false
+    @agent.pause
+    say("A-1")
+    @agent.resume
+    @inbox.down = true
+    clear_enqueued_jobs
+
+    report = assert_error_reported(DurableAssistants::PiDurable::Client::Error) { ConversationHoldingJob.perform_now(@conversation) }
+    assert report.handled
+    assert_equal({ conversation_id: @conversation.id }, report.context.except(:rails, :controller, :job))
+    retry_job = enqueued_jobs.select { it[:job] == ConversationHoldingJob }
+    assert_equal 1, retry_job.size
+    clear_enqueued_jobs
+
+    assert_no_error_reported { ActiveJob::Base.execute(retry_job.first) }
+    assert_enqueued_jobs 1, only: ConversationHoldingJob
+    assert @agent.reload.resuming?
+  end
+
+  test "a sidecar that keeps refusing the app's token is tried again a bounded number of times, then fails into Solid Queue, still resuming, with nothing lost" do
+    @inbox.busy = false
+    @agent.pause
+    say("A-1")
+    @agent.resume
+
+    [ 401, 403 ].each do |status|
+      @inbox.token_refused = status
+      clear_enqueued_jobs
+      assert_error_reported(DurableAssistants::PiDurable::Client::Error) { ConversationHoldingJob.perform_now(@conversation) }
+      runs, error = 1, nil
+      while (next_try = enqueued_jobs.find { it[:job] == ConversationHoldingJob })
+        assert_operator runs, :<, 20, "HTTP #{status}: still tried again after 20 runs"
+        clear_enqueued_jobs
+        runs += 1
+        begin
+          ActiveJob::Base.execute(next_try)
+        rescue => error
+          break
+        end
+      end
+
+      assert_equal "ConversationHoldingJob::AuthRefused", error.class.name, "HTTP #{status}"
+      assert_equal status, error.status
+      assert_equal ConversationHoldingJob::AUTH_ATTEMPTS, runs
+      assert_no_enqueued_jobs only: ConversationHoldingJob
+      assert @agent.reload.resuming?, "HTTP #{status}: still resuming"
+      assert_equal [ "campfire:A-1" ], @conversation.held.map(&:request_id), "HTTP #{status}: nothing held is lost"
+      assert_empty @inbox.read
+    end
   end
 
   private

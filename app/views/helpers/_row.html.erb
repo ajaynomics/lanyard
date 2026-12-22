@@ -4,7 +4,7 @@
 <% conversation = helper.conversation %>
 <% at = helper.finished_at || helper.created_at %>
 <li class="ui-row helper-row" id="<%= dom_id(helper) %>" data-state="<%= helper.state %>">
-  <span class="ui-row__label"><%= helper.task.squish.truncate(200) %>
+  <span class="ui-row__label"><%= link_to helper.task.squish.truncate(200), conversation_helper_path(conversation, helper) %>
     <span class="ui-row__detail"><%= "#{conversation.agent.name} · " if named %><%= helper.running? ? "Started" : "Ended" %>
       <%= tag.time "#{time_ago_in_words(at)} ago", datetime: at.iso8601, title: l(at, format: :long) %><%= " · #{pluralize(helper.call_count, "call")}" if helper.call_count.positive? %><%= ran_on(helper.model, helper.thinking_level)&.then { " · #{it}" } %></span>
     <% if helper.running? %>
@@ -22,7 +22,9 @@
   </span>
   <span class="ui-row__value">
     <%= work_status(helper) %>
-    <%= link_to conversation.parent_id ? "Open branch" : "Open thread", conversation_page_path(conversation), class: "button",
+    <%= link_to "Open helper", conversation_helper_path(conversation, helper), class: "button",
+          data: { variant: "outline", size: "sm" }, aria: { label: "Open helper: #{helper.task.squish.truncate(200)}" } %>
+    <%= link_to conversation.parent_id ? "Open earlier conversation" : "Open conversation", conversation_page_path(conversation), class: "button",
           data: { variant: "ghost", size: "sm" }, aria: { label: "Open the thread for: #{helper.task.squish.truncate(200)}" } %>
   </span>
   <% if helper.running? %>

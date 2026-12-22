@@ -32,7 +32,16 @@ OmniAuth.config.silence_get_warning = true
 # renders a generic message, or, if the provider was out of reach, says so.
 OmniAuth.config.failure_raise_out_environments = []
 OmniAuth.config.on_failure = proc do |env|
-  type = DurableAssistants::Oidc.unreachable?(env["omniauth.error"]) ? :unreachable : env["omniauth.error.type"]
+  error = env["omniauth.error"]
+  error_type = env["omniauth.error.type"]
+  type = DurableAssistants::Oidc.unreachable?(error) ? :unreachable : error_type
+  unless error_type.to_s == "access_denied"
+    Rails.error.report(
+      error || OmniAuth::Error.new(type.to_s),
+      handled: true,
+      context: { strategy: env["omniauth.error.strategy"]&.name&.to_s, error_type: type.to_s.presence }.compact
+    )
+  end
   # OmniAuth's own failure endpoint answers with a relative address, which a
   # server in front may complete with its own host; this one is the app's.
   [ 302, { "location" => "#{OmniAuth.config.full_host.call(env)}/auth/failure?message=#{Rack::Utils.escape(type)}" }, [] ]

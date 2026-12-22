@@ -9,7 +9,7 @@ works here, within the limits below. Pi's documentation:
 
 ## Levels
 
-| pi | durable-assistants |
+| pi | Lanyard |
 |---|---|
 | `~/.pi/agent/mcp.json` (user) | **All conversations**: the workspace's connectors (`/workspaces/:id/connectors`, from its group's menu in the agents list), which every member manages (`docs/design/workspaces.md`, 2.4) |
 | `.pi/mcp.json` (project) | **Only this conversation**: one conversation's own (its Connectors page) |
@@ -349,7 +349,7 @@ that posts in their name. When it is on, every tool of that connector that the
 server doesn't mark read-only (`annotations.readOnlyHint`) asks the person
 every time:
 
-- even where the install approves everything (`APP__APPROVE_EVERYTHING`) or
+- even where the install approves everything (`APP__APPROVALS=everything`) or
   allows everything (`APP__APPROVALS=allow`);
 - with no "Always" on its card, and an "Always" given before no longer counts.
   Permissions keeps the old "Always", marked as not used, so switching the
@@ -389,8 +389,21 @@ from settings at each sign-in, and goes only to the server the gallery entry
 names. "Your own app's client ID" on the entry overrides it for that
 connector. Without the instance app, the entry asks for a client ID.
 
-An entry marked `vault: true` (Clio Manage, Slack) takes its app from the
-password manager instead: the person names an entry holding the app's client
+Slack (`app: slack`) works the same way, from `CONNECTORS__SLACK__CLIENT_ID`
+and `CONNECTORS__SLACK__CLIENT_SECRET` (`connectors.slack__client_id` and
+`connectors.slack__client_secret`). Make a Slack app with the
+redirect URL `<APP__URL>/connectors/callback`; any Slack workspace can then
+connect through it. With the instance app set, it comes first: the entry
+hides the vault field, and only a pasted app overrides it. Without it, Slack
+takes its app from the vault or a pasted one, as below. A Slack connector
+with none of the three is refused when it is saved, and one left on the
+instance app after the setting is removed is refused at sign-in and renewal
+("uses this instance's slack app, which isn't configured"), with no fall
+back to dynamic registration. Its secret, too, goes only to `https://slack.com`
+(below).
+
+An entry marked `vault: true` (Clio Manage, and Slack without its instance
+app) takes its app from the password manager instead: the person names an entry holding the app's client
 ID as its username and secret as its password, saved for the entry's
 `vault_host` (where the secret is sent). Both are read from there, as the
 agent or the workspace and on the workspace's own server if it has one, at
@@ -422,43 +435,54 @@ server in their protected-resource metadata, so no `authServerMetadataUrl`
 is needed. An app in Google's Testing mode ends each sign-in after 7 days:
 the connector then says it needs sign-in.
 
-**Gmail, Google Calendar, Google Drive and Google Chat run on Google's plain
+**Gmail, Google Calendar and Google Drive run on Google's plain
 APIs.** Google's hosted MCP servers answer only projects enrolled in its
 Developer Preview, so a connector at `gmailmcp.googleapis.com`,
-`calendarmcp.googleapis.com`, `drivemcp.googleapis.com` or
-`chatmcp.googleapis.com` signs in there as above, but Rails answers its tools
-itself (`McpServer::Google`), calling the Gmail, Calendar, Drive, Docs and Chat
-REST APIs with the same token. The project needs `gmail.googleapis.com`,
-`calendar-json.googleapis.com`, `drive.googleapis.com`, `docs.googleapis.com`
-and `chat.googleapis.com` switched on; no enrolment, and no "AI-powered agent"
-flag on the client. Gmail's and Calendar's tools keep
+`calendarmcp.googleapis.com` or `drivemcp.googleapis.com` signs in there as
+above, but Rails answers its tools itself (`McpServer::Google`), calling the
+Gmail, Calendar, Drive and Docs REST APIs with the same token. The project
+needs `gmail.googleapis.com`, `calendar-json.googleapis.com`,
+`drive.googleapis.com` and `docs.googleapis.com` switched on; no enrolment,
+and no "AI-powered agent" flag on the client. Gmail's and Calendar's tools keep
 the hosted servers' names:
 
-- **Gmail:** `search_threads`, `get_thread`, `get_message`, `get_attachment`,
-  `list_labels`, `list_drafts`, `get_draft` (read, so they run at once); `create_draft`,
-  `update_draft`, `send_draft`, `send_message`, `delete_draft` (each asks the
-  person, unless the install approves everything; sending and deleting a
-  draft ask every time, even then, and are never "Always"). `send_message`
+- **Gmail** signs in at one scope, `https://www.googleapis.com/auth/gmail.modify`,
+  which reads, drafts, sends, labels, archives and moves mail to Trash. No tool
+  deletes mail for good.
+  `search_threads`, `get_thread`, `get_message`, `get_attachment`,
+  `list_labels`, `list_drafts`, `get_draft` (read, so they run at once);
+  `create_draft`, `update_draft`, `archive_threads` and `label_threads` (the
+  person's own changes, made or undone at will, so they run at once too);
+  `send_draft`, `send_message`, `delete_draft` and `trash_threads` (each asks
+  the person every time, even where the install approves everything, and is
+  never "Always"). `send_message`
   is sent once: one Gmail takes and never answers is looked for in its Sent
   by the Message-ID the app gave it, never sent again (docs/email.md, "When
   the mail server doesn't answer"). New and updated drafts and messages carry
   the agent's plain text and an HTML alternative with its paragraphs and line
-  breaks. `send_draft` sends the stored draft as it stands. `archive_threads`
-  takes 1–100 thread IDs, removes only `INBOX`, and reports each distinct ID
-  in order. It cannot add labels, move mail to trash, or delete mail. A
-  timeout after a request leaves that outcome unconfirmed; it does not retry.
-  Archive follows the connector’s existing write approval policy. If its
-  saved grant lacks `gmail.modify`, it asks you to reconnect on the Connectors
-  page without starting sign-in or showing an approval card. Existing Gmail
-  gallery accounts keep their current grant until a person signs in again
-  and grants the new scope. Search-only agent grants stay search-only.
+  breaks. `send_draft` sends the stored draft as it stands. `archive_threads`,
+  `label_threads` and `trash_threads` each take 1–100 thread IDs from
+  `search_threads` and report each distinct ID in order
+  (`DurableAssistants::Google::Gmail::ThreadChange`). `archive_threads`
+  removes only `INBOX`. `label_threads` adds and removes label IDs from
+  `list_labels`, which is how mail is moved (its new label added, `INBOX`
+  removed) and marked read (`UNREAD` removed) or unread; it never touches
+  `TRASH`, `SPAM`, `SENT` or `DRAFT`. `trash_threads` moves threads to Trash,
+  where Gmail keeps them 30 days. Nothing deletes mail for good. A timeout
+  after a request leaves that outcome unconfirmed; it does not retry. A
+  connector set to ask before every write asks for these too. A Gmail signed
+  in before the gallery asked for `gmail.modify` keeps reading and drafting;
+  each change to mail answers that Gmail needs reconnecting, before any card,
+  and the agent sends its owner the connect link (`link_to_connect`), which
+  connects Gmail on her thread at the gallery's value; once thread connectors
+  cover every agent in the workspace, the outgrown workspace connector retires
+  without deleting its grant and stops asking to reconnect. Search-only
+  agent grants stay search-only.
   To page `search_threads`, pass `next_page_token` back as `page_token` with
   the same query, account and page size. In code mode, do that in one script
   or save those arguments, including the cursor, with `store()` and retrieve
   them in a later script with `load()`. Return the results and whether another
-  page exists, not the cursor. If a script prints a cursor and redaction
-  replaces it with `[masked]`, Gmail search refuses that placeholder rather
-  than requesting another copy of page one.
+  page exists, not the cursor.
   `get_thread` always answers whole JSON under 40,000 bytes: every message's
   id, sender, date and size, and each message in full while it fits. Past
   that it says `truncated: true`, and the rest carry a note to read them with
@@ -477,22 +501,38 @@ the hosted servers' names:
   (`attachments`), as `send_email` does (docs/email.md): the same limits, the
   card naming each file and its size, the approval held to their bytes, and
   a missing file refused by its name, with nothing sent or saved.
-- **Calendar:** `list_calendars`, `list_events`, `get_event` (read);
-  `create_event`, `update_event`, `respond_to_event`, `delete_event` (ask;
-  deleting asks every time, even where the install approves everything, and
-  so does an event that reaches other people: a new one with a guest who
+- **Calendar** signs in at `calendar.calendarlist.readonly` and
+  `calendar.events`, which every tool below runs at.
+  `list_calendars`, `list_events`, `get_event` (read); `create_event` and
+  `update_event` (the person's own events, so they run at once);
+  `respond_to_event` (asks: the organizer is told); `delete_event` (asks
+  every time, even where the install approves everything). An event that
+  reaches other people asks every time too: a new one with a guest who
   isn't one of the person's own addresses (their sign-in's and the
-  connector's account), or an update that names guests or emails them).
+  connector's account), or an update that names guests or emails them. A
+  connector set to ask before every write asks for all of these.
   Guests are emailed only when `send_updates` says so. A new event with
   guests gets its own Google Meet link and lets guests change it; `meet: false`
   and `guests_can_modify: false` turn those off. An update adds a link only
   with `meet: true`, and never replaces one the event has. The answer gives
   the link as `hangout_link`.
-- **Drive and Docs**, one connector: `search_files`, `read_file` (a Doc as
+- **Drive and Docs**, one connector, signs in for all of Drive (`drive`), so
+  it reaches every file the person can: `search_files`, `read_file` (a Doc as
   Markdown or text, a Sheet's first sheet as CSV, Slides as text, a text file
-  as it is, any other file saved as below), `list_permissions` (read); `create_document`, `edit_document`
+  as it is, any other file saved as below), `list_permissions` and
+  `list_folder` (read; one folder's files, folders first, `root` for My
+  Drive's top level); `create_document`, `edit_document`
   (the Docs API's own edits, `documents.batchUpdate`), `rename_file`,
-  `upload_file` and `share_file` (writes follow the connector's approval policy).
+  `upload_file`, `create_folder` and `share_file` (the person's own files, so they run at once;
+  a connector set to ask before every write asks). `move_file` puts a file
+  or folder in another folder and takes it out of the one it was in; everyone
+  who can see the new folder can then see it, so it asks every time, even
+  where the install approves everything. Its card names the file and the
+  folder and says who can see that folder besides the signed-in account
+  (anyone with the link, or up to three people, groups or domains and how
+  many more, a folder's other owner and accounts Drive gives no address
+  included); a lookup that fails says so on the card. A file or folder id must be Drive's
+  own (letters, digits, `-` and `_`); any other is refused before Drive sees it.
   Rename changes only the name. It requires one exact match and lists any
   duplicates by ID, owner and link when Drive provides them. Upload takes
   one absolute path under the agent's home folder in `attachments` (up to
@@ -504,43 +544,31 @@ the hosted servers' names:
   account at gmail.com shares outside with anyone but itself and the person's
   sign-in address. In a self-serve workspace no domain counts: only the
   account and the owner's sign-in address are hers. There is no tool to
-  delete. The gallery offers it twice, by what it asks for:
-  - **Google Drive and Docs** (`drive.file` and `drive.readonly`): reads every
-    file the person can see, but edits, renames and shares only files the app
-    created or was granted access to. It can make Docs and upload files.
-  - **Google Drive and Docs, every file** (`drive` and `documents`): can edit,
-    rename and share any file the person can, and upload files.
+  delete.
 
   A connector added from the old Google Docs entry still talks to Google's
   hosted Docs server; add Google Drive and Docs in its place.
 
+  A Drive on the install's Google app that Google granted less than all of
+  Drive (`drive.file` or `drive.readonly`: signed in before the gallery asked
+  for it, or the box left unticked at Google) keeps reading what it reached.
+  Each change answers that Drive needs reconnecting, before any card
+  (`McpServer::Google::OUTGROWN`, `McpServer#outgrown_scope?`), and the agent
+  sends its owner the connect link (`link_to_connect`), which connects Drive on
+  her thread for all of Drive; once thread connectors cover every agent in the
+  workspace, the outgrown workspace connector retires without deleting its grant
+  and stops asking to reconnect. A thread connector granted less than its
+  gallery scopes can re-sign through its own connect link, asking Google only
+  for the missing scopes (`include_granted_scopes=true`). One on the person's own Google app is
+  never told to reconnect, since its link would sign it in the same way:
+  Google answers for each file it can't reach.
   With `drive.file` the connector opens only the files it made or was given.
-  Its page offers **Choose files**, Google's Picker, where the install's own
-  Google app has a browser key (`CONNECTORS__GOOGLE__PICKER_API_KEY`, from
-  the same Google project, with the Picker API on and restricted to the
-  app's address). A file picked there is given to the connector by Google
-  and listed on its page. Only the person who signed the connector in sees
-  it, since the Picker runs in their browser on the connector's sign-in
-  (`Connectors::PickersController` hands it a current access token, not
-  kept). A connector with the person's own Google app offers no Picker.
-- **Chat** (`chat.spaces`, `chat.messages`): `list_spaces` (spaces, group
-  chats and direct messages, with their last activity), `list_messages` (one
-  space, newest first, between two times or in one thread), `get_message`
-  (read); `send_message` (text, as the person, into a space or one of its
-  threads, a new thread if Google can't reply there) and `react` (one unicode
-  emoji on a message), which ask every time, even where the install approves
-  everything, and are never "Always". No editing or deleting. A connector
-  added when the gallery asked only to read (`chat.spaces.readonly`,
-  `chat.messages.readonly`) keeps reading and isn't offered the two (its
-  sign-in keeps the scope it was added with): remove it and add it again to
-  post. A sender shows by name where Google gives
-  one to a person's sign-in (a member of the space, or someone they have
-  talked with), otherwise by their `users/` id. Google offers a person no
-  search of messages across spaces, so there is none. Chat needs a Google
-  Workspace account. Reading needs only the API switched on and the client;
-  posting and reacting also need the Chat API configured in the project (an
-  app name, avatar and description), and Chat shows that app's name beside a
-  message posted this way.
+- **Google Chat** (`chat.spaces.readonly`, `chat.messages.readonly`,
+  `chat.messages.create`, `chat.messages.reactions.create`) uses your own Google
+  OAuth app (pasted or in the vault for `oauth2.googleapis.com`), never the
+  install's app, and is unavailable in self-serve workspaces. `send_message`
+  and `react` ask every time. Earlier install-app Chat connectors stay
+  **Unavailable** so their owner can remove them.
 
 **Several accounts of one kind.** Two or more Google connectors of one kind
 (two Gmail accounts, say) give an agent one set of that kind's tools, named
@@ -616,7 +644,11 @@ that fails says why; the others are kept.
 - **A link** is fetched by Rails when the sidecar asks, and only from the
   connector's own origin: the same scheme, host and port as its address,
   with its own headers, pasted key or sign-in token, no redirect followed,
-  and outside development pinned to a public address (`McpServer::Address`).
+  no HTTP proxy from the environment, and outside development pinned to a
+  public address (`McpServer::Address`). The whole download has 50 seconds,
+  inside the sidecar's 60-second wait for Rails, with no size limit: a
+  server still sending then is stopped, and the file fails with a note
+  (`McpServer::LinkedFile::TooSlow`).
   A link anywhere else is refused before any request, and the answer says so
   (`McpServer::LinkedFile`): a server writes its own links, and could
   otherwise aim this app, and the connector's credentials, at anything the
@@ -690,8 +722,10 @@ Doc, Sheet or Slides asked for with `format: "docx"`, `"xlsx"`, `"pptx"` or
   than the reader says it must be made again (`docs/deployments.md`). A
   Sprite keeps the image it was made from, and making it again deletes its
   disk, `/home/agent` included: copy out what it holds first.
-  `agent/test/pdf-reader-image.test.mjs` drives the sidecar's half through
-  the image's real pi-env when `PDF_READER_IMAGE` names an image.
+  `agent/test/pdf-reader-image.test.mjs` drives `agent/files.mjs` and
+  `agent/guest/pdf-text.mjs` end to end through a local stand-in Sprite;
+  `test/computer_image_test.rb` and `agent/test/guest-files.test.mjs` check
+  that `Dockerfile.agent` ships poppler, tesseract and `/opt/agent/pdf-text.mjs`.
 ## IMAP, headers only
 
 The gallery's **IMAP (headers only)** reads any mailbox that speaks IMAP over

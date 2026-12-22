@@ -3,7 +3,7 @@
 One deployment's backup, run on its host by a systemd timer. The scripts take
 `BACKUP_SERVICE`, the deployment's Kamal service name (`durable_assistants`
 unless its destination sets its own `service:`), and name everything after it:
-the containers `<service>-web-…` and `<service>-agent-…` and the monitor's URL
+the web container `<service>-web-…` and the monitor's URL
 file `/etc/<service>-backup-uptime-kuma-url`. `BACKUP_STAGE_DIR` names the stage
 directory the host's backup archives, such as
 `/var/backups/<service>-backup`; it has no default, and the scripts refuse to
@@ -23,6 +23,33 @@ directory, checks integrity, reads every table of the record, unpacks
 
     BACKUP_STAGE_DIR=/var/backups/<service>-backup ops/backup/durable_assistants-restore.sh  # the latest stage
     ops/backup/durable_assistants-restore.sh <extracted-archive>/backups /tmp/look-here
+
+### Putting a backup live
+
+For an install on SQLite. Each database's last writes may be in a `-wal` file beside it, and SQLite applies that file to
+whatever database it finds there, a restored one too. So the old files are moved aside together, never copied over.
+
+If an upgrade stops partway, you don't need the backup yet. The step it was on is put back as it was. Start the app
+again and it carries on. If it stops at the same step again, go back to the backup you made before upgrading. Anything
+added after the backup was made won't be in it.
+
+1. Restore the set to a directory you name, as above. Go on only if it ends `restore ok`.
+2. Stop the web, job and agent containers, and check that none is running.
+3. As root on the host, set `STORAGE` to the volume's directory
+   (`docker volume inspect -f '{{ .Mountpoint }}' <service>_storage`) and `RESTORED` to the directory from step 1. Then
+   move the old databases aside, with their `-wal` and `-shm` files, and put the backup in their place:
+
+       (set -eu
+       mkdir "$STORAGE/before-restore"
+       mv "$STORAGE"/production*.sqlite3* "$STORAGE"/agent/durable.sqlite* "$STORAGE/before-restore/"
+       cp "$RESTORED"/production*.sqlite3 "$STORAGE/"
+       cp "$RESTORED/agent-durable.sqlite" "$STORAGE/agent/durable.sqlite"
+       cp -R "$RESTORED"/storage/. "$STORAGE/"
+       chown -R --reference="$STORAGE/before-restore/production.sqlite3" "$STORAGE")
+
+4. Start the version the backup came from. A newer one upgrades it as it starts.
+   The job queue comes back as it was too, so an email or text that was waiting then may be sent again.
+5. Once the app is right, delete `before-restore`.
 
 `durable_assistants-backup-monitor` pushes each run's result to an Uptime Kuma
 push monitor (a dead-man: a missed heartbeat means the timer, the script, or the
@@ -80,11 +107,9 @@ The Kuma monitor should show a fresh `up` push.
 
 ## The agent sidecar's store (PI_DURABLE=1)
 
-`durable_assistants-backup.sh` also stops the `agent` container, snapshots its
-retained store with `bin/agent-store` in the web container, takes the database
-snapshots in the same window and starts the sidecar again, whatever happens.
-If the sidecar does not start, the run still publishes a good backup but ends
-as a failure, so the monitor pushes `down`: start the `agent` container by hand.
+`durable_assistants-backup.sh` also snapshots the `agent` container's retained
+store with `bin/agent-store` in the web container while the sidecar runs,
+then the database snapshots: the sidecar is never stopped.
 The set gains `agent-durable.sqlite` and its manifest;
 `durable_assistants-restore.sh` checks the snapshot's SHA-256 against the
 manifest and runs `integrity_check`. `docs/agent.md` has the restore-to-live

@@ -35,7 +35,7 @@ class McpServer::ClioTest < ActiveSupport::TestCase
     assert_equal :approval, tools["create_calendar_entry"].asks
 
     conversation = @agent.conversation
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       create = receive(conversation, "mcp__clio__create_calendar_entry",
         { "calendar_id" => 7, "summary" => "Filing deadline", "start_at" => "2026-12-01T09:00:00Z", "end_at" => "2026-12-01T10:00:00Z" }, "c1")
       assert create.awaiting_person?, "a new calendar entry shows its approval card where the install approves everything"
@@ -87,6 +87,45 @@ class McpServer::ClioTest < ActiveSupport::TestCase
 
     assert_requested created
     assert_equal({ "calendar_entry" => { "id" => 30, "summary" => "Filing deadline" } }, result["structuredContent"])
+  end
+
+  test "a calendar entry invites a contact and a Clio user by their calendar, Clio emails them, and a Zoom meeting's link comes back" do
+    created = stub_request(:post, "#{API}/calendar_entries.json").with(query: hash_including("fields" => /attendees\{id,type,name\},conference_meeting\{join_url\}/),
+      body: { data: { summary: "Call with the client", start_at: "2026-12-14T09:00:00-08:00", end_at: "2026-12-14T09:30:00-08:00",
+        calendar_owner: { id: 7 }, matter: { id: 11 }, attendees: [ { id: 41, type: "Contact" }, { id: 8, type: "Calendar" } ],
+        send_email_notification: true, conference_meeting: { type: "zoom" } } }.to_json)
+      .to_return(json(data: { id: 31, attendees: [ { id: 41, type: "Contact", name: "Pat Example" } ],
+        conference_meeting: { join_url: "https://zoom.example.test/j/1" } }).merge(status: 201))
+
+    result = call("create_calendar_entry", "calendar_id" => 7, "summary" => "Call with the client", "start_at" => "2026-12-14T09:00:00-08:00",
+      "end_at" => "2026-12-14T09:30:00-08:00", "matter_id" => 11, "zoom" => true,
+      "attendees" => [ { "id" => 41, "type" => "Contact", "name" => "Pat Example" }, { "id" => 8, "type" => "Calendar" } ])
+
+    assert_requested created
+    assert_equal "https://zoom.example.test/j/1", result.dig("structuredContent", "calendar_entry", "conference_meeting", "join_url")
+    assert_nil result.dig("structuredContent", "zoom")
+  end
+
+  test "a Zoom meeting Clio did not add is said plainly, never as a link" do
+    stub_request(:post, "#{API}/calendar_entries.json").with(query: hash_including({}),
+      body: { data: { summary: "Call", start_at: "2026-12-14T09:00:00Z", end_at: "2026-12-14T09:30:00Z", calendar_owner: { id: 7 },
+        conference_meeting: { type: "zoom" } } }.to_json)
+      .to_return(json(data: { id: 32, conference_meeting: nil }).merge(status: 201))
+
+    result = call("create_calendar_entry", "calendar_id" => 7, "summary" => "Call", "start_at" => "2026-12-14T09:00:00Z",
+      "end_at" => "2026-12-14T09:30:00Z", "zoom" => true)
+
+    assert_equal "Clio added no Zoom meeting (this Clio account can't add one).", result.dig("structuredContent", "zoom")
+  end
+
+  test "an attendee that is not a Contact or a Calendar with its id is refused, and nothing is sent" do
+    [ { "id" => 5, "type" => "User" }, { "type" => "Contact" }, "someone@example.test" ].each do |attendee|
+      refused = call("create_calendar_entry", "calendar_id" => 7, "summary" => "Call", "start_at" => "2026-12-14T09:00:00Z",
+        "end_at" => "2026-12-14T09:30:00Z", "attendees" => [ attendee ])
+      assert refused["isError"], attendee.inspect
+      assert_equal "Each attendee is a Contact or a Calendar, with its id.", refused.dig("content", 0, "text")
+    end
+    assert_not_requested :post, "#{API}/calendar_entries.json", query: hash_including({})
   end
 
   test "an expiring token is renewed with the app's client from the vault, and the refresh token kept" do

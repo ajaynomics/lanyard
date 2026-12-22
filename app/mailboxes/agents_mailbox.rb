@@ -13,13 +13,23 @@
 # An agent whose own account is its only address (Agent#mail_primary?) takes
 # nothing here: its mail is turned away with one line in the log, naming the
 # agent and nothing of the message, and kept like any other. Turned off, the
-# next mail reaches it again. That mail, and mail from an agent to its own
-# address, named an agent, so is not bounced.
+# next mail reaches it again. So is mail to an agent whose owner hasn't yet
+# signed the sign-up card (SignUp): it starts nothing until they have. That
+# mail, and mail from an agent to its own address, named an agent, so is not
+# bounced. Mail the sidecar refuses as a conflict for any agent it names
+# (Conversation::Submission::Conflict) is failed, never marked delivered.
 class AgentsMailbox < ApplicationMailbox
   def process
     return unrouted if named.none?
     received = ReceivedMail.new(mail, message_id: inbound_email.message_id)
-    agents.each { |agent, addressed| received.deliver_to(agent, addressed, named: true) }
+    conflicts = agents.filter_map do |agent, addressed|
+      received.deliver_to(agent, addressed, named: true)
+      nil
+    rescue Conversation::Submission::Conflict => conflict
+      conflict
+    end
+    # Every other agent it names has it first; then the mail fails (ReceivedMail#deliver_to).
+    raise conflicts.first if conflicts.any?
   end
 
   private
@@ -43,7 +53,7 @@ class AgentsMailbox < ApplicationMailbox
         # marco.maya@: Marco, made by Maya (Agent#email_address).
         by_handle = addresses.map(&:first).uniq.index_with { Agent.addressed_by_handle(it) }.compact
         Agent.where(email_name: addresses.map(&:first).uniq).or(Agent.where(id: replied + by_handle.values.map(&:id))).includes(:mail_to_agent, :mail_account, workspace: :mail_domain).to_a # tenancy-ok: an address names its agent, whoever owns it
-          .select { |agent| agent.id.in?(replied) || addresses.any? { |name, domain| (name == agent.email_name || by_handle[name] == agent) && reached_at?(agent, domain) } }
+          .select { |agent| agent.id.in?(replied) || addresses.any? { |name, domain| (by_name?(agent, name) || by_handle[name] == agent) && reached_at?(agent, domain) } }
       end
     end
 
@@ -86,9 +96,20 @@ class AgentsMailbox < ApplicationMailbox
       address
     end
 
+    # Its email_name names it unless that is its name alone in a self-serve workspace, where only the name with the
+    # handle does (Agent.addressed_by_handle). In an ordinary one every address it had still reaches it (Agent#email_name).
+    def by_name?(agent, name) = name == agent.email_name && (name.include?(".") || !agent.workspace.self_serve?)
+
     def reached_at?(agent, domain) = domain.in?([ agent.workspace.agents_mail_domain, DurableAssistants::Email.domain ].compact)
 
     def turned_away?(agent)
-      agent.mail_primary?.tap { Rails.logger.info("Email to agent #{agent.id}'s address here not delivered: it uses only its own mail account") if it }
+      if agent.mail_primary?
+        Rails.logger.info("Email to agent #{agent.id}'s address here not delivered: it uses only its own mail account")
+      elsif agent.user && SignUp.for?(agent.user)
+        Rails.logger.info("Email to agent #{agent.id}'s address here not delivered: its owner hasn't signed the sign-up card")
+      else
+        return false
+      end
+      true
     end
 end

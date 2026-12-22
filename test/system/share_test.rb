@@ -37,8 +37,25 @@ class ShareTest < ApplicationSystemTestCase
 
     assert_current_path conversation_path(@conversation, share: @share)
     assert_equal "Sintra\nhttps://travel.example.com/sintra", find("#composer textarea").value
-    # The thumbnail shows at once; the picture joins the field once it is ready to send (attachments_controller).
-    assert_selector ".composer__thumb:not([data-preparing]) img[alt='sintra.png']", wait: 15
+    # The thumbnail shows at once; wait on the attachment list mutation that
+    # replaces the preparing preview once the picture is ready to send.
+    ready = evaluate_async_script(<<~JS, (Capybara.default_max_wait_time * 1000).to_i)
+      const [ timeoutMs, done ] = arguments
+      const list = document.querySelector("#composer [data-attachments-target=list]")
+      const input = document.querySelector("#composer input[type=file]")
+      const isReady = () => !!list?.querySelector(".composer__thumb:not([data-preparing]):not([aria-busy]) img[alt='sintra.png']") && input?.files.length === 1
+      if (isReady()) return done(true)
+      const observer = new MutationObserver(() => {
+        if (!isReady()) return
+        clearTimeout(timer)
+        observer.disconnect()
+        done(true)
+      })
+      const timer = setTimeout(() => { observer.disconnect(); done(false) }, Math.max(50, timeoutMs - 50))
+      observer.observe(list, { childList: true, subtree: true, attributes: true })
+    JS
+    assert ready, "shared picture sintra.png did not finish preparing within #{Capybara.default_max_wait_time}s"
+    assert_selector ".composer__thumb:not([data-preparing]) img[alt='sintra.png']", wait: 0
     assert_equal 1, page.evaluate_script("document.querySelector('#composer input[type=file]').files.length")
     assert_not_requested submissions
   end

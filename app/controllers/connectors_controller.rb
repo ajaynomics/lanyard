@@ -21,7 +21,7 @@ class ConnectorsController < ApplicationController
   def show
     @connector = find_in_workspace(:connectors, params[:id])
     raise ActiveRecord::RecordNotFound, "#{@connector} is one agent's" if @connector.conversation_id
-    render :unavailable if @connector.unavailable_in_self_serve?
+    render :unavailable if @connector.unavailable_in_self_serve? || @connector.unavailable_chat?
   end
 
   def create
@@ -30,34 +30,36 @@ class ConnectorsController < ApplicationController
 
     connectors = new_connectors
     if (invalid = connectors.find(&:invalid?))
-      return redirect_to added_from, alert: "#{invalid.name}: #{invalid.errors.full_messages.to_sentence}"
+      return redirect_to added_from, alert: "#{invalid.name}: #{invalid.errors.full_messages.to_sentence}", status: :see_other
     end
     McpServer.transaction { connectors.each(&:save!) }
     connectors.each { ahoy.track "Connector added", connector_id: it.id, agent_id: it.conversation&.agent_id }
     added(connectors)
   rescue McpServer::Entry::Invalid, ActiveRecord::RecordInvalid => problem
-    redirect_to added_from, alert: problem.message
+    redirect_to added_from, alert: problem.message, status: :see_other
   end
 
   # pi's `enabled`: a connector switched off keeps its sign-in and settings.
   # asks_every_write: each of its writes asks every time (docs/connectors.md).
+  # Held (McpServer::Held), it is kept as its person left it.
   def update
-    connector = find_in_workspace(:connectors, params[:id])
+    connector = find_active_connector(params[:id])
     changes = params.expect(connector: %i[ enabled loaded asks_every_write ])
     # A person's connector is core or lookup for each agent, on its Tools (Agents::CoreConnectorsController).
     changes = changes.except(:loaded) if connector.conversation_id.nil?
-    return redirect_to connector_page(connector), alert: "Only #{Current.workspace.owner} or the install’s owner turns #{connector} on." if turning_on_an_office_connector?(connector, changes)
+    return redirect_to connector_page(connector), alert: "Only #{Current.workspace.owner} or the install’s owner turns #{connector} on.", status: :see_other if turning_on_an_office_connector?(connector, changes)
     updated = connector.with_lock do
       raise ActiveRecord::RecordNotFound if connector.gmail_grant?
       connector.update(changes)
     end
-    return redirect_to connector_page(connector), alert: connector.errors.full_messages.to_sentence unless updated
+    return redirect_to connector_page(connector), alert: connector.errors.full_messages.to_sentence, status: :see_other unless updated
     saved connector_page(connector)
   end
 
   def destroy
     connector = find_in_workspace(:connectors, params[:id])
-    return redirect_to(connector_page(connector), alert: "#{connector} is the install’s; switch it off instead.") if connector.install
+    raise ActiveRecord::RecordNotFound unless connector.deletable_by?(Current.user)
+    return redirect_to(connector_page(connector), alert: "#{connector} is the install’s; switch it off instead.", status: :see_other) if connector.install
     connector.with_lock do
       if connector.gmail_grant?
         raise ActiveRecord::RecordNotFound unless connector.gmail_grant_owner?(Current.user) && connector.gmail_grant["revoked_at"]
@@ -65,7 +67,7 @@ class ConnectorsController < ApplicationController
       connector.destroy!
     end
     notice = !connector.switch_off? ? "Removed #{connector}. Its tools go from the next message." : "Switched #{connector} back on for this agent."
-    redirect_to connector.conversation ? conversation_connectors_path(connector.conversation) : workspace_connectors_path(Current.workspace), notice: notice
+    redirect_to connector.conversation ? conversation_connectors_path(connector.conversation) : workspace_connectors_path(Current.workspace), notice: notice, status: :see_other
   end
 
   private
@@ -101,8 +103,9 @@ class ConnectorsController < ApplicationController
 
     # A Connect pressed in a thread (return_to_conversation_id) comes back to that thread
     # once the service lets the person in (Connectors::CallbacksController); any other, to the connector's page.
+    # One pressed on the link the agent sent (from_link, ConnectLinksController) ends on a plain page instead.
     def sign_in_to(connector)
-      session[:connect_return] = (@return_conversation && [ connector.id, @return_conversation.id ])
+      session[:connect_return] = (@return_conversation && [ connector.id, @return_conversation.id, params[:from_link] == "1" ])
       super
     end
 
@@ -127,13 +130,13 @@ class ConnectorsController < ApplicationController
     def added(connectors)
       first = connectors.first
       if connectors.one? && !first.enabled? && first.switch_off?
-        redirect_to connector_page(first), notice: "Switched #{first} off for this agent."
+        redirect_to connector_page(first), notice: "Switched #{first} off for this agent.", status: :see_other
       elsif connectors.one? && first.enabled? && !first.command? && !first.authorized_by_header?
         sign_in_to first
       else
         connectors.select(&:enabled?).each { McpServerRefreshJob.perform_later(it, it.conversation || from_conversation) }
         page = connectors.one? || first.conversation ? connector_page(first) : workspace_connectors_path(Current.workspace)
-        redirect_to page, notice: "Added #{connectors.map(&:name).to_sentence}. Listing their tools; sign in where asked."
+        redirect_to page, notice: "Added #{connectors.map(&:name).to_sentence}. Listing their tools; sign in where asked.", status: :see_other
       end
     end
 end

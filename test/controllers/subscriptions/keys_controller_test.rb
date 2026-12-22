@@ -17,7 +17,7 @@ class Subscriptions::KeysControllerTest < ActionDispatch::IntegrationTest
   def key_status(**overrides) = { configured: true, connected: false, version: 0, hint: nil }.merge(overrides)
 
   def stub_page(**key)
-    %w[ anthropic openai-codex openai-chatgpt ].each do |provider|
+    %w[ anthropic openai-codex openai-chatgpt google-ai-ultra ].each do |provider|
       stub_request(:get, "#{SIDECAR}/v1/subscriptions/#{provider}").to_return(body: { connected: false, version: 1 }.to_json)
     end
     stub_request(:get, "#{SIDECAR}/v1/subscriptions/anthropic-api").with(headers: { "Authorization" => "Bearer #{SIDECAR_TOKEN}" })
@@ -42,6 +42,14 @@ class Subscriptions::KeysControllerTest < ActionDispatch::IntegrationTest
     assert_select "#api_key_anthropic_api .ui-status", "Connected"
     assert_select "#api_key_anthropic_api .ui-row__detail", "Key ending wxyz"
     assert_select "form[action=?] button", subscription_key_path("anthropic-api"), text: "Remove key"
+  end
+
+  test "a key counts as saved only when the sidecar says connected is true" do
+    [ nil, "true" ].each do |connected|
+      stub_page(connected: connected, version: 2, hint: "wxyz")
+      get subscriptions_path
+      assert_select "#api_key_anthropic_api .ui-row__detail", "No key saved.", connected.inspect
+    end
   end
 
   test "a server without a place for a key says so" do

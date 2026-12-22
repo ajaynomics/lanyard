@@ -1,4 +1,4 @@
-# durable-assistants Context
+# Lanyard Context
 
 The domain: what the words mean, what the data is, and what was decided and why.
 `AGENTS.md` holds the rules for changing the code; this file holds what the code
@@ -9,7 +9,7 @@ begin with what every app has and grow with the domain.
 
 | Term | Meaning |
 |---|---|
-| durable-assistants | The project, and this repository: a multi-tenant Rails template in which people define, configure and run their own agents (assistants). The plan of record is `docs/design/PLAN.md`. |
+| Lanyard | The project, and this repository: a multi-tenant Rails template in which people define, configure and run their own agents (assistants). The plan of record is `docs/design/PLAN.md`. |
 | Deployment | One running install of the project, with its own address, admitted people, sign-in provider, model accounts, Concourse server and Google app. These are settings of the deployment; another deployment can differ. |
 | Install | One deployment's configuration, kept outside this repository: a Dockerfile `FROM` the published image at one commit, its credentials and starter agent, destinations, secrets and backup units (`docs/deployments.md`). |
 | Agent | One thread with its own context: name, instructions, model, thinking level, time zone, tools, skills, notes, computer and screen. Agent, assistant and conversation are one thing; screens say only "agent". A person's first sign-in gives them the install's starter agent, unless an agent already has its name or address: the starter is made once, and anyone after starts empty with "New agent". "New agent" asks for a name and an address (which follows the name until the person types their own), and starts from the install's starter, on the model and thinking level of the person's most recently used agent (the starter's for their first, or when that model is no longer offered); its name may change, and its email address only by its workspace's owner (the old address then takes no new mail, but replies in threads the agent started from it still reach it); an optional title ("Chief of Staff"), which may change, sits beside its name in both lists and is told to it under its name; the agent rewrites its own instructions when asked (`change_yourself`, approved each time). Switched on in its Tools, an agent can make another the same way when asked (`make_agent`, approved each time with exactly what will be made); no tool deletes one, and nothing sends a new agent to Concourse unless the person asks (`join_concourse`), so an install may keep one agent as its gateway. It has an email address where the install has email. Deleting it asks for its name typed, and takes its thread, its address and its Sprites with it. Mail from Concourse and email reaches its thread through one seam (Channel). |
@@ -133,9 +133,8 @@ own, reached through an owned record, or deliberately global, and
   alone misses unmatched requests and outbound HTTP. Resource configuration
   and retained operational labels must not contain user content. Rybbit's tag
   (`AnalyticsHelper#rybbit_tag`) is on every page, sign-in included, once
-  `RYBBIT__SITE_ID` is set. Replay is the Rybbit site's own setting; masking
-  typed input is `RYBBIT__REPLAY_MASKING`, off by default, and password
-  fields, where every secret is pasted, are masked either way. There is no
+  `RYBBIT__SITE_ID` is set. Replay is the Rybbit site's own setting, and all inputs
+  and all text stay masked unconditionally. There is no
   Content Security Policy to widen.
 - **Ahoy counts what people did.** Visits and four server-side events (Agent
   created, Message sent, Approval answered, Connector added) go to the app's
@@ -240,7 +239,7 @@ own, reached through an owned record, or deliberately global, and
   as recorded, never the form, so nothing the agent reads can widen it. A call
   reaching one recipient more asks again. Tools that only read never ask.
   An install may allow everything (`APP__APPROVALS=allow`) except what asks
-  every time. `APP__APPROVE_EVERYTHING=true` skips more cards. A separate
+  every time; `APP__APPROVALS=everything` skips those cards too. A separate
   setting at install, workspace or agent level decides whether own-instruction
   changes need a workspace member's approval; shared instruction changes
   always need the owner's. Both bind the change to the saved revision. Each

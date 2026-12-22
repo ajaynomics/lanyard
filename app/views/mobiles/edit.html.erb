@@ -6,19 +6,33 @@
 <section class="handle">
   <div class="handle__intro">
     <h1>Your mobile number</h1>
-    <p><%= @starter.name %> texts you here, and gets a number near yours. It only texts when something needs your yes.</p>
+    <p>Once <%= @starter.name %> has a phone number, <%= @starter.name %> texts this cell a code to confirm it’s yours. After that, you can text <%= @starter.name %> from this cell.</p>
   </div>
   <% if @phone %>
     <%= form_with model: @phone, url: settings_approval_phone_path, method: :patch, class: "handle__form" do |form| %>
+      <%= hidden_field_tag :mobile, 1, id: nil %>
       <%= form.label :code, "Code", class: "handle__label" %>
       <div class="handle__field">
         <%= form.text_field :code, value: nil, required: true, inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6,
-              aria: { describedby: "mobile_code_hint" } %>
+              aria: { invalid: @code_error.present?, describedby: [ "mobile_code_hint", ("approval_phone_code_error" if @code_error) ].compact.join(" ") } %>
       </div>
+      <% if @code_error %>
+        <p class="field__error" id="approval_phone_code_error" role="alert"><%= @code_error %></p>
+      <% end %>
       <p class="handle__hint" id="mobile_code_hint">
         <%= @phone.held? ? "#{@starter.name} will text a code to #{@phone.label} in a minute, from its new number." : "We texted a code to #{@phone.label}." %>
       </p>
       <%= form.submit "Confirm", class: "handle__claim" %>
+    <% end %>
+    <%# Once the code has gone, a new one, as /setup sends it (setups/code). -%>
+    <% unless @phone.held? %>
+      <div class="handle__form">
+        <% if @code_sent %>
+          <p role="status">Sent. Check your texts.</p>
+        <% end %>
+        <%= button_to "Didn’t get it? Send a new code", settings_approval_phone_path, params: { approval_phone: { number: @phone.number }, mobile: 1 },
+              class: "button", data: { variant: "link" }, form_class: "inline" %>
+      </div>
     <% end %>
   <% else %>
     <%= form_with model: ApprovalPhone.new, url: mobile_path, method: :patch, class: "handle__form" do |form| %>
@@ -26,8 +40,12 @@
       <div class="handle__field">
         <%= form.telephone_field :number, value: nil, required: true, autocomplete: "tel", inputmode: "tel" %>
       </div>
+      <%= render "shared/texts_box", name: "text_consent", id: "mobile_text_consent", label_class: "handle__agreement", input_class: "handle__ack",
+            hint_class: "handle__hint" %>
       <%= form.submit "Text me a code", class: "handle__claim" %>
     <% end %>
   <% end %>
-  <%= button_to "Skip for now", mobile_path, method: :patch, params: { skip: 1 }, class: "button", data: { variant: "link" }, form_class: "inline" %>
 </section>
+<p class="handle__under">
+  <%= button_to "Skip for now", mobile_path, method: :patch, params: { skip: 1 }, class: "button", data: { variant: "link" }, form_class: "inline" %>
+</p>

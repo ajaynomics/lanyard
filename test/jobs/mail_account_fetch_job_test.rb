@@ -21,11 +21,15 @@ class MailAccountFetchJobTest < ActiveJob::TestCase
   # A mailbox as Net::IMAP shows it: messages by UID, each with the time the
   # server took it (INTERNALDATE), its UIDVALIDITY and UIDNEXT.
   class FakeBox
-    attr_reader :searches, :logins, :fetched
+    attr_reader :searches, :logins, :fetched, :bodiless, :omitted, :flags_only, :flags_after
     attr_accessor :refuse
 
     def initialize(messages = {}, validity: 7)
       @messages, @validity, @searches, @logins, @fetched = messages, validity, [], [], []
+      @bodiless = Hash.new(0)
+      @omitted = Hash.new(0)
+      @flags_only = Set.new
+      @flags_after = Set.new
     end
 
     def login(user, password)
@@ -54,9 +58,20 @@ class MailAccountFetchJobTest < ActiveJob::TestCase
 
     def uid_fetch(uids, part)
       @fetched << [ uids, part ]
-      uids.map do |uid|
+      Array(uids).flat_map do |uid|
         raw, at = @messages.fetch(uid)
-        Struct.new(:attr).new(part == "INTERNALDATE" ? { "UID" => uid, "INTERNALDATE" => Net::IMAP.encode_time(at).delete('"') } : { "UID" => uid, "BODY[]" => raw })
+        next [] if part != "INTERNALDATE" && (@omitted[uid] -= 1) >= 0
+
+        if part == "INTERNALDATE"
+          Struct.new(:attr).new({ "UID" => uid, "INTERNALDATE" => Net::IMAP.encode_time(at).delete('"') })
+        elsif @flags_only.include?(uid)
+          Struct.new(:attr).new({ "UID" => uid, "FLAGS" => [ :Seen ] })
+        else
+          raw = nil if (@bodiless[uid] -= 1) >= 0
+          found = Struct.new(:attr).new({ "UID" => uid, "BODY[]" => raw })
+          flags = Struct.new(:attr).new({ "UID" => uid, "FLAGS" => [ :Seen ] }) if @flags_after.include?(uid)
+          [ found, flags ].compact
+        end
       end
     end
   end
@@ -328,6 +343,201 @@ class MailAccountFetchJobTest < ActiveJob::TestCase
     assert_equal pdf, held.download_file(saves.sole["files"].sole["held"]).read.b, "the sidecar fetches the file's bytes"
   end
 
+  test "a message with no body is skipped and logged without content, and the rest of the box is still fetched" do
+    box = own_box(
+      3 => [ nil, 2.minutes.ago ],
+      4 => [ raw(id: "after-empty@example.com", subject: "Private subject", body: "Private body."), 1.minute.ago ]
+    )
+
+    report = nil
+    log = capture_log do
+      report = assert_error_reported(Agent::MailAccount::Inbox::EmptyMessage) do
+        assert_nothing_raised { MailAccountFetchJob.perform_now(@account) }
+      end
+    end
+
+    assert_equal [ "email:#{@travel.id}:after-empty@example.com" ], @submissions.pluck("requestId")
+    assert_equal [ 7, 4, nil ], @account.reload.values_at(:inbox_validity, :inbox_last_uid, :inbox_error)
+    assert_match "Mail account #{@account.id}: skipped message UID 3 with no body", log
+    assert_equal({ mail_account_id: @account.id, uid: 3 }, report.context.except(:rails, :job))
+    assert report.handled
+    assert_not_includes log + report.inspect, "Private subject"
+    assert_not_includes log + report.inspect, "Private body."
+    assert_not_includes log + report.inspect, KEY
+
+    MailAccountFetchJob.perform_now(@account)
+    assert_equal 1, @submissions.size
+    assert_equal [ "UID", "5:*" ], box.searches.last
+  end
+
+  test "a message with an empty string body is skipped and reported like nil, with no empty mail taken" do
+    box = own_box(
+      3 => [ "", 2.minutes.ago ],
+      4 => [ raw(id: "after-blank@example.com", subject: "Private subject", body: "Private body."), 1.minute.ago ]
+    )
+
+    report = nil
+    log = capture_log do
+      report = assert_error_reported(Agent::MailAccount::Inbox::EmptyMessage) do
+        assert_nothing_raised { MailAccountFetchJob.perform_now(@account) }
+      end
+    end
+
+    assert_equal [ "email:#{@travel.id}:after-blank@example.com" ], @submissions.pluck("requestId")
+    assert_equal [ 7, 4, nil ], @account.reload.values_at(:inbox_validity, :inbox_last_uid, :inbox_error)
+    assert_match "Mail account #{@account.id}: skipped message UID 3 with no body", log
+    assert_equal({ mail_account_id: @account.id, uid: 3 }, report.context.except(:rails, :job))
+    assert report.handled
+    assert_not_includes log + report.inspect, "Private subject"
+    assert_not_includes log + report.inspect, "Private body."
+    assert_not_includes log + report.inspect, KEY
+
+    MailAccountFetchJob.perform_now(@account)
+    assert_equal 1, @submissions.size
+    assert_equal [ "UID", "5:*" ], box.searches.last
+  end
+
+  test "a flags-only IMAP answer (no BODY[]) twice is logged by class without folder names and advances to the next message" do
+    @account.destroy!
+    remove_fake_passbolt
+    install_fake_passbolt(name: "Read-only mailbox", uri: "imap.readonly.example.test")
+    ro = @travel.mail_accounts.create!(address: "ro@mail.example.test", read_only: true, imap_host: "imap.readonly.example.test",
+      vault_entry: "Read-only mailbox", folder_names: "Secret Folder")
+    folder_record = ro.folders.create!(name: "Secret Folder", validity: 7, last_uid: 2, read_at: 1.hour.ago)
+    box = @boxes["imap.readonly.example.test"] = FakeBox.new({
+      3 => [ raw(id: "lost@mail.example.test", to: "ro@mail.example.test", subject: "Private subject", body: "Private body."), 2.minutes.ago ],
+      4 => [ raw(id: "next@mail.example.test", to: "ro@mail.example.test", subject: "Next item"), 1.minute.ago ]
+    })
+    box.flags_only << 3
+    marks = []
+    output = StringIO.new
+    output.define_singleton_method(:write) { |*text| marks << [ text.join, folder_record.reload.last_uid ]; super(*text) }
+
+    report = nil
+    log = capture_log(output) do
+      report = assert_error_reported(Agent::MailAccount::Inbox::EmptyMessage) do
+        assert_nothing_raised { MailAccountFetchJob.perform_now(ro) }
+      end
+    end
+
+    assert_equal [ "email:#{@travel.id}:next@mail.example.test" ], @submissions.pluck("requestId")
+    assert_equal 4, folder_record.reload.last_uid
+    line, mark = marks.find { |text, _| text.include?("skipped message UID 3 with no body") }
+    assert_not_nil line
+    assert_not_includes line, "Secret Folder"
+    assert_not_includes log + report.inspect, "Secret Folder"
+    assert_not_includes log + report.inspect, "Private subject"
+    assert_not_includes log + report.inspect, KEY
+    assert_equal 2, mark, "mark had not moved past UID 3 before logging"
+  end
+
+  test "a body followed by a flags-only entry for the same UID delivers once and asks once without EmptyMessage" do
+    box = own_box(3 => [ raw(id: "flagged@mail.example.test", subject: "Flagged"), 1.minute.ago ])
+    box.flags_after << 3
+
+    log = capture_log { assert_nothing_raised { MailAccountFetchJob.perform_now(@account) } }
+
+    assert_equal [ "email:#{@travel.id}:flagged@mail.example.test" ], @submissions.pluck("requestId")
+    assert_equal 3, @account.reload.inbox_last_uid
+    assert_no_match(/skipped message|EmptyMessage/, log)
+    assert_equal 1, box.fetched.count { |_, part| part == "BODY.PEEK[]" }, "asked once"
+  end
+
+  test "an omitted UID or one with a nil body once recovers on retry; omitted twice skips cleanly" do
+    box = own_box(
+      3 => [ raw(id: "late@mail.example.test", subject: "Late"), 2.minutes.ago ],
+      4 => [ raw(id: "after@mail.example.test", subject: "After"), 1.minute.ago ]
+    )
+    box.bodiless[3] = 1
+    box.omitted[4] = 1
+
+    log = capture_log { MailAccountFetchJob.perform_now(@account) }
+
+    assert_equal [ "email:#{@travel.id}:late@mail.example.test", "email:#{@travel.id}:after@mail.example.test" ], @submissions.pluck("requestId")
+    assert_equal 4, @account.reload.inbox_last_uid
+    assert_no_match "EmptyMessage", log
+
+    box2 = own_box(
+      5 => [ raw(id: "missing@mail.example.test", subject: "Missing"), 2.minutes.ago ],
+      6 => [ raw(id: "ok@mail.example.test", subject: "OK"), 1.minute.ago ]
+    )
+    box2.omitted[5] = 2
+
+    report = nil
+    log2 = capture_log do
+      report = assert_error_reported(Agent::MailAccount::Inbox::EmptyMessage) do
+        MailAccountFetchJob.perform_now(@account)
+      end
+    end
+
+    assert_equal "email:#{@travel.id}:ok@mail.example.test", @submissions.last["requestId"]
+    assert_equal 6, @account.reload.inbox_last_uid
+    assert_match "Mail account #{@account.id}: skipped message UID 5 with no body", log2
+    assert_equal({ mail_account_id: @account.id, uid: 5 }, report.context.except(:rails, :job))
+  end
+
+  test "a transient inbox outage rides out within PollingOutage::FOR and reports once when sustained" do
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [], signedIn: [] }.to_json)
+    box = own_box(3 => [ raw(id: "later@example.com"), 1.minute.ago ])
+    box.refuse = Timeout::Error.new("imap timed out at #{KEY}")
+
+    freeze_time do
+      log = capture_log { assert_no_error_reported { MailAccountFetchJob.perform_now(@account) } }
+      assert_match "polling_outage/mail_account/#{@account.id}", log
+      assert_not_includes log, KEY
+      assert_not_includes log, "desk@mail.example.com"
+      assert_not_includes log, "Agent mailbox"
+
+      travel(PollingOutage::FOR - 1.second)
+      assert_no_error_reported { MailAccountFetchJob.perform_now(@account.reload) }
+
+      travel(1.second)
+      assert_error_reported(Timeout::Error) { MailAccountFetchJob.perform_now(@account.reload) }
+      assert_no_error_reported { MailAccountFetchJob.perform_now(@account.reload) }
+
+      box.refuse = nil
+      assert_no_error_reported { MailAccountFetchJob.perform_now(@account.reload) }
+      assert_nil @account.reload.inbox_error
+    end
+  end
+
+  test "a server BYE rides out within PollingOutage::FOR and reports once when sustained" do
+    box = own_box(3 => [ raw(id: "later@example.com"), 1.minute.ago ])
+    bye = Net::IMAP::TaggedResponse.new(nil, "BYE", Net::IMAP::ResponseText.new(nil, "Server shutting down"), "* BYE Server shutting down\r\n")
+    box.refuse = Net::IMAP::ByeResponseError.new(bye)
+
+    freeze_time do
+      log = capture_log { assert_no_error_reported { MailAccountFetchJob.perform_now(@account) } }
+      assert_match "polling_outage/mail_account/#{@account.id}", log
+
+      travel(PollingOutage::FOR)
+      assert_error_reported(Net::IMAP::ByeResponseError) { MailAccountFetchJob.perform_now(@account.reload) }
+      assert_no_error_reported { MailAccountFetchJob.perform_now(@account.reload) }
+    end
+  end
+
+  test "a refused sign-in or IMAP refusal past PollingOutage::FOR sets inbox_error and does not fail the job" do
+    cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    box = own_box(3 => [ raw(id: "later@example.com"), 1.minute.ago ])
+    box.refuse = Net::IMAP::NoResponseError.new(Net::IMAP::TaggedResponse.new("A1", "NO", Net::IMAP::ResponseText.new(nil, "AUTHENTICATIONFAILED #{KEY}"), ""))
+
+    freeze_time do
+      assert_nothing_raised { MailAccountFetchJob.perform_now(@account) }
+      assert_includes @account.reload.inbox_error, "refused"
+
+      travel(PollingOutage::FOR + 1.minute)
+      assert_nothing_raised { MailAccountFetchJob.perform_now(@account.reload) }
+      assert_includes @account.reload.inbox_error, "refused"
+
+      box.refuse = Agent::MailAccount::SignInError.new("sign-in missing #{KEY}")
+      travel(PollingOutage::FOR + 1.minute)
+      assert_nothing_raised { MailAccountFetchJob.perform_now(@account.reload) }
+      assert_includes @account.reload.inbox_error, "sign-in missing"
+    end
+  ensure
+    Rails.cache = cache if cache
+  end
+
   private
     def own_box(messages = {}, validity: 7, **by_uid) = @boxes[IMAP] = FakeBox.new(messages.merge(by_uid), validity: validity)
 
@@ -340,8 +550,7 @@ class MailAccountFetchJobTest < ActiveJob::TestCase
       Mail.new(from: from, to: to, cc: cc, subject: subject, body: body, message_id: "<#{id}>", date: Time.utc(2026, 11, 8)).to_s
     end
 
-    def capture_log
-      output = StringIO.new
+    def capture_log(output = StringIO.new)
       previous = Rails.logger
       Rails.logger = ActiveSupport::BroadcastLogger.new(previous, ActiveSupport::Logger.new(output).tap { it.level = :debug })
       ActiveJob::Base.logger = Rails.logger

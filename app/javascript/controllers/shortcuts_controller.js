@@ -1,4 +1,5 @@
 import { Controller } from "@hotwired/stimulus"
+import { Turbo } from "@hotwired/turbo-rails"
 
 // Browser shortcuts stay with the browser, except the app's explicit finder chord.
 const shortcuts = new Map([["n", "newAgent"], ["k", "focusSearch"], ["/", "openHelp"], [",", "openSettings"]])
@@ -9,7 +10,7 @@ export default class extends Controller {
 
   press(event) {
     if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return
-    const action = event.metaKey || event.ctrlKey ? shortcuts.get(event.key) : this.plainAction(event)
+    const action = event.metaKey || event.ctrlKey ? shortcuts.get(event.key.toLowerCase()) : this.plainAction(event)
     if (action && this[action]() !== false) event.preventDefault()
   }
 
@@ -30,6 +31,6 @@ export default class extends Controller {
   openHelp() {
     const help = document.getElementById("help_dialog")
     if (!help) return false
-    help.showModal()
+    if (!help.open) help.showModal()
   }
 }

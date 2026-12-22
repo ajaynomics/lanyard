@@ -15,7 +15,10 @@ const probe = process.argv[2] === '--checkout-check';
 let origin, pinned, card;
 if (probe) origin = process.env.AGENT_PAYMENT_ORIGIN;
 else if (process.argv[2] === '--checkout-fill') {
-  try { ({ origin, proof: pinned, card } = JSON.parse(process.env.AGENT_PAYMENT_FILL ?? '')); } catch { changed(); }
+  try { ({ origin, proof: pinned, card } = JSON.parse(process.env.AGENT_PAYMENT_FILL ?? '')); } catch (error) {
+    console.error(`pay: invalid payment payload (${error?.name ?? 'Error'})`);
+    changed();
+  }
   if (!checkoutProof(pinned) || typeof card?.number !== 'string' || !card.number) changed();
 } else changed();
 delete process.env.AGENT_PAYMENT_FILL;
@@ -40,7 +43,10 @@ try {
   browser = version.webSocketDebuggerUrl;
   if (typeof browser !== 'string' || !browser.startsWith(`${wire}/browser`) ||
       !/^(?:\/[\w-]+)?$/.test(browser.slice(`${wire}/browser`.length))) changed();
-} catch { changed(); }
+} catch (error) {
+  console.error(`pay: DevTools discovery failed (${error?.name ?? 'Error'})`);
+  changed();
+}
 if (!tab || checkoutOrigin(tab.url) !== origin) changed();
 
 // A payment provider's own frame is allowed under the exact checkout
@@ -186,6 +192,7 @@ try {
   if (!filled.includes('number')) answer({ ok: false, error: `Only the ${filled.join(', ')} could be filled; the card number field wasn't found.` });
   const filledPage = new URL(page.url);
   answer({ ok: true, filled, url: `${filledPage.origin}${filledPage.pathname}` });
-} catch {
+} catch (error) {
+  console.error(`pay: checkout fill failed (${error?.name ?? 'Error'})`);
   changed();
 }

@@ -23,15 +23,24 @@ export default class extends Controller {
   static targets = ["display", "status", "keys", "ctrl", "pasteBox", "pasteText"]
 
   async connect() {
-    const { default: RFB } = await import("@novnc/novnc")
+    let RFB
+    try {
+      ({ default: RFB } = await import("@novnc/novnc"))
+    } catch {
+      if (this.element.isConnected) this.say("Couldn't open the screen. Reload to try again.")
+      return
+    }
     if (!this.element.isConnected) return
+    this.displayTarget.replaceChildren()
     const url = new URL(window.location.href)
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
     url.search = ""
     this.rfb = new RFB(this.displayTarget, url.href, { shared: true, wsProtocols: ["binary"] })
     this.rfb.scaleViewport = true
-    this.rfb.addEventListener("connect", () => this.say(""))
-    this.rfb.addEventListener("disconnect", event => this.say(event.detail.clean ? "The screen closed." : "Couldn't open the screen. Reload to try again."))
+    this.rfb.addEventListener("connect", () => { if (this.element.isConnected) this.say("") })
+    this.rfb.addEventListener("disconnect", event => {
+      if (this.element.isConnected) this.say(event.detail.clean ? "The screen closed." : "Couldn't open the screen. Reload to try again.")
+    })
   }
 
   disconnect() {

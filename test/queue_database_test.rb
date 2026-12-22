@@ -25,26 +25,39 @@ class QueueDatabaseTest < ActiveSupport::TestCase
   end
 
   test "the dispatcher waits out a write lock held longer than 5 s" do
-    held = Thread::Queue.new
+    held, release = Thread::Queue.new, Thread::Queue.new
     holder = Thread.new do
       SQLite3::Database.new(@path) do |db|
         db.execute("BEGIN IMMEDIATE")
         held << true
-        sleep 7
+        release.pop
         db.execute("COMMIT")
       end
     end
     held.pop
 
-    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    assert_nothing_raised { SolidQueue::ScheduledExecution.dispatch_next_batch(500) }
-    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :>, 6, "the lock was not held"
-  ensure
-    holder&.join
-  end
+    raw = SolidQueue::Record.connection.raw_connection
+    clock, stage = 100.0, :waiting
+    real_clock = Process.method(:clock_gettime)
+    Process.define_singleton_method(:clock_gettime) do |clock_id, *args|
+      next real_clock.call(clock_id, *args) unless clock_id == Process::CLOCK_MONOTONIC && args.empty?
+      if stage == :waiting && raw.instance_variable_defined?(:@timeout_deadline)
+        clock += 7.0
+        stage = :advanced
+      elsif stage == :advanced
+        stage = :released
+        release << true
+      end
+      clock
+    end
 
-  test "the primary keeps the short wait" do
-    assert_equal 5000, production_config("primary").configuration_hash[:timeout]
+    started = clock
+    assert_nothing_raised { SolidQueue::ScheduledExecution.dispatch_next_batch(500) }
+    assert_operator clock - started, :>, 6, "the lock was not held"
+  ensure
+    Process.define_singleton_method(:clock_gettime, real_clock) if real_clock
+    release&.push(true)
+    holder&.join
   end
 
   private

@@ -77,7 +77,10 @@ class ConversationDeliveryJobTest < ActiveJob::TestCase
       assert_still_waiting
     end
 
-    retry_delivery
+    report = assert_error_reported(Conversation::Submission::ComputerHeld) { retry_delivery }
+    assert report.handled
+    assert_equal submission.id, report.context[:submission_id]
+    assert_equal @thread.id, report.context[:conversation_id]
     assert_empty @sent
     assert_empty delivery_jobs
     assert_nil submission.reload.accepted_at

@@ -154,7 +154,7 @@ class Sidecar::PrivateCallbacksTest < ActionDispatch::IntegrationTest
 
     [ { "X-Forwarded-For" => "203.0.113.9" }, { "Cf-Connecting-Ip" => "203.0.113.9" }, { "Cf-Ray" => "8a1b2c3d4e5f-YYZ" },
       { "X-Forwarded-Host" => "assistants.example" } ].each do |outside|
-      %w[ accesses invocations frames syncs sign_ins cards files uploads helpers held_posts sprite_images ].each do |callback|
+      %w[ accesses invocations frames syncs sign_ins cards files uploads helpers sprite_images errors ].each do |callback|
         post "/agent/#{callback}", params: scope, headers: rails_bearer.merge(outside), as: :json
         assert_response :not_found, "#{callback} #{outside.keys.sole}"
       end
@@ -185,7 +185,7 @@ class Sidecar::PrivateCallbacksTest < ActionDispatch::IntegrationTest
     assert_response :ok
     assert_equal({ "status" => "done", "result" => { "key" => "dentist", "body" => "Tuesday 3pm" }, "isError" => false }, response.parsed_body)
     assert_equal 1, @conversation.invocations.count
-    assert_equal "Tuesday 3pm", @agent.notes.sole.body
+    assert_equal "Tuesday 3pm", @agent.memory_lines.sole.body
   end
 
   test "a changed call under the same identity is a conflict and changes nothing" do
@@ -195,7 +195,7 @@ class Sidecar::PrivateCallbacksTest < ActionDispatch::IntegrationTest
       headers: rails_bearer, as: :json
 
     assert_response :conflict
-    assert_equal "first", @agent.notes.sole.body
+    assert_equal "first", @agent.memory_lines.sole.body
   end
 
   test "a forged digest is a conflict" do
@@ -227,6 +227,18 @@ class Sidecar::PrivateCallbacksTest < ActionDispatch::IntegrationTest
     assert_response :not_found
   end
 
+  # A frame that says the run didn't move (only its waiting list changed) leaves the quiet clock as it was;
+  # anything but true or false is read as not saying (Conversation#receive_frame).
+  test "a frame's moved passes on only true or false" do
+    @conversation.update!(stalled_at: 5.minutes.ago.change(usec: 0))
+    [ false, "no", nil ].each_with_index do |moved, index|
+      post "/agent/frames", params: scope.merge(conversationId: "12", seq: 30 + index, busy: true, tail: "", moved: moved), headers: rails_bearer, as: :json
+      assert_response :no_content
+      assert @conversation.reload.stalled_at, "moved: #{moved.inspect} leaves the clock" if index.zero?
+    end
+    assert_nil @conversation.reload.stalled_at, "one that doesn't say starts it over"
+  end
+
   test "a frame's tool output reaches the page, a malformed call is dropped, and the last frame's totals are kept" do
     tools = [ { callId: "call_b", name: "bash", status: "running", output: "x" * 9_000 }, { callId: "bad id!", name: "bash" }, "junk" ]
     post "/agent/frames", params: scope.merge(conversationId: "12", seq: 5, busy: true, tail: "", tools: tools), headers: rails_bearer, as: :json
@@ -252,6 +264,30 @@ class Sidecar::PrivateCallbacksTest < ActionDispatch::IntegrationTest
     assert_includes live, "Summarizing earlier messages…"
     assert_not_includes live, "Couldn't summarize"
     assert_not_includes live, "provider words"
+  end
+
+  # H7: the agent's checklist (update_steps) shows while it works, each title as the agent wrote it, and goes when it ends.
+  test "a working frame's steps show above the reply, bounded and whole; the frame that ends the run takes them away" do
+    steps = [ { title: "Read the quote", status: "done" }, { title: "Use sk-ant-api03-FakeExample0000MadeUp1111", status: "in_progress" },
+      { title: "Send it", status: "pending" }, { title: "Bad", status: "later" }, "junk", *Array.new(12) { { title: "More", status: "pending" } } ]
+    streams = capture_turbo_stream_broadcasts(@conversation) do
+      post "/agent/frames", params: scope.merge(conversationId: "12", seq: 30, busy: true, tail: "", steps: steps), headers: rails_bearer, as: :json
+    end
+    assert_response :no_content
+    live = Nokogiri::HTML.fragment(streams.find { it["target"] == "live_conversation_#{@conversation.id}" }.to_html)
+    items = live.css(".chat__steps li")
+    assert_equal 12, items.size
+    assert_equal [ "Read the quote", "Send it" ], [ items[0], items[2] ].map { it.text.squish.sub(/\A(Done|Doing|To do): /, "") }
+    assert_equal %w[ done in_progress pending ], items.first(3).map { it["data-status"] }
+    assert_equal "Use sk-ant-api03-FakeExample0000MadeUp1111", items[1].text.squish.delete_prefix("Doing: ")
+    assert_no_match(/Bad/, live.css(".chat__steps").text)
+
+    stub_request(:get, "#{SIDECAR}/v1/conversations/12/entries").with(query: hash_including({}))
+      .to_return(body: { entries: [], cursor: nil, more: false }.to_json)
+    streams = capture_turbo_stream_broadcasts(@conversation) do
+      post "/agent/frames", params: scope.merge(conversationId: "12", seq: 31, busy: false, tail: "", failure: nil, steps: steps), headers: rails_bearer, as: :json
+    end
+    assert_no_match(/chat__steps/, streams.map(&:to_html).join)
   end
 
   test "a failed summary's frame passes on a reason it knows, and drops one it does not" do

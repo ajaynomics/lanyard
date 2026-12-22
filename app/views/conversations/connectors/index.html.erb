@@ -1,4 +1,5 @@
 <% content_for :title, "Connectors · #{@conversation}" %>
+<% content_for :head, stylesheet_link_tag("connectors") %>
 <%= turbo_stream_from Current.user, :connectors %>
 
 <section class="mcp-servers" id="connectors">

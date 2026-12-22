@@ -19,47 +19,22 @@ class ComputerTest < ActiveSupport::TestCase
     assert_not_equal off, @agent.conversation.definition[:digest]
   end
 
-  test "only the configured agent with an available default declares the named pilot computer" do
-    @agent.create_computer!(provider: "local", state: "on")
-    other = create_user(name: "Bea").agents.sole
-    other.create_computer!(provider: "local", state: "on")
-    baseline = @agent.conversation.definition
-    assert_not baseline.key?(:namedComputers)
-    with_setting(:pi_durable, :named_computer_agent_id, @agent.id.to_s) do
-      with_setting(:pi_durable, :named_computer, "review-box") do
-        definition = @agent.conversation.definition
-        assert_equal({ "review-box" => { provider: "boxd", name: "review-box" } }, definition[:namedComputers])
-        assert_equal baseline[:computer], definition[:computer]
-        assert_not_equal baseline[:digest], definition[:digest]
-        assert_not other.conversation.definition.key?(:namedComputers)
-        @agent.computer.hold!
-        assert_not @agent.conversation.definition.key?(:namedComputers)
-      end
-    end
-  end
-
-  test "a self-serve workspace's agent has its Sprite, which sleeps when idle, but never a shell on a machine or the named pilot" do
+  test "a self-serve workspace's agent has its Sprite, which sleeps when idle, but never a shell on a machine" do
     @agent.create_computer!(provider: "sprites", state: "on")
-    with_setting(:pi_durable, :named_computer_agent_id, @agent.id.to_s) do
-      with_setting(:pi_durable, :named_computer, "review-box") do
-        assert_includes @agent.sidecar_tool_names, "bash"
-        assert_not @agent.conversation.definition[:computer].key?(:idleStop), "an ordinary Sprite never sleeps for idleness"
-        assert @agent.conversation.definition[:namedComputers].present?
+    assert_includes @agent.sidecar_tool_names, "bash"
+    assert_not @agent.conversation.definition[:computer].key?(:idleStop), "an ordinary Sprite never sleeps for idleness"
 
-        @agent.workspace.update!(self_serve: true)
-        @agent.reload
-        assert_empty %w[ read write edit bash desktop visit_website ] - @agent.sidecar_tool_names
-        assert_equal true, @agent.conversation.definition[:computer][:idleStop]
-        assert_not @agent.conversation.definition.key?(:namedComputers)
-        assert @agent.conversation.shareable_screen?
+    @agent.workspace.update!(self_serve: true)
+    @agent.reload
+    assert_empty %w[ read write edit bash desktop visit_website ] - @agent.sidecar_tool_names
+    assert_equal true, @agent.conversation.definition[:computer][:idleStop]
+    assert @agent.conversation.shareable_screen?
 
-        @agent.computer.update_columns(provider: "local")
-        @agent.reload
-        assert_not @agent.computer.on?, "a shell on the install's own machine stays off"
-        assert_nil @agent.conversation.definition[:computer]
-        assert_equal [ "sprites" ], Computer.providers(@agent) & %w[ sprites local ssh ]
-      end
-    end
+    @agent.computer.update_columns(provider: "local")
+    @agent.reload
+    assert_not @agent.computer.on?, "a shell on the install's own machine stays off"
+    assert_nil @agent.conversation.definition[:computer]
+    assert_equal [ "sprites" ], Computer.providers(@agent) & %w[ sprites local ssh ]
   end
 
   test "the notes file switch is part of the computer the sidecar receives, so turning it off changes the digest" do

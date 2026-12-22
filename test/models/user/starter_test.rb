@@ -39,4 +39,16 @@ class User::StarterTest < ActiveSupport::TestCase
       assert_equal sam.personal_workspace, sam.agents.sole.workspace
     end
   end
+
+  test "with an email list, someone let in from the waitlist and also invited still gets their own starter" do
+    owner = User.sign_in!(sub: "sub-owner", email: "owner@example.com", name: "Owner")
+    team = Workspace.make(name: "Team", owner: owner)
+    team.invitations.create!(email: "wai@example.com", inviter: owner).approve(by: owner)
+    WaitlistEntry.create!(email: "wai@example.com", admitted_at: Time.current)
+
+    with_setting(:access, :emails, %w[ sam@example.com ]) do
+      wai = User.sign_in!(sub: "sub-wai", email: "wai@example.com", name: "Wai")
+      assert_equal 1, wai.agents.count, "let in from the waitlist, so the install let them in, not only the invitation"
+    end
+  end
 end

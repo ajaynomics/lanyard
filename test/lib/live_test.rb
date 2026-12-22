@@ -22,6 +22,20 @@ class LiveTest < ActiveSupport::TestCase
     assert_raises(DurableAssistants::Live::Error) { DurableAssistants::Live.attach(KEY, "../files") { flunk } }
   end
 
+  test "malformed sideband JSON reports JSON::ParserError without quoting the payload and keeps reading" do
+    sent = [ "{not JSON secret-transcript-123", { type: "session.closed" }.to_json ]
+    events = nil
+    report = Sync do
+      assert_error_reported(JSON::ParserError) do
+        events = following(sent) { |log| DurableAssistants::Live.attach(KEY, "live_fixture") { log << it } }
+      end
+    end
+
+    assert report.handled
+    assert_not_includes report.inspect, "secret-transcript-123"
+    assert_equal [ { "type" => "session.closed" } ], events
+  end
+
   test "a sideband that breaks is an Error naming only what broke, never the key or the session" do
     lost = assert_raises(DurableAssistants::Live::Error) do
       following(Protocol::WebSocket::ProtocolError.new("bad frame")) { DurableAssistants::Live.attach(KEY, "live_fixture") { flunk } }

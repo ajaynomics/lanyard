@@ -50,12 +50,13 @@ async function localProvider(t) {
   });
   await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
   t.after(() => { provider.closeAllConnections(); return new Promise(resolve => provider.close(resolve)); });
-  const baseUrl = `http://127.0.0.1:${provider.address().port}/v1`;
+  const port = provider.address().port;
+  const baseUrl = `http://127.0.0.1:${port}/v1`;
   const models = createModels();
   models.setProvider(createProvider({ id: 'openai', baseUrl, name: 'OpenAI fixture', api: openAIResponsesApi(),
     auth: { apiKey: { name: 'Fixture', resolve: async () => ({ auth: { apiKey: 'synthetic-study-key' } }) } },
     models: openaiProvider().getModels().filter(model => [OTHER, SOL].includes(model.id)).map(model => ({ ...model, baseUrl })) }));
-  return { models, model: { provider: 'openai', modelId: OTHER },
+  return { port, models, model: { provider: 'openai', modelId: OTHER },
     routes: [OTHER, SOL].map(modelId => ({ provider: 'openai', modelId })), calls, responses };
 }
 
@@ -74,17 +75,27 @@ async function setup(t, config, dependencies) {
       frame: async () => frames.push('frame'), sync: async () => frames.push('sync') });
     fixture.runtime = running.runtime;
     const { port } = await running.listen(0);
+    fixture.port = port;
     root = `http://127.0.0.1:${port}/v1/conversations`;
     assert.equal((await fetch(`http://127.0.0.1:${port}/up`)).status, 200);
   };
   fixture.stop = async () => { await running?.close(); running = undefined; };
   t.after(fixture.stop);
   await fixture.start();
+  fixture.lastFetch = null;
   fixture.post = async (lane, body, { scope = SCOPE, token = SIDECAR, conversation = fixture.id } = {}) => {
-    const response = await fetch(lane ? `${root}/${conversation}/${lane}` : root, { method: 'POST',
-      headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), 'content-type': 'application/json' },
-      body: typeof body === 'string' ? body : JSON.stringify({ ...scope, ...body }) });
-    return { status: response.status, body: await response.json() };
+    const url = lane ? `${root}/${conversation}/${lane}` : root;
+    fixture.lastFetch = { url, error: null };
+    try {
+      const response = await fetch(url, { method: 'POST',
+        headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), 'content-type': 'application/json' },
+        body: typeof body === 'string' ? body : JSON.stringify({ ...scope, ...body }) });
+      fixture.lastFetch = { url, status: response.status };
+      return { status: response.status, body: await response.json() };
+    } catch (error) {
+      fixture.lastFetch = { url, error: error.message, causeCode: error.cause?.code ?? null, causeMessage: error.cause?.message ?? null };
+      throw error;
+    }
   };
   fixture.id = (await fixture.post('', { requestId: 'create-thread' })).body.id;
   assert.ok(fixture.id);
@@ -177,12 +188,14 @@ test('both routes require the sidecar bearer and the recorded conversation scope
   assert.equal(provider.calls.length, 0);
 });
 
-// Quarantined: flaky on main (fetch failed, ECONNREFUSED to the loopback fixture). Owner: core, hunting why the
-// fixture was not listening when fetch ran (listen readiness, or port reuse); that fix removes this skip.
-test('provider refusal, rate limit, truncation and a pause never release or replay a summary',
-  { skip: 'quarantined: flaky on main (ECONNREFUSED to the loopback fixture); owner core' }, async t => {
+test('provider refusal, rate limit, truncation and a pause never release or replay a summary', async t => {
   const provider = await localProvider(t);
   const sidecar = await setup(t, {}, provider);
+  t.after(() => {
+    if (!t.passed) {
+      t.diagnostic(`phone-reports context: providerPort=${provider.port} sidecarPort=${sidecar.port} providerCalls=${provider.calls.length} lastFetch=${JSON.stringify(sidecar.lastFetch)}`);
+    }
+  });
   sidecar.denied = true;
   assert.deepEqual(await sidecar.summary(summaryInput(70)), empty);
   sidecar.denied = false;
@@ -212,7 +225,8 @@ test('provider refusal, rate limit, truncation and a pause never release or repl
 
 test('the deadline aborts the actual model transport and still spends the attempt', async t => {
   const provider = await localProvider(t);
-  const sidecar = await setup(t, {}, provider);
+  const reported = [];
+  const sidecar = await setup(t, {}, { ...provider, logError: (line, meta) => reported.push({ line: String(line), meta }) });
   const entered = Promise.withResolvers();
   const closed = Promise.withResolvers();
   provider.responses.push(response => {
@@ -227,6 +241,7 @@ test('the deadline aborts the actual model transport and still spends the attemp
   assert.deepEqual(await outcome, empty);
   t.mock.timers.reset();
   await closed.promise;
+  assert.ok(reported.some(r => /timed out/.test(r.line) && !r.line.includes('private')));
   assert.deepEqual(await sidecar.summary(), empty);
   assert.equal(provider.calls.length, 1);
   assert.equal(nonLocalAttempts(), 0);
@@ -273,4 +288,35 @@ test('named Claude summary holds to the assigned lender, and the unnamed summary
     assert.ok(!JSON.stringify(body).includes('cache_control'));
   }
   assert.equal(nonLocalAttempts(), 0);
+});
+
+test('provider rejection logs ERROR with request id and the error whole', async t => {
+  const provider = await localProvider(t);
+  const reported = [];
+  const sidecar = await setup(t, {}, { ...provider, logError: (line, meta) => reported.push({ line: String(line), meta }) });
+  provider.responses.push(response => response.writeHead(429, { 'content-type': 'application/json' }).end('{"error":{"message":"rate limit"}}'));
+  assert.deepEqual(await sidecar.summary(summaryInput(81)), empty);
+  assert.equal(reported.length, 1);
+  assert.match(reported[0].line, /ERROR:.*voice-call-summary:81.*failed: Error: phone_summary_provider_error \(provider_error\)$/);
+
+  t.mock.method(provider.models, 'completeSimple', async () => {
+    throw Object.assign(new TypeError(`provider echoed: ${TRANSCRIPT}`), { code: 'ECONNRESET' });
+  });
+  assert.deepEqual(await sidecar.summary(summaryInput(82)), empty);
+  assert.equal(reported.length, 2);
+  assert.ok(reported[1].line.endsWith(`voice-call-summary:82 failed: TypeError: provider echoed: ${TRANSCRIPT} (ECONNRESET)`), reported[1].line);
+});
+
+test('paused_by_owner and access_denied emit no phone summary error log', async t => {
+  const provider = await localProvider(t);
+  const reported = [];
+  const sidecar = await setup(t, {}, { ...provider, logError: (line, meta) => reported.push({ line: String(line), meta }) });
+  sidecar.denied = true;
+  assert.deepEqual(await sidecar.summary(summaryInput(83)), empty);
+  assert.equal(reported.length, 0);
+
+  sidecar.denied = false;
+  sidecar.paused = true;
+  assert.deepEqual(await sidecar.summary(summaryInput(84)), empty);
+  assert.equal(reported.length, 0);
 });

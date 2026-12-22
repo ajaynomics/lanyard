@@ -1,7 +1,8 @@
 require "test_helper"
 
 # An install that lists who may sign up (ACCESS__EMAILS) turns away anyone
-# new who is not on it, and says so on the sign-in page.
+# new who is not on it, and tells them on the sign-in page they are on its
+# waitlist (WaitlistTest).
 class AccessEmailsTest < ActionDispatch::IntegrationTest
   teardown { OmniAuth.config.mock_auth[:ajent] = nil }
 
@@ -10,8 +11,8 @@ class AccessEmailsTest < ActionDispatch::IntegrationTest
       sign_in_via_ajent(subject: "sub-stranger", email: "stranger@example.net", ordinary: false)
 
       assert_equal sign_in_path, path
-      assert_equal "That account is not set up here.", flash[:alert]
-      assert_includes response.body, "That account is not set up here."
+      assert_equal "You’re on the waitlist. We’ll email you when you’re in.", flash[:alert]
+      assert_includes response.body, "You’re on the waitlist. We’ll email you when you’re in."
       assert_nil User.find_by(oidc_sub: "sub-stranger") # tenancy-ok: test checks nobody was made
     end
   end

@@ -12,7 +12,7 @@
     { "src": "/icons/maskable.png", "type": "image/png", "sizes": "512x512", "purpose": "maskable" },
     { "src": "/icons/app.svg", "type": "image/svg+xml", "sizes": "any" }
   ],
-  <%# Taken by test/system/install_screenshots_test.rb. -%>
+  <%# Taken by RAILS_ENV=test bin/rails screenshots (lib/tasks/screenshots.rake). -%>
   "screenshots": [
     { "src": "/screenshots/wide.png", "type": "image/png", "sizes": "1280x800", "form_factor": "wide", "label": "An agent's thread beside the list of agents" },
     { "src": "/screenshots/narrow.png", "type": "image/png", "sizes": "390x844", "form_factor": "narrow", "label": "An agent's thread on a phone" }
@@ -37,6 +37,7 @@
   "shortcuts": [
     { "name": "New agent", "url": "/agents/new", "icons": [{ "src": "/icons/app-192.png", "sizes": "192x192", "type": "image/png" }] }
   ],
-  "theme_color": "#ffffff",
-  "background_color": "#ffffff"
+  <% ground = DurableAssistants.config(:app, :paperwork_look) ? "#faf6ee" : "#ffffff" -%>
+  "theme_color": <%= raw ground.to_json %>,
+  "background_color": <%= raw ground.to_json %>
 }

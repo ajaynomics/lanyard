@@ -39,20 +39,44 @@ export default class extends Controller {
 
     try {
       const response = await fetch(url, { headers: { "Turbo-Frame": frame.id }, signal })
-      if (!response.ok) return
+      if (!response.ok) {
+        if (!signal.aborted && frame.isConnected) {
+          console.error("Could not check the agent address:", response.status)
+          this.showError(frame)
+        }
+        return
+      }
 
       const html = await response.text()
       // Cancel alone cannot stop a response that was already buffered.
       if (signal.aborted || !frame.isConnected) return
 
       const preview = new DOMParser().parseFromString(html, "text/html").getElementById(frame.id)
-      if (!preview) return
+      if (!preview) {
+        console.error("Could not check the agent address: missing preview frame")
+        this.showError(frame)
+        return
+      }
 
       frame.replaceChildren(...preview.childNodes)
       this.suggest()
     } catch (error) {
-      if (!signal.aborted) console.warn("Could not check the agent address", error)
+      if (signal.aborted || !frame.isConnected) return
+      console.error("Could not check the agent address", error)
+      this.showError(frame)
     }
+  }
+
+  showError(frame) {
+    const hint = document.createElement("p")
+    hint.className = "field__hint"
+    hint.id = "agent_address_hint"
+    hint.setAttribute("aria-live", "polite")
+    const error = document.createElement("span")
+    error.className = "field__error"
+    error.textContent = "Couldn’t check that address just now. Try again in a moment."
+    hint.append(error)
+    frame.replaceChildren(hint)
   }
 
   suggest() {

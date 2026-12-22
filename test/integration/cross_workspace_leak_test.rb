@@ -58,6 +58,9 @@ module CrossWorkspaceWorld
       "Removed in step 2: per-workspace secrets and identities.",
     bluebubbles: "One iMessage account (BlueBubbles) for the install: an agent in any workspace given the iMessage tools " \
       "reads and sends as the same person. Removed in step 2: per-workspace secrets and identities.",
+    telnyx: "The install's Telnyx public key checks every text event Telnyx signs (TelnyxTextsController), and " \
+      "a text reaches only the one agent with the number it went to; each number is one agent's across the install. " \
+      "Removed in step 2: per-workspace secrets and identities.",
     voipms: "The install's voip.ms account sends the texts of every workspace's agents that names no account of its own " \
       "(Workspace#voipms_account, read from the vault as its agent); each agent has its own number, one agent's across the install. " \
       "Shared only where a workspace sets none of its own.",
@@ -86,14 +89,12 @@ module CrossWorkspaceWorld
       "CrossWorkspaceLeakTest finds B's name on none of A's pages.",
     oidc: "The sign-in provider every person signs in through.",
     database_store: "The install's Rails database adapter and primary, cache, queue and cable connections; no workspace owns or selects them.",
-    glitchtip: "Where errors are reported, scrubbed of content.",
+    glitchtip: "Where errors are reported, as sentry-ruby's defaults make them.",
     analytics: "Rybbit's site: page views, masked.",
     web_push: "The install's Web Push keys; each notice goes to its own person's browsers.",
     apns: "The install's Apple push key; each notice goes to its own person's phones.",
     voice: "One signed voice endpoint binds to one operator-selected agent; no workspace can read the settings or receipts.",
     forge: "A local socket restricted to one workspace and its one configured agent; it is not shared.",
-    usernames: "A private word list self-serve usernames are checked against (TenantUsername.dictionary); " \
-      "usernames are install-wide, and the list holds nothing of any workspace's.",
     alerts: "The install operators' addresses emailed when every computer allowed is awake (ALERTS__EMAILS, AlertMailer); " \
       "no workspace reads or sets it, and it grants no powers."
   }.freeze
@@ -174,7 +175,7 @@ module CrossWorkspaceWorld
     @b_version = @b_document.versions.last
     @b_upload = Upload.store(@b_conversation, task_id: "7", call_id: "toolu_bu", path: "/home/agent/#{MARK}.txt",
       bytes: "#{MARK}-upload", each: 1.megabyte, total: 2.megabytes)
-    @b_note = @b_agent.notes.create!(key: "#{MARK}-note", body: "#{MARK}-note-body")
+    @b_note = @b_agent.memory_lines.remember("#{MARK}-note", "#{MARK}-note-body")
     @b_routine = @b_agent.routines.create!(schedule: "every day at 9am", prompt: "#{MARK}-routine")
     @b_helper = @b_conversation.helpers.create!(call_id: "toolu_bh", task: "#{MARK}-helper")
     @b_screen_pass, = ScreenPass.issue!(@b_conversation, by: @carol)
@@ -200,7 +201,8 @@ module CrossWorkspaceWorld
       voipms_vault_entry: "#{MARK}-voipms",
       app_name: "#{MARK}-brand", accent_hue: 77)
     @b_telegram = @b_agent.create_telegram_bot!(vault_entry: "#{MARK}-bot", username: "#{MARK}_bot", chats: { "-100" => "#{MARK}-group" })
-    @b_telegram_message = @b_telegram.messages.create!(chat_id: -100, message_id: 1, sender: "#{MARK}-sender", text: "#{MARK}-post", sent_at: Time.current)
+    @b_telegram_message = @b_telegram.messages.create!(chat_id: -100, message_id: 1, sender: "#{MARK}-sender", text: "#{MARK}-post",
+      files: [ "#{MARK}-raw-telegram-file-id-0123456789abcdef0123456789abcdef" ], sent_at: Time.current)
     @b_device = @carol.push_devices.create!(token: "b" * 64)
     @b_push = @carol.push_subscriptions.create!(endpoint: "https://fcm.googleapis.com/fcm/send/#{MARK}", p256dh_key: "b-key", auth_key: "b-auth")
     @b_watch = @carol.watches.create!(name: "#{MARK}-watch")
@@ -235,7 +237,7 @@ module CrossWorkspaceWorld
     rows = records.to_h { [ "#{it.class.name}##{it.id}", it.class.unscoped.find_by(id: it.id)&.attributes ] }
     counts = {
       workspace: %i[ memberships invitations revisions proposals contact_routes agents mcp_servers install_connectors conversations messages invocations helpers workflow_runs model_usages campfire_rooms ],
-      agent: %i[ notes documents skills prompts routines permissions saved_sign_in_grants concourse_agents core_connectors campfire_bot telegram_bot revisions mail_accounts calendar_servers ],
+      agent: %i[ notes memory_lines documents skills prompts routines permissions saved_sign_in_grants concourse_agents core_connectors campfire_bot telegram_bot revisions mail_accounts calendar_servers ],
       conversation: %i[ submissions uploads peer_tasks mcp_servers workflows sign_in_links ],
       telegram_bot: %i[ messages ],
       carol: %i[ shares push_devices push_subscriptions watches ],
@@ -264,6 +266,10 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
     %r{\Aconcourse_pushes\z} => "Concourse's doorbell: the agent's push token admits it, never a session.",
     %r{\Avoice_call_transcripts\z} => "The voice gateway's transcript post: the call trigger's bearer admits it, never a session, and only from inside the host " \
       "(voice_call_transcripts_controller_test.rb).",
+    %r{\Avoice_call_recordings\z} => "The call bridge's audio post: the call trigger's bearer admits it, never a session, and only from inside the host " \
+      "(voice_call_recordings_controller_test.rb).",
+    %r{\Aoutbound_calls/players\z} => "A call's player frame: the same empty frame, 200, for B's call, Bob's own and no call; only the owner's holds " \
+      "the player (outbound_calls/recordings_controller_test.rb). Its audio, outbound_calls/recordings, is asked.",
     %r{\Ascreen_passes\z} => "A one-time link to one screen: its own token admits it, never a session (screen_passes_test.rb).",
     %r{\Aconnect_google_links\z} => "Her welcome email's link to connect her Gmail: its own signed token admits it, never a session, and the " \
       "Google start it posts to takes only her owner's own Gmail (connect_google_link_test.rb).",
@@ -278,6 +284,7 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
     %r{\Aactive_storage/(blobs|representations)/} => "A picture's signed link: asked in \"a picture of B's, by its link\".",
     %r{\Aactive_storage/direct_uploads\z} => "Uploads a new blob; names none.",
     %r{\Aturbo/} => "Turbo's history redirects, no record.",
+    %r{\Apages\z} => "Published page: token claim (pages_test.rb).",
     %r{\Asubscriptions(/|\z)} => "The install's model subscriptions: SHARED_ACROSS_WORKSPACES[:pi_durable]."
   }.freeze
 
@@ -320,6 +327,7 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
   test "the streams a page fetches when told to find nothing of B" do
     paths = [ conversation_document_view_path(@b_conversation, @b_document), conversation_document_view_path(@a_conversation, @b_document),
       conversation_workflow_run_path(@b_conversation, @b_run), conversation_workflow_run_path(@a_conversation, @b_run),
+      conversation_invocation_path(@b_conversation, @b_card), conversation_invocation_path(@a_conversation, @b_card),
       agent_helpers_panel_path(@b_agent), workspace_helpers_panel_path(@b) ]
     before = b_state
 
@@ -332,22 +340,29 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
     assert_equal before, b_state, "B is unchanged"
     get conversation_workflow_run_path(@a_conversation, @a_run), headers: { "Accept" => "text/vnd.turbo-stream.html" }
     assert_response :success, "Bob's own run answers"
+    get conversation_invocation_path(@a_conversation, @a_invocation), headers: { "Accept" => "text/vnd.turbo-stream.html" }
+    assert_response :success, "Bob's own card answers"
   end
 
   # A record named in a form or a query rather than the path: B's ids in
   # every field that names one, on each of Bob's own routes.
   test "B's ids in a form or a query, on Bob's own routes, reach nothing of B" do
     before = b_state
+    answered = 0
     shown = asked_routes.reject { |verb, _| verb == "DELETE" }.filter_map do |verb, spec|
       path = path_for(spec, :a)
       begin
         public_send(verb.downcase, path, params: references)
-      rescue StandardError
-        next # an action that failed on Bob's own record told nothing
+        answered += 1
+      rescue ArgumentError
+        # Dummy base64 keys in `references` are refused by POST /push/subscriptions/:subscription_id/test.
+        next if verb == "POST" && spec == "/push/subscriptions/:subscription_id/test"
+        raise
       end
       "#{verb} #{path} (#{response.status})" if response.body.include?(MARK) || response.location.to_s.include?(MARK)
     end
 
+    assert_operator answered, :>, 100, "too few routes answered with B's params"
     assert_empty shown, "B's content was shown:\n#{shown.join("\n")}"
     assert_equal before, b_state, "B is unchanged"
   end
@@ -359,12 +374,16 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
     end.uniq
     assert_operator gets.size, :>, 10
 
+    answered = 0
     shown = gets.product([ {}, { "Accept" => "application/json" } ]).filter_map do |path, headers|
       get path, headers: headers
+      answered += 1
       "GET #{path} #{headers.values.join} (#{response.status})" if response.body.include?(MARK)
-    rescue StandardError
-      next # a page with no JSON (or no page) showed nothing
+    rescue ActionView::MissingTemplate
+      next if headers["Accept"] == "application/json"
+      raise
     end
+    assert_operator answered, :>, 50, "too few parameterless GETs answered"
     assert_empty shown, "B's content was shown:\n#{shown.join("\n")}"
   end
 
@@ -386,6 +405,8 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
     assert_not_includes response.body, "Room 99"
     [ approval_path(@b_card), workspace_path(@b, anchor: "campfire"), *b_paths ].each { assert_not_includes response.body, it }
 
+    # Dave turned Bea off, and Carol hears from her and can answer, so the card is Carol's alone (#1580); on, he sees it.
+    @b_notice_preference.update!(enabled: true)
     sign_in_via_ajent(subject: "sub-dave", email: "dave@example.com", name: "Dave")
     get workspaces_overview_path
     assert_select "a[href=?]", approval_path(@b_card), text: /#{MARK}-card.*Stuck/m
@@ -416,7 +437,8 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
   test "a picture of B's, by its link, is not Bob's to fetch" do
     Rails.application.eager_load!
     attached = ApplicationRecord.descendants.select { it.reflect_on_all_attachments.any? }.map(&:name).sort
-    assert_equal %w[ Conversation::Submission Invocation Message Share Upload Workspace ], attached, "A record with attachments says who reaches them in ReachableBlobs"
+    # OutboundCall's audio is in no ReachableBlobs scope on purpose: only OutboundCalls::RecordingsController serves it.
+    assert_equal %w[ Conversation::Submission Invocation Message OutboundCall Share Upload Workspace ], attached, "A record with attachments says who reaches them in ReachableBlobs"
 
     file = @b_share.files.sole
     [ file, @b.export ].flat_map { [ rails_blob_path(it, disposition: :attachment), rails_storage_proxy_path(it) ] }.each do |path|
@@ -541,10 +563,15 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
         "install_connectors" => { a: "wiki", b: "wiki" },
         "memberships" => { a: @bobs_membership, b: @daves_membership },
         "invitations" => { a: @a_invitation, b: @b_invitation },
+        # The install's one waitlist, for its admins only: Bob, no admin, reaches neither.
+        "waitlist_entries" => { a: WaitlistEntry.create!(email: "frank@example.net"), b: WaitlistEntry.create!(email: "erin@example.net") },
         "contact_routes" => { a: @a_route, b: @b_route },
         "credentials" => { a: @a_credential, b: @b_credential },
         "proposals" => { a: @a_proposal, b: @b_proposal },
         "agents" => { a: @a_agent, b: @b_agent },
+        # An admin's opening of an agent's thread, for the install's admins only: Bob, no admin, reaches neither.
+        "views" => { a: Agent::AdminView.create!(agent: @a_agent, user: @alice, email: "alice@example.test", reason: "checking a report"),
+                     b: Agent::AdminView.create!(agent: @b_agent, user: @carol, email: "carol@example.test", reason: "checking a report") },
         # An agent's own page, /:username/agents/:handle: its maker's username, and its handle.
         "usernames" => { a: @alice.username, b: @carol.username },
         "handles" => { a: @a_agent.handle, b: @b_agent.handle },
@@ -568,6 +595,9 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
         "approvals" => { a: @a_invocation, b: @b_card },
         "conversations/helpers" => { a: @a_helper, b: @b_helper },
         "workflow_runs" => { a: @a_run, b: @b_run },
+        # A placed call's audio, for its workspace's owner only: Bob, a member of A, reaches neither.
+        "outbound_calls" => { a: OutboundCall.create!(invocation: @a_invocation, purpose: "A call"),
+                              b: OutboundCall.create!(invocation: @b_card, purpose: "B call") },
         "screen_passes" => { a: @a_screen_pass, b: @b_screen_pass },
         "sign_in_links" => { a: @a_sign_in_link, b: @b_sign_in_link },
         # Signed for Bob himself: a link to B's thread is still refused.
@@ -652,6 +682,8 @@ end
 # it, with B's records for every argument that names one.
 class CrossWorkspaceToolsTest < ActiveSupport::TestCase
   include CrossWorkspaceWorld
+  include PassboltTestHelper
+  include ActiveJob::TestHelper
 
   # Tools whose arguments name no record of the app's, each with why.
   NAMES_NO_RECORD = {
@@ -659,11 +691,13 @@ class CrossWorkspaceToolsTest < ActiveSupport::TestCase
     "Tool::AskPerson" => "Asks a person on its own thread.",
     "Tool::RequestPhoneLocation" => "Names no record. The owner of its own invocation shares from a signed-in phone (phone_location_test.rb).",
     "Tool::ChangeYourself" => "Changes its own agent, or proposes its own workspace's shared instructions.",
+    "Tool::ChangeSettings" => "Changes its own agent's settings and its own workspace owner's notifications; a model is a route, not a record.",
     "Tool::ListRoutines" => "Lists its own agent's routines.",
     "Tool::WaitingMessages" => "Lists and takes in what waits in its own conversation; ids are the sidecar's, never a record.",
     "Tool::MakeAgent" => "Makes a new agent; names none.",
     "Tool::FileUnder" => "Labels its own thread; the label is its own text, not a record.",
     "Tool::JoinConcourse" => "A link to join; names nothing.",
+    "Tool::PublishPage" => "Own agent's page only (pages_test.rb).",
     "Tool::RunWorkflow" => "Starts a new workflow of its own thread's.",
     "Tool::PayByCard" => "Asks to pay a checkout address; names no record.",
     "Tool::SendEmail" => "Sends from its own address; from must be one of its own (Agent#sending_addresses; agent_mail_account_test.rb " \
@@ -674,7 +708,7 @@ class CrossWorkspaceToolsTest < ActiveSupport::TestCase
     "Tool::ChangeOwnMail" => "Changes its own agent's sending mail accounts only, as read_own_mail (change_own_mail_test.rb refuses " \
       "another's); folder, uids, message_id, to and label are mail names, not records.",
     "Tool::SendText" => "Sends from its own number.",
-    "Tool::PlaceCall" => "Rings a phone number, for the install's one voice agent; names no record.",
+    "Tool::PlaceCall" => "Rings a phone number from its own agent's number, never another's (place_call_test.rb); names no record.",
     "Tool::PhoneNumberSettings" => "Reads numbers on its own workspace's voip.ms account (or the install's); the number is a DID, not an app record. " \
       "Off in a self-serve workspace (Tool::Catalog::SELF_SERVE_OFF; self_serve_phone_test.rb), whose agents would read the install's.",
     "Tool::ChangePhoneNumberSettings" => "Changes its own number, on its workspace's voip.ms account (or the install's). " \
@@ -703,7 +737,6 @@ class CrossWorkspaceToolsTest < ActiveSupport::TestCase
     "Tool::CampfireDeleteRoom" => "Deletes a room on its workspace's Campfire: SHARED_ACROSS_WORKSPACES[:campfire] where that is the install's.",
     "Tool::TelegramSend" => "Sends as its own agent's bot; chat is Telegram's id, not a record.",
     "Tool::TelegramPin" => "Pins as its own agent's bot; chat and message_id are Telegram's ids, not records.",
-    "Tool::TelegramFile" => "Saves a file its own agent's bot was sent; file is Telegram's id, not a record.",
     "Tool::TelegramMessages" => "Searches its own agent's bot's kept posts and its own sends; chat is Telegram's id or a title, not a record " \
       "(telegram_bot_test.rb and telegram_messages_test.rb: another agent's bot's chat is refused, and its sends never show, " \
       "even in a group both bots are in).",
@@ -717,12 +750,17 @@ class CrossWorkspaceToolsTest < ActiveSupport::TestCase
 
   setup do
     build_world
-    with_concourse = DurableAssistants::Concourse.method(:configured?)
-    @restore_concourse = -> { DurableAssistants::Concourse.define_singleton_method(:configured?, with_concourse) }
-    DurableAssistants::Concourse.define_singleton_method(:configured?) { true }
+    install_fake_passbolt(name: "A bot", uri: "https://api.telegram.org", password: "123456789:AAFakeTokenForTests_only-0123456789abcd")
+    @a_agent.create_telegram_bot!(vault_entry: "A bot", username: "a_example_bot")
+    @previous_concourse_on = Rails.application.config.x.app[:concourse]
+    @previous_concourse = Rails.application.config.x.concourse.dup
+    Rails.application.config.x.app[:concourse] = true
+    Rails.application.config.x.concourse.merge!(origin: "https://concourse.example.test", token_url: "https://id.example.test/oauth/token")
   end
   teardown do
-    @restore_concourse&.call
+    Rails.application.config.x.app[:concourse] = @previous_concourse_on
+    Rails.application.config.x.concourse.replace(@previous_concourse) if @previous_concourse
+    remove_fake_passbolt
     remove_sidecar_settings
   end
 
@@ -808,6 +846,18 @@ class CrossWorkspaceToolsTest < ActiveSupport::TestCase
     assert_equal before, b_state, "B is unchanged"
   end
 
+  test "A's agent's telegram_file call with B's handle is refused without calling Telegram or leaking B" do
+    before = b_state
+    handle = "tg-#{@b_telegram_message.id}-0"
+    assert_equal "waiting", call("telegram_file", { "file" => handle }, call_id: "toolu_tg_b")[:status]
+    perform_enqueued_jobs(only: InvocationCallJob)
+    invocation = @a_conversation.invocations.find_by!(call_id: "toolu_tg_b")
+    assert invocation.failed? && !invocation.error.to_s.include?(MARK)
+    assert_raises(Tool::Refusal) { Tool::TelegramFile.new(@a_conversation.reload).download(file: handle) }
+    assert_not_requested :post, %r{\Ahttps://api\.telegram\.org/}
+    assert_equal before, b_state, "B is unchanged"
+  end
+
   private
     def strings_in(value)
       case value
@@ -833,6 +883,8 @@ class CrossWorkspaceToolsTest < ActiveSupport::TestCase
         "Tool::CheckHelper" => -> { { "helper" => @b_helper.call_id } },
         "Tool::CancelHelper" => -> { { "helper" => @b_helper.call_id } },
         "Tool::ReadSkill" => -> { { "name" => @b_skill.name } },
+        "Tool::SaveSkill" => -> { { "name" => @b_skill.name, "files" => [ "/home/agent/#{@b_skill.name}/SKILL.md" ] } },
+        "Tool::ArchiveSkill" => -> { { "name" => @b_skill.name } },
         "Tool::ConcourseGet" => -> { { "task_id" => @b_peer_task.task_id } },
         "Tool::ConcourseReply" => -> { { "task_id" => @b_peer_task.task_id, "state" => "completed", "text" => "A" } },
         "Tool::ConcourseSend" => -> { { "to" => "bnet/friend", "text" => "A", "task_id" => @b_peer_task.task_id, "network" => "bnet" } },
@@ -847,6 +899,7 @@ class CrossWorkspaceToolsTest < ActiveSupport::TestCase
         "Tool::WithdrawQuestion" => -> { { "question_id" => @b_card.id } },
         "Tool::WithdrawCard" => -> { { "card_id" => @b_card.id } },
         "Tool::DisconnectConnector" => -> { { "name" => @b_connector.name } },
+        "Tool::TelegramFile" => -> { { "file" => "tg-#{@b_telegram_message.id}-0" } },
         "Tool::MoveAgent" => -> { [ { "agent" => @b_agent.name, "to" => "Acorn" }, { "to" => @b.name } ] }
       }
     end

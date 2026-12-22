@@ -96,3 +96,15 @@ test('a live Chromium pid leaves the profile and its lock alone', (t) => {
   assert.equal(readlinkSync(lockPath), lock);
   assert.deepEqual(fileSnapshot(prefsPath), before);
 });
+
+test('prepareProfile logs temp write and cleanup failures without throwing', (t) => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+  const { dir, prefsDir, prefsPath } = tempProfile(t);
+  mkdirSync(prefsDir);
+  mkdirSync(`${prefsPath}.${process.pid}.tmp`);
+
+  assert.deepEqual(prepareProfile(dir), { restore: false });
+  assert.ok(errors.some(line => /pi-desktop: failed to write Chromium preferences:/.test(line)), errors.join('\n'));
+  assert.ok(errors.some(line => /pi-desktop: failed to remove temp preferences:/.test(line)), errors.join('\n'));
+});

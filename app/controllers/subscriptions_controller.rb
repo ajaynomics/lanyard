@@ -1,5 +1,5 @@
-# The owner console for the agents' subscriptions: Claude's and ChatGPT's,
-# one grant each for this app, held encrypted by the
+# The owner console for the agents' subscriptions: Claude's, ChatGPT's and
+# Google AI Ultra plan's, one grant each for this app, held encrypted by the
 # sidecar, never seen by Rails; and beside them the Claude API key
 # (Subscriptions::KeysController).
 # Only an admin (ACCESS__ADMINS, config/access.yml) may connect them.

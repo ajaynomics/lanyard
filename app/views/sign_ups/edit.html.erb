@@ -8,7 +8,7 @@
   <%= button_to "Sign out", sign_out_path, method: :delete, class: "button", data: { turbo: false, variant: "ghost", size: "sm" }, form_class: "inline" %>
 <% end %>
 <%# Signing up on one card (SignUp), in the username page's place: form NH-1, in the approved words. Her name, theirs, the
-    email, the cell and the street address are required, each refusal said under its own field; the business, its kind, what to take first
+    email and the cell are required, each refusal said under its own field; the business, its kind, what to take first
     and day one are optional. The name and email are the account's, shown, not asked again or changed here. -%>
 <%# A field's describedby: its refusal, if any, and any line it shares. -%>
 <% described = ->(field, *others) { [ ("sign_up_#{field}_error" if @sign_up.errors.include?(field)), *others ].compact.join(" ").presence } %>
@@ -59,7 +59,7 @@
     </fieldset>
 
     <p class="handle__label">Your email</p>
-    <p class="handle__given" id="sign_up_email" aria-describedby="sign_up_reach"><%= Current.user.email %></p>
+    <p class="handle__given" id="sign_up_email"><%= Current.user.email %></p>
     <%= render "error", sign_up: @sign_up, field: :email %>
 
     <%# The username page's field and words (usernames/edit), filled in from their name (User#username_suggestions). -%>
@@ -72,26 +72,18 @@
     <%= render "error", sign_up: @sign_up, field: :username %>
     <p class="handle__hint" id="sign_up_username_hint">It’s your name on <%= app_name %>, and how people find you when they invite you. Short and easy to spell works best.</p>
 
-    <%= form.label :number, "Your cell (#{@sign_up.agent_name.presence || "she"} texts here)", class: "handle__label" %>
+    <%# Her number's area code and, with no zone from the browser, her time zone come from it (PhoneNumberOrder.take_spare,
+        Place.time_zone). Its hint says it is required. -%>
+    <%= form.label :number, "Your cell", class: "handle__label" %>
     <div class="handle__field">
       <%= form.telephone_field :number, required: true, autocomplete: "tel", inputmode: "tel",
-            aria: { invalid: @sign_up.errors.include?(:number), describedby: described.(:number, "sign_up_reach", "sign_up_abroad") },
-            data: { handle_target: "number", action: "input->handle#abroad" } %>
+            aria: { invalid: @sign_up.errors.include?(:number), describedby: described.(:number, "sign_up_reach") } %>
     </div>
     <%= render "error", sign_up: @sign_up, field: :number %>
-    <%# Only for a cell outside +1 (SignUp::ABROAD), shown as it is typed (handle_controller). -%>
-    <p class="handle__hint" id="sign_up_abroad" data-handle-target="abroad" <%= "hidden" unless @sign_up.abroad? %>>She can only text numbers that start with +1. Anywhere else, she works with you by email.</p>
-    <p class="handle__hint" id="sign_up_reach">You’ll work with your assistant by text from this cell and by email from this address.</p>
+    <p class="handle__hint" id="sign_up_reach">Required. We’ll text you a code to confirm it’s yours. US and Canadian cells only for now.</p>
 
-    <%# Where they are: her hours and her number's area code follow from it (SignUp, PhoneNumberOrder::Place.from_address). -%>
-    <%= form.label :address, "Your street address", class: "handle__label" %>
-    <div class="handle__field">
-      <%= form.text_field :address, required: true, maxlength: SignUp::ADDRESS_LIMIT, autocomplete: "street-address",
-            placeholder: "12 Main St, Toronto ON M5V 3L9",
-            aria: { invalid: @sign_up.errors.include?(:address), describedby: described.(:address, "sign_up_address_hint") } %>
-    </div>
-    <%= render "error", sign_up: @sign_up, field: :address %>
-    <p class="handle__hint" id="sign_up_address_hint">She keeps your hours.</p>
+    <%= render "shared/texts_box", name: "sign_up[texts]", id: "sign_up_texts", label_class: "handle__agreement", input_class: "handle__ack",
+          hint_class: "handle__hint" %>
 
     <fieldset class="handle__pills">
       <legend class="handle__label">What should she take off your plate first? (optional, pick any)</legend>
@@ -118,9 +110,10 @@
     <%= form.label :terms, class: "handle__agreement" do %>
       <%= form.check_box :terms, required: true, include_hidden: false, class: "handle__ack",
             aria: { invalid: @sign_up.errors.include?(:terms), describedby: described.(:terms) } %>
-      <span>I agree to the <a href="/terms">Terms</a> and the <a href="/privacy">Privacy Policy</a>, and I’m using <%= DurableAssistants.config(:app, :name) %> for my business.</span>
+      <span>I choose the English version of the <a href="/terms">Terms</a>. I agree to them and to the <a href="/privacy">Privacy Policy</a>, and I’m using <%= DurableAssistants.config(:app, :name) %> for my business.</span>
     <% end %>
     <%= render "error", sign_up: @sign_up, field: :terms %>
+    <p class="handle__terms-fr">The Terms are also in French: <%= link_to "Conditions en français", terms_fr_path, lang: "fr-CA", hreflang: "fr-CA" %>.</p>
 
     <%# Filled in by the browser (handle_controller), for the agents' time zone. -%>
     <%= hidden_field_tag :time_zone, nil, id: nil, data: { handle_target: "zone" } %>

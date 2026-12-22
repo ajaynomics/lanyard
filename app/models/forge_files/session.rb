@@ -62,7 +62,10 @@ class ForgeFiles::Session
     file&.close if block_given?
   end
 
-  def store(input)
+  # Within: seconds the input's reads may take in all, a slow one cut off by
+  # Timeout::Error. Only the reads: never the check or the file's writes.
+  def store(input, within: nil)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + within if within
     # A replay cannot replace a bundle or allocate a second in-flight partial.
     File.open(@directory.join("writer"), File::WRONLY | File::CREAT | File::NOFOLLOW, 0o600) do |lock|
       raise ForgeFiles::Busy unless lock.flock(File::LOCK_EX | File::LOCK_NB)
@@ -70,7 +73,7 @@ class ForgeFiles::Session
       raise ForgeFiles::Busy if target.exist?
 
       Tempfile.create("incoming", @directory, binmode: true) do |file|
-        verify(input, file)
+        verify(input, file, deadline)
         yield
         file.flush
         file.chmod(0o400)
@@ -85,16 +88,23 @@ class ForgeFiles::Session
       raise ForgeFiles::Invalid unless stat.directory? && stat.uid == Process.euid && (stat.mode & 0o077).zero?
     end
 
-    def verify(input, file)
+    def verify(input, file, deadline)
       hash = Digest::SHA256.new
       total = 0
       buffer = "".b
-      while (chunk = input.read([ ForgeFiles::CHUNK_BYTES, bytes - total + 1 ].min, buffer)) && !chunk.empty?
+      while (chunk = read(input, [ ForgeFiles::CHUNK_BYTES, bytes - total + 1 ].min, buffer, deadline)) && !chunk.empty?
         total += chunk.bytesize
         raise ForgeFiles::Invalid if total > bytes
         hash.update(chunk)
         file.write(chunk)
       end
       raise ForgeFiles::Invalid unless total == bytes && hash.hexdigest == sha256
+    end
+
+    def read(input, length, buffer, deadline)
+      return input.read(length, buffer) unless deadline
+      remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      raise Timeout::Error unless remaining.positive?
+      Timeout.timeout(remaining) { input.read(length, buffer) }
     end
 end

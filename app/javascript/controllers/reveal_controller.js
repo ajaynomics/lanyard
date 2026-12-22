@@ -8,6 +8,7 @@ export default class extends Controller {
     if (!event.target.closest(".ui-bubble") || event.target.closest("a, button, summary")) return
     if (!document.getSelection()?.isCollapsed) return
     const message = event.target.closest(".ui-message")
+    if (!message) return
     const shown = message.hasAttribute("data-revealed")
     this.element.querySelectorAll("[data-revealed]").forEach(other => other.removeAttribute("data-revealed"))
     message.toggleAttribute("data-revealed", !shown)

@@ -29,6 +29,8 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 let child = null;
 let server = null;
 let stopping = false;
+const NOT_READY_BODY = JSON.stringify({ error: 'not_ready' });
+const NOT_READY = `HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(NOT_READY_BODY)}\r\nConnection: close\r\n\r\n${NOT_READY_BODY}`;
 
 function start() {
   child = spawn(path.join(root, 'bin/agent'), [], { cwd: root, stdio: ['ignore', 'inherit', 'inherit'] });
@@ -45,18 +47,30 @@ async function stopChild() {
   clearTimeout(timer);
 }
 
+function errorClass(error) {
+  return (error && (error.name || (error.constructor && error.constructor.name))) || 'Error';
+}
+
 // The sidecar's own readiness: {ready: true} or {ready: false, reason}.
 async function readiness(running) {
+  let lastError = null;
   while (Date.now() < deadline) {
     if (running.exitCode !== null || running.signalCode !== null) return { ready: false, reason: 'exited' };
+    let response;
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/up`, { signal: AbortSignal.timeout(2000) });
-      return await response.json();
-    } catch {
+      response = await fetch(`http://127.0.0.1:${port}/up`, { signal: AbortSignal.timeout(2000) });
+    } catch (error) {
+      lastError = error;
       await sleep(250);
+      continue;
+    }
+    try {
+      return await response.json();
+    } catch (error) {
+      return { ready: false, reason: errorClass(error) };
     }
   }
-  return { ready: false, reason: 'deadline' };
+  return { ready: false, reason: lastError ? errorClass(lastError) : 'deadline' };
 }
 
 function serve() {
@@ -65,6 +79,13 @@ function serve() {
   fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
   fs.rmSync(socketPath, { force: true });
   server = net.createServer(client => {
+    // Stopping: the sidecar is letting go of the store, so a caller is told not_ready, as GET /up says while the
+    // store is owned elsewhere, and nothing is passed on.
+    if (stopping) {
+      client.on('error', () => {});
+      client.once('data', () => client.end(NOT_READY));
+      return;
+    }
     const upstream = net.connect(port, '127.0.0.1');
     client.pipe(upstream).pipe(client);
     client.on('error', () => upstream.destroy());
@@ -74,13 +95,21 @@ function serve() {
   server.listen(socketPath, () => { process.umask(previous); log('serving', { socket: socketPath }); });
 }
 
+// The socket stays until the sidecar has stopped and let go of the store, so a deploy's callers meanwhile get
+// not_ready, never a missing socket; the new container's sidecar can own the store only after that.
 async function shutdown(code) {
   if (stopping) return;
   stopping = true;
-  if (server) { server.close(); fs.rmSync(socketPath, { force: true }); }
   await stopChild();
+  if (server) { server.close(); fs.rmSync(socketPath, { force: true }); }
   process.exit(code);
 }
+// Booted, waiting for the store or serving: bin/agent-booted, the role's health check, reads this. It lives outside
+// the shared volume, in this container alone, and goes when this process does.
+const bootedPath = process.env.AGENT_BOOTED_FILE || '/tmp/agent-container.booted';
+fs.writeFileSync(bootedPath, String(process.pid));
+process.once('exit', () => fs.rmSync(bootedPath, { force: true }));
+
 process.once('SIGTERM', () => shutdown(0));
 process.once('SIGINT', () => shutdown(0));
 

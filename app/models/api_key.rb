@@ -10,9 +10,18 @@ class ApiKey
 
   PROVIDERS = { "anthropic-api" => "Claude" }.freeze
 
-  def update(key:, version:) = client.save_api_key(provider, version.to_i, key.to_s.strip)
+  # Each changes which models the agents are offered (ModelCatalog::SIGNED_IN_FIRST).
+  def update(key:, version:)
+    client.save_api_key(provider, version.to_i, key.to_s.strip)
+  ensure
+    ModelCatalog.forget
+  end
 
-  def destroy(version) = client.remove_api_key(provider, version.to_i)
+  def destroy(version)
+    client.remove_api_key(provider, version.to_i)
+  ensure
+    ModelCatalog.forget
+  end
 
   def name = "#{service} API key"
 

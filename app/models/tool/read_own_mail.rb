@@ -64,17 +64,22 @@ class Tool::ReadOwnMail < Tool
 
     def summary(uid, mail)
       { uid: uid, message_id: mail.message_id, from: mail[:from]&.decoded, to: mail[:to]&.decoded, subject: mail.subject,
-        date: mail.date&.iso8601, in_reply_to: mail.in_reply_to }
+        date: mail.date&.iso8601, in_reply_to: mail.in_reply_to }.merge(unsubscribe_headers(mail))
     end
 
     def read(imap, folder, message_id)
       uid = imap.uid_search([ "HEADER", "Message-ID", "<#{message_id.delete("<>")}>" ]).max or raise Refusal, "No message #{message_id} in #{folder}."
       raw = imap.uid_fetch(uid, [ "BODY.PEEK[]<0.#{FETCHED}>" ]).first.attr["BODY[]<0>"]
       mail = Mail.new(raw)
-      text = mail.multipart? ? (mail.text_part || mail.html_part)&.decoded : mail.decoded
-      { folder: folder, uid: uid, headers: utf8(raw.split(/\r?\n\r?\n/, 2).first).truncate(HEADERS), text: utf8(text).truncate(TEXT),
-        attachments: mail.attachments.map(&:filename), untrusted: Conversation::UNTRUSTED.strip }
+      { folder: folder, uid: uid, headers: ReceivedMail::Text.utf8(raw.split(/\r?\n\r?\n/, 2).first).truncate(HEADERS),
+        text: ReceivedMail::Text.of(mail).to_s.truncate(TEXT),
+        attachments: mail.attachments.map(&:filename), untrusted: Conversation::UNTRUSTED.strip }.merge(unsubscribe_headers(mail))
     end
 
-    def utf8(text) = text.to_s.dup.force_encoding(Encoding::UTF_8).scrub
+    def unsubscribe_headers(mail)
+      {
+        list_unsubscribe: Array(mail.header["List-Unsubscribe"]).map(&:decoded).compact_blank.join(", ").presence,
+        list_unsubscribe_post: Array(mail.header["List-Unsubscribe-Post"]).map(&:decoded).compact_blank.join(", ").presence
+      }.compact
+    end
 end

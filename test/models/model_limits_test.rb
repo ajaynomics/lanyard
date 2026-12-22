@@ -18,9 +18,9 @@ class ModelLimitsTest < ActiveSupport::TestCase
     @workspace = @alice.personal_workspace
     @agent = @alice.agents.sole
     @saved_cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
-    # The install's ChatGPT is signed in, so only the limits decide.
+    # The install's subscriptions are signed in, so only the limits decide.
     models = [ FABLE, OPUS, GPT, GPT_CHATGPT ].index_with { { "id" => it, "thinkingLevels" => Agent::THINKING_LEVELS } }
-    Rails.cache.write(ModelCatalog.cache_key, { "models" => models, "signed_in" => %w[ openai-codex openai-chatgpt ] })
+    Rails.cache.write(ModelCatalog.cache_key, { "models" => models, "signed_in" => %w[ anthropic openai-codex openai-chatgpt ] })
   end
 
   teardown do
@@ -111,6 +111,68 @@ class ModelLimitsTest < ActiveSupport::TestCase
   test "a limit names a level or off" do
     assert_not @workspace.update(model_limits: { "opus" => "very high" })
     assert_not @agent.update(model_limits: [ "opus" ])
+  end
+
+  test "install_for and own_credential? match main's thinking_credential_for across every model, owner credential, and off-rule" do
+    models = YAML.safe_load_file(Rails.root.join("config/pi_durable.yml")).dig("shared", "models") + [ "local/stand-in" ]
+    specs = {
+      claude_sub: { kind: "claude_sub", name: "Claude sub", secret: { "key" => "sk-ant-oat01-#{"a" * 40}" } },
+      anthropic_key: { kind: "anthropic_key", name: "Claude key", secret: { "key" => "sk-ant-api03-made-up-test-key-0000" } },
+      gateway: { kind: "gateway", name: "Gateway key", secret: { "key" => "synthetic-gateway-key-1234", "base_url" => "https://gateway.example.test/v1" } },
+      openai_key: { kind: "openai_key", name: "OpenAI key", secret: { "key" => "sk-proj-made-up-test-key-000000" } },
+      chatgpt_sub: { kind: "chatgpt_sub", name: "ChatGPT sub", secret: { "key" => "made-up-header.made-up-claims.made-up-signature" } }
+    }
+    combos = [
+      [ nil, nil, nil ],
+      [ :claude_sub, nil, nil ],
+      [ :openai_key, nil, nil ],
+      [ :gateway, nil, nil ],
+      [ nil, :anthropic_key, nil ],
+      [ nil, :chatgpt_sub, nil ],
+      [ nil, :gateway, nil ],
+      [ nil, nil, :claude_sub ],
+      [ nil, nil, :openai_key ],
+      [ :claude_sub, :openai_key, nil ],
+      [ nil, :anthropic_key, :openai_key ]
+    ]
+    limit_sets = [
+      {},
+      { "fable" => "off", "gpt" => "off", "opus" => "high" },
+      { "gpt" => "off", "gpt-6" => "low" },
+      { "fable" => "bogus" },
+      { "claude" => "off", "gateway" => "off", "gemini" => "off", "stand-in" => "off" }
+    ]
+
+    combos.each do |agent_kind, workspace_kind, owner_kind|
+      [ @agent, @workspace, @alice ].each { it.credentials.destroy_all }
+      @agent.credentials.create!(specs.fetch(agent_kind)) if agent_kind
+      @workspace.credentials.create!(specs.fetch(workspace_kind)) if workspace_kind
+      @alice.credentials.create!(specs.fetch(owner_kind)) if owner_kind
+
+      limit_sets.each do |install_limits|
+        with_setting(:pi_durable, :model_limits, install_limits) do
+          [ @agent, nil ].each do |paying_agent|
+            actual = ModelLimits.for(@workspace, paying_agent)
+            paying = paying_agent || Agent.new(workspace: @workspace)
+
+            models.each do |model|
+              has_own = Credential.kinds_for(model).any? && paying.thinking_credential_for(model).present?
+              effective_install = has_own ? install_limits.select { |_, most| ModelLimits::LEVELS.include?(most) && most != "off" } : install_limits
+              expected_top = ModelLimits.new(install: effective_install, person: @workspace.owner&.model_limits,
+                workspace: @workspace.model_limits, agent: paying_agent&.model_limits).top(model)
+
+              cell = "combo=#{[ agent_kind, workspace_kind, owner_kind ].inspect} install=#{install_limits.inspect} paying=#{paying_agent ? :agent : :workspace} model=#{model}"
+              if expected_top.nil?
+                assert_nil actual.top(model), "top mismatch for #{cell}"
+              else
+                assert_equal expected_top, actual.top(model), "top mismatch for #{cell}"
+              end
+              assert_equal (expected_top != "off"), actual.offers?(model), "offers? mismatch for #{cell}"
+            end
+          end
+        end
+      end
+    end
   end
 
   private

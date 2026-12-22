@@ -92,12 +92,34 @@ Rails never runs a skill's files. It stores them (`skill_bundled_files`),
 shows them, and hands them to the agent's computer, where the agent may run
 a script as it runs any command there.
 
+## The agent's own skills
+
+The agent can save a skill of its own from a folder on its computer
+(`save_skill`: the `SKILL.md` and each file beside it to keep), or archive one
+of its own (`archive_skill`). A skill it reads becomes part of its
+instructions, so both follow the rule for changing them (`Tool::SelfEdit`,
+shared with `change_yourself`): they ask first wherever the agent's
+own-instruction setting says, never "Always", and in a self-serve workspace
+too. The card shows the skill's name and each file with its size, and holds to
+their bytes: if a file changes before it runs, the card asks again. Once
+allowed, or where nothing asks, the skill is ready, files and all, without a
+second review on its page.
+
+Saving a name the agent already has replaces that skill, its own or one its
+owner installed; one from GitHub stops being pinned. An archived skill is not
+listed and `read_skill` refuses it; its page says the agent archived it. It
+keeps its name and counts toward the 32, and saving that name brings it back.
+Neither tool reaches another agent's skills. A skill copied to another agent
+keeps its state: waiting, rejected or archived.
+
 ## On the agent's computer
 
-When the agent calls `read_skill` and its computer is a Sprite, the call's
+When the agent calls `read_skill` and its computer is on, the call's
 answer names the skill's folder, and the sidecar fetches the folder from
 Rails once, soon after, as one tar (`POST /agent/files`, as a file a tool
-found), and unpacks it at `/home/agent/skills/<name>/`, replacing what was
+found), and unpacks it under `skills/<name>/` in the computer's home or
+working folder (`/home/agent/skills/<name>/` on Sprites and boxd,
+`<folder>/skills/<name>/` on SSH), replacing what was
 there, programs still marked as programs (`agent/files.mjs`). The tar is
 the version the call answered with, by its digest, read whole in one
 transaction; if the skill changed since, or is no longer ready, nothing is
@@ -119,9 +141,8 @@ opens a reference only when the skill says to.
 are relative to" line, and tells the agent to call `read_skill` first to put
 the files there.
 
-**Without a computer, or with one that is not a Sprite** (SSH or this
-machine), the agent gets the `SKILL.md` alone, with the names of the files it
-can't have.
+**Without a computer** (or when it is off), the agent gets the `SKILL.md`
+alone, with the names of the files it can't have.
 
 ## Limits
 
@@ -147,7 +168,8 @@ GitHub limiting requests.
 
 - Private repositories, and any GitHub sign-in.
 - Uploading a new version over an existing skill: remove it and add it again.
+- Restoring an archived skill from the app, or an earlier version of one the
+  agent saved.
 - Editing a bundled file in the app. The form edits `SKILL.md`'s name,
   description and instructions; for a skill with files, that asks for
   review again.
-- A skill's folder on an SSH or local computer.

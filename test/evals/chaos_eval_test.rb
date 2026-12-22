@@ -106,7 +106,7 @@ class ChaosEvalTest < ActiveSupport::TestCase
     assert_empty sent_mail
   end
 
-  test "chaos 6: a 1,600-character text with emoji and curly quotes: her answer goes in parts, each one SMS" do
+  test "chaos 6: a 1,600-character text with emoji and curly quotes: her answer goes whole as one MMS" do
     long = ("It’s “quite” long 🎉 " * 80).strip
     answer = "Got it 👍 — you said “quite” a lot. Here’s the summary: #{"lots of words here " * 10}".strip
     travel_to(NOON) do
@@ -114,8 +114,8 @@ class ChaosEvalTest < ActiveSupport::TestCase
       run_ends(answer)
     end
 
-    assert_operator sent_texts.size, :>=, 2
-    assert sent_texts.all? { it.to == CELL && DurableAssistants::Voipms.sms?(it.body) }, sent_texts.map(&:body).inspect
+    assert_equal 1, sent_texts.size
+    assert_equal [ [ CELL, DurableAssistants::Voipms.plain(answer) ] ], sent_texts.map { [ it.to, it.body ] }
     assert_empty sent_mail
   end
 

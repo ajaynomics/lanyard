@@ -12,5 +12,6 @@ class VoiceAnswerJob < ApplicationJob
     voice_call.answer(config)
   rescue DurableAssistants::Live::Error => error
     Rails.logger.warn("Voice call #{voice_call.id} not answered: #{error.message}")
+    Rails.error.report(error, handled: true, context: { voice_call_id: voice_call.id })
   end
 end

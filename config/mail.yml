@@ -18,8 +18,4 @@ shared:
   # Agents that go by their email name alone, "sam,...": sam@example.com rather than
   # sam.<handle>@example.com (Agent#email_local_part). Mail to either still reaches them.
   bare_names: <%= Rails.app.creds.option(:mail, :bare_names).to_json %>
-  # The do-not-reply address alarms are mailed from (AlarmMailer); unset, no-reply@<domain>.
-  alarms_from: <%= Rails.app.creds.option(:mail, :alarms_from).to_json %>
   authserv_id: <%= Rails.app.creds.option(:mail, :authserv_id).to_json %>
-  attachment_limit_mb: <%= (Rails.app.creds.option(:mail, :attachment_limit_mb) || 10).to_i %>
-  attachments_limit_mb: <%= (Rails.app.creds.option(:mail, :attachments_limit_mb) || 20).to_i %>

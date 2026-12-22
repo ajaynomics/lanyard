@@ -29,22 +29,33 @@ class Connectors::CallbacksController < ApplicationController
       end
 
       work_in connector.workspace
+      conversation, from_link = thread_that_started(connector)
       connector.finish_sign_in(request.query_parameters)
-      McpServerRefreshJob.perform_later(connector)
-      if (conversation = thread_that_started(connector))
+      if from_link
+        # Opened from the link the agent sent, likely on a phone: a plain page, and the agent is told, so it says so
+        # where the link went out.
+        McpServerRefreshJob.perform_later(connector, told: conversation)
+        render :show, layout: "outside"
+      elsif conversation
+        McpServerRefreshJob.perform_later(connector)
         redirect_to conversation_page_path(conversation), notice: signed_in_from_thread(connector)
       else
+        McpServerRefreshJob.perform_later(connector)
         redirect_to connector_page(connector), notice: "Signed in to #{connector}. Listing its tools…"
       end
     rescue McpServer::Unreachable => problem
+      Rails.error.report(RuntimeError.new("Connector OAuth callback failed (#{problem.class.name})"), handled: true, context: { mcp_server_id: connector.id })
       session.delete(:connect_return)
-      redirect_to connector_page(connector), alert: problem.message
+      from_link ? refused : redirect_to(connector_page(connector), alert: problem.message)
     end
 
-    # The thread whose Connect started this sign-in (ConnectorsController#sign_in_to), if it is still there.
+    # The thread whose Connect started this sign-in (ConnectorsController#sign_in_to), if it is still there, and
+    # whether it was pressed on the agent's link.
     def thread_that_started(connector)
-      id, conversation_id = session.delete(:connect_return)
-      connector.workspace.conversations.find_by(id: conversation_id) if id == connector.id
+      id, conversation_id, from_link = session.delete(:connect_return)
+      return unless id == connector.id
+      conversation = connector.workspace.conversations.find_by(id: conversation_id)
+      [ conversation, from_link && conversation.present? ]
     end
 
     # In the thread, named as the Connect button named it ("Connect Gmail"), or not at all.
@@ -60,7 +71,8 @@ class Connectors::CallbacksController < ApplicationController
       connector.finish_sign_in(request.query_parameters)
       McpServerRefreshJob.perform_later(connector)
       render :show, layout: "outside"
-    rescue McpServer::Unreachable
+    rescue McpServer::Unreachable => problem
+      Rails.error.report(RuntimeError.new("Connector OAuth callback failed (#{problem.class.name})"), handled: true, context: { mcp_server_id: connector.id })
       refused
     end
 

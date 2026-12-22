@@ -47,6 +47,7 @@ module Conversation::Listable
     def with_preview
       select(arel_table[Arel.star], <<~SQL.squish)
         (SELECT messages.content FROM messages WHERE messages.conversation_id = conversations.id
+          AND (messages.request_id IS NULL OR messages.request_id NOT LIKE '#{Message::AGENTS_ONLY}%')
           AND (messages.list_preview = TRUE OR (messages.list_preview IS NULL
             AND messages.role IN ('user', 'assistant') AND #{legacy_preview.squish}))
           ORDER BY messages.entry_id DESC, messages.id DESC LIMIT 1) AS preview

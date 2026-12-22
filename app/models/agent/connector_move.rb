@@ -14,5 +14,5 @@ class Agent::ConnectorMove < ApplicationRecord
   scope :newest_first, -> { order(created_at: :desc, id: :desc) }
 
   # Still lookup for its agent, so what the agent was told still holds.
-  def in_effect?(core_ids = agent.core_server_ids) = mcp_server.present? && mcp_server.enabled? && !agent.core?(mcp_server, core_ids)
+  def in_effect?(core_ids = agent.core_server_ids) = mcp_server.present? && mcp_server.on? && !agent.core?(mcp_server, core_ids)
 end

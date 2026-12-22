@@ -8,6 +8,8 @@ module DurableAssistants
   # answer any project that has them switched on, with the same scopes.
   module Google
     TOKEN_URL = URI("https://oauth2.googleapis.com/token")
+    TOKENINFO_URL = URI("https://oauth2.googleapis.com/tokeninfo")
+    REVOKE_URL = URI("https://oauth2.googleapis.com/revoke")
     GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
     CALENDAR = "https://www.googleapis.com/calendar/v3"
     DRIVE = "https://www.googleapis.com/drive/v3"
@@ -45,13 +47,47 @@ module DurableAssistants
     # A fresh access token for a refresh token, as Google's token endpoint
     # answers: access_token and expires_in (no new refresh token).
     def self.refresh(client, refresh_token)
-      response = Net::HTTP.post_form(TOKEN_URL, { grant_type: "refresh_token", refresh_token: refresh_token,
+      request = Net::HTTP::Post.new(TOKEN_URL)
+      request.set_form_data({ grant_type: "refresh_token", refresh_token: refresh_token,
         client_id: client["client_id"], client_secret: client["client_secret"] }.compact)
-      answer = JSON.parse(response.body) rescue {}
+      # No proxy (nil): the form carries the refresh token and client secret. Its own timeouts, not Net::HTTP's 60 s.
+      response = Net::HTTP.start(TOKEN_URL.host, TOKEN_URL.port, nil, use_ssl: true, max_retries: 0,
+        open_timeout: TIMEOUT, read_timeout: TIMEOUT, write_timeout: TIMEOUT) { it.request(request) }
+      answer = begin
+        JSON.parse(response.body.to_s)
+      rescue JSON::ParserError
+        Rails.error.report(JSON::ParserError.new("Google token refresh response is not valid JSON"), handled: true)
+        {}
+      end
       answer = {} unless answer.is_a?(Hash)
       return answer if response.is_a?(Net::HTTPSuccess) && answer["access_token"].present?
       raise GrantRefused, "Google refused to renew the sign-in (#{response.code} #{answer['error']})" if answer["error"] == "invalid_grant"
       raise RefreshError.new(response.code.to_i, answer["error"])
+    end
+
+    # Whose Google account an access token is for: its account's id (sub), as
+    # Google's tokeninfo says. An Error when Google doesn't say.
+    def self.subject(access_token)
+      response = post_oauth(TOKENINFO_URL, access_token: access_token)
+      answer = JSON.parse(response.body.to_s)
+      sub = answer["sub"] if response.is_a?(Net::HTTPSuccess) && answer.is_a?(Hash)
+      sub.presence || raise(Error, "Google didn't say whose account it is (#{response.code})")
+    rescue JSON::ParserError
+      raise Error, "Google didn't say whose account it is (#{response.code})"
+    end
+
+    # Ends the grant a token belongs to, at Google's revoke endpoint.
+    def self.revoke(token)
+      response = post_oauth(REVOKE_URL, token: token)
+      raise Error, "Google did not revoke the sign-in (#{response.code})" unless response.is_a?(Net::HTTPSuccess)
+    end
+
+    private_class_method def self.post_oauth(uri, params)
+      request = Net::HTTP::Post.new(uri)
+      request.set_form_data(params)
+      Net::HTTP.start(uri.host, uri.port, nil, use_ssl: true, max_retries: 0, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
+    rescue *MAY_HAVE_GONE, SocketError, SystemCallError, Timeout::Error, OpenSSL::SSL::SSLError, IOError => failure
+      raise Error, "Could not reach Google: #{failure.class.name.demodulize}"
     end
 
     # One call: JSON in and out, or the body as text (raw: true); a file's
@@ -65,18 +101,28 @@ module DurableAssistants
         request["Content-Type"] = content_type
         request.body = content_type == "application/json" ? body.to_json : body
       end
-      response = Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
+      response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: true, max_retries: 0, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
       raise Unauthorized, "Google needs a new sign-in" if response.is_a?(Net::HTTPUnauthorized)
       return response.body.to_s.dup.force_encoding(Encoding::UTF_8).scrub if raw && response.is_a?(Net::HTTPSuccess)
       # A multipart refusal can quote the uploaded bytes.
       if content_type != "application/json" && !response.is_a?(Net::HTTPSuccess)
         raise Error, "Google refused: #{response.code}"
       end
-      answer = response.body.present? ? (JSON.parse(response.body) rescue {}) : {}
+      answer = if response.body.present?
+        begin
+          JSON.parse(response.body)
+        rescue JSON::ParserError
+          Rails.error.report(JSON::ParserError.new("Google API response is not valid JSON"), handled: true)
+          {}
+        end
+      else
+        {}
+      end
       unless response.is_a?(Net::HTTPSuccess)
         problem = answer["error"] if answer.is_a?(Hash)
         problem = {} unless problem.is_a?(Hash)
-        refusal = if response.is_a?(Net::HTTPNotFound) then NotFound
+        # Gone (410), as Calendar answers for an event deleted since, is not found as much as 404 is.
+        refusal = if response.is_a?(Net::HTTPNotFound) || response.is_a?(Net::HTTPGone) then NotFound
         elsif response.is_a?(Net::HTTPForbidden) && Array(problem["details"]).any? {
           it.is_a?(Hash) && it["domain"] == "googleapis.com" && it["reason"] == "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
         } then InsufficientScope
@@ -100,11 +146,16 @@ module DurableAssistants
       uri = URI(url)
       uri.query = URI.encode_www_form(query.compact) if query.present?
       file = Tempfile.new("google-file", binmode: true)
-      Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) do |http|
+      Net::HTTP.start(uri.host, uri.port, nil, use_ssl: true, max_retries: 0, open_timeout: TIMEOUT, read_timeout: TIMEOUT) do |http|
         http.request(Net::HTTP::Get.new(uri, "Authorization" => "Bearer #{token}")) do |response|
           raise Unauthorized, "Google needs a new sign-in" if response.is_a?(Net::HTTPUnauthorized)
           unless response.is_a?(Net::HTTPSuccess)
-            answer = JSON.parse(response.body.to_s) rescue {}
+            answer = begin
+              JSON.parse(response.body.to_s)
+            rescue JSON::ParserError
+              Rails.error.report(JSON::ParserError.new("Google download error response is not valid JSON"), handled: true)
+              {}
+            end
             raise Error, "Google refused: #{answer.dig('error', 'message') || response.code}".truncate(500)
           end
           response.read_body { file.write(it) }
@@ -137,14 +188,9 @@ module DurableAssistants
     def self.file(name:, type:, size:) = { file: { name: safe_name(name), type: type.to_s, size: size.to_i } }
 
     module Gmail
-      HEADERS = %w[ From To Cc Reply-To Subject Date ].freeze
+      HEADERS = %w[ From To Cc Reply-To Subject Date List-Unsubscribe List-Unsubscribe-Post ].freeze
 
       def self.search_threads(token, query:, page_size:, page_token: nil)
-        if page_token == "[masked]"
-          raise Error, "Gmail pagination cursor was masked. Use the original next_page_token within one code mode script, " \
-            "or keep it in code mode with store() and retrieve it in a later script with load(). Don't print the cursor."
-        end
-
         page = Google.request(token, :get, "#{GMAIL}/threads", query: { q: query, maxResults: page_size, pageToken: page_token })
         threads = Array(page["threads"]).map do |thread|
           full = Google.request(token, :get, "#{GMAIL}/threads/#{thread['id']}", query: { format: "metadata", metadataHeaders: HEADERS })
@@ -153,6 +199,7 @@ module DurableAssistants
           { thread_id: thread["id"], subject: header(messages.first, "Subject"), from: header(last, "From"),
             date: header(last, "Date"), snippet: last["snippet"], messages: messages.size,
             unread: messages.any? { Array(it["labelIds"]).include?("UNREAD") }, labels: messages.flat_map { Array(it["labelIds"]) }.uniq }
+            .merge({ list_unsubscribe: header(last, "List-Unsubscribe"), list_unsubscribe_post: header(last, "List-Unsubscribe-Post") }.compact)
         end
         { threads: threads, next_page_token: page["nextPageToken"] }.compact
       end
@@ -352,16 +399,9 @@ module DurableAssistants
         visible(decode(html.dig("body", "data"))) if html
       end
 
-      # What a reader sees: no head, styles or scripts (whose text a sanitizer
-      # keeps), and a line break where a line or block ends.
-      def self.visible(html)
-        document = Nokogiri::HTML5(html)
-        document.css("head, style, script, noscript, template, title").remove
-        document.xpath("//text()").each { it.content = it.content.gsub(/\s+/, " ") }
-        document.css("br").each { it.replace("\n") }
-        document.css("p, div, li, tr, h1, h2, h3, h4, h5, h6").each { it.after("\n") }
-        document.text.gsub(/[ \t]+/, " ").gsub(/ *\n */, "\n").gsub(/\n{3,}/, "\n\n").strip
-      end
+      # What a reader sees: no head, styles, scripts or hidden CSS text, and a
+      # line break where a line or block ends.
+      def self.visible(html) = ReceivedMail::Text.from_html(html, block_separator: "\n")
 
       def self.decode(data) = Base64.urlsafe_decode64(data).force_encoding(Encoding::UTF_8).scrub
 
@@ -452,6 +492,9 @@ module DurableAssistants
 
     # Drive file operations. Docs are made and edited through the Docs API.
     module Drive
+      # Drive gave a page token it gave before (exact_matches): followed, it would give the same pages forever.
+      class RepeatedPageToken < Error; end
+
       FIELDS = "id,name,mimeType,modifiedTime,size,owners(emailAddress),webViewLink".freeze
       MULTIPART_LIMIT = 5_000_000
       UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files".freeze
@@ -472,15 +515,20 @@ module DurableAssistants
         .transform_values { it.merge("pdf" => "application/pdf").freeze }.freeze
       EXTENSIONS = { "text/markdown" => "md", "text/plain" => "txt", "text/csv" => "csv", "application/pdf" => "pdf", **OFFICE.invert }.freeze
       TEXT = %r{\Atext/|\Aapplication/(json|xml|javascript|x-yaml|yaml|csv)\b}
+      FOLDER = "application/vnd.google-apps.folder".freeze
+      # Drive's ids are letters, digits, - and _, and "root" names My Drive's top level. An id goes into a query
+      # (list_folder) and a path, so anything else is refused before Drive sees it rather than escaped.
+      ID = /\A[A-Za-z0-9_-]{1,200}\z/
 
       # The signed-in account's address.
       def self.own_address(token) = Google.request(token, :get, "#{DRIVE}/about", query: { fields: "user(emailAddress)" }).dig("user", "emailAddress")
 
       def self.search_files(token, query: nil, page_size:, page_token: nil)
-        q = [ "trashed = false", query.presence&.then { "(#{it})" } ].compact.join(" and ")
+        term = query.presence
+        q = term ? "trashed = false and fullText contains '#{escape_query(term)}'" : "trashed = false"
         page = Google.request(token, :get, "#{DRIVE}/files", query: { q: q, pageSize: page_size, pageToken: page_token, fields: "nextPageToken,files(#{FIELDS})",
           # Drive sorts no full-text search; it ranks those by relevance.
-          orderBy: ("modifiedTime desc" unless q.include?("fullText")), supportsAllDrives: true, includeItemsFromAllDrives: true })
+          orderBy: ("modifiedTime desc" unless term), supportsAllDrives: true, includeItemsFromAllDrives: true })
         { files: Array(page["files"]).map { file(it) }, next_page_token: page["nextPageToken"] }.compact
       end
 
@@ -502,10 +550,55 @@ module DurableAssistants
         raise Error, "That file is outside what this connector may change. Do not retry."
       end
 
+      # The files in one folder that aren't in the trash, folders first, then by name.
+      def self.list_folder(token, folder_id:, page_size:, page_token: nil)
+        page = Google.request(token, :get, "#{DRIVE}/files", query: { q: "'#{id!(folder_id)}' in parents and trashed = false", pageSize: page_size,
+          pageToken: page_token, fields: "nextPageToken,files(#{FIELDS})", orderBy: "folder,name", supportsAllDrives: true, includeItemsFromAllDrives: true })
+        { folder_id: folder_id, files: Array(page["files"]).map { file(it) }, next_page_token: page["nextPageToken"] }.compact
+      end
+
+      # A new folder in My Drive's top level, or inside the folder given.
+      def self.create_folder(token, name:, parent_id: nil)
+        raise Error, "Give the folder a name." unless name.is_a?(String) && name.length.in?(1..500)
+        parents = [ id!(parent_id) ] unless parent_id.nil? || parent_id == ""
+        file(Google.request(token, :post, "#{DRIVE}/files", query: { fields: FIELDS, supportsAllDrives: true },
+          body: { name: name, mimeType: FOLDER, parents: parents }.compact))
+      end
+
+      # Into the folder given, and out of the one it was in: everyone who can see the new folder can see it.
+      def self.move_file(token, file_id:, folder_id:)
+        id, folder = id!(file_id), id!(folder_id)
+        parents = Array(Google.request(token, :get, "#{DRIVE}/files/#{id}", query: { fields: "parents", supportsAllDrives: true })["parents"])
+        file(Google.request(token, :patch, "#{DRIVE}/files/#{id}", query: { addParents: folder, removeParents: (parents - [ folder ]).join(",").presence,
+          fields: FIELDS, supportsAllDrives: true }, body: {}))
+      rescue Forbidden
+        raise Error, "That file or folder is outside what this connector may change. Do not retry."
+      end
+
+      # What a move's card shows (McpServer::Google#preview): the file's name, the folder's, and who can see the
+      # folder, by its permissions (inherited ones included), all but the signed-in account's own: a folder someone
+      # else owns names them. My Drive's top level is the person's alone, so it is not looked up.
+      def self.move_preview(token, file_id:, folder_id:)
+        name = ->(id) { Google.request(token, :get, "#{DRIVE}/files/#{id!(id)}", query: { fields: "name", supportsAllDrives: true })["name"] }
+        file = name.(file_id)
+        return { file: file, folder: "My Drive", root: true } if folder_id == "root"
+
+        folder = name.(folder_id)
+        page = Google.request(token, :get, "#{DRIVE}/files/#{id!(folder_id)}/permissions",
+          query: { fields: "nextPageToken,permissions(type,role,emailAddress,domain)", supportsAllDrives: true })
+        me = own_address(token).to_s
+        others = Array(page["permissions"]).reject { me.present? && it["emailAddress"].to_s.casecmp?(me) }
+        { file: file, folder: folder, others: others, more: page["nextPageToken"].present? }
+      end
+
+      def self.id!(value)
+        return value if value.is_a?(String) && ID.match?(value)
+        raise Error, "That isn't a Drive id. Use a file_id from search_files or list_folder."
+      end
+
       def self.exact_matches(token, name)
-        escaped = name.gsub(/['\\]/) { "\\#{it}" }
-        q = "trashed = false and name = '#{escaped}'"
-        matches, page_token = [], nil
+        q = "trashed = false and name = '#{escape_query(name)}'"
+        matches, page_token, seen = [], nil, Set.new
         loop do
           page = Google.request(token, :get, "#{DRIVE}/files", query: { q: q, pageToken: page_token,
             fields: "nextPageToken,incompleteSearch,files(#{FIELDS})", supportsAllDrives: true, includeItemsFromAllDrives: true })
@@ -514,10 +607,13 @@ module DurableAssistants
           matches.concat(Array(page["files"]).select { it["name"] == name }.map { file(it) })
           page_token = page["nextPageToken"].presence
           break unless page_token
+          raise RepeatedPageToken, "Drive repeated a page of its search. No file was renamed." unless seen.add?(page_token)
         end
         matches
       end
-      private_class_method :exact_matches
+
+      def self.escape_query(value) = value.gsub(/['\\]/) { "\\#{it}" }
+      private_class_method :exact_matches, :escape_query, :id!
 
       def self.upload_file(token, files:)
         raise Error, "One file from the computer is required." unless files&.one?

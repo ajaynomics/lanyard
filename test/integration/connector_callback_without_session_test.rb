@@ -195,6 +195,33 @@ class ConnectorCallbackWithoutSessionTest < ActionDispatch::IntegrationTest
     assert_private_callback response
   end
 
+  test "an unreachable token exchange reports without leaking OAuth values, both signed in and signed out" do
+    install_fake_passbolt(name: "Clio app", uri: "https://app.clio.com")
+    post connectors_path, params: { connector: { gallery: "clio", name: "clio", vault_entry: "Clio app" } }
+    connector = @owner.mcp_servers.sole
+    state = connector.oauth_state
+    stub_request(:post, CLIO_TOKEN_URL).to_timeout
+
+    signed_in_report = assert_error_reported(RuntimeError) { get connectors_callback_path(code: "code-secret-4410", state: state) }
+    assert signed_in_report.handled
+    assert_includes signed_in_report.error.message, "McpServer::Unreachable"
+    assert_equal connector.id, signed_in_report.context[:mcp_server_id]
+    assert_not_includes signed_in_report.inspect, "code-secret-4410"
+    assert_not_includes signed_in_report.inspect, state
+    assert_redirected_to connector_path(connector)
+
+    post connector_sign_in_path(connector)
+    signed_out_state = connector.reload.oauth_state
+    client = open_session
+    signed_out_report = assert_error_reported(RuntimeError) { client.get connectors_callback_path(code: "code-secret-4411", state: signed_out_state) }
+    assert signed_out_report.handled
+    assert_includes signed_out_report.error.message, "McpServer::Unreachable"
+    assert_equal connector.id, signed_out_report.context[:mcp_server_id]
+    assert_not_includes signed_out_report.inspect, "code-secret-4411"
+    assert_not_includes signed_out_report.inspect, signed_out_state
+    assert_refused client
+  end
+
   private
     def with_public_errors
       env = Rails.application.env_config

@@ -18,7 +18,7 @@ class Tool::ImessageSend < Tool
   description "Send iMessages from the person's own phone into one chat, as one or more bubbles in order. " \
     "The person approves every send. Afterwards it says which bubbles were delivered. If the result is uncertain, " \
     "read the chat with imessage_history and tell the person; never send the same words again on your own."
-  argument :chat, :string, pattern: Tool::Imessage::GUID, max_length: 200, description: "The chat's GUID, from imessage_chats."
+  argument :chat, :string, pattern: Tool::Imessage::GUID, max_length: 200, description: "Chat GUID from imessage_chats, or 1:1 DM GUID (iMessage/SMS/any;-;<handle>) to start a new chat."
   argument :bubbles, :array, items: { type: "string", minLength: 1, maxLength: 4000 }, min_items: 1, max_items: 10,
     description: "The words, each its own bubble, sent in this order."
   asks :approval, every_time: true
@@ -37,7 +37,11 @@ class Tool::ImessageSend < Tool
   def contacts = [ arguments["chat"].to_s[/;-;(.+)\z/, 1] ].compact
 
   def call(chat:, bubbles:)
-    raise Tool::Refusal, "There is no chat #{chat}. Find it with imessage_chats." unless call_bluebubbles { bluebubbles.chat(chat) }
+    chats = call_bluebubbles { bluebubbles.chats }
+    unless (existing = chats.find { it[:guid] == chat })
+      service, handle = (chat.to_s.match(/\A(iMessage|SMS|any);-;([^\s;]+)\z/)&.captures or raise Tool::Refusal, "There is no chat #{chat}. Find it with imessage_chats.")
+      Rails.logger.info("imessage_send: chat_new kind=#{chats.size >= 1000 ? "past_chat_limit" : "new_dm"} service=#{service}")
+    end
     fingerprint = Dispatch.fingerprint(self.class.tool_name, chat, *bubbles)
     refuse_repeat(chat, fingerprint)
     # Recorded before the first bubble goes; a call that has one already was tried, and never sends again.
@@ -46,7 +50,8 @@ class Tool::ImessageSend < Tool
 
     sent = []
     bubbles.each_with_index do |text, index|
-      sent << bubbles_sent(text, bluebubbles.send_text(chat, text))
+      reply = index.zero? && !existing ? start_chat(service, handle, text).tap { chat = it[:chat_guid] || chat } : bluebubbles.send_text(chat, text)
+      sent << bubbles_sent(text, reply)
     rescue DurableAssistants::Bluebubbles::Unknown
       found = in_chat(dispatch, text, sent)
       next sent << bubbles_sent(text, found) if found
@@ -97,12 +102,22 @@ class Tool::ImessageSend < Tool
   end
 
   private
+    def start_chat(service, handle, text)
+      bluebubbles.create_chat(handle, text, service: service == "any" ? "iMessage" : service)
+    rescue DurableAssistants::Bluebubbles::Unknown, DurableAssistants::Bluebubbles::PrivateApiOff
+      raise
+    rescue DurableAssistants::Bluebubbles::Error
+      raise unless service == "any"
+      bluebubbles.create_chat(handle, text, service: "SMS")
+    end
+
     def bubbles_sent(text, message) = { text: text, guid: message[:guid], status: message[:delivered] ? "delivered" : "sent" }
 
     # The bubble BlueBubbles never confirmed, if the chat shows it already.
     def in_chat(dispatch, text, sent)
       self.class.mine(dispatch.sender, since: dispatch.created_at).reject { it[:guid].in?(sent.pluck(:guid)) }.find { it[:text] == text.strip }
-    rescue DurableAssistants::Bluebubbles::Error
+    rescue DurableAssistants::Bluebubbles::Error => problem
+      Rails.error.report(RuntimeError.new("BlueBubbles chat lookup failed (#{problem.class.name})"), handled: true, severity: :warning, context: { agent_id: agent.id, invocation_id: invocation.id, dispatch_id: dispatch.id })
       nil
     end
 
@@ -144,7 +159,8 @@ class Tool::ImessageSend < Tool
         sent.each { |bubble| bubble[:status] = "delivered" if bubble[:status] == "sent" && seen.dig(bubble[:guid], :delivered) }
       end
       sent.map { it.except(:guid) }
-    rescue DurableAssistants::Bluebubbles::Error
+    rescue DurableAssistants::Bluebubbles::Error => problem
+      Rails.error.report(RuntimeError.new("BlueBubbles delivery lookup failed (#{problem.class.name})"), handled: true, severity: :warning, context: { agent_id: agent.id, invocation_id: invocation.id })
       sent.map { it.except(:guid) }
     end
 

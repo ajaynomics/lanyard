@@ -20,9 +20,9 @@ module SkillAdding
 
     def added_skill
       if @skill.needs_review?
-        redirect_to agent_skill_path(@agent, @skill), notice: "Added the #{@skill} skill. It has #{@skill.review_reason}, so #{@agent} can’t use it until you review it."
+        redirect_to agent_skill_path(@agent, @skill), notice: "Added the #{@skill} skill. It has #{@skill.review_reason}, so #{@agent} can’t use it until you review it.", status: :see_other
       else
-        redirect_to agent_section_path(@agent, :skills), notice: "Added the #{@skill} skill. #{@agent} can use it from the next message."
+        redirect_to agent_section_path(@agent, :skills), notice: "Added the #{@skill} skill. #{@agent} can use it from the next message.", status: :see_other
       end
     end
 

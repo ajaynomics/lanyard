@@ -5,7 +5,7 @@ class Connectors::RefreshesController < ApplicationController
   include ConnectorPages
 
   def create
-    connector = find_in_workspace(:connectors, params[:connector_id])
+    connector = find_active_connector(params[:connector_id])
     conversation = Current.workspace.conversations.find(params[:conversation_id]) if params[:conversation_id].present?
     McpServerRefreshJob.perform_later(connector, connector.conversation || conversation)
     redirect_to conversation ? conversation_connectors_path(conversation) : connector_page(connector), notice: "Listing #{connector}’s tools again…"

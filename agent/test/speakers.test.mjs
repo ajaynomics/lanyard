@@ -10,6 +10,7 @@ import { sessionFile } from '../session-file.mjs';
 import { railsStandIn } from './rails-stand-in.mjs';
 import { scriptedProvider, fauxAssistantMessage as message } from './scripted-provider.mjs';
 import { eventually, privateDir } from './processes.mjs';
+import { waitFor } from './wait-for.mjs';
 
 const scope = { actorId: 'alice', workspaceId: 'one' };
 
@@ -72,7 +73,7 @@ test("the person's own steer still goes first, as the entry carrying his author"
   release();
   await (await f.runtime.harness.submission(busy.id, ctx)).wait(ctx);
   await (await f.runtime.harness.submission(own.id, ctx)).wait(ctx);
-  for (let tries = 0; (await f.runtime.snapshot(f.id, scope)).status !== 'done' && tries < 500; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+  await waitFor(async () => (await f.runtime.snapshot(f.id, scope)).status === 'done', 5000, 'conversation did not reach done', 10);
   assert.deepEqual(said((await f.runtime.entries(f.id, scope)).entries).map(each => each.requestId), ['start', 'stop', 'campfire:1:1']);
 });
 

@@ -26,12 +26,9 @@ class EmailAttachmentsTest < ActionDispatch::IntegrationTest
     remove_sidecar_settings
   end
 
-  test "send_email declares its files and their limits, from the settings, for the sidecar" do
+  test "send_email declares its files and their limits for the sidecar" do
     declared = @conversation.definition[:tools].find { it[:name] == "send_email" }
     assert_equal({ argument: "attachments", maxBytes: 10.megabytes, maxTotalBytes: 20.megabytes }, declared[:files])
-    with_setting(:mail, :attachment_limit_mb, 2) do
-      assert_equal 2.megabytes, @conversation.definition[:tools].find { it[:name] == "send_email" }.dig(:files, :maxBytes)
-    end
     assert_nil @conversation.definition[:tools].find { it[:name] == "remember_note" }[:files], "only a tool that reads files says so"
   end
 
@@ -94,7 +91,7 @@ class EmailAttachmentsTest < ActionDispatch::IntegrationTest
   test "ask before every email binds admitted-recipient approval to the file bytes, even approving everything" do
     @agent.update!(asks_every_email: true)
     @agent.permissions.create!(tool_name: "send_email", granted_by: @alice)
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       upload "/home/agent/plan.pdf", PDF
       arguments = mail_to("alice@example.com", attachments: [ "/home/agent/plan.pdf" ])
       invoke(arguments)
@@ -136,17 +133,15 @@ class EmailAttachmentsTest < ActionDispatch::IntegrationTest
   end
 
   test "uploads are held within the limits, only for a tool that reads files, only with RAILS_TOKEN, and only for the person's own conversation" do
-    with_setting(:mail, :attachment_limit_mb, 1) do
-      with_setting(:mail, :attachments_limit_mb, 1) do
-        upload "/a", "x" * 1.megabyte
-        assert_response :no_content
-        upload "/b", "x"
-        assert_response :content_too_large, "over the total"
-        upload "/a", "x" * (1.megabyte + 1)
-        assert_response :content_too_large, "over the limit for one"
-      end
-    end
-    assert_equal [ "/a" ], @conversation.uploads.pluck(:path)
+    upload "/a", "x" * 10.megabytes
+    assert_response :no_content
+    upload "/b", "x" * 10.megabytes
+    assert_response :no_content
+    upload "/c", "x"
+    assert_response :content_too_large, "over the total"
+    upload "/a", "x" * (10.megabytes + 1)
+    assert_response :content_too_large, "over the limit for one"
+    assert_equal [ "/a", "/b" ], @conversation.uploads.order(:path).pluck(:path)
 
     upload "/a", "x", tool: "remember_note"
     assert_response :unprocessable_content

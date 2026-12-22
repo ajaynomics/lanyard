@@ -2,10 +2,13 @@
   "capabilities": {
     "codemode": ["codemode"],
     "subagents": ["subagent", "message_helper"],
-    "web_search": ["web_search"]
+    "web_search": ["web_search", "web_fetch"],
+    "steps": ["update_steps"]
   },
-  "computer": ["read", "write", "edit", "bash", "visit_website"],
+  "computer": ["read", "write", "edit", "bash", "grep", "find", "visit_website"],
+  "backgroundBash": ["bash_task"],
   "sprites": ["desktop", "browser_upload"],
+  "boxd": ["desktop", "browser_upload"],
   "retainedBrowser": ["desktop"],
   "lookup": ["tool_search"]
 }

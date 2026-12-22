@@ -297,7 +297,7 @@ class WorkflowsTest < ActionDispatch::IntegrationTest
     def stub_models
       stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [
         { id: "local/stand-in", name: "Stand In", thinkingLevels: [ "off" ] },
-        { id: "anthropic/claude-sonnet-5-5", name: "Claude Sonnet 5.5", thinkingLevels: %w[ off low medium high ] } ], signedIn: [] }.to_json)
+        { id: "anthropic/claude-sonnet-5-5", name: "Claude Sonnet 5.5", thinkingLevels: %w[ off low medium high ] } ], signedIn: %w[ anthropic ] }.to_json)
     end
 
     # The sidecar's answer to a start: one per call, while there is room.

@@ -15,11 +15,39 @@ class NewAgentFromHereTest < ActionDispatch::IntegrationTest
     name_agent(@agent, "Trip planner")
     @agent.update!(instructions: "You are Trip planner. Plan Maya's trips.")
     @agent.skills.create!(name: "packing", description: "Make a packing list.", body: "List what to pack.")
-    @agent.notes.create!(key: "passport", body: "Expires in May.")
+    @agent.memory_lines.remember("passport", "Expires in May.")
+    @agent.memory_lines.remember("visa", "Not needed.")
+    @agent.memory_lines.forget("visa")
     @conversation.messages.create!(entry_key: "4", entry_id: 4, role: "user", content: "Where should I go?")
     @answer = @conversation.messages.create!(entry_key: "5", entry_id: 5, role: "assistant", content: "Lisbon.")
   end
   teardown { remove_sidecar_settings }
+
+  # Only the person's own finished reply (AgentsController#set_from). In a shared workspace another
+  # member finds nothing to copy from the owner's agent, and no agent is made; their own agent's reply still copies.
+  test "another member of a shared workspace finds nothing to fork in the owner's agent, and makes nothing" do
+    shared, answer = shared_reply(made_by: @agent.user)
+    sign_in_as_bob(shared)
+    fork = stub_request(:post, %r{#{SIDECAR}/v1/conversations/\d+/forks}).to_return(status: 201, body: { id: 41 }.to_json)
+
+    get new_agent_path(from: answer.id)
+    assert_response :not_found
+    assert_no_difference -> { Agent.count } do # tenancy-ok: nothing anywhere is made
+      post agents_path, params: { from: answer.id, request_id: "n-9", agent: { name: "Porto guide" } }
+    end
+    assert_response :not_found
+    assert_not_requested fork
+  end
+
+  test "a member of a shared workspace forks their own agent's reply there" do
+    shared, = shared_reply(made_by: @agent.user)
+    bob = sign_in_as_bob(shared)
+    _, own = shared_reply(made_by: bob, workspace: shared, durable_id: "32")
+
+    get new_agent_path(from: own.id)
+    assert_response :ok
+    assert_select "input[type=hidden][name=from][value=?]", own.id.to_s
+  end
 
   test "the reply and the agent's menu lead to the form, which says what it copies" do
     stub_request(:get, %r{#{SIDECAR}/v1/conversations/12}).to_return(status: 503, body: { error: "unavailable" }.to_json)
@@ -52,21 +80,26 @@ class NewAgentFromHereTest < ActionDispatch::IntegrationTest
     assert_equal "40", guide.conversation.durable_id
     assert_equal "You are Lisbon guide. Plan Maya's trips.\n\n## Your purpose\n\nKnows Lisbon.", guide.instructions, "told its own name, not the other's"
     assert_equal [ [ "packing", "Make a packing list.", "List what to pack." ] ], guide.skills.pluck(:name, :description, :body)
-    assert_equal [ [ "passport", "Expires in May." ] ], guide.notes.pluck(:key, :body)
+    assert_equal [ [ "note", "passport", "Expires in May." ] ], guide.memory_lines.pluck(:kind, :key, :body), "what the log holds now, not what it forgot"
     assert_not_equal @agent.email_name, guide.email_name
     # The source is unchanged.
-    assert_equal [ "You are Trip planner. Plan Maya's trips.", 1, 1 ], [ @agent.reload.instructions, @agent.skills.count, @agent.notes.count ]
+    assert_equal [ "You are Trip planner. Plan Maya's trips.", 1, 1 ], [ @agent.reload.instructions, @agent.skills.count, @agent.memory_lines.current.count ]
   end
 
   test "a sidecar that cannot fork leaves no agent, and the form says so" do
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/forks").to_return(status: 503, body: { error: "unavailable" }.to_json)
 
-    assert_no_difference -> { Agent.count } do # tenancy-ok: nothing anywhere is left half made
-      assert_no_difference [ -> { Skill.count }, -> { Note.count }, -> { Conversation.count } ] do # tenancy-ok: as above
-        post agents_path, params: { from: @answer.id, request_id: "n-2", agent: { name: "Lisbon guide" } }
+    report = assert_error_reported(RuntimeError) do
+      assert_no_difference -> { Agent.count } do # tenancy-ok: nothing anywhere is left half made
+        assert_no_difference [ -> { Skill.count }, -> { Note.count }, -> { Conversation.count } ] do # tenancy-ok: as above
+          post agents_path, params: { from: @answer.id, request_id: "n-2", agent: { name: "Lisbon guide" } }
+        end
       end
     end
 
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::PiDurable::Client::Error"
+    assert_equal @agent.id, report.context[:agent_id]
     assert_response :unprocessable_entity
     assert_select ".flash", /thread could not be copied just now, so no agent was made/
     assert_select "input[name='agent[name]'][value=?]", "Lisbon guide"
@@ -93,4 +126,22 @@ class NewAgentFromHereTest < ActionDispatch::IntegrationTest
     assert_response :bad_request
     assert_not @agent.user.agents.exists?(name: "Lisbon guide")
   end
+
+  private
+    def shared_reply(made_by:, workspace: nil, durable_id: "31")
+      workspace ||= Workspace.create!(name: "Household").tap { it.memberships.create!(user: made_by, role: "owner") }
+      agent = workspace.agents.create!(user: made_by, name: "Shared #{durable_id}", instructions: "Help.", model: Agent.models.first)
+      conversation = create_conversation(agent, durable_id:)
+      conversation.messages.create!(entry_key: "1", entry_id: 1, role: "user", content: "Where next?")
+      [ workspace, conversation.messages.create!(entry_key: "2", entry_id: 2, role: "assistant", content: "Porto.") ]
+    end
+
+    def sign_in_as_bob(workspace)
+      bob = create_user(name: "Bob", email: "bob@example.test")
+      workspace.memberships.create!(user: bob, role: "member")
+      reset!
+      sign_in_via_ajent(name: "Bob", subject: "sub-bob", email: "bob@example.test")
+      get workspace_path(workspace)
+      bob
+    end
 end

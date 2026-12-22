@@ -9,7 +9,9 @@ export default class extends SearchBridgeController {
 
   type({ detail: { query } }) {
     const field = this.element.elements.q
-    field.value = query ?? ""
+    const next = query ?? ""
+    if (!field || field.value === next) return
+    field.value = next
     field.dispatchEvent(new Event("input"))
   }
 }

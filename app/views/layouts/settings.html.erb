@@ -3,6 +3,7 @@
     A small setting saves as it changes and the page morphs in place; "Saved" says so, politely. -%>
 <% turbo_refreshes_with method: :morph, scroll: :preserve %>
 <% content_for :head, stylesheet_link_tag("settings") %>
+<% content_for :theme_color, tag.meta(name: "theme-color", content: "#f2f2f5", media: "(max-width: 959px) and (prefers-color-scheme: light)") unless paperwork_look? %>
 <% content_for :back, settings_back_links unless content_for?(:back) %>
 <% content_for :settings do %>
   <div class="settings" data-index="<%= settings_index? %>">
@@ -17,6 +18,7 @@
       <%# An agent's settings change in another tab or on another device: this page morphs to match (Agent). -%>
       <%= turbo_stream_from @agent, channel: WorkspaceStreamsChannel if @agent&.persisted? %>
       <%= javascript_import_module_tag "settings" %>
+      <%= javascript_import_module_tag "unsaved" %>
       <%= yield %>
     </div>
   </div>

@@ -1,0 +1,7 @@
+<%# How full something is, in words above a bar (settings.css). level: "ok", "near" or "over". -%>
+<%# locals: (value:, max:, level:, label:, label_id:) -%>
+<div class="ui-meter" data-level="<%= level %>">
+  <span class="ui-meter__label" id="<%= label_id %>"><%= label %></span>
+  <span class="ui-meter__bar" role="meter" aria-valuemin="0" aria-valuemax="<%= max %>" aria-valuenow="<%= [ value, max ].min %>"
+        aria-labelledby="<%= label_id %>" style="--value: <%= [ value * 100 / max, 100 ].min %>%"></span>
+</div>

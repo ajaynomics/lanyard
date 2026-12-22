@@ -27,7 +27,8 @@ class CalendarReply
     attendee = event.attendee.first or return
     new(uid: event.uid.to_s, attendee: CalendarInvite.mailbox(attendee), partstat: partstat(attendee),
       summary: event.summary.to_s, mail: mail)
-  rescue StandardError
+  rescue StandardError => error
+    Rails.error.report(error, handled: true)
     nil # a message that only looks like an answer is just mail
   end
 
@@ -54,6 +55,7 @@ class CalendarReply
     agent.caldav.put(list, id, calendar, etag: etag)
     "#{attendee} #{answered} #{summary(calendar)}. The event in #{list} now shows it."
   rescue DurableAssistants::Caldav::Error => error
+    Rails.error.report(error, handled: true, context: { agent_id: agent.id })
     "#{attendee} #{answered} #{@summary.presence || uid}, but the calendar server would not take the change: #{error.message}"
   end
 

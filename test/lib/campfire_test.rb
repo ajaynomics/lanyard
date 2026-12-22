@@ -116,7 +116,11 @@ class CampfireTest < ActionDispatch::IntegrationTest
     stub_rooms
     bot = @agent.create_campfire_bot!(bot_key: "7-NotTheRealKey")
     with_admin do
-      post agent_campfire_bot_token_path(@agent)
+      report = assert_error_reported(RuntimeError) { post agent_campfire_bot_token_path(@agent) }
+      assert report.handled
+      assert_includes report.error.message, "DurableAssistants::Campfire::Error"
+      assert_equal @agent.id, report.context[:agent_id]
+      assert_not_includes report.inspect, "7-NotTheRealKey"
       assert_match "doesn't show this bot's key", flash[:alert]
       assert_match "doesn't show this bot's key", call_tool("campfire_rooms", {}, call_id: "c1")[:result][:error]
       assert_match "doesn't show this bot's key", call_tool("campfire_make_room", { name: "Lisbon trip" }, call_id: "c2")[:result][:error]
@@ -162,8 +166,12 @@ class CampfireTest < ActionDispatch::IntegrationTest
 
   test "a changed form sends the person to set the bot up by hand, and makes nothing" do
     stub_campfire(bots_new: "<form method='post' action='/account/bots'><input name='user[title]'></form>")
-    with_admin { post agent_campfire_bot_path(@agent) }
+    report = assert_error_reported(RuntimeError) { with_admin { post agent_campfire_bot_path(@agent) } }
 
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Campfire::Changed"
+    assert_equal @agent.id, report.context[:agent_id]
+    assert_not_includes report.inspect, "correct-horse"
     assert_nil @agent.reload.campfire_bot
     assert_equal "Campfire's new bot form isn't as v1.5.8 had it, so this can't be done from here. Do it by hand in Campfire.", flash[:alert]
     assert_not_requested :post, "#{CAMPFIRE}/account/bots"
@@ -172,8 +180,12 @@ class CampfireTest < ActionDispatch::IntegrationTest
   test "a wrong password says so" do
     stub_campfire
     stub_request(:post, "#{CAMPFIRE}/session").to_return(status: 401, body: recorded("session-new"))
-    with_admin { post agent_campfire_bot_path(@agent) }
+    report = assert_error_reported(RuntimeError) { with_admin { post agent_campfire_bot_path(@agent) } }
 
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Campfire::Error"
+    assert_equal @agent.id, report.context[:agent_id]
+    assert_not_includes report.inspect, "correct-horse"
     assert_equal "Campfire refused the administrator's email and password.", flash[:alert]
     assert_nil @agent.reload.campfire_bot
   end
@@ -373,6 +385,17 @@ class CampfireTest < ActionDispatch::IntegrationTest
     assert_equal "Campfire allows 10 sign-ins in 3 minutes and has had them. Try again in a few minutes.", refused[:result][:error]
   end
 
+  test "campfire_delete_room waits for a person on a policy that asks" do
+    stub_campfire
+    stub_rooms
+    @agent.create_campfire_bot!(bot_key: BOT_2)
+    @agent.workspace.update!(approval_policy: "others")
+    @agent.update!(tool_names: @agent.tool_names + [ "campfire_delete_room" ])
+
+    assert_equal "waiting", with_admin { call_tool("campfire_delete_room", { room: 3 }, allow: false) }[:status]
+    assert_not_requested :post, "#{CAMPFIRE}/rooms/3", body: hash_including("_method" => "delete")
+  end
+
   test "the main room, open to everyone, is never deleted from here" do
     stub_campfire
     stub_rooms
@@ -380,7 +403,7 @@ class CampfireTest < ActionDispatch::IntegrationTest
     @agent.update!(tool_names: @agent.tool_names + [ "campfire_delete_room" ])
 
     refused = with_admin { call_tool("campfire_delete_room", { room: 1 }) }
-    assert_equal "Room 1 is open to everyone; only a person deletes it, in Campfire.", refused[:result][:error]
+    assert_equal "Approved, but it failed: Room 1 is open to everyone; only a person deletes it, in Campfire.", refused[:result][:error]
     assert_not_requested :post, "#{CAMPFIRE}/rooms/1"
   end
 
@@ -425,12 +448,18 @@ class CampfireTest < ActionDispatch::IntegrationTest
   end
 
   private
-    def call_tool(tool, arguments, call_id: "c1")
+    # A delete asks every time: unless told not to, the person allows it, and it runs.
+    def call_tool(tool, arguments, call_id: "c1", allow: true)
       conversation = @conversation ||= create_conversation(@agent)
       payload = invocation_payload(conversation, tool: tool, arguments: arguments, call_id: call_id)
       receive = -> { Invocation.receive(conversation, task_id: payload[:taskId], call_id: call_id, tool: tool, arguments: arguments, digest: payload[:digest]) }
       receive.()
       perform_enqueued_jobs(only: InvocationCallJob)
+      if allow
+        approve_if_waiting(conversation, call_id)
+        receive.()
+        perform_enqueued_jobs(only: InvocationCallJob)
+      end
       receive.().deep_symbolize_keys
     end
 

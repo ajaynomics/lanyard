@@ -19,6 +19,12 @@ final class NoticeDesk: NSObject, ObservableObject {
     @Published var path = NavigationPath()
     /// What Rails answered to a notice's button, shown over the inbox.
     @Published var answered: NoticeAnswered?
+    /// Notices that arrived while the app was open: each is news the inbox's
+    /// list should show (InboxView refreshes).
+    @Published private(set) var arrivals = 0
+    /// The thread whose composer is open (ComposeView), so a notice's Reply for
+    /// it leaves the words typed there in place.
+    var composing: Int?
 
     func start() {
         let center = UNUserNotificationCenter.current()
@@ -34,6 +40,8 @@ final class NoticeDesk: NSObject, ObservableObject {
             outcome.haptic.play()
             // A card that changed shows again as it is now, to read before answering.
             if case .refused(.changed, let current) = outcome { path = NavigationPath([current]) }
+            // Maybe recorded: the card, while it still waits, to answer again.
+            if case .unconfirmed = outcome { await open(route, toReply: false) }
             return
         }
         await open(route, toReply: action == NoticeAction.reply.rawValue)
@@ -42,6 +50,7 @@ final class NoticeDesk: NSObject, ObservableObject {
     /// The card the notice named while it still waits, else its thread, and
     /// for Reply the composer over it. The list says which cards still wait.
     private func open(_ route: NoticeRoute, toReply: Bool) async {
+        if toReply, composing == route.conversationId { return }
         let list = ListOutcome(await Rails.send(.list))
         let listing: Listing?
         if case .loaded(let loaded) = list { listing = loaded } else { listing = nil }
@@ -68,7 +77,10 @@ extension NoticeDesk: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let done = NoticeCompletion { completionHandler([.banner, .list, .sound]) }
-        Task { @MainActor in done.call() }
+        Task { @MainActor in
+            self.arrivals += 1
+            done.call()
+        }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
@@ -103,6 +115,8 @@ struct NoticeAnswered: Identifiable {
             words = "This changed since the notice. Read it again before answering."
         case .refused(.phoneOnly, _):
             words = "Too long to allow here. Answer it on your iPhone."
+        case .refused(.notTheApprover, _):
+            words = "Only the owner can answer this."
         case .refused(.answeredOrExpired, let current):
             words = current.decision.map { "Already answered: \($0 == "approve" ? "allowed" : "declined")." } ?? "This has expired."
         case .signedOut:
@@ -110,7 +124,7 @@ struct NoticeAnswered: Identifiable {
         case .failed(let reason):
             words = "Not sent. \(reason)"
         case .unconfirmed(let reason):
-            words = "Not confirmed. \(reason) Open the card to check."
+            words = "Not confirmed. \(reason) Check below, and answer again if it still waits."
         }
         done = false
     }

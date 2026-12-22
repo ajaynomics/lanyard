@@ -5,7 +5,7 @@
     <h1>Connect <%= @entry[:label] %></h1>
     <p><%= @agent.name %> asked to connect your <%= @entry[:label] %>. <%= @entry[:description] %></p>
     <%= button_to "Connect #{@entry[:label]}", connectors_path(workspace_id: @agent.workspace_id),
-          params: { connector: { name: @service, gallery: @service }, return_to_conversation_id: @agent.conversation.id },
+          params: { connector: { name: @service, gallery: @service }, return_to_conversation_id: @agent.conversation.id, from_link: 1 },
           class: "button", form_class: "inline", form: { data: { turbo: false } } %>
     <p class="muted">You sign in to <%= @entry[:label] %> yourself. <%= @agent.name %> never sees your password.</p>
   </section>

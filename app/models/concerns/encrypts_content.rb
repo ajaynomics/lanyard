@@ -7,7 +7,6 @@
 # Bodies are sealed already (Message, Note, TelegramMessage): they declare
 # Rails' own `encrypts`, which writes sealed and, as every content column,
 # still reads a row from before as plaintext (support_unencrypted_data).
-# SealContentBodiesJob seals the rows written before, in batches.
 module EncryptsContent
   extend ActiveSupport::Concern
 

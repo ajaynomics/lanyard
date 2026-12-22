@@ -24,7 +24,8 @@ class Agent::Mailbox
     %i[ server username api_key ].all? { DurableAssistants.config(:mxroute, it).present? } && DurableAssistants::Email.domain.present?
   end
 
-  def self.caldav_home(address) = format(DurableAssistants.config(:mxroute, :caldav_url), address: address)
+  # Where MXroute keeps a mailbox's calendars.
+  def self.caldav_home(address) = "https://dav.mxroute.com/#{address}/"
 
   attr_reader :agent
 
@@ -63,7 +64,7 @@ class Agent::Mailbox
       request = kind.new(uri, "Accept" => "application/json", "Content-Type" => "application/json", "X-Server" => setting(:server),
         "X-Username" => setting(:username), "X-API-Key" => setting(:api_key))
       request.body = body.to_json
-      Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
+      Net::HTTP.start(uri.host, uri.port, nil, use_ssl: true, max_retries: 0, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
     rescue IOError, SystemCallError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError => problem
       raise Error, "The mail host couldn't be reached to make the mailbox #{address} (#{problem.class.name.demodulize})."
     end
@@ -74,7 +75,11 @@ class Agent::Mailbox
       answer = JSON.parse(response.body.presence || "{}")
       answer.is_a?(Hash) && answer["success"] == false
     rescue JSON::ParserError
-      false
+      # Pre-populate backtrace so ErrorReporter#ensure_backtrace does not re-raise and attach $! as cause.
+      error = JSON::ParserError.new("Mail host response is not valid JSON")
+      error.set_backtrace(caller_locations)
+      Rails.error.report(error, handled: true)
+      true
     end
 
     def setting(key) = DurableAssistants.config(:mxroute, key)

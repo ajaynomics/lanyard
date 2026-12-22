@@ -173,4 +173,15 @@ enum NoticeReceipt {
             return "Not sent: the server answered \(status)."
         }
     }
+
+    /// The app icon's badge after a decision Rails confirmed (no `problem`):
+    /// the count of cards still waiting that Rails sent, or, from a Rails that
+    /// sends none, one fewer than `shown`, never below zero. Nil for a reply:
+    /// the badge stays as it is.
+    static func badge(after answer: NoticeAnswer, body: Data, shown: Int) -> Int? {
+        guard case .decide = answer else { return nil }
+        let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        if let waiting = json?["waiting"] as? Int, waiting >= 0 { return waiting }
+        return max(shown - 1, 0)
+    }
 }

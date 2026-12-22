@@ -107,7 +107,12 @@ class AgentPhoneCalendarTest < ActionDispatch::IntegrationTest
     stub_request(:any, /\A#{Regexp.escape(CaldavTestHelper::URL)}/).to_raise(Errno::ECONNREFUSED)
     reset!
 
-    get calendar_feed_path(token: @agent.calendar_feed_token)
+    report = assert_error_reported(RuntimeError) { get calendar_feed_path(token: @agent.calendar_feed_token) }
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Caldav::Error"
+    assert_equal @agent.id, report.context[:agent_id]
+    assert_not_includes report.inspect, @agent.calendar_feed_token
+    assert_not_includes report.inspect, "app-password"
     assert_response :success
     calendar = Icalendar::Calendar.parse(response.body).sole
     assert_empty calendar.events

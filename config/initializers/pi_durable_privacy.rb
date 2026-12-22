@@ -6,7 +6,7 @@
 # can say what it is.
 Rails.application.config.filter_parameters += %i[
   answer arguments content prompt snapshot selections text body sidecar_token rails_token
-  tail thinking output instructions purpose markdown json bytes path held_post location_fix voiceProof
+  tail thinking output instructions purpose markdown json bytes path location_fix voiceProof
 ]
 # A mail's subject and a search's words (query, or q alone: a bare :q would
 # match every name with a q in it).

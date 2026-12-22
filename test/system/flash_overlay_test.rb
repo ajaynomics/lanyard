@@ -3,13 +3,7 @@ require "application_system_test_case"
 # A flash pops over the page at its foot: the page under it never moves, at a
 # phone's width or a desktop's.
 class FlashOverlayTest < ApplicationSystemTestCase
-  driven_by :selenium, using: :headless_chrome, screen_size: [ 390, 844 ], options: { name: :phone } do |options|
-    chromium = ENV.fetch("CHROME_BIN") { %w[/usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome /usr/bin/google-chrome-stable].find { |path| File.executable?(path) } }
-    options.binary = chromium if chromium
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_emulation(device_metrics: { width: 390, height: 844, pixelRatio: 3, touch: true })
-  end
+  emulate_phone
 
   setup { sign_in_via_ajent }
 

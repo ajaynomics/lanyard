@@ -37,6 +37,25 @@ module Conversation::Standing
     after_update_commit :broadcast_row, if: -> { !parent_id? && !saved_change_to_archived_at? && saved_changes.keys.intersect?(SHOWN) }
   end
 
+  class_methods do
+    # A list's rows say what each waiting thread waits for in one look-up, not one a row. A thread
+    # with an open card (`asking`) is told by the list; the rest look here. Each card comes with its
+    # own thread, agent and workspace, as a row drawn alone finds it, so its title may read more of
+    # them; the list's threads are strict-loading.
+    def preload_waiting_cards(threads, asking:)
+      waiting = threads.select { it.waiting? && !asking.include?(it.id) }
+      return threads if waiting.empty?
+
+      newest = Invocation.awaiting_person.where(conversation_id: waiting.map(&:id)).group(:conversation_id).select("MAX(invocations.id)") # tenancy-ok: the listed threads' own cards
+      cards = Invocation.where(id: newest).includes(conversation: { agent: :workspace }).index_by(&:conversation_id) # tenancy-ok: the cards found above
+      waiting.each { it.waiting_card = cards[it.id] }
+      threads
+    end
+  end
+
+  # Its newest card asking the person, when a list found it (.preload_waiting_cards); nil when it has none.
+  attr_writer :waiting_card
+
   def standing
     if waiting? then "needs_you"
     elsif status == "error" then "error"
@@ -76,7 +95,7 @@ module Conversation::Standing
   # What the card waiting on the person asks, for the row's line: the card's
   # own title, as the card and Needs you say it.
   def waiting_for
-    card = Invocation.where(conversation_id: id).awaiting_person.order(:id).last # tenancy-ok: this conversation's own cards
+    card = defined?(@waiting_card) ? @waiting_card : Invocation.where(conversation_id: id).awaiting_person.order(:id).last # tenancy-ok: this conversation's own cards
     Invocation::Card.new(card).title if card
   end
 
@@ -85,6 +104,13 @@ module Conversation::Standing
     row = listed
     Turbo::StreamsChannel.broadcast_replace_to [ row.workspace, :conversations ], target: dom_id(self, :row), attributes: { method: :morph },
       partial: "conversations/conversation", locals: { conversation: row, waiting: invocations.waiting_on_person.size }
+  end
+
+  def row_replace_stream
+    row = listed
+    Turbo::StreamsChannel.turbo_stream_action_tag(:replace, target: dom_id(self, :row), method: :morph,
+      template: ApplicationController.render(partial: "conversations/conversation",
+        locals: { conversation: row, waiting: invocations.waiting_on_person.size }))
   end
 
   private
@@ -100,5 +126,5 @@ module Conversation::Standing
     def bump = self.listed_at = Time.current
 
     # This thread as the list loads it: with its newest words and its agent's computer.
-    def listed = agent.conversations.with_preview.includes(agent: :computer).find(id)
+    def listed = agent.conversations.with_preview.includes(agent: %i[ computer workspace ]).find(id)
 end

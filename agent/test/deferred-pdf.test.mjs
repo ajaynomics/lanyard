@@ -28,11 +28,11 @@ async function computer(t) {
   const pdfExec = async (command, args) => {
     pdfRuns.push(command);
     if (command === 'pdftotext') {
-      assert.deepEqual(await readFile(args.at(-2)), SCAN);
+      assert.ok((await readFile(args.at(-2))).equals(SCAN), 'the scan differs');
       return '\f'; // The checked-in fictional scan has no text layer.
     }
     if (command === 'pdftoppm') {
-      assert.deepEqual(await readFile(args.at(-2)), SCAN);
+      assert.ok((await readFile(args.at(-2))).equals(SCAN), 'the scan differs');
       await writeFile(`${args.at(-1)}.png`, 'fixture page');
       return '';
     }
@@ -77,7 +77,7 @@ for (const [name, source, tool] of [
 
   assert.deepEqual(asked.map(it => it.index), [source === 'single' ? undefined : 0]);
   assert.match(answer.saved, /^\/home\/agent\/files\/[0-9a-f]{10}\/scan\.pdf$/);
-  assert.deepEqual(await readFile(onDisk(answer.saved)), SCAN);
+  assert.ok((await readFile(onDisk(answer.saved))).equals(SCAN), 'the saved scan differs');
   assert.deepEqual(runs.map(it => it[0]), ['mkdir', 'df', 'mv'], 'saving runs no PDF reader');
   assert.deepEqual(pdfRuns, [], 'saving neither extracts text nor draws or OCRs a page');
   assert.equal(answer.full_text, undefined);
@@ -91,5 +91,5 @@ for (const [name, source, tool] of [
   assert.deepEqual(output.ocr, [1]);
   assert.equal(output.text, `--- page 1 ---\n${WORDS}`);
   assert.equal(await readFile(onDisk(`${answer.saved}.txt`), 'utf8'), output.text);
-  assert.deepEqual(await readFile(onDisk(answer.saved)), SCAN, 'reading leaves the original byte for byte');
+  assert.ok((await readFile(onDisk(answer.saved))).equals(SCAN), 'reading leaves the original byte for byte');
 });

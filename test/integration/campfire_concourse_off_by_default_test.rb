@@ -16,12 +16,11 @@ class CampfireConcourseOffByDefaultTest < ActionDispatch::IntegrationTest
   setup { install_sidecar_settings }
   teardown { remove_sidecar_settings }
 
-  test "an install that sets neither has no Campfire and no Concourse, and keeps its CRM" do
-    production = with_env("APP__CAMPFIRE" => nil, "APP__CONCOURSE" => nil, "APP__CRM" => nil) { Rails.application.config_for(:app, env: "production") }
+  test "an install that sets neither has no Campfire and no Concourse" do
+    production = with_env("APP__CAMPFIRE" => nil, "APP__CONCOURSE" => nil) { Rails.application.config_for(:app, env: "production") }
 
     assert_equal false, production[:campfire]
     assert_equal false, production[:concourse]
-    assert_equal true, production[:crm]
   end
 
   test "an install that sets them true has Campfire and Concourse" do

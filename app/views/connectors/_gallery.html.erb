@@ -2,7 +2,7 @@
 <%# Adding a connector may go straight to the service's sign-in page, on another site: no Turbo. -%>
 <%# One already added under the service's name stays offered: another account needs a name of its own. -%>
 <% self_serve = Current.workspace.self_serve? %>
-<%# A self-serve owner connects Google's three only, with the instance's app (McpServer::SelfServe::CONNECTS). -%>
+<%# A self-serve owner connects Gmail, Google Calendar and Google Drive only, with the instance's app (McpServer::SelfServe::CONNECTS). -%>
 <% gallery = DurableAssistants.config(:connectors, :gallery, default: {}) %>
 <% gallery = gallery.slice(*McpServer::SelfServe::CONNECTS) if self_serve %>
 <% if gallery.any? %>
@@ -10,11 +10,12 @@
     <h2 class="ui-group__title" id="gallery_title"><%= self_serve ? "Add one" : "Add a connection" %></h2>
     <ul class="ui-group__rows">
       <% gallery.each do |name, entry| %>
+        <% instance_app = entry[:app] && McpServer.instance_app?(entry[:app]) %>
         <%# Its app is a vault entry, read as the agent or the workspace (McpServer::VaultClient); without the vault, one that takes a pasted app asks for that. -%>
-        <% vault = entry[:vault] && DurableAssistants::Passbolt.configured?(conversation&.agent || Current.workspace) %>
+        <% vault = entry[:vault] && !instance_app && DurableAssistants::Passbolt.configured?(conversation&.agent || Current.workspace) %>
         <% next if entry[:vault] && !vault && !entry[:own_client] %>
         <%# An entry with the instance's own app offers the person's own as an override; without one, it asks for it. -%>
-        <% asks_for_client = !self_serve && !vault && (entry[:own_client] || (entry[:app] && !McpServer.instance_app?(entry[:app]))) %>
+        <% asks_for_client = !self_serve && !vault && !instance_app && (entry[:own_client] || entry[:app]) %>
         <% another = added.include?(name.to_s) %>
         <li class="ui-row" id="gallery_<%= name %>">
           <%= form_with scope: :connector, url: connectors_path(conversation_id: conversation&.id, workspace_id: Current.workspace.id), class: "ui-row__form", data: { turbo: false } do |form| %>
@@ -38,7 +39,7 @@
                 <%= render "connectors/x", form: form, name: name if entry[:x] %>
                 <%= render "connectors/vault_entry", form: form, name: name, entry: entry if vault %>
                 <%= render "connectors/own_client", form: form, open: true if asks_for_client %>
-                <%= render "connectors/own_client", form: form, open: false, override: true if entry[:app] && !asks_for_client && !self_serve %>
+                <%= render "connectors/own_client", form: form, open: false, override: true if instance_app && !self_serve %>
                 <%= render "connectors/scope", form: form, conversation: conversation %>
               </div>
             <% end %>

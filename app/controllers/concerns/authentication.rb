@@ -7,6 +7,7 @@
 # only the few JSON actions that name it, and never with a session.
 module Authentication
   extend ActiveSupport::Concern
+  include PrefetchWithoutSession
 
   included do
     before_action :require_sign_in
@@ -67,6 +68,7 @@ module Authentication
       (Current.session || Session.from(request))&.destroy
       Current.session = Current.user = nil
       cookies.delete(:session_id)
+      request.session_options[:skip] = false
       reset_session
     end
 
@@ -118,7 +120,7 @@ module Authentication
     # Not a change, Turbo fetching ahead of a click, a frame filling in, or the
     # Watch, whose token reaches all the person's workspaces at once.
     def opening_a_page?
-      request.get? && request.headers["X-Sec-Purpose"] != "prefetch" && !turbo_frame_request? && !watch_request?
+      request.get? && !prefetch_request? && !turbo_frame_request? && !watch_request?
     end
 
     # Where a list finds its threads and cards: the workspace the person works

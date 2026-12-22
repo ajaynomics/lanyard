@@ -29,7 +29,6 @@ class SignUpUsernameTest < ApplicationSystemTestCase
 
       fill_in "sign_up_username", with: "taken"
       fill_in "sign_up_number", with: "(604) 555-0199"
-      fill_in "sign_up_address", with: "12 Main Street"
       check "sign_up_emergency_notice"
       check "sign_up_terms"
       click_on "Sign the offer"

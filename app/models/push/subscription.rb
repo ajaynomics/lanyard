@@ -40,6 +40,7 @@ class Push::Subscription < ApplicationRecord
     reason = error.respond_to?(:response) ? "HTTP #{error.response.code}" : error.class.name
     # Not the address, which is the device's to keep private, nor the answer's body; only whose service failed, and how.
     Rails.logger.warn("Push to #{host} failed: #{error.class.name} (#{reason})")
+    Rails.error.report(error, handled: true, context: { push_host: host, reason: reason })
     Delivery.new(:failed, reason)
   end
 

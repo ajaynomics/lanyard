@@ -55,6 +55,17 @@ A routed message says so: "Sent to bo@…, the address of Bo; routed here by
 the workspace's contact routing." The routed agent answers from its own
 address or number.
 
+Everyone who writes to an agent writes into its one thread. Someone outside the
+workspace is sent its final words automatically only where everything still open
+there is theirs (`Conversation::TheirsAlone`): every message with no finished
+answer after it, and every helper, approval and workflow not yet reported and
+answered. Only a reply with words that is marked as ended properly finishes
+anything, though a run woken only by the agent's own routine or alarm that ends
+properly with nothing to say leaves nothing open. Anything that can't be placed
+in the thread counts as someone else's. An agent whose answer is held back is
+told so, without its words (`AnswerHeldBackJob`). So while the owner's card waits, no one outside is answered
+automatically; the agent can still write to them itself.
+
 Routing follows the sender's address or number, which mail can forge; the
 routed agent still treats it as untrusted mail, and anything it sends still
 asks as usual. Mail found in a mailbox an agent only reads

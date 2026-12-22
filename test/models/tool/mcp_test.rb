@@ -97,7 +97,8 @@ class Tool::McpTest < ActiveSupport::TestCase
   # and an agent told "Internal error" gives up on it.
   test "a call cut off at the limit says it timed out and the server may still be working" do
     listener = TCPServer.new("127.0.0.1", 0)
-    server = serve_slowly(listener, answer_after: 2)
+    release = Queue.new
+    server = serve_slowly(listener, hold: release)
     create_mcp_server(@agent, tools: [ mcp_tool("search") ], url: "http://127.0.0.1:#{listener.addr[1]}/mcp")
     invocation = Invocation.new(conversation: create_conversation(@agent))
 
@@ -107,14 +108,28 @@ class Tool::McpTest < ActiveSupport::TestCase
     assert_equal "wiki timed out after 1s (the server may still be working).", error.message
     assert_no_match(/Internal error/, error.message)
   ensure
+    release&.close
     listener&.close
     server&.kill
   end
 
+  test "invalid base64 inline images report to Rails.error while keeping text fallback" do
+    server = create_mcp_server(@agent, tools: [ mcp_tool("read") ])
+    stub_mcp_server(calls: { "read" => ->(_) { { content: [ { type: "image", mimeType: "image/png", data: "not base64!" } ] } } })
+    invocation = Invocation.new(conversation: create_conversation(@agent))
+
+    report = assert_error_reported(ArgumentError) do
+      result = @agent.conversation.tool("mcp__wiki__read").new(invocation).call
+      assert_equal({ text: "[image image/png]" }, result)
+    end
+    assert report.handled
+    assert_equal({ mcp_server_id: server.id }, report.context.except(:rails, :job))
+  end
+
   private
     # A real MCP server over HTTP on this machine, which shakes hands at once
-    # and answers a tools/call only after `answer_after` seconds.
-    def serve_slowly(listener, answer_after:)
+    # and holds tools/call open until `hold` is released or closed.
+    def serve_slowly(listener, hold:)
       Thread.new do
         loop do
           connection = listener.accept
@@ -129,7 +144,7 @@ class Tool::McpTest < ActiveSupport::TestCase
             when "initialize"
               { protocolVersion: MCP::Configuration::LATEST_HANDSHAKE_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: "slow", version: "1" } }
             when "tools/call"
-              sleep answer_after
+              hold.pop
               { content: [ { type: "text", text: "late" } ] }
             end
             if reply

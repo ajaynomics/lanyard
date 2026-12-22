@@ -2,7 +2,7 @@ module McpServer::GmailGrant
   extend ActiveSupport::Concern
 
   SEARCH = "search_threads"
-  SEARCH_SCOPE = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose".freeze
+  SEARCH_SCOPE = "https://www.googleapis.com/auth/gmail.modify".freeze
 
   included do
     serialize :gmail_grant, coder: JSON

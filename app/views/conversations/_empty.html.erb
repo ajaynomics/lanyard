@@ -1,9 +1,9 @@
 <%# A new conversation: the agent speaks first, and offers three things to try, each sent as is. Its words are the
     page's, not a turn of the model's: nothing is run, or paid for, until the person sends something. -%>
-<%# locals: (conversation:) -%>
+<%# locals: (conversation:, opening: nil, offer: :unset) -%>
 <% agent = conversation.agent %>
-<% opening = Conversation::Opening.new(agent) %>
-<% offer = opening.connect_offer %>
+<% opening ||= Conversation::Opening.new(agent) %>
+<% offer = opening.connect_offer if offer == :unset %>
 <%# While Gmail or Calendar is still offered, it all stays after the first message (data-connect), until she connects. -%>
 <%= tag.div class: "chat__empty", id: dom_id(conversation, :empty), data: { connect: offer.present? || nil } do %>
   <%= render "ui/message", align: :start, role: "assistant", avatar: agent do %>

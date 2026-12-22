@@ -2,7 +2,7 @@ require "test_helper"
 require_relative "../../test_helpers/agent_test_helper"
 
 # The canvas's tools, through the ledger as the sidecar calls them. The
-# agent's own scratch space: nothing asks the person first.
+# agent's own scratch space: nothing asks the person first but a delete.
 class Tool::DocumentToolsTest < ActiveSupport::TestCase
   include AgentTestHelper
 
@@ -62,11 +62,11 @@ class Tool::DocumentToolsTest < ActiveSupport::TestCase
 
     listed = call("read_document", {})[:result][:documents]
     assert_equal [ [ document.id, "Notes", 2 ] ], listed.map { it.values_at(:document_id, :title, :version) }
-    assert document.reload.changed_since_seen?, "a list is not a read"
+    assert_includes @agent.documents.changed_since_seen, document.reload, "a list is not a read"
 
     read = call("read_document", { "document_id" => document.id, "line_numbers" => true }, call_id: "c2")[:result]
     assert_equal "1\tone\n2\ttwo\n3\tthree\n", read[:body]
-    assert_not document.reload.changed_since_seen?
+    assert_not_includes @agent.documents.changed_since_seen, document.reload
   end
 
   test "another agent's document is not found" do
@@ -78,14 +78,17 @@ class Tool::DocumentToolsTest < ActiveSupport::TestCase
     assert_empty @agent.documents
   end
 
-  test "list_documents and delete_document ask nobody first, and are looked up, so no agent declares more tools" do
+  test "list_documents asks nobody and delete_document asks every time; both are looked up, so no agent declares more tools" do
     definition = @conversation.definition
+    assert_nil @conversation.tool("list_documents").asks
+    assert_equal :approval, @conversation.tool("delete_document").asks
+    assert Tool::DeleteDocument.every_time?
+    assert_not Tool::DeleteDocument.even_approving_everything?, "Approve everything covers it"
     %w[ list_documents delete_document ].each do |name|
-      assert_nil @conversation.tool(name).asks, name
       assert_includes definition[:lookup].pluck(:name), name
       assert_not_includes definition[:tools].pluck(:name), name
     end
-    assert_equal %w[ ask_person current_time edit_document forget_note list_notes read_document remember_note write_document ],
+    assert_equal %w[ ask_person current_time edit_document forget_note list_notes list_routines read_document remember_note remove_routine write_document ],
       definition[:tools].pluck(:name).sort, "what every agent declares, the core"
   end
 
@@ -143,7 +146,7 @@ class Tool::DocumentToolsTest < ActiveSupport::TestCase
   test "delete_document deletes softly: gone from list, read and edit, and a person may restore it" do
     document = @agent.documents.create!(title: "Packing list").tap { it.revise("- hat", by: "agent") }
 
-    deleted = call("delete_document", { "document_id" => document.id })
+    deleted = allowed("delete_document", { "document_id" => document.id })
     assert_equal "done", deleted[:status], deleted.to_json
     assert_equal [ document.id, "Packing list" ], deleted[:result].values_at(:document_id, :title)
     assert_equal [ "agent", (document.reload.deleted_at + 30.days).iso8601 ], [ document.deleted_by, deleted[:result][:restorable_until] ]
@@ -152,7 +155,7 @@ class Tool::DocumentToolsTest < ActiveSupport::TestCase
     assert_empty call("read_document", {}, call_id: "c3")[:result][:documents]
     assert call("read_document", { "document_id" => document.id }, call_id: "c4")[:isError]
     assert call("edit_document", { "document_id" => document.id, "edits" => [ { "find" => "hat", "replace" => "cap" } ] }, call_id: "c5")[:isError]
-    assert call("delete_document", { "document_id" => document.id }, call_id: "c6")[:isError], "deleted once"
+    assert allowed("delete_document", { "document_id" => document.id }, call_id: "c6")[:isError], "deleted once"
     assert_equal "- hat", document.body
 
     written = call("write_document", { "title" => "Packing list", "body" => "- cap" }, call_id: "c7")[:result]
@@ -163,16 +166,36 @@ class Tool::DocumentToolsTest < ActiveSupport::TestCase
     assert_equal [ "Packing list", "Packing list (2)" ], call("list_documents", {}, call_id: "c8")[:result][:documents].pluck(:title).sort
   end
 
+  test "delete_document waits for a person on a policy that asks, and deletes once allowed" do
+    @agent.workspace.update!(approval_policy: "others")
+    document = @agent.documents.create!(title: "Packing list").tap { it.revise("- hat", by: "agent") }
+
+    assert_equal "waiting", call("delete_document", { "document_id" => document.id })[:status]
+    assert_nil document.reload.deleted_at
+
+    @conversation.invocations.find_by!(call_id: "c1").approve!(by: @maya)
+    assert_equal "done", call("delete_document", { "document_id" => document.id })[:status]
+    assert document.reload.deleted_at
+  end
+
   test "an agent cannot delete a document outside its reach" do
     other = create_user(name: "Robin").agents.sole.documents.create!(title: "Secret").tap { it.revise("x", by: "agent") }
 
-    outcome = call("delete_document", { "document_id" => other.id })
+    outcome = allowed("delete_document", { "document_id" => other.id })
 
     assert outcome[:isError]
     assert_nil other.reload.deleted_at
   end
 
   private
+    # A call that asks first, allowed by the person and made again.
+    def allowed(tool, arguments, call_id: "c1")
+      outcome = call(tool, arguments, call_id: call_id)
+      return outcome unless outcome[:status] == "waiting"
+      @conversation.invocations.find_by!(call_id: call_id).approve!(by: @maya)
+      call(tool, arguments, call_id: call_id)
+    end
+
     def call(tool, arguments, call_id: "c1")
       payload = invocation_payload(@conversation, tool: tool, arguments: arguments, call_id: call_id)
       Invocation.receive(@conversation, task_id: payload[:taskId], call_id: call_id, tool: tool,

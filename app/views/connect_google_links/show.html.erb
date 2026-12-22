@@ -1,9 +1,18 @@
-<% content_for :title, "Connect your Gmail" %>
-<%# Her welcome email's link (Agent::GmailConnect): one button, whose POST alone issues the Google start. -%>
-<h1>Connect your Gmail</h1>
-<p><%= @connect.agent.name %> reads your mail and drafts replies for you to send.</p>
-<%= form_with url: connect_google_link_path(params[:token]), data: { opening: "Opening Google…" } do %>
-  <%= button_tag "Connect Gmail", type: :submit, name: nil, class: "button" %>
+<%# Her link (Agent::GmailConnect): one button, whose POST alone issues the Google start. Gmail's words are her welcome
+    email's; Calendar's and Drive's, the connect link's page's (connect_links/show). -%>
+<% if @connect.gmail? %>
+  <% content_for :title, "Connect your Gmail" %>
+  <h1>Connect your Gmail</h1>
+  <p><%= @connect.agent.name %> reads your mail and drafts replies for you to send.</p>
+  <% label = "Gmail" %>
+<% else %>
+  <% label = @connect.entry[:label] %>
+  <% content_for :title, "Connect #{label}" %>
+  <h1>Connect <%= label %></h1>
+  <p><%= @connect.agent.name %> asked to connect your <%= label %>. <%= @connect.entry[:description] %></p>
 <% end %>
-<p class="muted">You sign in to Google yourself. <%= @connect.agent.name %> never sees your password.</p>
+<%= form_with url: connect_google_link_path(params[:token]), data: { opening: "Opening Google…" } do %>
+  <%= button_tag "Connect #{label}", type: :submit, name: nil, class: "button" %>
+<% end %>
+<p class="muted">You sign in to <%= @connect.gmail? ? "Google" : label %> yourself. <%= @connect.agent.name %> never sees your password.</p>
 <%= javascript_include_tag "opening-google", defer: true %>

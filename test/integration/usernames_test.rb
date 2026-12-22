@@ -191,63 +191,6 @@ class UsernamesTest < ActionDispatch::IntegrationTest
     assert_select "#memberships .ui-row__detail", /@maya · operator@example.com/
   end
 
-  test "with the install's word list, someone open sign-up let in is held to five characters, and to no spelling of a page the app has" do
-    sign_in_via_ajent name: "Maya Okafor"
-    self_serve!
-
-    with_word_list do
-      { "abcd" => "@abcd is too short. Use 5 characters or more.", "work-spaces" => "@work-spaces isn't available. Try another.",
-        "maya--o" => "@maya--o won't work. Use letters, numbers and single hyphens between them, up to 30 characters." }.each do |username, error|
-        patch username_path, params: { user: { username: username } }
-        assert_response :unprocessable_entity, username
-        assert_select ".field__error", error
-      end
-
-      get edit_username_path
-      assert_equal %w[ @maya-okafor @mayao @operator ], css_select(".handle__chip").map(&:text)
-      get edit_username_path(username: "abcd")
-      assert_select ".handle__status", "@abcd is too short. Use 5 characters or more."
-
-      patch username_path, params: { user: { username: "mayao" } }
-      assert_response :see_other
-    end
-  end
-
-  test "the install's private word list holds a username; without one, today's rules do" do
-    sign_in_via_ajent
-    self_serve!
-
-    with_word_list do
-      patch username_path, params: { user: { username: "night-p0nt3r" } }
-      assert_response :unprocessable_entity
-      assert_select ".field__error", "@night-p0nt3r isn't available. Try another."
-    end
-
-    patch username_path, params: { user: { username: "night-p0nt3r" } }
-    assert_response :see_other
-  end
-
-  test "a word list that will not load is reported, and sign-up goes on" do
-    sign_in_via_ajent
-    self_serve!
-
-    with_setting(:usernames, :dictionary_path, "/nonexistent/words.json") do
-      with_setting(:usernames, :dictionary_sha256, "0" * 64) do
-        assert_error_reported(TenantUsername::Dictionary::Invalid) do
-          patch username_path, params: { user: { username: "mayao" } }
-        end
-      end
-    end
-    assert_response :see_other
-  end
-
-  test "an install without a word list keeps the shorter usernames, self-serve included" do
-    sign_in_via_ajent
-    self_serve!
-    patch username_path, params: { user: { username: "maya" } }
-    assert_response :see_other
-  end
-
   test "no other request is sent to the form, JSON included" do
     sign_in_via_ajent
     get root_path
@@ -255,25 +198,4 @@ class UsernamesTest < ActionDispatch::IntegrationTest
     get conversations_path, as: :json
     assert_response :success
   end
-
-  private
-    def self_serve!
-      User.find_by!(oidc_sub: "42").personal_workspace.update!(self_serve: true) # tenancy-ok: test reads the person it signed in
-    end
-
-    def with_word_list
-      Dir.mktmpdir do |directory|
-        path = File.join(directory, "words.json")
-        File.write(path, private_lists.to_json, perm: 0o600)
-        with_setting(:usernames, :dictionary_path, path) do
-          with_setting(:usernames, :dictionary_sha256, Digest::SHA256.file(path).hexdigest) { yield }
-        end
-      end
-    end
-
-    # Made-up words, as the word list's own test uses (TenantUsernameTest).
-    def private_lists
-      { reserved_names: %w[ workshop care-desk ], folded_reservations: %w[ limbro ],
-        ldnoobw: [ "vezlop", "zorlek", "fenmir", "ponter", "kelm nor" ], substring_exceptions: %w[ vezlop zorlek fenmir ] }
-    end
 end

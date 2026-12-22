@@ -5,25 +5,29 @@
 # visit_website last opened, only in a page or frame on the saved origin.
 # Its security_question step does the same with the answers saved with it,
 # answering the question that page asks, and nothing when none is the same.
-# Given password_fields, only those password boxes get the password, so a site
+# Given password_fields, only those boxes get the password, so a site
 # that asks for a new password twice (to set an API password, say) can save it;
 # the selectors are the agent's own words, so they are kept, never the password.
 class Tool::SignInWithSavedPassword < Tool
+  include Tool::VaultUse
   description "Fill in a saved sign-in (see list_saved_sign_ins) on the page you last opened with visit_website " \
     "(its own tab in the screen's browser; open a sign-in page another link opened with visit_website first), in that page or a frame on the exact HTTPS origin saved in the password manager. You never see the password. Then press the page's sign-in button with the desktop tool. " \
-    "The person approves it first unless the workspace owner has allowed this exact saved sign-in for this agent and HTTPS origin. When the site then asks a security question, use it again with step security_question: " \
+    "The person approves it first unless the workspace approves everything or its owner has allowed this exact saved sign-in for this agent and HTTPS origin. When the site then asks a security question, use it again with step security_question: " \
     "the saved answer to that exact question is filled and sent, and you never see it. " \
     "To set a password from a saved sign-in on a page that asks for it twice (a new password and a box to confirm it), " \
-    "name each password box with password_fields: only those boxes are filled, with the password and nothing else."
+    "or to put it into boxes that are not the usual sign-in boxes, name each box with password_fields: only those boxes are filled, with the password and nothing else. " \
+    "Each must be a password, text, phone or number box a person can see. A number box becomes a password box first, and a text or phone box shows dots, " \
+    "so the password never shows on the screen. If the page shows it anywhere else, the boxes are emptied and nothing counts as filled."
   argument :name, :string, min_length: 1, max_length: 200, description: "The sign-in's name, as list_saved_sign_ins gives it."
   argument :step, :string, required: false, enum: %w[ sign_in security_question ],
     description: "sign_in, the default: the username and password. security_question: the answer to the question on the page."
   argument :password_fields, :array, required: false, min_items: 1, max_items: 4, items: { type: "string", minLength: 1, maxLength: 200 },
-    description: "For the sign_in step only: a CSS selector for each password box to fill, such as the new password box and its confirm box. " \
-      "Each must be a password box on the page; nothing else is filled."
-  # A general approval policy cannot skip this card; the exact screen check
-  # can apply only a separate, scoped grant (Invocation::SavedSignIn).
-  asks :approval, always: false, even_approving_everything: true
+    description: "For the sign_in step only: a CSS selector for each box to fill, such as the new password box and its confirm box. " \
+      "Each must be a password, text, phone or number box a person can see; nothing else is filled."
+  # Only Approve everything skips this card, read again at fill time; otherwise
+  # the exact screen check can apply only a separate, scoped grant
+  # (Invocation::SavedSignIn).
+  asks :approval, always: false, every_time: true
   reaches_others
   effect :external
 

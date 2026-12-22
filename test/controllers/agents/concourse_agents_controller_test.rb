@@ -35,8 +35,13 @@ class Agents::ConcourseAgentsControllerTest < ActionDispatch::IntegrationTest
     stub_concourse_token
     revoke = stub_request(:post, "#{ORIGIN}/connect/revoke").with(headers: { "Authorization" => "Bearer #{ACCESS_TOKEN}" }).to_return(status: 500).then.to_return(status: 204)
 
-    delete agent_concourse_agent_path(@agent, @agent.concourse_agent)
+    report = assert_error_reported(RuntimeError) { delete agent_concourse_agent_path(@agent, @agent.concourse_agent) }
 
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Concourse::Client::Error"
+    assert_equal @agent.id, report.context[:agent_id]
+    assert_not_includes report.inspect, "secret-1"
+    assert_not_includes report.inspect, ACCESS_TOKEN
     assert_equal "Assistant is still on Concourse: Concourse did not take acme/assistant off; it answered 500. Try again.", flash[:alert]
     assert_equal "secret-1", @agent.reload.concourse_agent.client_secret
 
@@ -44,6 +49,18 @@ class Agents::ConcourseAgentsControllerTest < ActionDispatch::IntegrationTest
 
     assert_requested revoke, times: 2
     assert_nil @agent.reload.concourse_agent
+  end
+
+  test "a hand-connected agent that Concourse says is not a connected agent keeps quiet in the error tracker" do
+    create_concourse_agent(@agent, checked_at: Time.current)
+    stub_concourse_token
+    stub_request(:post, "#{ORIGIN}/connect/revoke").with(headers: { "Authorization" => "Bearer #{ACCESS_TOKEN}" })
+      .to_return(status: 403, headers: { "Content-Type" => "application/json" }, body: { error: "not_a_connected_agent" }.to_json)
+
+    assert_no_error_reported { delete agent_concourse_agent_path(@agent, @agent.concourse_agent) }
+
+    assert_match "only an owner of acme can retire it", flash[:alert]
+    assert_no_match(/Try again\./, flash[:alert])
   end
 
   test "an agent connected with pasted credentials shows as connected, and is not asked again" do

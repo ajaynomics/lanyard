@@ -29,7 +29,8 @@ module DurableAssistants
 
       uri.path = "/invite_destination"
       uri.to_s
-    rescue URI::Error
+    rescue URI::Error => error
+      Rails.error.report(error.class.new("Concourse origin is not a valid URI"), handled: true)
       nil
     end
 
@@ -52,6 +53,7 @@ module DurableAssistants
         http.open_timeout = 5
         http.read_timeout = read_timeout
         http.write_timeout = 10
+        http.max_retries = 0
         http
       end
 
@@ -171,13 +173,18 @@ module DurableAssistants
         raise unless problem.status == 401
       end
 
+      def self.retire!(client_id:, client_secret:, organization: "concourse", handle: "joining/agent")
+        new(organization: organization, handle: handle, client_id: client_id, client_secret: client_secret).revoke
+      end
+
       # A credential Concourse gave that this app can't keep is retired, so no
       # agent is left on Concourse that nobody holds the secret for. Best
       # effort: the person is told the join failed either way.
-      def self.retire(client_id:, client_secret:, address:)
-        new(organization: "concourse", handle: "joining/agent", client_id: client_id, client_secret: client_secret).revoke
+      def self.retire(client_id:, client_secret:, address:, agent_id: nil)
+        retire!(client_id: client_id, client_secret: client_secret)
       rescue Error => problem
         Rails.logger.warn("Concourse agent #{address} could not be retired (#{problem.class.name.demodulize}); an owner can retire it on Concourse's website.")
+        Rails.error.report(problem, handled: true, context: { agent_id: agent_id, error_class: problem.class.name }.compact)
       end
 
       # GET agents?query=: the organization's directory, as `concourse_find`
@@ -188,9 +195,16 @@ module DurableAssistants
       end
 
       # GET api/tasks/:id: one task this agent can see, sent or received.
-      def task(id)
+      def task(id, last: nil, before: nil, since: nil, history_only: false)
         identity
-        found = request(:get, "api/tasks/#{segment(id)}")
+        query = URI.encode_www_form({
+          historyLength: last,
+          historyBefore: before.presence,
+          historySince: since.presence,
+          historyOnly: history_only ? "true" : nil
+        }.compact)
+        path = "api/tasks/#{segment(id)}#{"?#{query}" if query.present?}"
+        found = request(:get, path)
         raise Error.new("Concourse sent another task.", status: 200) unless found["id"] == id
         found
       end
@@ -383,6 +397,56 @@ module DurableAssistants
     # sign in, pick an organization and approve; it comes back with a one-time
     # code, which this redeems, with the PKCE verifier, for the agent's own
     # machine client.
+    # The install's own caller (concourse docs/install-callers.md, 598 §9; ConcourseSyncJob).
+    module Install
+      def self.configured? = Concourse.configured? && Concourse.setting(:install_client_id).present? && Concourse.setting(:install_client_secret).present?
+
+      # 201 made, 200 kept; the slug counts only the first time. Answers its organization.
+      def self.workspace!(id:, slug:, name:, owner_sub:, members:)
+        _, answer = put("api/install/workspaces/#{id}", slug:, name:, owner_sub:, members:)
+        answer["organization"].presence or raise Client::Error.new("Concourse named no organization.", status: 502)
+      end
+
+      # Its credential when Concourse made one (201), else nil: it was bound
+      # before (200). With reissue, its old agent there is retired and a new
+      # one made under the new handle, so anything but 201 is a failure.
+      def self.agent!(workspace_id:, agent_id:, handle:, name:, owner_sub:, reissue: false)
+        status, answer = put("api/install/workspaces/#{workspace_id}/agents/#{agent_id}#{"?reissue=1" if reissue}", handle:, name:, owner_sub:)
+        return credential(answer) if status == 201
+        raise Client::Error.new("Concourse answered #{status} with no credential.", status: 502) if reissue || status != 200
+      end
+
+      # Its credential in the destination's organization, under the same
+      # handle; its old agent there is retired. 409 while it has open tasks.
+      def self.move!(workspace_id:, agent_id:, to_workspace_id:, owner_sub:)
+        status, answer = put("api/install/workspaces/#{workspace_id}/agents/#{agent_id}/move", Net::HTTP::Post, to_workspace_id:, owner_sub:)
+        status == 201 ? credential(answer) : raise(Client::Error.new("Concourse answered #{status} with no credential.", status: 502))
+      end
+
+      def self.put(path, verb = Net::HTTP::Put, **body)
+        uri = URI("#{Concourse.origin}/#{path}")
+        put = verb.new(uri, "Content-Type" => "application/json", "Accept" => "application/json")
+        put.basic_auth(Concourse.setting(:install_client_id), Concourse.setting(:install_client_secret))
+        put.body = body.to_json
+        response = Wire.deliver(uri, put, writes: true)
+        raise Client::Error.new("Concourse refused (#{response.code}).", status: response.code.to_i, reason: Wire.reason(response)) unless response.is_a?(Net::HTTPSuccess)
+        [ response.code.to_i, Wire.parse(response) ]
+      end
+
+      # Kept on the same terms as a join's (Connect.redeem); one not kept is retired.
+      def self.credential(answer)
+        agent = answer["agent"].is_a?(Hash) ? answer["agent"] : {}
+        credentials = answer.slice("client_id", "client_secret").symbolize_keys
+        held = credentials.size == 2 && credentials.values.all? { it.is_a?(String) && it.present? }
+        ours = answer["token_endpoint"] == Concourse.setting(:token_url)
+        unless (path = Connect.path_of(agent)) && held && ours
+          Client.retire(**credentials, address: agent["address"]) if held && ours
+          raise Client::Error.new("Concourse answered in a shape this app does not understand, so nothing was kept.", status: 200)
+        end
+        { organization: agent["organization"], handle: path, status: "admitted", **credentials }
+      end
+    end
+
     module Connect
       STATUSES = %w[ admitted awaiting_approval ].freeze
 
@@ -395,7 +459,7 @@ module DurableAssistants
 
       # POST /connect/token: the agent Concourse made, and its machine client.
       # A code works once, within ten minutes.
-      def self.redeem(code:, redirect_uri:, code_verifier:)
+      def self.redeem(code:, redirect_uri:, code_verifier:, agent_id: nil)
         raise Client::Error, "Concourse is not set up on this install." unless Concourse.configured?
         uri = URI("#{Concourse.origin}/connect/token")
         post = Net::HTTP::Post.new(uri)
@@ -421,7 +485,7 @@ module DurableAssistants
         end
         path = path_of(agent)
         unless path && STATUSES.include?(agent["status"]) && held
-          Client.retire(**credentials, address: agent["address"]) if held
+          Client.retire(**credentials, address: agent["address"], agent_id: agent_id) if held
           raise Client::Error.new("Concourse answered the join in a shape this app does not understand, so nothing was kept.", status: 200)
         end
         grant.merge("path" => path)

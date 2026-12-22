@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile, writeFile, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { billingHeader, shapePayload, subscriptionCustody, CLAUDE_CODE_VERSION } from '../claude-subscription.mjs';
+import { billingHeader, shapePayload, subscriptionCustody, withBillingOnContinuation, CLAUDE_CODE_VERSION } from '../claude-subscription.mjs';
 import { anthropicOAuthProtocol } from '../anthropic-oauth.mjs';
 import { SubscriptionCredentials, fileStorage } from '../subscription-credentials.mjs';
 import { productionModels } from '../runtime.mjs';
@@ -193,3 +193,109 @@ test('through the subscription: the request carries the bearer, Claude Code\'s i
   assert.equal(anthropic.tokens.length, 2);
   assert.equal(anthropic.messages[1].headers.get('authorization'), 'Bearer sk-ant-oat01-issued-2-padding');
 });
+
+test('in a session, the follow-up turn pi-ai sends as a thread continuation still carries the billing block, alone', async t => {
+  const anthropic = anthropicStandIn(t);
+  const file = join(await privateDir('omakase-claude-thread-'), 'claude-subscription.json');
+  const { models, subscriptions: { anthropic: subscription } } = productionModels({ claudeSubscription: { file, vaultKey: VAULT_KEY, environment: 'test' } });
+  const started = await subscription.start((await subscription.status()).version);
+  const state = new URL(started.data.authorizationUrl).searchParams.get('state');
+  await subscription.finish({ id: started.data.pending.id, code: `c#${state}` }, started.data.version);
+  const model = models.getModel('anthropic', 'claude-sonnet-5-5');
+  const first = { role: 'user', content: 'Remember that my dentist is on Tuesday', timestamp: 1 };
+  const session = { sessionId: 'conversation-1', cacheRetention: 'long' };
+
+  const reply = await models.completeSimple(model, { systemPrompt: 'You are an assistant.', messages: [first] }, session);
+  assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+  const followUp = { role: 'user', content: 'And my haircut is on Friday', timestamp: 3 };
+  const second = await models.completeSimple(model, { systemPrompt: 'You are an assistant.', messages: [first, reply, followUp] }, session);
+  assert.equal(second.stopReason, 'stop', second.errorMessage);
+
+  const [created, continued] = anthropic.messages.map(message => message.body);
+  assert.equal(created.thread?.type, 'create');
+  assert.equal(created.system.filter(block => block.text === billingHeader(first.content)).length, 1);
+  assert.equal(continued.thread?.type, 'continue');
+  assert.ok(continued.messages.length < created.messages.length + 2);
+  assert.deepEqual(continued.system, [{ type: 'text', text: billingHeader(first.content) }]);
+});
+
+test('only a continuation without its own system gets the block; every other body goes out byte for byte', () => {
+  const header = billingHeader('Remember that my dentist is on Tuesday');
+  const created = JSON.stringify({ model: 'm', thread: { type: 'create' }, messages: [] });
+  const withSystem = JSON.stringify({ system: [{ type: 'text', text: 'kept' }], thread: { type: 'continue', previous_message_id: 'msg_1' }, messages: [] });
+  const toolInput = JSON.stringify({ model: 'm', messages: [{ role: 'user', content: [{ type: 'tool_result', content: '{"system":"x","thread":"continue"}' }] }] });
+  for (const body of [created, withSystem, toolInput]) assert.equal(withBillingOnContinuation(body, header), body);
+  const continued = JSON.stringify({ thread: { type: 'continue', previous_message_id: 'msg_1' }, messages: [] });
+  assert.deepEqual(JSON.parse(withBillingOnContinuation(continued, header)).system, [{ type: 'text', text: header }]);
+  assert.equal(withBillingOnContinuation(continued, undefined), continued);
+});
+
+test('anthropicOAuthProtocol logs HTTP status and invalid reply errors without leaking tokens, codes or verifiers', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+  const secretToken = 'sk-ant-oat01-secret-leak-test-token';
+  const code = 'auth-code-secret-99', verifier = 'verifier-secret-88';
+
+  const statusProto = anthropicOAuthProtocol({ dispatch: async () => new Response(`{"bad":"${secretToken}"}`, { status: 500 }) });
+  await assert.rejects(statusProto.exchange({ code, state: 'a'.repeat(64), verifier }), /OAuth outcome unconfirmed/);
+  assert.ok(errors.some(line => /anthropic-oauth: token exchange failed \(Error HTTP 500\)/.test(line)), errors.join('\n'));
+
+  errors.length = 0;
+  const badJsonProto = anthropicOAuthProtocol({ dispatch: async () => new Response(`{bad-${secretToken}`, { status: 200 }) });
+  await assert.rejects(badJsonProto.exchange({ code, state: 'a'.repeat(64), verifier }), /OAuth outcome unconfirmed/);
+  assert.ok(errors.some(line => /oauth: invalid provider reply \(SyntaxError\)/.test(line)), errors.join('\n'));
+  assert.ok(errors.some(line => /anthropic-oauth: token exchange failed \(Error\)/.test(line)), errors.join('\n'));
+  assert.equal(errors.some(line => line.includes(secretToken) || line.includes(code) || line.includes(verifier)), false, errors.join('\n'));
+});
+
+test('SubscriptionCredentials logs custody, exchange and refresh failures without leaking vault keys or tokens', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+  const broken = new SubscriptionCredentials({
+    storage: { async transaction() { throw new Error(`storage_fail_${VAULT_KEY}`); } },
+    vaultKey: VAULT_KEY,
+    enabled: true,
+    protocol: anthropicOAuthProtocol({ dispatch: async () => new Response('{}', { status: 500 }) }),
+    scope: { application: 'app', environment: 'test', principal: 'p' },
+  });
+  await assert.rejects(broken.status(), /custody unavailable/);
+  assert.ok(errors.some(line => /subscription-credentials: custody operation failed \(Error\)/.test(line)), errors.join('\n'));
+
+  errors.length = 0;
+  const file = join(await privateDir('omakase-custody-err-'), 'sub.json');
+  const dueToken = 'sk-ant-oat01-due-secret-token-leak';
+  const refreshToken = 'sk-ant-ort01-due-refresh-secret-leak';
+  let mode = 'exchange';
+  const custody = new SubscriptionCredentials({
+    storage: fileStorage(file),
+    vaultKey: VAULT_KEY,
+    enabled: true,
+    protocol: {
+      authorize: ({ state }) => `https://claude.ai/oauth/authorize?state=${state}`,
+      parse: value => ({ code: value.split('#')[0], state: value.split('#')[1] }),
+      validate: value => value,
+      readable: () => true,
+      exchange: async () => {
+        if (mode === 'fail-exchange') throw new Error(`exchange_fail_${dueToken}`);
+        return { access: dueToken, refresh: refreshToken, expires: Date.now() - 1000 };
+      },
+      refresh: async () => { throw new Error(`refresh_fail_${refreshToken}`); },
+    },
+    scope: { application: 'app', environment: 'test', principal: 'p' },
+  });
+  const s1 = await custody.start(0);
+  const state1 = new URL(s1.data.authorizationUrl).searchParams.get('state');
+  mode = 'fail-exchange';
+  assert.equal((await custody.finish({ id: s1.data.pending.id, code: `c#${state1}` }, s1.data.version)).status, 503);
+  assert.ok(errors.some(line => /subscription-credentials: exchange failed \(Error\)/.test(line)), errors.join('\n'));
+
+  errors.length = 0;
+  const s2 = await custody.start((await custody.status()).version);
+  const state2 = new URL(s2.data.authorizationUrl).searchParams.get('state');
+  mode = 'seed';
+  assert.equal((await custody.finish({ id: s2.data.pending.id, code: `c#${state2}` }, s2.data.version)).status, 200);
+  await assert.rejects(custody.accessToken(), /no fallback/);
+  assert.ok(errors.some(line => /subscription-credentials: refresh failed \(Error\)/.test(line)), errors.join('\n'));
+  assert.equal(errors.some(line => line.includes(VAULT_KEY) || line.includes(dueToken) || line.includes(refreshToken)), false, errors.join('\n'));
+});
+

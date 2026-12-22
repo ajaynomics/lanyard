@@ -10,8 +10,8 @@ class WebPushIconsTest < ActionDispatch::IntegrationTest
     assert_image "badge", "push-badge", 96
   end
 
-  test "the approved AK web notification art is explicit, not inferred from the app name" do
-    with_setting(:app, :web_push_icon, "ak") do
+  test "the approved AK web notification art comes with the AK app icon, not inferred from the app name" do
+    with_setting(:app, :icon, "ak") do
       get pwa_service_worker_path
       assert_response :success
       assert_worker_contract

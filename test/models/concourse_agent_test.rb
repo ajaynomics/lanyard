@@ -181,6 +181,61 @@ class ConcourseAgentTest < ActiveSupport::TestCase
     assert_equal "TASK_STATE_WORKING", sender.peer_tasks.sole.state
   end
 
+  test "the sweep follows its open sent tasks in turn, so a quiet first twenty never hold back the rest" do
+    inbox
+    sender = create_conversation(@agent, durable_id: "12")
+    reads = (1..ConcourseAgent::OUTBOUND_PER_SWEEP + 1).map do |n|
+      sender.peer_tasks.create!(task_id: "task-#{n}", peer: "acme/travel", direction: "outbound", state: "TASK_STATE_WORKING")
+      stub_concourse(:get, "api/tasks/task-#{n}", sent_task("TASK_STATE_WORKING", id: "task-#{n}"))
+    end
+
+    with_cache do
+      @concourse_agent.sweep
+      assert_not_requested reads.last
+
+      @concourse_agent.sweep
+      assert_requested reads.last, times: 1
+      assert_requested reads.first, times: 1
+
+      @concourse_agent.sweep
+      assert_requested reads.first, times: 2 # from the first again
+      assert_requested reads.last, times: 1
+    end
+    assert_empty @submissions, "an unchanged task wakes nobody"
+  end
+
+  test "an unchanged sent task, read by the sweep, stays as it was: not unread, not updated" do
+    inbox
+    sender = create_conversation(@agent, durable_id: "12")
+    task = sender.peer_tasks.create!(task_id: "task-9", peer: "acme/travel", direction: "outbound", state: "TASK_STATE_WORKING", delivered_ids: [ "a-1" ], notes_followed: true)
+    stub_concourse(:get, "api/tasks/task-9", sent_task("TASK_STATE_WORKING", [ "a-1", "Found two flights." ]))
+    sender.update!(read_at: 1.second.from_now)
+    travel 1.minute
+
+    assert_no_changes -> { task.reload.updated_at } do
+      @concourse_agent.sweep
+    end
+    assert_not task.unread_replies?
+  ensure
+    travel_back
+  end
+
+  test "a sent task older than a week is left to its events: the sweep passes it over, and an event on it still follows it" do
+    inbox
+    sender = create_conversation(@agent, durable_id: "12")
+    sender.peer_tasks.create!(task_id: "task-9", peer: "acme/travel", direction: "outbound", state: "TASK_STATE_SUBMITTED", created_at: 8.days.ago)
+    reads = stub_concourse(:get, "api/tasks/task-9", sent_task("TASK_STATE_COMPLETED", [ "a-1", "Booked late." ]))
+
+    @concourse_agent.sweep
+    assert_not_requested reads
+
+    acknowledge(1)
+    listen_once(event(1, "task-9", type: "state"))
+
+    assert_requested reads, times: 1
+    assert_match(/Booked late\.\z/, words(@submissions.sole.last["content"]))
+  end
+
   test "an answer to the agent's own task that opens with stop still steers" do
     inbox
     sender = create_conversation(@agent, durable_id: "12")
@@ -277,12 +332,24 @@ class ConcourseAgentTest < ActiveSupport::TestCase
     assert sender.peer_tasks.sole.notes_followed?
   end
 
-  test "a Concourse failure is kept for the settings page, not raised" do
+  test "a Concourse failure is kept for the settings page, not raised, and reports once sustained past PollingOutage::FOR" do
+    previous = nil
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [], signedIn: [] }.to_json)
     stub_concourse(:get, "agents/7/tasks?pageSize=50", { error: "nope" }, status: 503)
+    previous, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
 
-    @concourse_agent.sweep
+    freeze_time do
+      assert_no_error_reported { @concourse_agent.sweep }
+      assert_equal "Concourse answered 503.", @concourse_agent.reload.check_error
 
-    assert_equal "Concourse answered 503.", @concourse_agent.reload.check_error
+      travel PollingOutage::FOR
+      report = assert_error_reported(DurableAssistants::Concourse::Client::Error) { @concourse_agent.sweep }
+      assert report.handled
+      assert_equal({ concourse_agent_id: @concourse_agent.id, agent_id: @agent.id }, report.context.slice(:concourse_agent_id, :agent_id))
+      assert_no_error_reported { @concourse_agent.sweep }
+    end
+  ensure
+    Rails.cache = previous if previous
   end
 
   test "the recurring sweep fans out to every agent on Concourse" do
@@ -501,16 +568,172 @@ class ConcourseAgentTest < ActiveSupport::TestCase
     assert_equal [ "m-1", "m-2" ], @agent.peer_tasks.sole.delivered_ids
   end
 
-  test "a message refused as a conflict is passed over, not retried, and the next one in its task still goes" do
+  test "a message refused as a conflict is passed over, not retried, reported to Rails.error, and the next one in its task still goes" do
     peer_task = @agent.conversation.peer_tasks.create!(task_id: "task-1", peer: "acme/friend", direction: "inbound",
       state: "TASK_STATE_SUBMITTED", concourse_agent: @concourse_agent)
     Conversation::Submission.prepare(@agent.conversation, "Other words", request_id: peer_task.request_id_for("m-1"), when_busy: "followUp")
     inbox(concourse_task(messages: [ [ "m-1", "Hello" ], [ "m-2", "Also Saturday" ] ]))
 
-    2.times { @concourse_agent.sweep }
+    assert_error_reported(Conversation::Submission::Conflict) { @concourse_agent.sweep }
+    @concourse_agent.sweep
 
     assert_equal [ "Also Saturday" ], @submissions.map { words(it.last["content"])[/[^\n]+\z/] }
     assert_equal [ "m-1", "m-2" ], peer_task.reload.delivered_ids
+  end
+
+  test "a refused inbound task reports to Rails.error at once; a sustained sidecar outage reports once after PollingOutage::FOR" do
+    inbox(concourse_task(messages: [ [ "m-1", "Hello" ] ]))
+    @agent.conversation.define_singleton_method(:receive) { |*, **| raise Conversation::Submission::Refused, "refused" }
+    @concourse_agent.agent.association(:conversation).target = @agent.conversation
+
+    assert_error_reported(Conversation::Submission::Refused) { @concourse_agent.sweep }
+
+    @concourse_agent.agent.association(:conversation).reset
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [], signedIn: [] }.to_json)
+    stub_request(:post, %r{\A#{SIDECAR}/v1/conversations/[^/]+/submissions\z}).to_return(status: 503, body: { error: "unavailable" }.to_json)
+    previous, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    freeze_time do
+      assert_no_error_reported { @concourse_agent.sweep }
+      travel PollingOutage::FOR
+      assert_error_reported(DurableAssistants::PiDurable::Client::Error) { @concourse_agent.sweep }
+      assert_no_error_reported { @concourse_agent.sweep }
+    end
+  ensure
+    Rails.cache = previous if defined?(previous) && previous
+  end
+
+  # Lanyard GlitchTip #2612: a reply to a task the agent sent was submitted, under its own id, before its delivery was
+  # kept; when the next read found the task's state moved on, its words (the note on where the task stands) were not
+  # those first submitted, so receive raised Conflict. That stopped the task: no later reply, nor its answer, arrived,
+  # and every read raised it again. The submission under that id was the delivery.
+  test "a reply to a sent task submitted before its delivery was kept counts as delivered; the replies and answer after it still arrive" do
+    inbox
+    sender = create_conversation(@agent, durable_id: "12")
+    peer_task = sender.peer_tasks.create!(concourse_agent: @concourse_agent, task_id: "task-9", peer: "acme/travel", direction: "outbound",
+      state: "TASK_STATE_WORKING")
+    Conversation::Submission.prepare(sender, "Looking now, as first submitted", request_id: peer_task.request_id_for("a-1"), when_busy: "followUp")
+    stub_concourse(:get, "api/tasks/task-9", sent_task("TASK_STATE_WORKING", [ "a-1", "Looking now." ], [ "a-2", "Two options found." ]))
+
+    assert_no_error_reported { @concourse_agent.sweep }
+    assert_equal [ "Two options found." ], @submissions.map { words(it.last["content"]).lines.last }
+    assert_equal [ "a-1", "a-2" ], peer_task.reload.delivered_ids
+
+    # Its answer, too, submitted before its delivery was kept, under another state's words.
+    settled = sent_task("TASK_STATE_COMPLETED", [ "a-1", "Looking now." ], [ "a-2", "Two options found." ], [ "a-3", "Booked the 9:40." ])
+    Conversation::Submission.prepare(sender, "Booked, as first submitted", request_id: peer_task.request_id_for(settled.dig("status", "timestamp")),
+      when_busy: "followUp")
+    stub_concourse(:get, "api/tasks/task-9", settled)
+
+    assert_no_error_reported { @concourse_agent.sweep }
+    assert_equal 1, @submissions.size, "nothing goes again"
+    assert_equal [ "a-1", "a-2", settled.dig("status", "timestamp"), "a-3" ].sort, peer_task.reload.delivered_ids.sort
+    assert_no_error_reported { @concourse_agent.sweep }
+    assert_equal 1, @submissions.size
+  end
+
+  test "a refused outbound follow reports to Rails.error at once, and keeps nothing as delivered" do
+    sender = create_conversation(@agent, durable_id: "12")
+    peer_task = sender.peer_tasks.create!(concourse_agent: @concourse_agent, task_id: "task-9", peer: "acme/travel", direction: "outbound", state: "TASK_STATE_SUBMITTED")
+    inbox
+    stub_concourse(:get, "api/tasks/task-9", sent_task("TASK_STATE_COMPLETED", [ "a-1", "Booked." ]))
+
+    Conversation.class_eval do
+      alias_method :__orig_receive_for_test, :receive
+      define_method(:receive) { |*, **| raise Conversation::Submission::Refused, "refused" }
+    end
+    assert_error_reported(Conversation::Submission::Refused) { @concourse_agent.sweep }
+    assert_empty peer_task.reload.delivered_ids, "refused, the reply and the answer are read again next time"
+  ensure
+    if Conversation.method_defined?(:__orig_receive_for_test)
+      Conversation.class_eval do
+        alias_method :receive, :__orig_receive_for_test
+        remove_method :__orig_receive_for_test
+      end
+    end
+  end
+
+  # Lanyard GlitchTip #2612: the sweep kept a sent task's end before its conversation took the answer, so a
+  # refusal or an error then left it ended, out of the sweep for good, its answer never arriving. Until the answer
+  # is delivered, the task stays open; the next sweep brings it, then ends it.
+  [ [ Conversation::Submission::Refused, "refused" ], [ RuntimeError, "the sidecar went away" ] ].each do |error, words|
+    test "a sent task whose answer fails to arrive (#{error.name}) stays open; the next sweep brings the answer, then ends it" do
+      sender = create_conversation(@agent, durable_id: "12")
+      peer_task = sender.peer_tasks.create!(concourse_agent: @concourse_agent, task_id: "task-9", peer: "acme/travel", direction: "outbound",
+        state: "TASK_STATE_WORKING", notes_followed: true)
+      inbox
+      done = sent_task("TASK_STATE_COMPLETED", [ "a-1", "Booked the 9:40." ])
+      stub_concourse(:get, "api/tasks/task-9", done)
+
+      failing_receive(error, words) do
+        if error <= Conversation::Submission::Refused
+          assert_error_reported(error) { @concourse_agent.sweep }
+        else
+          assert_raises(error) { @concourse_agent.sweep }
+        end
+      end
+
+      assert_equal "TASK_STATE_WORKING", peer_task.reload.state, "not ended before its answer arrives"
+      assert_includes @concourse_agent.tasks.outbound.open, peer_task
+      assert_empty @submissions
+
+      @concourse_agent.sweep
+
+      assert_match(/Booked the 9:40\.\z/, words(@submissions.sole.last["content"]))
+      assert_match "It is settled: TASK_STATE_COMPLETED.", @submissions.sole.last["content"]
+      assert_equal "TASK_STATE_COMPLETED", peer_task.reload.state
+      assert_includes peer_task.delivered_ids, done.dig("status", "timestamp")
+      assert_not_includes @concourse_agent.tasks.outbound.open, peer_task
+
+      @concourse_agent.sweep
+      assert_equal 1, @submissions.size, "once ended, the sweep passes it over"
+    end
+  end
+
+  test "a sent task whose question fails to arrive keeps its state, as a question isn't an end, and the next sweep brings it" do
+    sender = create_conversation(@agent, durable_id: "12")
+    peer_task = sender.peer_tasks.create!(concourse_agent: @concourse_agent, task_id: "task-9", peer: "acme/travel", direction: "outbound",
+      state: "TASK_STATE_WORKING", notes_followed: true)
+    inbox
+    stub_concourse(:get, "api/tasks/task-9", sent_task("TASK_STATE_INPUT_REQUIRED", [ "a-1", "Window or aisle?" ]))
+
+    failing_receive(Conversation::Submission::Refused, "refused") do
+      assert_error_reported(Conversation::Submission::Refused) { @concourse_agent.sweep }
+    end
+    assert_equal "TASK_STATE_INPUT_REQUIRED", peer_task.reload.state
+
+    @concourse_agent.sweep
+    assert_match(/Window or aisle\?\z/, words(@submissions.sole.last["content"]))
+  end
+
+  # The one-time pass for the sent tasks ended before their answers arrived (#follow, GlitchTip #2612): each named
+  # one is read again; an answer not yet delivered goes now, and one delivered sends nothing again.
+  test "following named sent tasks again brings an answer that never arrived, and sends nothing again for one that did" do
+    sender = create_conversation(@agent, durable_id: "12")
+    lost = sender.peer_tasks.create!(concourse_agent: @concourse_agent, task_id: "task-9", peer: "acme/travel", direction: "outbound",
+      state: "TASK_STATE_COMPLETED", notes_followed: true)
+    done = sent_task("TASK_STATE_COMPLETED", [ "a-1", "Booked the 9:40." ])
+    stub_concourse(:get, "api/tasks/task-9", done)
+    arrived_task = sent_task("TASK_STATE_FAILED", [ "b-1", "No seats." ], id: "task-8")
+    arrived = sender.peer_tasks.create!(concourse_agent: @concourse_agent, task_id: "task-8", peer: "acme/travel", direction: "outbound",
+      state: "TASK_STATE_FAILED", notes_followed: true, delivered_ids: [ "b-1", arrived_task.dig("status", "timestamp") ])
+    stub_concourse(:get, "api/tasks/task-8", arrived_task)
+
+    followed = @concourse_agent.follow_again(%w[ task-9 task-8 task-unknown ])
+
+    assert_equal [ lost, arrived ].sort_by(&:id), followed.sort_by(&:id), "only its own sent tasks, by their ids"
+    assert_match(/Booked the 9:40\.\z/, words(@submissions.sole.last["content"]))
+    assert_includes lost.reload.delivered_ids, done.dig("status", "timestamp")
+    assert_equal "TASK_STATE_COMPLETED", lost.state
+
+    @concourse_agent.follow_again(%w[ task-9 task-8 ])
+    assert_equal 1, @submissions.size, "nothing goes twice"
+  end
+
+  test "a failed stop_pushing reports to Rails.error" do
+    @concourse_agent.update!(push_token: "push-token-1")
+    stub_request(:delete, "#{ORIGIN}/api/push_config").to_return(status: 503, body: { error: "unavailable" }.to_json)
+
+    assert_error_reported(DurableAssistants::Concourse::Client::Error) { @concourse_agent.stop_pushing }
   end
 
   test "after a gap Concourse no longer keeps, the cursor jumps to what it keeps and the inbox is swept now" do
@@ -598,7 +821,40 @@ class ConcourseAgentTest < ActiveSupport::TestCase
     assert_no_match "If this arrived while you were working", @submissions.first.last["content"]
   end
 
+  test "time_of parses ISO timestamps, returns nil on invalid values, and lets unexpected errors raise" do
+    assert_nil @concourse_agent.send(:time_of, "not-a-time")
+    assert_equal Time.utc(2026, 12, 12, 10, 0, 0), @concourse_agent.send(:time_of, "2026-12-12T10:00:00Z")
+
+    orig = Time.method(:iso8601)
+    Time.define_singleton_method(:iso8601) { |*| raise RuntimeError, "clock bug" }
+    error = assert_raises(RuntimeError) { @concourse_agent.send(:time_of, "2026-12-12T10:00:00Z") }
+    assert_equal "clock bug", error.message
+  ensure
+    Time.define_singleton_method(:iso8601, orig) if orig
+  end
+
+  test "check reports Concourse client errors while recording check_error and returning false" do
+    stub_concourse(:get, "api/identity", { error: "unavailable" }, status: 503)
+
+    report = assert_error_reported(DurableAssistants::Concourse::Client::Error) do
+      assert_equal false, @concourse_agent.check
+    end
+
+    assert report.handled?
+    assert_equal 503, report.error.status
+    assert_equal({ concourse_agent_id: @concourse_agent.id, agent_id: @agent.id }, report.context.slice(:concourse_agent_id, :agent_id))
+    assert_equal "Concourse answered 503.", @concourse_agent.reload.check_error
+  end
+
   private
+    # The test environment's cache keeps nothing; production's does.
+    def with_cache
+      previous, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+      yield
+    ensure
+      Rails.cache = previous
+    end
+
     def event(id, task_id, type: "message", delivery: "queue")
       { "id" => id, "type" => type, "task_id" => task_id, "delivery" => (delivery if type == "message") }.compact
     end
@@ -630,7 +886,35 @@ class ConcourseAgentTest < ActiveSupport::TestCase
       task
     end
 
+    # Conversation#receive refuses or fails for the block, as a refused or failed send to the sidecar would.
+    def failing_receive(error, words)
+      Conversation.class_eval do
+        alias_method :__receive_before_failing, :receive
+        define_method(:receive) { |*, **| raise error, words }
+      end
+      yield
+    ensure
+      Conversation.class_eval do
+        alias_method :receive, :__receive_before_failing
+        remove_method :__receive_before_failing
+      end
+    end
+
     def inbox(*tasks)
       stub_concourse(:get, "agents/7/tasks?pageSize=50", { tasks: tasks, blockedTasks: [], nextPageToken: "" })
+    end
+
+    def capture_errors
+      reported = []
+      subscriber = Struct.new(:events) do
+        def report(error, handled:, severity:, context:, source: nil)
+          events << { error: error, handled: handled, severity: severity, context: context }
+        end
+      end.new(reported)
+      Rails.error.subscribe(subscriber)
+      yield
+      reported
+    ensure
+      Rails.error.unsubscribe(subscriber) if subscriber
     end
 end

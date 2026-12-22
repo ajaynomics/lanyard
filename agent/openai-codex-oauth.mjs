@@ -69,7 +69,7 @@ export function openaiCodexOAuthProtocol({ dispatch = globalThis.fetch, now = Da
         headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
         body: new URLSearchParams(form).toString(),
       });
-      if (!response.ok) { await response.body?.cancel().catch(() => undefined); throw Error(); }
+      if (!response.ok) { await response.body?.cancel().catch(() => undefined); throw Object.assign(Error('http_error'), { status: response.status }); }
       // Its answer carries an id token beside the two tokens, all JWTs.
       const value = await boundedJson(response, 65536);
       if (!value || !Number.isSafeInteger(value.expires_in) || value.expires_in < 61
@@ -77,7 +77,10 @@ export function openaiCodexOAuthProtocol({ dispatch = globalThis.fetch, now = Da
         || (value.token_type != null && String(value.token_type).toLowerCase() !== 'bearer')) throw Error();
       return validateCodexCredential({ access: value.access_token, refresh: value.refresh_token,
         expires: now() + value.expires_in * 1000 }, now());
-    } catch { throw Error('OAuth outcome unconfirmed; reconnect required; no replay'); }
+    } catch (error) {
+      console.error(`openai-codex-oauth: token exchange failed (${error?.name ?? 'Error'}${Number.isInteger(error?.status) ? ` HTTP ${error.status}` : ''})`);
+      throw Error('OAuth outcome unconfirmed; reconnect required; no replay');
+    }
   }
   return Object.freeze({
     authorize({ state, challenge }) {

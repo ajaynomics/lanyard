@@ -44,15 +44,32 @@ export function billingHeader(text, version = CLAUDE_CODE_VERSION) {
   return `${MARKER} cc_version=${version}.${suffix}; cc_entrypoint=sdk-cli; cch=${sha256(text).slice(0, 5)};`;
 }
 
+const headerFor = payload => billingHeader(firstUserText(payload.messages));
+
 // Prepends the billing block to a built Anthropic payload, once.
 export function shapePayload(payload) {
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.messages)) return payload;
-  const header = billingHeader(firstUserText(payload.messages));
+  const header = headerFor(payload);
   if (!header) return payload;
   const blocks = (Array.isArray(payload.system) ? payload.system : payload.system == null ? [] : [payload.system])
     .map(block => typeof block === 'string' ? { type: 'text', text: block } : block);
   if (blocks.some(block => typeof block?.text === 'string' && block.text.includes(MARKER))) return payload;
   return { ...payload, system: [{ type: 'text', text: header }, ...blocks] };
+}
+
+// pi-ai sends a session's later turns as message-thread continuations: only
+// the new messages, built after onPayload and without `system`, which the
+// server keeps from the thread. Claude Code sends such a continuation with
+// `system` cut down to the billing block, so this does the same, as the
+// extension does (thread-continuation.ts). The body is parsed only to decide
+// and never rewritten: every other byte goes out as pi-ai built it.
+export function withBillingOnContinuation(body, header) {
+  if (!header || typeof body !== 'string' || !body.startsWith('{') || !body.includes('"continue"')) return body;
+  let value;
+  try { value = JSON.parse(body); } catch { return body; }
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.hasOwn(value, 'system')
+    || value.thread?.type !== 'continue') return body;
+  return `{"system":${JSON.stringify([{ type: 'text', text: header }])},${body.slice(1)}`;
 }
 
 // The grant's custody: this install (AGENT_APPLICATION, application and
@@ -64,14 +81,25 @@ export function subscriptionCustody({ file, vaultKey, environment, application =
 }
 
 // Pi's Anthropic models and endpoint, authenticated only by the custody
-// (never an environment variable), with the billing block on every request.
+// (never an environment variable), with the billing block on every request:
+// on the payload pi-ai builds, and on a continuation at the fetch it is sent
+// through, the only place a continuation can be seen.
 export function subscriptionProvider() {
   const base = anthropicProvider();
   const api = anthropicMessagesApi();
-  const shaped = call => (model, context, options = {}) => call(model, context, {
-    ...options,
-    onPayload: async (payload, model) => shapePayload((await options.onPayload?.(payload, model)) ?? payload)
-  });
+  const shaped = call => (model, context, options = {}) => {
+    let header;
+    return call(model, context, {
+      ...options,
+      onPayload: async (payload, model) => {
+        const shapedPayload = shapePayload((await options.onPayload?.(payload, model)) ?? payload);
+        header = Array.isArray(shapedPayload?.messages) ? headerFor(shapedPayload) : undefined;
+        return shapedPayload;
+      },
+      fetch: (input, init) => (options.fetch ?? globalThis.fetch)(input,
+        init && { ...init, body: withBillingOnContinuation(init.body, header) })
+    });
+  };
   return createProvider({
     id: base.id, name: 'Anthropic (Claude subscription)', baseUrl: base.baseUrl, models: base.getModels(),
     auth: { apiKey: { name: 'Claude subscription', resolve: async ({ credential }) =>

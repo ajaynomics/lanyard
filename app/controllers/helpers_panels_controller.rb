@@ -4,7 +4,7 @@
 class HelpersPanelsController < ApplicationController
   include WorkspaceScoped, Refetched
   # Not a self-serve owner's: she has no Helpers.
-  before_action { raise ActiveRecord::RecordNotFound if Current.workspace.self_serve? }
+  hidden_in_self_serve -> { Current.workspace }
 
   def show
     return head :not_acceptable unless request.format.turbo_stream?

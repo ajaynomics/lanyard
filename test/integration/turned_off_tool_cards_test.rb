@@ -2,7 +2,7 @@ require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/voipms_test_helper"
 
-# A card still waits after its tool is turned off (APP__DISABLED_TOOLS) until
+# A card still waits after its tool is turned off (Workspace#disabled_tools) until
 # it expires, and Needs you keeps it (#903). With no tool to ask, every reader
 # of the card titles it from the call's name: Needs you, the Watch, and
 # Invocation::Card itself.
@@ -28,33 +28,32 @@ class TurnedOffToolCardsTest < ActionDispatch::IntegrationTest
   end
 
   test "Needs you lists a waiting card whose tool has since been turned off, titled from its name" do
-    with_setting(:app, :disabled_tools, [ "send_text" ]) do
-      get approvals_path
+    turn_off_send_text
+    get approvals_path
 
-      assert_response :success
-      assert_includes response.body, "Allow send text?"
-    end
+    assert_response :success
+    assert_includes response.body, "Allow send text?"
   end
 
   test "the Watch's approve of a card whose tool has since been turned off is refused, not an error" do
-    with_setting(:app, :disabled_tools, [ "send_text" ]) do
-      post conversation_invocation_approval_path(@conversation, @invocation, format: :json), params: { decision: "approve" }
+    turn_off_send_text
+    post conversation_invocation_approval_path(@conversation, @invocation, format: :json), params: { decision: "approve" }
 
-      assert response.client_error?, "refused as a conflict, not #{response.status}"
-      assert @invocation.reload.awaiting_person?, "nothing was allowed"
-    end
+    assert response.client_error?, "refused as a conflict, not #{response.status}"
+    assert @invocation.reload.awaiting_person?, "nothing was allowed"
   end
 
   test "a card whose tool has since been turned off has no title of its own and falls back to its name" do
-    with_setting(:app, :disabled_tools, [ "send_text" ]) do
-      invocation = @invocation.reload
+    turn_off_send_text
+    invocation = @invocation.reload
 
-      assert_nil invocation.approval_title
-      assert_equal "Allow send text?", Invocation::Card.new(invocation).title
-    end
+    assert_nil invocation.approval_title
+    assert_equal "Allow send text?", Invocation::Card.new(invocation).title
   end
 
   private
+    def turn_off_send_text = @agent.workspace.update!(disabled_tools: [ "send_text" ])
+
     def ask_to_text
       arguments = { "to" => "4165550199", "body" => "Your parcel is here." }
       payload = invocation_payload(@conversation, tool: "send_text", arguments: arguments, call_id: "send_1")

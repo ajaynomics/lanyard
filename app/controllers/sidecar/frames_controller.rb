@@ -12,7 +12,8 @@ module Sidecar
         thinking: data["thinking"].to_s.first(200_000), failure: data["failure"], tools: tools(data["tools"]),
         usage: (data["usage"] if data["usage"].is_a?(Hash)), compaction: compaction(data["compaction"]),
         compaction_failed: compaction_failure(data["compactionFailed"]), notes_file: notes_file(data["notesFile"]), sent: sent(data["sent"]),
-        queued: (Conversation.queued_from(data["queued"]) if data.key?("queued")))
+        steps: steps(data["steps"]),
+        queued: (Conversation.queued_from(data["queued"]) if data.key?("queued")), moved: (data["moved"] if [ true, false ].include?(data["moved"])))
       head :no_content
     end
 
@@ -31,6 +32,14 @@ module Sidecar
       def sent(value)
         return unless value.is_a?(Hash) && value.values_at("tail", "thinking").all? { it.is_a?(Integer) && it >= 0 }
         { reply: value["tail"], thinking: value["thinking"] }
+      end
+
+      # The working run's checklist (agent/steps.mjs): twelve at most, each a short title and a status it knows.
+      def steps(list)
+        Array(list).filter_map do |step|
+          next unless step.is_a?(Hash) && step["title"].is_a?(String) && step["title"].present? && Conversation::STEP_STATUSES.include?(step["status"])
+          { "title" => step["title"].first(80), "status" => step["status"] }
+        end.first(12).presence
       end
 
       def notes_file(value)

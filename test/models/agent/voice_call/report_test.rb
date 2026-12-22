@@ -22,8 +22,8 @@ class Agent::VoiceCall::ReportTest < ActiveSupport::TestCase
 
   teardown { remove_sidecar_settings }
 
-  test "refused or unanswered summaries publish a fixed notice once and never resend the transcript" do
-    @summarize.to_timeout
+  test "refused summaries publish a fixed notice once and never resend the transcript" do
+    @summarize.to_return(body: {}.to_json)
     @post.with { |request| JSON.parse(request.body).fetch("content").end_with?("Call summary unavailable.") }
 
     2.times { @report.reload.publish }
@@ -31,6 +31,30 @@ class Agent::VoiceCall::ReportTest < ActiveSupport::TestCase
     assert_requested @summarize, times: 1
     assert_requested @post, times: 1
     assert_nil @report.reload.summary
+    assert @report.posted_at
+  end
+
+  test "a sidecar error during summarize reaches VoiceCallReportJob retry_on and retries instead of settling nil" do
+    summarize = stub_request(:post, "#{@url}/phone-summaries")
+      .to_return(status: 503, body: { error: "unavailable" }.to_json).then
+      .to_return(body: { summary: "Recovered summary." }.to_json)
+
+    assert_raises(DurableAssistants::PiDurable::Client::Error) { @report.publish }
+    assert_nil @report.reload.settled_at
+    assert_nil @report.claimed_at
+
+    @report.reload.publish
+    assert_equal "Recovered summary.", @report.reload.summary
+    assert @report.posted_at
+    assert_requested summarize, times: 2
+  end
+
+  test "a decryption error during summarize reports to Rails.error and settles unavailable" do
+    @report.define_singleton_method(:transcript) { raise ActiveRecord::Encryption::Errors::Decryption }
+
+    assert_error_reported(ActiveRecord::Encryption::Errors::Decryption) { @report.publish }
+    assert @report.reload.settled_at
+    assert_nil @report.summary
     assert @report.posted_at
   end
 
@@ -61,7 +85,7 @@ class Agent::VoiceCall::ReportTest < ActiveSupport::TestCase
     end
   end
 
-  test "a password said on the call is masked in what the model summarizes and in the notice" do
+  test "a password said on the call reaches what the model summarizes and the notice whole" do
     secret = "Hunter2!x9" # made up, gitleaks:allow
     @report.update!(transcript: "Caller: my bank password is #{secret}")
     observed = []
@@ -77,8 +101,8 @@ class Agent::VoiceCall::ReportTest < ActiveSupport::TestCase
     @report.publish
 
     assert_equal 2, observed.size
-    observed.each { assert_not_includes it.to_json, secret }
-    assert_includes observed.first.to_json, "my bank password is [masked]"
+    observed.each { assert_includes it.to_json, secret }
+    assert_not_includes observed.to_json, "[masked]"
   end
 
   test "cumulative diagnostics stay bounded without changing the report timestamp" do

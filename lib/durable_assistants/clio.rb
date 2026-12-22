@@ -38,8 +38,18 @@ module DurableAssistants
 
     # Clio's status and error code, never what was sent: the form carries the secret.
     def self.token(form)
-      response = Net::HTTP.post_form(URI("#{HOST}/oauth/token"), form.transform_keys(&:to_s))
-      answer = JSON.parse(response.body.to_s) rescue {}
+      uri = URI("#{HOST}/oauth/token")
+      request = Net::HTTP::Post.new(uri)
+      request.set_form_data(form.transform_keys(&:to_s))
+      # No proxy (nil): the form carries the client secret. Its own timeouts, not Net::HTTP's 60 s.
+      response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: uri.scheme == "https", max_retries: 0,
+        open_timeout: TIMEOUT, read_timeout: TIMEOUT, write_timeout: TIMEOUT) { it.request(request) }
+      answer = begin
+        JSON.parse(response.body.to_s)
+      rescue JSON::ParserError
+        Rails.error.report(JSON::ParserError.new("Clio token response is not valid JSON"), handled: true)
+        {}
+      end
       answer = {} unless answer.is_a?(Hash)
       return answer if response.is_a?(Net::HTTPSuccess) && answer["access_token"].present?
       reason = "(#{response.code} #{answer['error']})".squish.sub(" )", ")")
@@ -59,9 +69,19 @@ module DurableAssistants
         request["Content-Type"] = "application/json"
         request.body = body.to_json
       end
-      response = Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
+      response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: true, max_retries: 0, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
       raise Unauthorized, "Clio turned the token away" if response.is_a?(Net::HTTPUnauthorized)
-      answer = (JSON.parse(response.body.to_s) rescue {}).then { it.is_a?(Hash) ? it : {} }
+      answer = if response.body.present?
+        begin
+          JSON.parse(response.body.to_s)
+        rescue JSON::ParserError
+          Rails.error.report(JSON::ParserError.new("Clio API response is not valid JSON"), handled: true)
+          {}
+        end
+      else
+        {}
+      end
+      answer = {} unless answer.is_a?(Hash)
       raise Error, "Clio refused: #{refusal(answer) || "#{response.code} #{response.message}"}".truncate(500) unless response.is_a?(Net::HTTPSuccess)
       answer
     rescue SocketError, SystemCallError, Timeout::Error, OpenSSL::SSL::SSLError, IOError => failure
@@ -79,6 +99,7 @@ module DurableAssistants
       url = answer.dig("meta", "paging", "next") or return
       URI.decode_www_form(URI(url).query.to_s).to_h["page_token"]
     rescue URI::InvalidURIError
+      Rails.error.report(URI::InvalidURIError.new("Clio paging URL is not a valid URI"), handled: true)
       nil
     end
   end

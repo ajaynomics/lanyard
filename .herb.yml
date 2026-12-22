@@ -1,0 +1,5 @@
+# Our views are our own; Herb's default 1-second monotonic parse timeout can
+# fire mid-template under CPU contention and surface as a syntax error.
+engine:
+  parser_options:
+    timeout: 0

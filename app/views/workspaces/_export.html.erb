@@ -6,6 +6,7 @@
     <p><%= link_to "Download your export", export_path(workspace.generate_token_for(:export)) %>, made <%= time_ago_in_words(workspace.export.created_at) %> ago.</p>
   <% end %>
   <%= button_to "Export your data", workspace_export_path(workspace), class: "button", data: { variant: "outline" } %>
+  <%= tag.p flash[:export_asked], role: "status" if flash[:export_asked] %>
   <p class="ui-group__help">
     <% if workspace.self_serve? %>
       A zip of her instructions, her conversations, her notes, her documents and her own calendar. Pictures and files sent in conversations aren’t included. The download link works for 24 hours.

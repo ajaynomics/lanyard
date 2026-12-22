@@ -1,6 +1,8 @@
-<% content_for :title, "Link expired" %>
+<%# Every way a link is over, or never was, alike (ScreenPassesController#over): no token, name or screen. The approved words. %>
+<% app = DurableAssistants.config(:app, :name) %>
+<% content_for :title, "This screen link has ended" %>
 <% content_for :head, stylesheet_link_tag("screen") %>
 <div class="screen-share screen-share--visitor" role="status">
-  <h1>This link no longer works.</h1>
-  <p>Each link works for 10 minutes, on the first device that opens it. Ask <%= @conversation.agent.name %> for a new one.</p>
+  <h1>This screen link has ended</h1>
+  <p>Screen links from <%= app.match?(/\A[aeiou]/i) ? "an" : "a" %> <%= app %> assistant work for <%= ScreenPass::LASTS.inspect %>. Ask the assistant for a new one. Help: <%= DurableAssistants.config(:app, :support_address) %></p>
 </div>

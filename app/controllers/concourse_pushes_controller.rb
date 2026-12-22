@@ -18,8 +18,8 @@ class ConcoursePushesController < ActionController::API
     token = request.headers["X-A2A-Notification-Token"].to_s
     return head :unauthorized unless concourse_agent&.push_token.present? &&
       ActiveSupport::SecurityUtils.secure_compare(concourse_agent.push_token, token)
-    # Discarded while one is reading already.
-    ConcourseListenJob.perform_later(concourse_agent)
+    # Waits while one is reading already, then reads.
+    ConcourseRingJob.perform_later(concourse_agent)
     head :no_content
   end
 end

@@ -31,7 +31,7 @@ export default class extends Controller {
   }
 
   rendered() {
-    const path = this.frameTarget.closest("[data-sidebar-order-current-value]")?.dataset.sidebarOrderCurrentValue || location.pathname
+    const path = location.pathname
     this.reveal([...this.frameTarget.querySelectorAll(".conversation-row__link")].find(link => link.pathname === path))
     if (this.moved) {
       const button = document.getElementById(`reporting_actions_agent_${this.moved}`)

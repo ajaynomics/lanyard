@@ -19,7 +19,7 @@ class Document::ContextTest < ActiveSupport::TestCase
 
     assert_equal %w[ diff document_id fallback from_version_id version_id ], snapshot.keys.sort
     assert_equal [ @document.id, @seen.id, target.id ], snapshot.values_at("document_id", "from_version_id", "version_id")
-    assert_equal @document.changes_since_seen, snapshot.fetch("diff")
+    assert_includes snapshot.fetch("diff"), "+Sintra"
 
     @document.seen!(version: target)
     assert_nil @document.context
@@ -100,7 +100,6 @@ class Document::ContextTest < ActiveSupport::TestCase
     @document.seen!(version: snapshot.fetch("version_id"))
 
     assert_equal target.id, @document.reload.seen_version_id
-    assert @document.changed_since_seen?
     assert_equal [ @document ], @agent.documents.changed_since_seen
     pending = @document.context
     assert_equal [ target.id, later.id ], pending.values_at("from_version_id", "version_id")
@@ -118,7 +117,7 @@ class Document::ContextTest < ActiveSupport::TestCase
     @document.seen!(version: target.id)
 
     assert_equal later.id, @document.reload.seen_version_id
-    assert_not @document.changed_since_seen?
+    assert_not_includes @agent.documents.changed_since_seen, @document
   end
 
   test "acknowledgments resolve versions through their document" do

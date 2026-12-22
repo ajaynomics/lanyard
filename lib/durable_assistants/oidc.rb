@@ -28,6 +28,23 @@ module DurableAssistants
       UNREACHABLE.any? { error.is_a?(it) } || (error.respond_to?(:status) && error.status.to_i >= 500)
     end
 
+    # The provider's end_session_endpoint, from its discovery document (OIDC RP-Initiated Logout), coming back
+    # to `returning_to`. The ID token a session signed in with says who is signing out; without one, this app's
+    # client is named instead. Nil without a provider, or when the provider cannot be reached: then only the
+    # session here ends.
+    def sign_out_url(returning_to:, id_token: nil, config: Rails.application.config.x.oidc)
+      return unless configured?(config)
+      endpoint = OpenIDConnect::Discovery::Provider::Config.discover!(config.issuer).end_session_endpoint
+      return if endpoint.blank?
+      asking = id_token ? { id_token_hint: id_token } : { client_id: config.client_id }
+      URI(endpoint).tap do |url|
+        url.query = [ url.query.presence, asking.merge(post_logout_redirect_uri: returning_to).to_query ].compact.join("&")
+      end.to_s
+    rescue *UNREACHABLE, URI::InvalidURIError => error
+      Rails.error.report(RuntimeError.new("OIDC sign-out discovery failed (#{error.class.name})"), handled: true)
+      nil
+    end
+
     # The prompts a sign-in POST may ask the provider for: "create" opens its sign-up
     # (Hire yours on the sign-in page). Any other is dropped.
     PROMPTS = %w[ create ].freeze

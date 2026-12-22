@@ -199,14 +199,14 @@ class ReadOnlyMailboxTest < ActionDispatch::IntegrationTest
     # since #84 withdraw_question and #85 waiting_messages too, looked up
     # beside ask_person, #251's withdraw_card, which every agent has, and the
     # canvas's list_documents and delete_document looked up as well, and ask 15's
-    # link_to_connect and disconnect_connector, so 32 own
+    # link_to_connect and disconnect_connector, save_skill and archive_skill, and change_settings, so 35 own
     # and none more declared.
     agent.skills.create!(name: "handover", description: "What the colleague left.", body: "Read their Sent first.")
     before = agent.reload.own_tools.map(&:tool_name)
-    assert_equal 32, before.size, before.inspect
+    assert_equal 35, before.size, before.inspect
     declared = agent.tool_count
-    assert_equal 15 + agent.sidecar_tool_names.size + agent.lookup_sidecar_tool_names.size, declared,
-      "those in Tool::Catalog::CORE, the five calendar tools among them, and the sidecar's own, tool_search among them"
+    assert_equal 18 + agent.sidecar_tool_names.size + agent.lookup_sidecar_tool_names.size, declared,
+      "those in Tool::Catalog::CORE, the five calendar tools and the three routine tools among them, and the sidecar's own, tool_search among them"
     assert_includes before, "send_email"
     assert_includes before, "calendar_save_event"
 

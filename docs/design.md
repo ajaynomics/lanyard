@@ -175,9 +175,7 @@ way wins. Campfire and Fizzy are the references.
   (180ms); under `prefers-reduced-motion` none of them moves.
 - **Installable.** The manifest has the icon at 192 and 512, a maskable one,
   pictures of the app for the install sheet, wide and narrow, in a graphite
-  accent so they suit every install (taken by
-  `test/system/install_screenshots_test.rb`; `SCREENSHOTS=1` takes them
-  again), a New agent shortcut and the title-bar overlay; the service worker serves a small offline page when a
+  accent so they suit every install (taken by `RAILS_ENV=test bin/rails screenshots`), a New agent shortcut and the title-bar overlay; the service worker serves a small offline page when a
   page cannot load, and never a stale thread. Safe areas pad the header,
   composer and panel.
 - **Settings are a Mac's System Settings** (`layouts/settings`). On a wide
@@ -243,9 +241,9 @@ address the canvas is a page, with Done going back to the thread.
   deleted it and until when, with Restore (`resource :restoration`) for 30
   days. Restoring takes its title back, or "Title (2)" if a document has it
   since. Every day `DocumentPurgeJob` removes those deleted longer ago, with
-  their versions. The agent does the same with `list_documents` and
-  `delete_document`, neither asking first: the owner judged 30 days to
-  restore, and the call in the thread's ledger, enough. Who deleted it, the
+  their versions. The agent does the same with `list_documents`, asking
+  nobody, and `delete_document`, which asks the person every time, even
+  where everything is approved, as a Google connector's deletes do. Who deleted it, the
   agent or the person, is kept on the document beside when; a deletion is
   not a version, since a version is the document's words, and one would show
   the agent a change that is not there.
@@ -271,10 +269,11 @@ address the canvas is a page, with Done going back to the thread.
   so a long document is not kept in the cable database once per thread.
 - **Large parts are fetched, not broadcast.** The cable database keeps
   every broadcast whether or not a page listens. A document's view, the
-  Helpers panel and a workflow's run are sent as a `refetch` stream action
-  naming the part and its address; a page that shows the part fetches it as
-  a Turbo Stream (`Refetched`), one fetch per part at a time, with any
-  signals that arrive meanwhile asking for one more after it.
+  Helpers panel, a workflow's run and a tool-call card are sent as a
+  `refetch` stream action naming the part and its address; a page that
+  shows the part fetches it as a Turbo Stream (`Refetched`), rendered for
+  the signed-in viewer, one fetch per part at a time, with any signals that
+  arrive meanwhile asking for one more after it.
 - **The agent sees the person's edits as a diff.** Their next message
   carries, after their words, a unified diff of each document they changed
   since the agent last saw it (`Document.changes_for_agent`), inside the
@@ -339,6 +338,12 @@ icon how many do, and takes what other apps share.
   when you can." for a question asked without waiting), and a link to the
   card on Needs you. Email must be set up, and this
   agent must be allowed to contact the person (`Workspace::Membership#hears_from?`).
+  An approval is mailed this way even with a reachable device to a headless
+  owner, since a notice can go unseen (`Push::Audience#mails?`): from an
+  agent with a number, to one with no confirmed cell, or one whose cell the
+  card is too big to text on an agent that texts cards. An agent with no
+  number keeps its approvals in the app; a question or sign-in is not mailed.
+  The mail links to the card through the sign-in, never an answer link.
   **Off** stops this fallback too. **Use default** keeps the previous fallback:
   the Needs you push switch does not control email. Replies are not mailed.
   Cards and badges inside the app are unchanged by all three choices.
@@ -586,6 +591,13 @@ each, stacked on a phone. The code is in `ConcourseAgent::Join` and
   join is approved at once. Each `concourse_send` onto a bridge asks a
   person, with no "Always", whatever the install approves. With no home
   named, every join is as before (`docs/design/workspaces.md`, 2.3).
+- **The install's own caller** (`CONCOURSE__INSTALL_CLIENT_*`, 598 §9): each
+  shared workspace keeps one organization there (`ConcourseSyncJob`), unless
+  its owner names a home. A self-serve one does so, and keeps the `concourse_`
+  tools, only on an open sign-up install, whose Concourse is its own
+  (`Workspace#concourse_member?`); on a listed install a self-serve workspace
+  is someone let in from its waitlist, and gets neither. A self-serve one's
+  new recipients count against its daily limit (`docs/permissions.md`).
 - **Asking the agent.** Switched on in its Tools, `join_concourse` answers
   "join Concourse" with a link to `/agents/:id/concourse_join/new`, "Join
   Concourse as <name>" and the same one button; once joined, it gives the
@@ -672,9 +684,11 @@ later; not now.
 ## Private by default
 
 An install is one person's own, so it asks never to be found: `robots.txt`
-disallows everything, every response carries `X-Robots-Tag: noindex,
-nofollow`, every page a `robots` meta saying the same, and there is no
-sitemap. Each page's title is its subject, then the app's name.
+lets crawlers fetch pages so they read `X-Robots-Tag: noindex, nofollow` and
+each page's `robots` meta saying the same, and there is no sitemap. An install
+with a public site may let its marketing pages and prices be indexed
+(`APP__INDEXABLE_SITE`, off by default); every other page stays noindex. Each
+page's title is its subject, then the app's name.
 
 ## Native
 
@@ -714,7 +728,10 @@ app", walks through it.
 - The app posts the code and verifier to `POST /native_sign_in` from a web
   view of its own. A verifier whose SHA-256 is the challenge, for a person
   still on the list, starts the ordinary session (`start_session_for`), so
-  the cookie, sign-out and the Watch's token work as for any session.
+  the cookie, sign-out and the Watch's token work as for any session. Its
+  sign-out ends only that session: the provider's lives in the sheet's
+  (Safari's) cookies, out of the web view's reach, and a Turbo submit cannot
+  follow a redirect to another site.
   Anything else gets a page saying sign-in did not complete, and no session.
 - That post has no authenticity token: the app has no page of ours before
   it. The verifier stands in for one, since no other site can know it. A
@@ -755,7 +772,11 @@ card, send):
 
 - `GET /conversations.json`: the person's agents (`conversation_id`, `name`)
   and the calls waiting for their approval, each an `Invocation::Card`:
-  agent, title, recipients, every field whole, `version` and `small`.
+  agent, title, recipients, every field whole, `version` and `small`, and
+  whether this person may allow it from the Watch (`approvable`) and decline
+  it (`declinable`). A card only the workspace's owner may allow is offered
+  to a member to decline alone; turning on setup tools is answered on the
+  phone, so the Watch offers neither.
 - `GET /conversations/:id/messages.json`, optionally `?before=<entry>`: the
   thread's newest 20 turns, the person's messages and the agent's replies,
   each as plain words (`Conversation::Transcript`): `{ conversation_id, agent,
@@ -768,6 +789,8 @@ card, send):
   since is refused (409, `changed`); declining it is not, since declining is
   always safe. Allowing one too long for the Watch is refused too
   (`phone_only`) or one already answered or expired (`answered_or_expired`).
+  Answering a card that is not this person's to answer is refused (403,
+  `not_the_approver`), with the card as it stands.
   The same answer again from the same person is that answer, already made.
   The Watch never offers Always.
 - `POST /conversations/:id/submissions.json` with `content` and a

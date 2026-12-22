@@ -17,7 +17,10 @@ class WorkspaceExportJobTest < ActiveJob::TestCase
     @workspace = Workspace.make(name: "Home", owner: @owner)
     @agent = @owner.start_agent("Maya", workspace: @workspace)
     @agent.update!(instructions: "Keep my week tidy.")
-    @agent.notes.create!(key: "dentist", body: "Fridays only.")
+    @agent.memory_lines.remember("dentist", "Mondays.")
+    @agent.memory_lines.remember("dentist", "Fridays only.")
+    @agent.memory_lines.remember("gate", "4512")
+    @agent.memory_lines.forget("gate")
     @agent.documents.create!(title: "Trip plan").tap { it.revise("# Lisbon\n\nDay 1", by: "person") }
     @agent.conversation.messages.create!(entry_key: "e1", entry_id: 1, role: "user", content: "Book the dentist.")
     @agent.conversation.messages.create!(entry_key: "e2", entry_id: 2, role: "assistant", content: "Booked for Friday.")
@@ -39,7 +42,7 @@ class WorkspaceExportJobTest < ActiveJob::TestCase
     ICS
 
     other = create_user(name: "Robin")
-    other.agents.sole.notes.create!(key: "secret-plan", body: "Robin's own note")
+    other.agents.sole.memory_lines.remember("secret-plan", "Robin's own note")
     other.agents.sole.conversation.messages.create!(entry_key: "r1", entry_id: 1, role: "user", content: "Robin's own thread")
   end
 
@@ -53,7 +56,8 @@ class WorkspaceExportJobTest < ActiveJob::TestCase
     files = zipped(@workspace.reload)
     folder = "maya-#{@agent.id}"
     assert_equal "Keep my week tidy.", files.fetch("#{folder}/instructions.md")
-    assert_equal "Fridays only.", files.fetch("#{folder}/notes/dentist.md")
+    assert_equal "Fridays only.", files.fetch("#{folder}/notes/dentist.md"), "each note as its memory holds it now"
+    assert_not files.key?("#{folder}/notes/gate.md"), "a note it forgot is not exported"
     assert_equal "# Lisbon\n\nDay 1", files.fetch("#{folder}/documents/#{@agent.documents.sole.id}-trip-plan.md")
     thread = files.fetch("#{folder}/threads/#{@agent.conversation.id}.md")
     assert_match "Book the dentist.", thread
@@ -68,18 +72,30 @@ class WorkspaceExportJobTest < ActiveJob::TestCase
     assert_no_match(/agent|\bAI\b|—/, mail.body.to_s + mail.subject)
   end
 
+  test "an install with no mail server still zips it, and mails nothing" do
+    with_setting(:mail, :smtp_address, nil) do
+      perform_enqueued_jobs(except: WorkspaceExportExpiryJob) { WorkspaceExportJob.perform_later(@workspace) }
+    end
+
+    assert zipped(@workspace.reload).key?("maya-#{@agent.id}/instructions.md")
+    assert_empty ActionMailer::Base.deliveries
+  end
+
   test "nothing of another workspace's, and no key or password, is in it" do
     WorkspaceExportJob.perform_now(@workspace)
 
     bytes = zipped(@workspace.reload).values.join
     [ "Robin's own", SECRET, "made-up-app-password", "maya-1" ].each { assert_not_includes bytes, it }
-    assert_equal [ "maya-#{@agent.id}" ], zipped(@workspace).keys.map { it.split("/").first }.uniq
+    assert_equal [ "maya-#{@agent.id}", "contacts.csv" ], zipped(@workspace).keys.map { it.split("/").first }.uniq
   end
 
   test "a calendar that doesn't answer leaves a note saying so, and the rest is still there" do
     stub_request(:any, /caldav\.example\.com/).to_return(status: 503)
 
-    WorkspaceExportJob.perform_now(@workspace)
+    report = assert_error_reported(DurableAssistants::Caldav::Error) do
+      WorkspaceExportJob.perform_now(@workspace)
+    end
+    assert report.handled?
 
     files = zipped(@workspace.reload)
     assert_match "calendar", files.fetch("maya-#{@agent.id}/calendar/not-included.txt")
@@ -87,7 +103,7 @@ class WorkspaceExportJobTest < ActiveJob::TestCase
   end
 
   test "a document or note named with a path stays inside its own folder when unzipped" do
-    @agent.notes.new(key: "../../../escape", body: "Climbed out.").save!(validate: false) # a key from before the key rule
+    @agent.memory_lines.new(kind: "note", key: "../../../escape", body: "Climbed out.").save!(validate: false) # a key from before the key rule
     document = @agent.documents.sole
     filename = Document.instance_method(:filename)
     Document.define_method(:filename) { "../x.txt" }
@@ -98,7 +114,7 @@ class WorkspaceExportJobTest < ActiveJob::TestCase
     folder = "maya-#{@agent.id}"
     assert_equal "# Lisbon\n\nDay 1", files.fetch("#{folder}/documents/#{document.id}-x.txt")
     assert_equal "Climbed out.", files.fetch("#{folder}/notes/escape.md")
-    files.each_key { assert File.expand_path(it, "/unzipped").start_with?("/unzipped/#{folder}/"), "#{it} leaves its folder" }
+    files.except("contacts.csv").each_key { assert File.expand_path(it, "/unzipped").start_with?("/unzipped/#{folder}/"), "#{it} leaves its folder" }
   ensure
     Document.define_method(:filename, filename)
   end

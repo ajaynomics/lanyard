@@ -6,6 +6,7 @@
 // secret. With no screen, nothing runs anywhere.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { agentExtension } from '../extensions.mjs';
 
 const SITE = 'https://bank.example/login';
@@ -174,16 +175,45 @@ test('a stale screen challenge is refused before routing a payment reply', async
   assert.deepEqual([sshRuns, redemptions, cards], [[], [], []]);
 });
 
-test('a current unvisited screen and an unrecognized failure are not reported as old helpers', async () => {
+const NO_SCREEN = 'The screen\'s sign-in tab could not be checked, so nothing was filled. ' +
+  'Open the sign-in page with visit_website and ask again. If the screen\'s image is older, ask an operator to update it.';
+
+// The screen's own reasons, from its fill.mjs (guest/fill.mjs, --screen-tab).
+const SCREEN_REASONS = [
+  'Open the sign-in page with visit_website first.',
+  'The sign-in tab has no page or frame on the saved HTTPS origin, so nothing was filled.',
+  'The screen could not verify the saved sign-in tab, so nothing was filled.'
+];
+
+test('a sign-in whose screen check fails says the screen\'s reason, not that the screen changed', async () => {
+  for (const reason of SCREEN_REASONS) {
+    const { run, requests, sshRuns, screenRuns, redemptions } =
+      call('sign_in_with_saved_password', true, { handshake: true, probe: { exitCode: 0, reply: { ok: false, error: reason } } });
+    const result = await run;
+    assert.equal(result.isError, true);
+    assert.equal(result.output[0].text, reason);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].screenTarget, null, 'settles the original Rails challenge');
+    assert.deepEqual(screenRuns.map(it => it.argv[2]), ['--screen-tab']);
+    assert.deepEqual([sshRuns, redemptions], [[], []]);
+  }
+});
+
+test('each reason said is one the screen\'s fill.mjs gives', () => {
+  const fill = readFileSync(new URL('../guest/fill.mjs', import.meta.url), 'utf8');
+  for (const reason of SCREEN_REASONS) assert.ok(fill.includes(`'${reason}'`), reason);
+});
+
+test('a screen that did not answer, or said something else, is not reported as old helpers, and its words are not said', async () => {
   for (const probe of [
-    { exitCode: 0, reply: { ok: false, error: 'Open the sign-in page with visit_website first.' } },
     { exitCode: 3, reply: { ok: false, error: 'No sign-in was given.' } },
-    { exitCode: 1, reply: { ok: false, error: 'Other failure' } }
+    { exitCode: 1, reply: { ok: false, error: 'Other failure' } },
+    { exitCode: 0, reply: { ok: false, error: 'Failed at https://bank.example/login?token=abc' } }
   ]) {
     const { run, requests, sshRuns, redemptions } = call('sign_in_with_saved_password', true, { handshake: true, probe });
     const result = await run;
     assert.equal(result.isError, true);
-    assert.deepEqual(JSON.parse(result.output[0].text), { error: 'No checked screen' });
+    assert.equal(result.output[0].text, NO_SCREEN);
     assert.equal(requests[1].screenTarget, null);
     assert.deepEqual(sshRuns, []);
     assert.deepEqual(redemptions, []);
@@ -193,6 +223,7 @@ test('a current unvisited screen and an unrecognized failure are not reported as
 // A fill acts on the tab visit_website opened, so a retained browser visits there too.
 test('visit_website on a retained browser opens the page on its Sprite as browser, never headless on the SSH computer', async () => {
   const { retainedVisit } = await import('../browser.mjs');
+  const { retainedDesktop } = await import('../desktop.mjs');
   assert.equal(typeof retainedVisit, 'function', 'a retained browser can visit');
   const screenRuns = [], sshRuns = [];
   const screen = { id: 'sprites:as-test-b1-c3', async onScreen(argv, options) {
@@ -205,6 +236,11 @@ test('visit_website on a retained browser opens the page on its Sprite as browse
   const seen = await visit(async () => screen);
   assert.match(seen.output[0].text, /Title: Sign in/);
   assert.deepEqual(screenRuns, [['node', '/opt/agent/visit.mjs', 'https://bank.example/login']]);
-  await assert.rejects(visit(async () => undefined), /retained screen is unavailable/);
+  await assert.rejects(visit(async () => undefined),
+    { message: "The retained screen is unavailable. Its computer could not be reached. Ask your owner to check this agent's computer in its settings." });
+  await assert.rejects(visit(async () => ({ onScreen: async () => null })),
+    { message: "The retained screen is unavailable. Its browser did not open the page (no screen to run it on). Ask your owner to check this agent's computer." });
+  await assert.rejects(retainedDesktop(async () => ({ onDesk: async () => null })).tools[0].execute({ action: 'screenshot' }, {}, {}),
+    { message: "The retained screen is unavailable. Its desktop did not answer. Ask your owner to check this agent's computer." });
   assert.deepEqual(sshRuns, []);
 });

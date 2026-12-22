@@ -45,7 +45,7 @@ export default class extends BridgeComponent {
     this.permissionTimer = setTimeout(() => {
       this.removePendingCallbacks()
       this.removePendingMessages()
-      if (proceed) this.#say("Couldn't check notification permission on this iPhone. Try again.")
+      this.#say("Couldn't check notification permission on this iPhone. Try again.")
     }, 2000)
     this.send("read", {}, ({ data }) => {
       clearTimeout(this.permissionTimer)

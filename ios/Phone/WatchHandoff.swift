@@ -17,6 +17,10 @@ final class WatchHandoff: NSObject, @unchecked Sendable {
 
     @MainActor private lazy var mint = TokenMint(base: baseURL)
     @MainActor private var handing = false
+    /// When a token last went to the Watch. An ask it queued before that token
+    /// arrived can still land after it, and must not mint a second token.
+    @MainActor private var handedOverAt: Date?
+    private static let lateAsk: TimeInterval = 30
 
     /// The asking Watch's name, kept until it has its token: across launches,
     /// and until the phone is signed in.
@@ -51,6 +55,7 @@ final class WatchHandoff: NSObject, @unchecked Sendable {
         case .minted(let token):
             session.transferUserInfo(TokenHandoff.token(token).userInfo)
             asking = nil
+            handedOverAt = Date()
             handoffLog.notice("token sent to the Watch")
         case .signedOut:
             handoffLog.notice("not signed in yet: the Watch waits")
@@ -62,9 +67,11 @@ final class WatchHandoff: NSObject, @unchecked Sendable {
     /// Signed out on the phone: the Watch forgets its token, which Rails has
     /// revoked, and asks again, to be answered once someone signs in.
     @MainActor func signedOut() {
+        // The Watch's next ask is for a new token, however soon it comes.
+        handedOverAt = nil
         let session = WCSession.default
         guard session.activationState == .activated, session.isPaired, session.isWatchAppInstalled else { return }
-        session.transferUserInfo(TokenHandoff.signedOut.userInfo)
+        session.transferUserInfo(TokenHandoff.signedOut(sentAt: Date()).userInfo)
         handoffLog.notice("told the Watch: signed out")
     }
 
@@ -79,6 +86,7 @@ final class WatchHandoff: NSObject, @unchecked Sendable {
         switch await mint.token(forWatchNamed: name) {
         case .minted(let token):
             asking = nil
+            handedOverAt = Date()
             handoffLog.notice("token sent to the Watch, in reply")
             return TokenHandoff.token(token).userInfo
         case .signedOut:
@@ -90,6 +98,10 @@ final class WatchHandoff: NSObject, @unchecked Sendable {
     }
 
     @MainActor private func asked(by name: String) {
+        if let handedOverAt, Date().timeIntervalSince(handedOverAt) < Self.lateAsk {
+            handoffLog.notice("a queued ask after a token went over: ignored")
+            return
+        }
         asking = name
         handoffLog.notice("the Watch asked for a token")
         Task { await handOver() }

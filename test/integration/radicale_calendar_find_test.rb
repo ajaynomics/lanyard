@@ -1,38 +1,56 @@
 require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 
-# calendar_find against a real Radicale (docs/calendar.md), opt in as
-# radicale_location_test.rb says. Radicale before 3.9.0 checks a
-# non-repeating event with a TZID against an expanded range by its wall-clock
-# time read as UTC, so a short window in a zone behind UTC missed it.
+# calendar_find against recorded stock Radicale 3.8.0.0 responses
+# (test/fixtures/files/radicale/calendar_find/, docs/calendar.md). Radicale
+# before 3.9.0 checks a non-repeating event with a TZID against an expanded
+# range by its wall-clock time read as UTC, so a short window in a zone behind
+# UTC comes back empty unless calendar_find widens the server query by SLACK
+# and filters overlaps? itself.
 class RadicaleCalendarFindTest < ActiveSupport::TestCase
   include AgentTestHelper
   include ActiveJob::TestHelper
 
+  URL = "https://radicale.example.test"
+  FIXTURES = Rails.root.join("test/fixtures/files/radicale/calendar_find")
+
+  RECORDED_RANGES = {
+    [ "20261123T180000Z", "20261123T190000Z" ] => "report_hour_narrow.xml",
+    [ "20261123T040000Z", "20261124T090000Z" ] => "report_hour_widened.xml",
+    [ "20261123T080000Z", "20261124T080000Z" ] => "report_day_narrow.xml",
+    [ "20261122T180000Z", "20261124T220000Z" ] => "report_day_widened.xml"
+  }.freeze
+
   setup do
-    skip "set RADICALE_URL to a throwaway Radicale to run this" unless ENV["RADICALE_URL"]
     @previous_url = Rails.application.config.x.caldav[:url]
-    Rails.application.config.x.caldav[:url] = ENV["RADICALE_URL"]
-    @account = "agent-#{SecureRandom.hex(4)}"
+    Rails.application.config.x.caldav[:url] = URL
     @agent = create_user(name: "Avery").agents.sole
-    @agent.update!(caldav_username: @account, caldav_password: "any-password", time_zone: "Pacific Time (US & Canada)")
+    @agent.update!(caldav_username: "agent-avery", caldav_password: "any-password", time_zone: "Pacific Time (US & Canada)")
     @conversation = create_conversation(@agent)
-    radicale(Class.new(Net::HTTPRequest) { const_set(:METHOD, "MKCALENDAR"); const_set(:REQUEST_HAS_BODY, false); const_set(:RESPONSE_HAS_BODY, true) }, "calendar-avery/")
+    @ranges = []
+
+    stub_request(:report, "#{URL}/agent-avery/calendar-avery/").to_return do |request|
+      xml = Nokogiri::XML(request.body)
+      range = xml.at_xpath("//c:time-range", "c" => "urn:ietf:params:xml:ns:caldav")
+      pair = [ range["start"], range["end"] ]
+      @ranges << pair
+      # Stock Radicale 3.8.0.0 returned empty for the un-widened Pacific hour.
+      fixture = RECORDED_RANGES.fetch(pair, "report_hour_narrow.xml")
+      { status: 207, headers: { "Content-Type" => "application/xml; charset=utf-8" }, body: FIXTURES.join(fixture).read }
+    end
   end
 
   teardown do
-    Rails.application.config.x.caldav[:url] = @previous_url if ENV["RADICALE_URL"]
+    Rails.application.config.x.caldav[:url] = @previous_url
   end
 
   test "an event inside a one-hour window on a named list comes back, saved here or by a phone" do
-    save("c1", "Call with Avery", "2026-11-23T10:30", "2026-11-23T10:45")
-    save("c2", "Walk with Avery", "2026-11-23T11:00", "2026-11-23T11:30")
-    save("c3", "Standup", "2026-11-20T09:00", "2026-11-20T09:15", "repeat" => "FREQ=DAILY")
-    radicale(Net::HTTP::Put, "calendar-avery/phone-1.ics", phone_event("Coffee with Avery", "20261123T100000", "20261123T102000"))
-    radicale(Net::HTTP::Put, "calendar-avery/phone-2.ics", phone_event("Early run", "20261123T063000", "20261123T070000"))
-
     assert_equal [ "Coffee with Avery", "Call with Avery" ], titles("2026-11-23T10:00", "2026-11-23T11:00")
     assert_equal [ "Early run", "Standup", "Coffee with Avery", "Call with Avery", "Walk with Avery" ], titles("2026-11-23", "2026-11-24")
+    assert_equal [
+      [ "20261123T040000Z", "20261124T090000Z" ],
+      [ "20261122T180000Z", "20261124T220000Z" ]
+    ], @ranges
   end
 
   private
@@ -41,56 +59,11 @@ class RadicaleCalendarFindTest < ActiveSupport::TestCase
       found.dig(:result, :events).pluck(:title)
     end
 
-    def save(call_id, title, start, finish, more = {})
-      run_call(call_id, "calendar_save_event", { "list" => "calendar-avery", "title" => title, "start" => start, "end" => finish }.merge(more))[:result].fetch(:saved)
-    end
-
-    # As an iPhone writes one: its own VTIMEZONE and TZID.
-    def phone_event(title, start, finish)
-      <<~ICS.gsub("\n", "\r\n")
-        BEGIN:VCALENDAR
-        VERSION:2.0
-        PRODID:-//Apple Inc.//iOS 26.1//EN
-        BEGIN:VTIMEZONE
-        TZID:America/Los_Angeles
-        BEGIN:DAYLIGHT
-        DTSTART:20070311T020000
-        RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU
-        TZOFFSETFROM:-0800
-        TZOFFSETTO:-0700
-        TZNAME:PDT
-        END:DAYLIGHT
-        BEGIN:STANDARD
-        DTSTART:20071104T020000
-        RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU
-        TZOFFSETFROM:-0700
-        TZOFFSETTO:-0800
-        TZNAME:PST
-        END:STANDARD
-        END:VTIMEZONE
-        BEGIN:VEVENT
-        UID:#{SecureRandom.uuid}
-        DTSTAMP:20261120T120000Z
-        DTSTART;TZID=America/Los_Angeles:#{start}
-        DTEND;TZID=America/Los_Angeles:#{finish}
-        SUMMARY:#{title}
-        END:VEVENT
-        END:VCALENDAR
-      ICS
-    end
-
-    def radicale(kind, path, body = nil)
-      uri = URI.join(ENV["RADICALE_URL"].delete_suffix("/") + "/", "#{@account}/#{path}")
-      request = kind.new(uri, body ? { "Content-Type" => "text/calendar; charset=utf-8" } : {}).tap { it.basic_auth(@account, "any-password") }
-      request.body = body if body
-      Net::HTTP.start(uri.host, uri.port) { it.request(request) }.tap { assert it.is_a?(Net::HTTPSuccess), "#{kind::METHOD} #{path}: HTTP #{it.code}" }
-    end
-
     def run_call(call_id, tool, arguments)
       payload = invocation_payload(@conversation, tool: tool, arguments: arguments, call_id: call_id)
       receive = -> { Invocation.receive(@conversation, task_id: payload[:taskId], call_id: call_id, tool: tool, arguments: arguments, digest: payload[:digest]).deep_symbolize_keys }
-      receive.()
+      receive.call
       perform_enqueued_jobs(only: InvocationCallJob)
-      receive.()
+      receive.call
     end
 end

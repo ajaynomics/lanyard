@@ -24,7 +24,7 @@ class SharesController < ApplicationController
   # "Share with…": the person's agents, each opening its composer with the share in it.
   def show
     @share = Current.user.shares.find(params[:id])
-    @conversations = Current.user.conversations.threads.active.includes(agent: %i[ workspace user ]).sorted_by("recent").strict_loading
+    @conversations = Current.user.conversations.threads.active.includes(agent: [ :user, { workspace: :owner } ]).sorted_by("recent").strict_loading
   end
 
   private

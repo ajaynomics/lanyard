@@ -44,7 +44,6 @@ SERVICE="${BACKUP_SERVICE:-durable_assistants}"
 STAGE_DIR="${BACKUP_STAGE_DIR:-}"
 LOG="${BACKUP_LOG:-/var/log/${SERVICE}-backup.log}"
 WEB_FILTER="${BACKUP_WEB_FILTER:-^${SERVICE}-web}"
-AGENT_FILTER="${BACKUP_AGENT_FILTER:-^${SERVICE}-agent}"
 STORAGE=/rails/storage
 # config/database.yml's production databases, primary first. test/backup_test.rb
 # fails if one is added there and not here.
@@ -75,27 +74,11 @@ snapshot='
 
 docker exec "$web" mkdir -p "$STORAGE/backups" || fail "$web: could not create $STORAGE/backups"
 
-# The Pi Durable sidecar (docs/agent.md). Its store's ownership lock refuses
-# a snapshot while the sidecar runs, so the sidecar is stopped for the
-# snapshots -- its own and the Rails databases', which then come from one
-# point in time -- and started again on every path out of this script. Kamal's
-# restart policy never starts a container stopped by hand, so a sidecar that
-# does not start again fails the run even when the backup itself is good.
-agent=$(docker ps --filter "name=$AGENT_FILTER" --format '{{.Names}}' | head -1)
-[ -n "$agent" ] || fail "no running ${SERVICE}-agent container; nothing backed up"
-not_restarted=
-restart_agent() {
-  [ -n "${agent:-}" ] || return 0
-  if ! docker start "$agent" >/dev/null; then
-    not_restarted=$agent
-    note "FAIL $agent did not start again"
-    echo "${SERVICE}-backup: $agent did not start again; start it by hand" >&2
-  fi
-  agent=
-}
-trap restart_agent EXIT
-docker stop "$agent" >/dev/null || fail "$agent: could not stop the sidecar for its snapshot"
-note "$agent: stopped for the snapshot"
+# The Pi Durable sidecar's store (docs/agent.md), snapshotted while the
+# sidecar runs: a read of its WAL store that never holds up its writes. It is
+# taken before the Rails databases, so a restored Rails is never older than the
+# store: Rails' invocation ledger is what stops a replayed tool call from
+# running twice.
 docker exec "$web" rm -f "$STORAGE/backups/agent-durable.sqlite" "$STORAGE/backups/agent-durable.sqlite.manifest.json"
 docker exec "$web" env AGENT_STORE="$STORAGE/agent/durable.sqlite" /rails/bin/agent-store snapshot "$STORAGE/backups/agent-durable.sqlite" \
   || fail "$web: the agent store snapshot failed or did not pass integrity_check"
@@ -105,7 +88,6 @@ for db in "${DATABASES[@]}"; do
     || fail "$web: ${db}.sqlite3 snapshot failed or did not pass integrity_check"
   note "$web: ${db}.sqlite3 snapshot OK"
 done
-restart_agent
 
 mkdir -p "$STAGE_DIR/backups" 2>/dev/null || true
 [ -d "$STAGE_DIR/backups" ] || fail "$STAGE_DIR/backups is missing and could not be created"
@@ -139,4 +121,3 @@ mv -f "$STAGE_DIR/.incoming.LAST_STAGED_AT" "$STAGE_DIR/LAST_STAGED_AT" \
   || fail "could not publish LAST_STAGED_AT into $STAGE_DIR"
 
 note "backup complete: ${DATABASES[*]}, storage.tar and agent-durable.sqlite staged to $STAGE_DIR"
-[ -z "$not_restarted" ] || fail "the backup is staged, but $not_restarted did not start again"

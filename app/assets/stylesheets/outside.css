@@ -1,0 +1,14 @@
+@layer reset, base, components, app;
+
+/* A page for someone outside, from a link (layouts/outside): one narrow column. */
+@layer app {
+  .outside {
+    display: grid; gap: 1rem; max-width: 26rem; margin: 10vh auto 2rem;
+    padding: 0 max(1rem, env(safe-area-inset-right)) 0 max(1rem, env(safe-area-inset-left));
+    & h1 { font-size: 1.5rem; margin: 0; }
+    & p { margin: 0; }
+    & .input { font-size: max(1rem, 16px); }
+  }
+  .outside__form { display: grid; gap: 1rem; & .button { width: 100%; } }
+  .outside__alert { color: var(--destructive); }
+}

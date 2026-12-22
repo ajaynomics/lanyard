@@ -1,0 +1,5 @@
+<%= turbo_frame_tag @frame do %>
+  <% if @call&.audio&.attached? %>
+    <audio class="call-audio" controls preload="none" src="<%= outbound_call_recording_path(@call) %>" aria-label="Recording of this call"></audio>
+  <% end %>
+<% end %>

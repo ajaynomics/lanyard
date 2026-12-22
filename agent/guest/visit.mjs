@@ -1,7 +1,7 @@
 // visit_website on an agent's Sprite: shows a page in the screen's Chromium
 // over CDP (127.0.0.1:9222), so the agent's logins apply and the person sees
 // the page. Prints one JSON line: {title, text, screenshot} (a base64 JPEG of
-// the page). Exits 3 when the screen's browser cannot be reached, so the
+// the page), and status, the page's HTTP status, when it gives one. Exits 3 when the screen's browser cannot be reached, so the
 // caller falls back to a headless browser; 1 for any other failure, among
 // them a tab left on a page other than the one asked for.
 //
@@ -37,6 +37,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { checkoutOrigin, foregroundCheckout, paymentTab } from './payment-target.mjs';
+import { boundedScreenshot } from './screenshot.mjs';
 
 const CDP = process.env.AGENT_CDP ?? 'http://127.0.0.1:9222';
 const TAB_FILE = join(homedir(), '.visit-tab');
@@ -92,9 +93,14 @@ const pages = async () => {
   if (!listed.ok) throw new Error(`status ${listed.status}`);
   return (await listed.json()).filter(open => open.type === 'page' && open.webSocketDebuggerUrl);
 };
-const close = id => fetch(`${CDP}/json/close/${id}`, { signal: AbortSignal.timeout(5000) }).catch(() => {});
+const close = id => fetch(`${CDP}/json/close/${id}`, { signal: AbortSignal.timeout(5000) })
+  .catch(error => console.error(`visit: close tab failed (${id}): ${error?.name ?? 'Error'}: ${error?.message ?? error}`));
 const left = by => Math.max(1, by - Date.now());
-const windowOf = async (id, by) => (await browser.send('Browser.getWindowForTarget', { targetId: id }, left(by)).catch(() => null))?.windowId;
+const windowOf = async (id, by) => (await browser.send('Browser.getWindowForTarget', { targetId: id }, left(by))
+  .catch(error => {
+    console.error(`visit: Browser.getWindowForTarget failed (${id}): ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
+    return null;
+  }))?.windowId;
 
 // One call on a tab's own socket; undefined when it has not answered by `by`,
 // the deadline every tab is asked to. A background tab seldom answers a
@@ -102,7 +108,10 @@ const windowOf = async (id, by) => (await browser.send('Browser.getWindowForTarg
 function ask(tab, method, params, by) {
   const asking = connect(tab.webSocketDebuggerUrl)
     .then(each => each.send(method, params).finally(() => each.close()))
-    .catch(() => undefined);
+    .catch(error => {
+      console.error(`visit: tab ${method} failed: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
+      return undefined;
+    });
   return Promise.race([asking, new Promise(resolve => setTimeout(resolve, left(by)).unref())]);
 }
 
@@ -117,10 +126,15 @@ async function inFront(open, by) {
   return open.find((_, i) => states[i][0] === 'visible' && states[i][1]) ?? open.find((_, i) => states[i][0] === 'visible') ?? null;
 }
 
+const readTabFile = () => readFile(TAB_FILE, 'utf8').catch(error => {
+  if (error.code !== 'ENOENT') console.error(`visit: failed to read tab file: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
+  return '';
+});
+
 // The tabs the visit opened: its first page is in their history, or
 // ~/.visit-tab names them.
 async function ownOf(open, by) {
-  const remembered = (await readFile(TAB_FILE, 'utf8').catch(() => '')).trim();
+  const remembered = (await readTabFile()).trim();
   const histories = await Promise.all(open.map(tab => tab.id === remembered ? null : ask(tab, 'Page.getNavigationHistory', {}, by)));
   const own = open.filter((tab, i) => tab.id === remembered || histories[i]?.entries?.[0]?.url === FIRST_PAGE);
   // The one it used last first.
@@ -174,12 +188,16 @@ async function choose() {
 // Only a browser that cannot be reached exits 3, for the headless fallback.
 // One that answers but is slow or short of memory is there on the screen:
 // a headless page would be reported as visited while the screen kept the
-// page before it (#73).
+// page before it (#73). One that takes the connection and never answers
+// (cdp.mjs's 504, or none in 5 s) is there and stuck: said so, exit 1.
 // Even a visit that does not finish must not authorize a later payment.
 await writeFile(paymentTab, '', { mode: 0o600 }).catch(() => fail(1, `The browser could not open ${url} (its checkout marker could not be cleared).`));
 let browser, browserSocket, tab;
 try {
-  const version = await fetch(`${CDP}/json/version`, { signal: AbortSignal.timeout(5000) });
+  const silent = () => fail(1, `The browser could not open ${url} (the screen's browser did not answer).`);
+  const version = await fetch(`${CDP}/json/version`, { signal: AbortSignal.timeout(5000) })
+    .catch(error => { if (error.name === 'TimeoutError') silent(); throw error; });
+  if (version.status === 504) silent();
   if (!version.ok) throw new Error(`status ${version.status}`);
   browserSocket = (await version.json()).webSocketDebuggerUrl;
   browser = await connect(browserSocket);
@@ -210,17 +228,16 @@ let page;
 // The harness that reads this output cuts it off at about 64 KB, and the line
 // must stay whole JSON, so the picture shrinks until it fits beside the text.
 // A full-size tab at 1280 pixels can take 60 KB at the first try.
-const SHOT_LIMIT = 40_000;
-const SHOT_TRIES = [ { quality: 80, scale: 1 }, { quality: 60, scale: 0.75 }, { quality: 45, scale: 0.6 }, { quality: 35, scale: 0.45 }, { quality: 30, scale: 0.3 } ];
 async function smallEnoughScreenshot() {
-  const { cssVisualViewport: view } = await page.send('Page.getLayoutMetrics').catch(() => ({}));
-  let data = '';
-  for (const { quality, scale } of SHOT_TRIES) {
+  const { cssVisualViewport: view } = await page.send('Page.getLayoutMetrics').catch(error => {
+    console.error(`visit: Page.getLayoutMetrics failed: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
+    return {};
+  });
+  return boundedScreenshot(async ({ quality, scale }) => {
     const clip = view ? { x: 0, y: 0, width: view.clientWidth, height: view.clientHeight, scale } : undefined;
-    ({ data } = await page.send('Page.captureScreenshot', { format: 'jpeg', quality, ...(clip ? { clip } : {}) }));
-    if (data.length <= SHOT_LIMIT) return data;
-  }
-  return data.length <= SHOT_LIMIT ? data : '';
+    const { data } = await page.send('Page.captureScreenshot', { format: 'jpeg', quality, ...(clip ? { clip } : {}) });
+    return data;
+  });
 }
 
 // A crashed page's tab never answers; nor does one stuck in a script or a dialog.
@@ -238,7 +255,7 @@ try {
   }
   // Invalidate the old authorization until a live page has been reported.
   await writeFile(SIGN_IN_TAB_FILE, '');
-  await writeFile(TAB_FILE, tab.id).catch(() => {});
+  await writeFile(TAB_FILE, tab.id).catch(error => console.error(`visit: failed to write tab file: ${error?.name ?? 'Error'}: ${error?.message ?? error}`));
   // In front, so the person sees it and its page is painted.
   await browser.send('Target.activateTarget', { targetId: tab.id }, 5000);
   // The pages the tab's main frame commits from here on, redirects already
@@ -263,20 +280,26 @@ try {
   }
   // Let scripts draw the page.
   await new Promise(resolve => setTimeout(resolve, 1000));
+  // The status is the page's own navigation entry's (browser.mjs says a site that refuses automated browsers).
   const read = await page.send('Runtime.evaluate', { returnByValue: true,
-    expression: 'JSON.stringify({ url: location.href, title: document.title, text: document.body ? document.body.innerText : "" })' });
-  const { url: showing, title, text } = JSON.parse(read.result.value);
+    expression: 'JSON.stringify({ url: location.href, title: document.title, text: document.body ? document.body.innerText : "", ' +
+      'status: performance.getEntriesByType("navigation")[0]?.responseStatus })' });
+  const { url: showing, title, text, status } = JSON.parse(read.result.value);
   if (!arrived(url, showing, committed)) fail(1, `The browser could not open ${url} (the tab is on ${showing} instead).`);
   const checkout = () => foregroundCheckout((method, params) => page.send(method, params, 1500), browserSocket, tab.id, checkoutOrigin(showing))
-    .catch(() => null);
+    .catch(error => {
+      console.error(`visit: checkout verification failed (${error?.name ?? 'Error'})`);
+      return null;
+    });
   const before = await checkout();
   const screenshot = await smallEnoughScreenshot();
-  if ((await readFile(TAB_FILE, 'utf8').catch(() => '')).trim() === tab.id) {
+  if ((await readTabFile()).trim() === tab.id) {
     await writeFile(SIGN_IN_TAB_FILE, tab.id);
     if (screenshot && before?.url === showing && before.proof === (await checkout())?.proof) await writeFile(paymentTab, before.proof);
   }
   const trimmed = text.replace(/[ \t]+/g, ' ').replace(/\n\s*\n\s*/g, '\n\n').trim();
-  process.stdout.write(JSON.stringify({ title, text: trimmed.length > MAX_TEXT ? `${trimmed.slice(0, MAX_TEXT)}…` : trimmed, screenshot }) + '\n');
+  process.stdout.write(JSON.stringify({ title, text: trimmed.length > MAX_TEXT ? `${trimmed.slice(0, MAX_TEXT)}…` : trimmed, screenshot,
+    ...(Number.isInteger(status) ? { status } : {}) }) + '\n');
   page.close();
   browser.close();
   process.exit(0);

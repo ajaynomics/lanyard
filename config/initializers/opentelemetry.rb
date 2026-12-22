@@ -3,7 +3,6 @@
 # Traces go to the install's collector (OTEL_EXPORTER_OTLP_ENDPOINT), which may
 # be a pass-through transport shared by other apps, so any never-emit policy this
 # app has is enforced here, app-side, and never delegated to it.
-return unless defined?(OpenTelemetry)
 
 # No endpoint, no OpenTelemetry: installing instrumentation logs a line per
 # library, and without a collector telemetry should change nothing.

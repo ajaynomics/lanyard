@@ -18,6 +18,7 @@ class OutboundSupportEvalTest < ActionDispatch::IntegrationTest
   teardown { stop_recording_outbound }
 
   test "a text is recorded whole, to its recipient, and nothing else went out" do
+    texted_before(@agent, "4165550100") # it texted her first, so hers needs no consent (Agent::FirstTextConsent)
     @agent.text(to: "4165550100", body: "Hello.\nSecond line.")
 
     assert_outbound sms: [ { to: "4165550100", from: "6475550123", body: "Hello.\nSecond line." } ]

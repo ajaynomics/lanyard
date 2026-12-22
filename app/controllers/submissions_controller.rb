@@ -5,7 +5,7 @@ class SubmissionsController < ApplicationController
   allow_watch_access only: :create
 
   def create
-    conversation = find_in_workspace(:conversations, params[:conversation_id])
+    conversation = @conversation = find_in_workspace(:conversations, params[:conversation_id])
     content = params.fetch(:content, "").to_s
     images = Array(params[:images]).grep(ActionDispatch::Http::UploadedFile)
     files = Array(params[:files]).grep(ActionDispatch::Http::UploadedFile)
@@ -22,19 +22,23 @@ class SubmissionsController < ApplicationController
     raise ActionController::BadRequest unless (content.present? || images.any? || files.any?) && content.bytesize <= 65_536 &&
       Conversation::BUSY_MODES.include?(busy) && Agent::Access.valid_id?(params[:request_id])
 
-    # Typed in her own signed-in session, not sent by the Watch's token.
-    conversation.submit(content, request_id: params[:request_id], when_busy: busy, images: images, files: files, author: Current.user,
-      typed: !watch_request?)
+    begin
+      # Typed in her own signed-in session, not sent by the Watch's token.
+      conversation.submit(content, request_id: params[:request_id], when_busy: busy, images: images, files: files, author: Current.user,
+        typed: !watch_request?)
+    rescue DurableAssistants::PiDurable::Client::Error => error
+      # Not answered, or not reached: it goes again by itself under its id (ConversationDeliveryJob), and the page
+      # carries on. Not reached includes the old container's 503 not_ready during a deploy (Client::Unavailable). The
+      # Watch is told it isn't sent yet; sending again is the same message.
+      raise unless error.unanswered? || (error.category.nil? && error.status == 503) || error.is_a?(DurableAssistants::PiDurable::Client::Unavailable)
+      submission = conversation.submissions.find_by(request_id: params[:request_id]) or raise
+      ConversationDeliveryJob.perform_later(submission)
+      raise if request.format.json?
+    end
     # A share's pictures went with the message as the composer's own; the staged copies go now.
     Current.user.shares.find_by(id: params[:share_id])&.destroy if params[:share_id].present?
     ahoy.track "Message sent", agent_id: conversation.agent_id, pictures: images.size, files: files.size, when_busy: busy
-    respond_to do |format|
-      format.turbo_stream { render turbo_stream: submission_streams(conversation) }
-      format.html { redirect_to conversation_page_path(conversation), status: :see_other }
-      # Accepted by the agent's server under this request id, not yet answered:
-      # the same id again is the same message (the sidecar keeps one per id).
-      format.json { render json: { conversation_id: conversation.id, request_id: params[:request_id], accepted: true }, status: :accepted }
-    end
+    sent(conversation)
   rescue Conversation::Submission::TooLarge => refusal
     refuse(conversation, content, images, refusal, status: :unprocessable_entity, error: "too_large")
   rescue Conversation::Submission::Conflict => refusal
@@ -46,6 +50,20 @@ class SubmissionsController < ApplicationController
   end
 
   private
+    def unreachable_words = @conversation ? Conversation::Failure.said(:unsent, @conversation.agent, super) : super
+
+    def refused_agent = @conversation&.agent
+
+    def sent(conversation)
+      respond_to do |format|
+        format.turbo_stream { render turbo_stream: submission_streams(conversation) }
+        format.html { redirect_to conversation_page_path(conversation), status: :see_other }
+        # Accepted by the agent's server under this request id, not yet answered:
+        # the same id again is the same message (the sidecar keeps one per id).
+        format.json { render json: { conversation_id: conversation.id, request_id: params[:request_id], accepted: true }, status: :accepted }
+      end
+    end
+
     def submission_streams(conversation)
       streams = []
       # A connected browser can miss the broadcast during a reconnect. Send

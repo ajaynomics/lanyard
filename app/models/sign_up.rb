@@ -1,14 +1,13 @@
 # Signing up on one card, on an install that has it (APP__SIGN_UP_CARD), in
 # place of the username page: what to call their starter, the person's name,
-# the email the provider verified, their cell, their street address (which places
-# them: PhoneNumberOrder::Place.from_address) and the two agreements, each required. Saved, they have the
+# the email the provider verified, their cell (which places them: PhoneNumberOrder.take_spare) and the two
+# agreements, each required. Saved, they have the
 # username they picked, offered from their name and checked as the username page checks it (or, on a card that
 # sent none, one from their email: User::EmailHandle), the times they agreed, and
 # their cell given to their starter as the mobile page gives it
-# (ApprovalPhone.give), or, outside the US and Canada, kept nowhere: texts
-# reach only +1 mobiles, so they work with their agent by email. Their starter
-# takes the name, and its address starts with it at their username
-# (Agent#name_at_sign_up!). Either way its welcome email goes now
+# (ApprovalPhone.give): only a US or Canadian cell, the only ones texts reach.
+# Their starter takes the name, and its address starts with it at their username
+# (Agent#name_at_sign_up!). Its welcome email goes now
 # (Agent::Welcome). Nothing is saved, held or ordered until all of it is
 # there and both agreements are ticked. The business, its kind, what to take
 # first and what to know on day one are optional: what is given goes on the
@@ -19,7 +18,6 @@ class SignUp
   include ActiveModel::Attributes
 
   AGENT_NAME_LIMIT = 30
-  ADDRESS_LIMIT = 200
   KINDS = [ "Trades and construction", "Health and wellness", "Shop or bakery", "Home and yard services", "Something else entirely" ]
   TAKE_FIRST = [ "Answering client texts", "Chasing quotes", "Scheduling", "Keeping clients posted", "Supplier follow-ups", "Invoice night (please)" ]
 
@@ -28,7 +26,7 @@ class SignUp
   attribute :email, :string
   attribute :username, :string
   attribute :number, :string
-  attribute :address, :string
+  attribute :texts, :boolean, default: false
   attribute :emergency_notice, :boolean, default: false
   attribute :terms, :boolean, default: false
   attribute :business_name, :string
@@ -38,10 +36,7 @@ class SignUp
 
   attr_reader :user
 
-  validate :agent_named, :name_given, :email_theirs, :username_free, :number_a_free_cell, :address_given, :both_ticked
-
-  # A cell given with a country code other than +1.
-  ABROAD = /\A\s*\+\s*[2-9]/
+  validate :agent_named, :name_given, :email_theirs, :username_free, :number_a_free_cell, :both_ticked
 
   def self.on? = DurableAssistants.config(:app, :sign_up_card) == true
 
@@ -66,11 +61,11 @@ class SignUp
     accepted_at, tries = Time.current, 0
     begin
       User.transaction do
-        user.update!(name: name.strip.first(User::NAME_LIMIT), username: username || User::EmailHandle.new(user.email).username, address: address.squish.first(ADDRESS_LIMIT),
-          emergency_notice_accepted_at: accepted_at, terms_accepted_at: accepted_at)
+        user.update!(name: name.strip.first(User::NAME_LIMIT), username: username || User::EmailHandle.new(user.email).username,
+          emergency_notice_accepted_at: accepted_at, terms_accepted_at: accepted_at, terms_version: self.class.terms_version, terms_locale: "en")
         user.starter.name_at_sign_up!(agent_name)
         user.starter.update!(intake: intake, instructions: "#{user.starter.instructions.rstrip}\n\n#{brief}\n") if intake.any?
-        abroad? || ApprovalPhone.give(user, number, agent: user.starter) || raise(ActiveRecord::Rollback)
+        ApprovalPhone.give(user, number, agent: user.starter, text_consent: texts) || raise(ActiveRecord::Rollback)
       end
     rescue ActiveRecord::RecordNotUnique
       # Another took the same username at the same moment: one they picked comes back to the card, taken, as
@@ -86,7 +81,9 @@ class SignUp
     end.tap { Agent::Welcome.new(user, user.starter).email if it }
   end
 
-  def abroad? = number.to_s.match?(ABROAD)
+  # The Terms they agreed to, by the date the English page shows (LegalText):
+  # the card's box chooses the English version, so its locale is "en".
+  def self.terms_version = LegalText.terms_version
 
   # Only picks the card offers, in its order: the first is what her hello offers to start with (Agent::Welcome).
   def intake
@@ -137,21 +134,14 @@ class SignUp
       end
     end
 
-    # A cell another person has confirmed is theirs (ApprovalPhone#confirm); one only held, never confirmed, is not,
-    # so typing someone's number can't keep them from signing up.
+    # Only that it is a US or Canadian cell, said as the mobile page says it (ApprovalPhone.refusal). A cell may be
+    # several people's (ApprovalPhone.person_in), so one another person has confirmed does not stop a sign-up.
     def number_a_free_cell
-      cell = ApprovalPhone.new(number: number)
       if number.blank?
         errors.add(:number, :blank, message: "Enter your cell number.")
-      elsif abroad?
-        errors.add(:number, :invalid, message: "Use a 10-digit Canadian or US cell number.") unless number.gsub(/\D/, "").length.between?(7, 15)
-      elsif cell.tap(&:validate).errors.include?(:number)
-        errors.add(:number, :invalid, message: "Use a 10-digit Canadian or US cell number.")
+      elsif (refusal = ApprovalPhone.refusal(number))
+        errors.add(:number, :invalid, message: refusal)
       end
-    end
-
-    def address_given
-      errors.add(:address, :blank, message: "Enter your street address.") if address.blank?
     end
 
     def both_ticked

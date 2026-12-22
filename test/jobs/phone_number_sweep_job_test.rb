@@ -7,7 +7,7 @@ class PhoneNumberSweepJobTest < ActiveJob::TestCase
     @owner = User.create!(oidc_sub: "self-serve", email: "scout@example.com")
     @owner.personal_workspace.update!(self_serve: true)
     # Signed up with a mobile given (Agent#ready_for_number?).
-    ApprovalPhone.hold(@owner, "6045550199", agent: User.create!(oidc_sub: "holder", email: "holder@example.com").start_agent("Holder"))
+    ApprovalPhone.hold(@owner, "6045550199", agent: User.create!(oidc_sub: "holder", email: "holder@example.com").start_agent("Holder"), text_consent: true)
     @waiting = @owner.start_agent("Scout")
     @numbered = @owner.start_agent("Pip").tap { it.update_column(:phone_number, "4165550100") }
   end

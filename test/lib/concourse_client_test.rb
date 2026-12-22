@@ -72,6 +72,17 @@ class ConcourseClientTest < ActiveSupport::TestCase
     assert_raises(DurableAssistants::Concourse::Client::Error) { @client.inbox }
   end
 
+  test "task passes paging and history-only query options when given, and none when omitted" do
+    stub_concourse_session
+    bare = stub_concourse(:get, "api/tasks/task-1", concourse_task)
+    paged = stub_concourse(:get, "api/tasks/task-1?historyLength=10&historyBefore=m-9&historySince=m-2&historyOnly=true", concourse_task)
+
+    assert_equal "task-1", @client.task("task-1")["id"]
+    assert_equal "task-1", @client.task("task-1", last: 10, before: "m-9", since: "m-2", history_only: true)["id"]
+    assert_requested bare
+    assert_requested paged
+  end
+
   test "a send is A2A v1.0 SendMessage to the organization's gateway, returning at once" do
     stub_concourse_session
     send = stub_request(:post, "#{ORIGIN}/a2a/acme/acme/travel")

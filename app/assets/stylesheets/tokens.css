@@ -22,8 +22,6 @@
   --accent: oklch(0.967 0.001 286.4);
   --primary: var(--brand);
   --primary-foreground: var(--brand-foreground);
-  --secondary: oklch(0.967 0.001 286.4);
-  --secondary-foreground: var(--foreground);
   --destructive: oklch(0.55 0.235 27.3);
   --destructive-foreground: oklch(0.985 0 0);
   --warning: oklch(0.769 0.188 70.1);
@@ -103,7 +101,6 @@
     --muted: oklch(0.274 0.006 286);
     --muted-foreground: oklch(0.705 0.015 286.1);
     --accent: oklch(0.274 0.006 286);
-    --secondary: oklch(0.274 0.006 286);
     --destructive: oklch(0.704 0.191 22.2);
     --destructive-foreground: oklch(0.21 0.006 285.9);
     --border: oklch(1 0 0 / 10%);
@@ -114,10 +111,7 @@
   }
 }
 
-/* APP__PAPERWORK_LOOK: the sign-in's ground, ink, faces and green (sign_in.css),
-   self-hosted with their OFL texts; a face downloads only where used. */
-@font-face { font-family: "Redaction"; src: url("redaction-bold.woff2") format("woff2"); font-weight: 700; font-display: swap; }
-@font-face { font-family: "Atkinson Hyperlegible Next"; src: url("atkinson-hyperlegible-next-var.woff2") format("woff2"); font-weight: 200 800; font-display: swap; }
+/* APP__PAPERWORK_LOOK: the sign-in's ground, ink, faces and green (sign_in.css); the faces are brand.css's. */
 
 :root.paperwork {
   --brand: #1f3d2f;
@@ -128,7 +122,6 @@
   --muted: #f3ede1;
   --muted-foreground: #5d655f;
   --accent: #f3ede1;
-  --secondary: #f3ede1;
   --border: #e4ddcf;
   --bubble: #dfe7d8;
   --link: #1f3d2f;
@@ -155,7 +148,6 @@
     --muted: #2e3530;
     --muted-foreground: #b9bfb6;
     --accent: #2e3530;
-    --secondary: #2e3530;
     --border: oklch(1 0 0 / 10%);
     --bubble: #2e3530;
     --link: #9cc3a8;

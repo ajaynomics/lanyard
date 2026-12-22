@@ -13,7 +13,7 @@ export default class extends Controller {
     if (!navigator.share || !matchMedia("(pointer: coarse)").matches) return
     this.word = "Share"
     this.element.dataset.shares = ""
-    this.element.title = "Share this reply"
+    if (this.element.title) this.element.title = this.element.title.replace(/^Copy\b/, "Share")
     if (this.hasLabelTarget) this.labelTarget.textContent = this.word
   }
 

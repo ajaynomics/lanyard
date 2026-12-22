@@ -109,7 +109,7 @@ test('a borrowed token goes to api.openai.com as Pi sends a ChatGPT sign-in, and
   const reply = await models.completeSimple(model, { systemPrompt: 'You are an assistant.', messages: [
     { role: 'user', content: 'hi', timestamp: 1 }, earlier,
     { role: 'toolResult', toolCallId: 'call_1|fc_1', toolName: 'look', content: [{ type: 'text', text: 'seen' }], isError: false, timestamp: 3 }
-  ] }, { maxRetries: 0, maxTokens: 1000, sessionId: 'conversation-1' });
+  ] }, { maxRetries: 0, maxTokens: 1000, sessionId: 'chat-1' });
 
   assert.equal(reply.stopReason, 'stop', reply.errorMessage);
   assert.equal(reply.provider, BORROWED_CHATGPT_PROVIDER);
@@ -120,7 +120,7 @@ test('a borrowed token goes to api.openai.com as Pi sends a ChatGPT sign-in, and
   // What a ChatGPT sign-in refuses is left out, as pi-ai does for its own openai sign-in.
   assert.equal(body.max_output_tokens, undefined);
   assert.equal(body.prompt_cache_retention, undefined);
-  assert.equal(body.prompt_cache_key, 'conversation-1'); // gitleaks:allow (the conversation's id, not a key)
+  assert.equal(body.prompt_cache_key, 'chat-1');
   // Its own earlier call is replayed as the same model's, not a stranger's.
   assert.deepEqual(body.input.filter(item => item.type === 'function_call').map(({ id, call_id }) => ({ id, call_id })), [{ id: 'fc_1', call_id: 'call_1' }]);
 });

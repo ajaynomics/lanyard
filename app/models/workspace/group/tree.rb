@@ -1,8 +1,9 @@
 class Workspace::Group::Tree
-  def initialize(threads, matches, cards)
+  def initialize(threads, matches, cards, helpers: {})
     @threads = threads.index_by(&:agent_id)
     @tree = Workspace::ReportingTree.new(threads.map(&:agent))
     @cards = cards.group_by(&:conversation_id)
+    @helpers = helpers
     @shown = matches ? threads.select { matches.include?(it.id) }.map(&:agent_id).to_set : active_paths(threads)
   end
 
@@ -11,6 +12,7 @@ class Workspace::Group::Tree
   end
 
   def reports(conversation) = listed(@tree.reports_for(conversation.agent))
+  def helpers(conversation) = @helpers.fetch(conversation.id, [])
   def selected_path(conversation) = conversation ? @tree.path(conversation.agent).map(&:id) : []
 
   def unlisted_manager(conversation)

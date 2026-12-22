@@ -17,13 +17,13 @@ class SettingsControllerTest < ActionDispatch::IntegrationTest
   end
   teardown { remove_sidecar_settings }
 
-  test "Settings lists You, Models, Connectors and each agent with its sections" do
+  test "Settings lists You, Models, Connections and each agent with its sections" do
     get settings_path
     assert_response :success
     assert_select ".settings[data-index=true]"
     assert_select ".settings-nav__link[href=?]", settings_account_path, text: /You/
     assert_select ".settings-nav__link[href=?]", subscriptions_path, text: "Models"
-    assert_select ".settings-nav__link[href=?]", workspace_connectors_path(@agent.workspace), text: "Connectors"
+    assert_select ".settings-nav__link[href=?]", workspace_connectors_path(@agent.workspace), text: "Connections"
     assert_select ".settings-nav__link[href=?]", agent_path(@agent), text: @agent.name
 
     get agent_tools_path(@agent)
@@ -129,7 +129,6 @@ class SettingsControllerTest < ActionDispatch::IntegrationTest
     get agent_tools_path(@agent)
     assert_select "#core_mcp_server_#{wiki.id}[role=switch]:not([checked])"
     assert_select "label[for=core_mcp_server_#{wiki.id}]", /Core for #{@agent.name}\s*Looked up when needed/
-    assert_select "#agent_promotes_found_tools", false
     assert_select "#tools_lookup_group", text: /find_tools|use_tool/, count: 0
 
     patch agent_core_connector_path(@agent, wiki), params: { on: "1" }

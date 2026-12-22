@@ -251,6 +251,59 @@ class McpServerTest < ActiveSupport::TestCase
     assert_equal({ "content" => [ { "type" => "text", "text" => "echo: hi" } ] }, server.call_tool("echo", { "text" => "hi" }))
   end
 
+  # Starting a new sign-in forgot the one that worked, so one left unfinished left none (a Gmail connector, 17 Dec).
+  test "starting a new sign-in keeps the one that works until the new one finishes" do
+    fake = serve_fake
+    server = signed_in(fake)
+    server.update!(oauth_tokens: server.oauth_tokens.merge("signed_in_at" => 2.days.ago.to_i))
+    working = server.oauth_tokens
+
+    url = server.sign_in_url
+    assert url.start_with?("https://oauth.example.test/authorize?"), "its sign-in page, though a sign-in works"
+    assert_equal working, server.reload.oauth_tokens, "left unfinished, the old sign-in still works"
+    server.refresh
+    assert_equal %w[ echo ], server.reload.tools.pluck("name")
+    assert_nil server.refresh_error
+
+    server.finish_sign_in(callback_from(fake, url))
+    server.reload
+    assert_not_equal working["access_token"], server.oauth_tokens["access_token"], "the finished sign-in replaces it"
+    assert_in_delta Time.current, server.signed_in_at, 1.minute, "signed in now, not when the old one was"
+  end
+
+  # The same for Gmail, whose lost sign-in also paused its inbox and ended its reply grants.
+  test "a Gmail sign-in left unfinished keeps its tokens, scope, inbox and reply grants; finished, it replaces them as before" do
+    with_google_app do
+      serve_google
+      old_scope = "https://www.googleapis.com/auth/gmail.readonly"
+      gmail = @user.mcp_servers.create!(**McpServer.gallery_attributes(:gmail), name: "gmail", oauth_scope: old_scope,
+        oauth_tokens: { "access_token" => "old-access", "refresh_token" => "old-refresh", "scope" => old_scope, "signed_in_at" => 2.days.ago.to_i })
+      inbox = @agent.create_gmail_inbox!(mcp_server: gmail, enabled_by: @user, mailbox: "desk@example.test", history_id: "1", enabled: true)
+      gmail.gmail_reply_grants.create!(agent: @agent, address: "pat@example.net")
+      working = gmail.oauth_tokens
+
+      query = Rack::Utils.parse_query(URI(gmail.sign_in_url).query)
+      assert_equal "https://www.googleapis.com/auth/gmail.modify", query.fetch("scope")
+      gmail.reload
+      assert_equal working, gmail.oauth_tokens, "left unfinished, Gmail still works"
+      assert_equal old_scope, gmail.oauth_scope
+      assert inbox.reload.enabled?, "its inbox still copies"
+      assert_equal [ "pat@example.net" ], gmail.gmail_reply_grants.pluck(:address)
+
+      stub_request(:post, "https://oauth2.googleapis.com/token").to_return(headers: { "Content-Type" => "application/json" },
+        body: { access_token: "new-access", refresh_token: "new-refresh", expires_in: 3599, token_type: "Bearer",
+          scope: "https://www.googleapis.com/auth/gmail.modify" }.to_json)
+      gmail.finish_sign_in("code" => "code-1", "state" => query.fetch("state"), "iss" => "https://accounts.google.com")
+
+      gmail.reload
+      assert_equal "new-access", gmail.oauth_tokens["access_token"]
+      assert_equal "https://www.googleapis.com/auth/gmail.modify", gmail.oauth_scope, "the scope Google granted"
+      assert_in_delta Time.current, gmail.signed_in_at, 1.minute
+      assert_not inbox.reload.enabled?, "a finished sign-in may be another account: its inbox waits to be turned on again"
+      assert_empty gmail.gmail_reply_grants
+    end
+  end
+
   test "outside development signing in is pinned too: discovery and registration meet the same check" do
     serve_fake
     server = @user.mcp_servers.create!(name: "fake", url: OAUTH_URL)
@@ -306,6 +359,20 @@ class McpServerTest < ActiveSupport::TestCase
     assert_equal "files.read", Rack::Utils.parse_query(URI(authorization_url).query)["scope"]
     server.finish_sign_in(callback_from(fake, authorization_url))
     assert_equal "ok", server.reload.status
+  end
+
+  # config/initializers/mcp_oauth.rb overrides the gem's private Flow#ensure_issuer_matches!, as it offers no public
+  # hook for the check. The Gemfile pins the gem; this says by name what broke if an upgrade moves the check.
+  test "the gem still checks an authorization server's issuer through ensure_issuer_matches!(expected:, returned:)" do
+    flow = MCP::Client::OAuth::Flow
+    assert flow.private_method_defined?(:ensure_issuer_matches!, false),
+      "MCP::Client::OAuth::Flow#ensure_issuer_matches! is gone in mcp #{MCP::VERSION}: Google's issuer is refused again"
+    gems = flow.instance_method(:ensure_issuer_matches!)
+    gems = gems.super_method until gems.owner == flow
+    assert_equal [ [ :keyreq, :expected ], [ :keyreq, :returned ] ], gems.parameters,
+      "MCP::Client::OAuth::Flow#ensure_issuer_matches! changed its arguments in mcp #{MCP::VERSION}: config/initializers/mcp_oauth.rb overrides it"
+    assert_includes File.read(gems.source_location.first), 'ensure_issuer_matches!(expected: authorization_server, returned: fetched["issuer"])',
+      "MCP::Client::OAuth::Flow no longer checks fetched metadata through ensure_issuer_matches! in mcp #{MCP::VERSION}"
   end
 
   test "Google's issuer, named with a trailing slash, passes; no other issuer's does" do
@@ -367,6 +434,22 @@ class McpServerTest < ActiveSupport::TestCase
     assert_equal "signed needs you to sign in again.", server.reload.refresh_error
     assert_nil server.oauth_state, "no sign-in was started"
     assert_not server.signed_in?
+  end
+
+  # Rebuilds #1205: a renewal the server refused was dropped without a trace; it is reported, without the token.
+  test "a refused token renewal before the call is reported, and the call still asks for a new sign-in" do
+    fake = serve_fake(expires_in: 30)
+    server = signed_in(fake)
+    server.update!(oauth_tokens: server.oauth_tokens.merge("refresh_token" => "revoked-secret-rt"))
+    fake.expire!
+
+    reported = capture_errors { server.refresh }
+
+    renewal = reported.select { it[:error].message.include?("token renewal failed") }
+    assert_equal 1, renewal.size
+    assert_equal [ true, { mcp_server_id: server.id } ], [ renewal.sole[:handled], renewal.sole[:context].except(:rails) ]
+    assert_equal "MCP connector #{server.id} token renewal failed (MCP::Client::OAuth::Flow::InvalidGrantError)", renewal.sole[:error].message
+    assert_not server.reload.signed_in?
   end
 
   test "a pasted client is used instead of registering, and signing out forgets the tokens only" do
@@ -439,7 +522,7 @@ class McpServerTest < ActiveSupport::TestCase
     assert_equal "needs_sign_in", server.status
     assert_nil conversation.reload.tool("mcp__gmail__echo")
 
-    server.call_tool("echo", { "text" => "hi" }) rescue McpServer::Unreachable
+    assert_raises(McpServer::SignInNeeded) { server.call_tool("echo", { "text" => "hi" }) }
     assert server.reload.sign_in_needed?, "nor does a call that the server answers"
   end
 
@@ -502,7 +585,7 @@ class McpServerTest < ActiveSupport::TestCase
 
       query = Rack::Utils.parse_query(URI(gmail.sign_in_url).query)
       assert_equal "instance-id", query["client_id"]
-      assert_equal "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose", query["scope"]
+      assert_equal "https://www.googleapis.com/auth/gmail.modify", query["scope"], "the configured Gmail value, gmail.modify by default"
       assert_equal [ "offline", "consent select_account" ], query.values_at("access_type", "prompt"), "a second account picks its own"
       assert_equal "https://gmailmcp.googleapis.com/mcp/v1", query["resource"]
 
@@ -511,7 +594,7 @@ class McpServerTest < ActiveSupport::TestCase
     end
   end
 
-  test "an existing Gmail gallery sign-in reconnects for read and compose, never archive access" do
+  test "a Gmail gallery sign-in from before gmail.modify keeps working, and reconnects for the configured Gmail value" do
     with_google_app do
       serve_google
       old_scope = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose"
@@ -522,13 +605,69 @@ class McpServerTest < ActiveSupport::TestCase
       assert_equal old_scope, gmail.oauth_tokens.fetch("scope")
 
       query = Rack::Utils.parse_query(URI(gmail.sign_in_url).query)
-      assert_equal old_scope, query.fetch("scope")
-      assert_equal old_scope, gmail.reload.oauth_scope
-      assert_nil gmail.oauth_tokens, "starting consent forgets the old tokens"
+      assert_equal "https://www.googleapis.com/auth/gmail.modify", query.fetch("scope")
+      assert_equal old_scope, gmail.reload.oauth_scope, "the scope it holds, until Google grants the new one"
+      assert_equal "old-access", gmail.oauth_tokens["access_token"], "starting consent keeps the old tokens until it finishes"
 
-      custom = @user.mcp_servers.create!(**McpServer.gallery_attributes(:gmail), name: "read_only", oauth_scope: old_scope.split.first)
-      assert_equal old_scope.split.first, Rack::Utils.parse_query(URI(custom.sign_in_url).query).fetch("scope")
+      stale = @user.mcp_servers.create!(**McpServer.gallery_attributes(:gmail), name: "read_only", oauth_scope: old_scope.split.first)
+      assert_equal "https://www.googleapis.com/auth/gmail.modify", Rack::Utils.parse_query(URI(stale.sign_in_url).query).fetch("scope")
     end
+  end
+
+  test "the Gmail value set to https://mail.google.com/ carries through to the consent address and the tools that change mail" do
+    full = "https://mail.google.com/"
+    gallery = DurableAssistants.config(:connectors, :gallery).deep_dup.tap { it[:gmail][:scope] = full }
+    with_setting(:connectors, :gallery, gallery) do
+      with_google_app do
+        serve_google
+        gmail = @user.mcp_servers.create!(name: "gmail", **McpServer.gallery_attributes(:gmail))
+        assert_equal full, Rack::Utils.parse_query(URI(gmail.sign_in_url).query).fetch("scope")
+
+        gmail.update!(oauth_tokens: { "access_token" => "full-access", "scope" => full })
+        assert_nil McpServer::Google.new(gmail).reconnect_refusal("archive_threads")
+        assert_nil McpServer::Google.new(gmail).reconnect_refusal("label_threads")
+      end
+    end
+  end
+
+  test "a Calendar gallery connector asks Google for its Calendar scopes, not all of Calendar" do
+    with_google_app do
+      serve_google("calendarmcp.googleapis.com")
+      calendar = @user.mcp_servers.create!(name: "calendar", **McpServer.gallery_attributes(:calendar))
+      query = Rack::Utils.parse_query(URI(calendar.sign_in_url).query)
+      assert_equal %w[ calendar.calendarlist.readonly calendar.events ].map { "https://www.googleapis.com/auth/#{it}" }, query.fetch("scope").split.sort
+      assert_equal [ "instance-id", "offline" ], query.values_at("client_id", "access_type")
+    end
+  end
+
+  test "a Drive gallery connector asks Google for all of Drive, and one signed in for only the app's files reconnects for it" do
+    full = "https://www.googleapis.com/auth/drive"
+    with_google_app do
+      serve_google("drivemcp.googleapis.com")
+      drive = @user.mcp_servers.create!(name: "drive", **McpServer.gallery_attributes(:drive))
+      assert_equal full, Rack::Utils.parse_query(URI(drive.sign_in_url).query).fetch("scope")
+
+      app_files = "https://www.googleapis.com/auth/drive.file"
+      old = @user.mcp_servers.create!(**McpServer.gallery_attributes(:drive), name: "old_drive", oauth_scope: app_files,
+        oauth_tokens: { "access_token" => "old-access", "scope" => app_files })
+      assert old.outgrown_scope?
+      assert_match(/\AReconnect Google Drive/, McpServer::Google.new(old).reconnect_refusal("edit_document"))
+      assert_nil McpServer::Google.new(old).reconnect_refusal("search_files"), "it keeps reading"
+      assert_equal full, Rack::Utils.parse_query(URI(old.sign_in_url).query).fetch("scope")
+      assert_equal app_files, old.reload.oauth_scope, "the scope it holds, until Google grants all of Drive"
+    end
+  end
+
+  test "a Drive on the person's own Google app, signed in for only its files, is never told to reconnect: its link would sign it in the same way" do
+    app_files = "https://www.googleapis.com/auth/drive.file"
+    own = @user.mcp_servers.create!(**McpServer.gallery_attributes(:drive), name: "own_drive", client_id: "my-google-app", oauth_scope: app_files,
+      oauth_tokens: { "access_token" => "own-access", "scope" => app_files })
+    assert_equal "my-google-app", own.reload.oauth_client["client_id"]
+    assert own.gallery.present?, "added from the gallery, on the person's own app"
+
+    assert_not own.outgrown_scope?
+    assert_nil McpServer::Google.new(own).reconnect_refusal("edit_document")
+    assert_nil McpServer::Google.new(own).reconnect_refusal("create_document")
   end
 
   test "the instance's app goes only to the server its gallery entry names" do
@@ -537,6 +676,18 @@ class McpServerTest < ActiveSupport::TestCase
   end
 
   private
+    def capture_errors
+      reported = []
+      subscriber = Struct.new(:events) do
+        def report(error, handled:, severity:, context:, source: nil) = events << { error:, handled:, severity:, context: }
+      end.new(reported)
+      Rails.error.subscribe(subscriber)
+      yield
+      reported
+    ensure
+      Rails.error.unsubscribe(subscriber)
+    end
+
     def with_google_app
       x = Rails.application.config.x
       saved, x.connectors = x.connectors, x.connectors.to_h.deep_merge(apps: { google: { client_id: "instance-id", client_secret: "instance-secret" } })
@@ -547,12 +698,12 @@ class McpServerTest < ActiveSupport::TestCase
 
     # Google's shape: the MCP server's metadata names accounts.google.com,
     # which publishes only an OpenID configuration and offers no registration.
-    def serve_google
-      stub_request(:post, "https://gmailmcp.googleapis.com/mcp/v1").to_return(status: 401,
-        headers: { "WWW-Authenticate" => %(Bearer resource_metadata="https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1") })
-      stub_request(:get, %r{\Ahttps://gmailmcp\.googleapis\.com/\.well-known/oauth-protected-resource}).to_return(
+    def serve_google(host = "gmailmcp.googleapis.com")
+      stub_request(:post, "https://#{host}/mcp/v1").to_return(status: 401,
+        headers: { "WWW-Authenticate" => %(Bearer resource_metadata="https://#{host}/.well-known/oauth-protected-resource/mcp/v1") })
+      stub_request(:get, %r{\Ahttps://#{Regexp.escape(host)}/\.well-known/oauth-protected-resource}).to_return(
         headers: { "Content-Type" => "application/json" },
-        body: { resource: "https://gmailmcp.googleapis.com/mcp/v1", authorization_servers: [ "https://accounts.google.com" ] }.to_json)
+        body: { resource: "https://#{host}/mcp/v1", authorization_servers: [ "https://accounts.google.com" ] }.to_json)
       stub_request(:get, "https://accounts.google.com/.well-known/oauth-authorization-server").to_return(status: 404)
       stub_request(:get, "https://accounts.google.com/.well-known/openid-configuration").to_return(
         headers: { "Content-Type" => "application/json" },

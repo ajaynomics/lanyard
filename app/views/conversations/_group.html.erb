@@ -1,12 +1,12 @@
 <%# One workspace in the agents list (Workspace::Group), in the index and beside a thread: its name, a link to its page,
     whose it is, how many cards wait there and its menu, then its agents' rows. Each group is live on its own
     workspace's stream, and keeps its rows in order by itself (sidebar_order_controller). -%>
-<%# locals: (group:, list: {}, current: nil) -%>
+<%# locals: (group:, list: {}, current: nil, current_helper: nil) -%>
 <% workspace = group.workspace %>
 <%= tag.section class: "agent-group", id: dom_id(workspace, :group), aria: { labelledby: dom_id(workspace, :group_title) },
       data: { controller: "reporting-tree native--context-menu", reporting_tree_url_value: conversations_path(list.merge(workspace_id: workspace.id)),
               native__context_menu_title_value: workspace.to_s } do %>
-  <%= turbo_stream_from workspace, :conversations, channel: WorkspaceStreamsChannel %>
+  <%= turbo_stream_from workspace, :conversations, channel: WorkspaceStreamsChannel, data: { replied: group.list_cursor } %>
   <%# In the phone app, holding the name or tapping ⋯ opens the menu as the app's own sheet (native--context-menu). -%>
   <h2 class="agent-group__title" id="<%= dom_id(workspace, :group_title) %>" data-action="<%= context_menu_hold %>">
     <% own_list = list.key?(:lens) && workspace.personal? %>
@@ -32,7 +32,7 @@
       <% if workspace.invites_from?(Current.user) %>
         <%= link_to "Invite people…", workspace_path(workspace, anchor: "invitations_title"), class: "button", data: item %>
       <% end %>
-      <% if workspace.owner == Current.user %>
+      <% if workspace.owned_by?(Current.user) %>
         <%= link_to "Rename", edit_workspace_path(workspace), class: "button", data: item %>
       <% end %>
       <%= link_to "Workspace settings", workspace_path(workspace), class: "button", data: item %>
@@ -42,6 +42,6 @@
   <%= tag.div id: dom_id(workspace, :tree_revision), hidden: true %>
   <div class="conversation-list" data-controller="sidebar-order" data-action="<%= sidebar_order_actions %>"
        data-sidebar-order-sorted-value="<%= group.sorted? %>">
-    <%= render "conversations/tree", group: group, list: list, current: current %>
+    <%= render "conversations/tree", group: group, list: list, current: current, current_helper: current_helper %>
   </div>
 <% end %>

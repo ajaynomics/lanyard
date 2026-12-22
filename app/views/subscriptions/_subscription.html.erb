@@ -13,7 +13,7 @@
                     "Uses the sign-in of #{subscription.lender || "another install"}, which can’t be reached or is signed out. Agents on its models can’t run until it is back." %>
               Sign in or out there.
             <% elsif subscription.connected? %>
-              <% if subscription.expires_at %>The sign-in renews itself after <%= l subscription.expires_at, format: :short %>.<% end %>
+              <% if subscription.signed_in_label %><%= subscription.signed_in_label %>. <% end %><% if subscription.expires_at %>The sign-in renews itself after <%= l subscription.expires_at, format: :short %>.<% end %>
             <% elsif subscription.sealed_elsewhere? %>
               The saved sign-in can’t be opened: this install’s name or vault scope changed since. Sign in again.
             <% elsif subscription.reconnect_required? %>
@@ -61,9 +61,12 @@
       <ol class="steps">
         <li>
           <% if subscription.authorization_url %>
-            <%= link_to "Open #{subscription.service}'s sign-in page", subscription.authorization_url, target: "_blank", rel: "noopener noreferrer", class: "button" %>, sign in with the subscription’s account, and approve.
+            <%= link_to subscription.sign_in_link_label, subscription.authorization_url, target: "_blank", rel: "noopener noreferrer", class: "button" %>, sign in with the subscription’s account, and approve.
           <% else %>
             Sign in on the <%= subscription.service %> page you opened, and approve. Lost it? Start again below.
+          <% end %>
+          <% if (terms = subscription.terms) %>
+            <p class="muted"><%= terms[:notice] %> <%= link_to terms[:label], terms[:url], target: "_blank", rel: "noopener noreferrer" %>.</p>
           <% end %>
         </li>
         <li>
@@ -88,7 +91,7 @@
     <% end %>
     <% unless subscription.authorization_url || subscription.borrowed? %>
       <div class="page__actions">
-        <%= button_to (subscription.connected? ? "Sign in again" : pending ? "Start again" : "Connect #{subscription.service}"), subscription_login_path(subscription),
+        <%= button_to (subscription.connected? ? "Sign in again" : pending ? "Start again" : subscription.login_label), subscription_login_path(subscription),
               params: { version: subscription.version }, class: "button", data: { turbo: false } %>
         <% if subscription.connected? %>
           <%= button_to "Disconnect", subscription_path(subscription), method: :delete, params: { version: subscription.version },

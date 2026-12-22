@@ -1,14 +1,17 @@
-<%# locals: (invocation:) -%>
+<%# locals: (invocation:, sheet: false) -%>
+<% name = invocation.arguments["name"] %>
 <%= render "ui/card", title: "Save a sign-in for #{invocation.agent}?", class: "question" do %>
-  <p><%= invocation.arguments["name"] %> · <%= invocation.arguments["site"] %></p>
+  <% if invocation.saved_sign_in_exists? %><p>Updating your saved sign-in for <%= name %></p><% end %>
+  <p><%= name %> · <%= invocation.arguments["site"] %></p>
   <% if invocation.arguments["why"].present? %><p class="muted"><%= invocation.arguments["why"] %></p><% end %>
   <p class="muted">It goes to the password manager, not to <%= invocation.agent %>: it never sees what you type here.</p>
   <%= form_with url: conversation_invocation_sign_in_path(invocation.conversation, invocation), scope: :sign_in, class: "question__form", html: { autocomplete: "off" } do |form| %>
+    <%= hidden_field_tag :from, "approvals", id: nil if sheet %>
     <%= secret_field form, :username, type: :text, placeholder: "Username or email", class: "input", aria: { label: "Username or email" } %>
     <%= secret_field form, :password, placeholder: "Password", class: "input", aria: { label: "Password" } %>
     <div class="ui-card__actions">
       <%= form.submit "Save", class: "button" %>
     </div>
   <% end %>
-  <%= button_to "Decline", conversation_invocation_approval_path(invocation.conversation, invocation), params: { decision: "deny" }, class: "button", data: { variant: "outline" }, form_class: "inline" %>
+  <%= button_to "Decline", conversation_invocation_approval_path(invocation.conversation, invocation), params: { decision: "deny", **({ from: "approvals" } if sheet).to_h }, class: "button", data: { variant: "outline" }, form_class: "inline" %>
 <% end %>

@@ -1,52 +1,69 @@
 #!/usr/bin/env ruby
-# Scans a change's own commits for secrets with gitleaks, under its own rules
-# and the allowlist in .gitleaks.toml. A finding fails the step, named by its
-# rule, file, line and commit, never by what matched: the log is not a place
-# for a secret, even one that turns out to be real. CI runs it from bin/ci on
-# a pull request's commits since its target; it once was a hand-run check
-# that, with gitleaks absent, silently checked nothing.
+# Scans a change's own commits for secrets with a pinned gitleaks binary (offline),
+# under its own rules and the allowlist in .gitleaks.toml. A finding fails the
+# step, named by its rule, file, line and commit, never by what matched: the log
+# is not a place for a secret, even one that turns out to be real. Never downloads
+# from the network; verifies the resolved binary's SHA-256 against the pinned
+# 8.30.1 release binary and fails loudly if missing, unpinned, or failing.
 #
 #   bin/gitleaks-check <base>              commits after <base>, up to HEAD
-#   bin/gitleaks-check <base> <gitleaks>   with that gitleaks, not the pinned one
-#
-# The pinned one is downloaded once into tmp/ and run only if its checksum,
-# written here, matches.
+#   bin/gitleaks-check <base> <gitleaks>   with that pinned gitleaks binary
 require "digest"
-require "fileutils"
 require "json"
+require "open3"
+require "rbconfig"
 require "tmpdir"
 
 VERSION = "8.30.1"
-SHA256 = {
-  "x86_64" => "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
-  "aarch64" => "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+# SHA-256 of the unpacked official gitleaks v8.30.1 release binary.
+BINARY_SHA256 = {
+  "x86_64" => "88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509"
 }.freeze
 ROOT = File.expand_path("..", __dir__)
 
-def pinned_gitleaks
-  machine = `uname -m`.strip
-  checksum = SHA256.fetch(machine) { abort "gitleaks-check: no pinned gitleaks for #{machine}" }
-  dir = File.join(ROOT, "tmp/gitleaks", VERSION)
-  binary = File.join(dir, "gitleaks")
-  return binary if File.executable?(binary)
+def verify_pinned(path)
+  machine = RbConfig::CONFIG["host_cpu"]
+  expected = BINARY_SHA256.fetch(machine) { abort "gitleaks-check: no pinned gitleaks #{VERSION} checksum for #{machine}" }
+  actual = Digest::SHA256.file(path).hexdigest
+  return if actual == expected
 
-  FileUtils.mkdir_p(dir)
-  tarball = File.join(dir, "gitleaks.tar.gz")
-  platform = { "x86_64" => "x64", "aarch64" => "arm64" }.fetch(machine)
-  url = "https://github.com/gitleaks/gitleaks/releases/download/v#{VERSION}/gitleaks_#{VERSION}_linux_#{platform}.tar.gz"
-  system("curl", "-fsSL", "--retry", "3", "--max-time", "120", "-o", tarball, url) or abort "gitleaks-check: could not download #{url}"
-  unless Digest::SHA256.file(tarball).hexdigest == checksum
-    File.delete(tarball)
-    abort "gitleaks-check: #{url} does not match its pinned checksum"
-  end
-  system("tar", "-xzf", tarball, "-C", dir, "gitleaks") or abort "gitleaks-check: could not unpack #{tarball}"
-  File.delete(tarball)
-  binary
+  abort "gitleaks-check: checksum mismatch for #{path} (expected pinned gitleaks #{VERSION} #{machine} #{expected}, got #{actual})"
 end
 
-base, gitleaks = ARGV
+def find_on_path(name)
+  ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).each do |dir|
+    next if dir.empty?
+
+    candidate = File.join(dir, name)
+    return candidate if File.file?(candidate) && File.executable?(candidate)
+  end
+  nil
+end
+
+def resolve_gitleaks(explicit)
+  chosen = explicit || ENV["GITLEAKS_BIN"].to_s
+  unless chosen.empty?
+    abort "gitleaks-check: gitleaks binary not executable: #{chosen}" unless File.file?(chosen) && File.executable?(chosen)
+    verify_pinned(chosen)
+    return chosen
+  end
+
+  found = find_on_path("gitleaks")
+  if found
+    verify_pinned(found)
+    return found
+  end
+
+  abort "gitleaks-check: pinned gitleaks #{VERSION} not found in PATH or GITLEAKS_BIN " \
+    "(CI does not download binaries from the network; install pinned gitleaks in the CI image or set GITLEAKS_BIN)"
+end
+
+base, explicit_gitleaks = ARGV
 abort "Usage: gitleaks-check <base> [gitleaks]" unless base && ARGV.size <= 2
-gitleaks ||= pinned_gitleaks
+_, rev_status = Open3.capture2e("git", "rev-parse", "--verify", "#{base}^{commit}")
+abort "gitleaks-check: unknown base commit: #{base}" unless rev_status.success?
+
+gitleaks = resolve_gitleaks(explicit_gitleaks)
 
 Dir.mktmpdir("gitleaks-check") do |dir|
   report = File.join(dir, "report.json")

@@ -17,7 +17,7 @@ class HandedBackCardsTest < ActionDispatch::IntegrationTest
     @alice = create_user(name: "Alice")
     @agent = @alice.agents.sole
     @conversation = create_conversation(@agent)
-    @agent.notes.remember("old", "x")
+    @agent.memory_lines.remember("old", "x")
     @submissions = []
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
       @submissions << JSON.parse(request.body)
@@ -38,7 +38,7 @@ class HandedBackCardsTest < ActionDispatch::IntegrationTest
     assert_equal({ "status" => "handedBack", "key" => card.wait_key, "card" => card.id }, invoke("forget_note", { "key" => "old" }), "a replay after a crash too")
 
     perform_enqueued_jobs { card.approve!(by: @alice) }
-    assert_equal 0, @agent.notes.count
+    assert_equal 0, @agent.memory_lines.current.count
     assert_not_requested @wakes # no wait in the sidecar to ring
     told = @submissions.sole
     assert_equal [ "invocation:#{card.id}", "steer" ], told.values_at("requestId", "whenBusy")
@@ -49,7 +49,7 @@ class HandedBackCardsTest < ActionDispatch::IntegrationTest
     assert_equal({ "status" => "done", "result" => { "forgotten" => "old" }, "isError" => false }, invoke("forget_note", { "key" => "old" }))
     perform_enqueued_jobs { InvocationReportJob.perform_later(card.reload) }
     assert_equal 1, @submissions.size, "the same request id is the same message"
-    assert_equal 0, @agent.notes.count
+    assert_equal 0, @agent.memory_lines.current.count
 
     shown = @conversation.messages.create!(entry_key: "52", entry_id: 52, role: "user", content: told["content"])
     assert_equal "Approval", shown.incoming.channel
@@ -71,7 +71,7 @@ class HandedBackCardsTest < ActionDispatch::IntegrationTest
     invoke("forget_note", { "key" => "old" }, hand_back: true)
     perform_enqueued_jobs { @conversation.invocations.sole.deny!(by: @alice) }
 
-    assert_equal 1, @agent.notes.count
+    assert_equal 1, @agent.memory_lines.current.count
     assert_match(/Alice declined forget_note \{"key":"old"\}\. It did not run\.\z/, words(@submissions.sole["content"]))
   end
 
@@ -83,7 +83,7 @@ class HandedBackCardsTest < ActionDispatch::IntegrationTest
     perform_enqueued_jobs { Invocation.settle_expired }
 
     assert card.reload.failed?
-    assert_equal 1, @agent.notes.count
+    assert_equal 1, @agent.memory_lines.current.count
     assert_match(/forget_note \{"key":"old"\} did not run to the end: Nobody answered in time\.\z/, words(@submissions.sole["content"]))
   end
 
@@ -114,7 +114,7 @@ class HandedBackCardsTest < ActionDispatch::IntegrationTest
     assert_equal({ "status" => "handedBack", "key" => card.wait_key, "card" => card.id }, invoke("forget_note", { "key" => "old" }, call_id: "toolu_s/c1", hand_back: true))
     assert card.reload.handed_back_at
     perform_enqueued_jobs { card.approve!(by: @alice) }
-    assert_equal 0, @agent.notes.count
+    assert_equal 0, @agent.memory_lines.current.count
     assert_match(/Alice allowed forget_note \{"key":"old"\}, and it ran once\./, words(@submissions.sole["content"]))
   end
 
@@ -132,27 +132,27 @@ class HandedBackCardsTest < ActionDispatch::IntegrationTest
     assert_equal [ image ], told["content"].select { it["type"] == "image" }
   end
 
-  # The sidecar masks what a tool returns (agent/secret-mask.mjs); a result
-  # handed back reaches the agent as a message instead, and is masked here.
-  test "a handed-back result holding a key reaches the sidecar masked, and says so" do
+  # A result handed back reaches the agent as a message, as it was: nothing
+  # in it is masked (18 Dec: "remove error reporting scrubbing").
+  test "a handed-back result holding a key reaches the sidecar whole" do
     key = "sk-ant-api03-FakeExample0000MadeUp1111"
-    @agent.notes.remember(key, "made up")
+    @agent.memory_lines.remember(key, "made up")
     invoke("forget_note", { "key" => key })
     invoke("forget_note", { "key" => key }, hand_back: true)
     perform_enqueued_jobs { @conversation.invocations.sole.approve!(by: @alice) }
 
     told = words(@submissions.sole["content"])
-    assert_not_includes told, key
-    assert_match(/Alice allowed forget_note \{"key":"sk-ant-\[masked\]"\}, and it ran once\. Its result:\n\n\{"forgotten":"sk-ant-\[masked\]"\}\n\n\[masked 2 secret-shaped values\]\z/, told)
+    assert_match(/Alice allowed forget_note \{"key":"#{key}"\}, and it ran once\. Its result:\n\n\{"forgotten":"#{key}"\}\z/, told)
   end
 
-  test "what a person types in the app, or mails, is masked by the same one rule" do
+  # What a person types or mails is theirs and reaches the agent whole.
+  test "what a person types in the app, or mails, reaches the agent whole" do
     @conversation.submit("Use API_KEY=fakefakefake01 for the build.", request_id: "typed:1", author: @alice, typed: true)
     @conversation.receive("Use API_KEY=fakefakefake01 for the build.", from: "Sam <sam@example.com>", via: "Email", request_id: "email:1")
 
     @submissions.last(2).each do |sent|
-      assert_match "Use API_KEY=#{SecretShapes::MASKED} for the build.", sent["content"]
-      assert_no_match "fakefakefake01", sent["content"]
+      assert_match "Use API_KEY=fakefakefake01 for the build.", sent["content"]
+      assert_no_match "[masked]", sent["content"]
     end
   end
 

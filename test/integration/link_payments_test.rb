@@ -11,7 +11,7 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
   include ActiveJob::TestHelper
 
-  NUMBER = "4000056655665556" # gitleaks:allow (a test card)
+  NUMBER = "4000056655665556"
   # Letters, not digits: a made-up CVC that no timestamp or id in the log can contain by chance.
   CVC = "cvc-xq"
   API = DurableAssistants::Link::API
@@ -72,7 +72,11 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
     post settings_wallet_path
     follow_redirect!
     assert_select "#wallet_sign_in", text: /apple-banana/
-    assert_requested(:post, "#{SIGN_IN}/device/code") { it.body.include?("client_id=lwlpk_example") && it.body.include?("connection_label=Lanyard") }
+    assert_select "#wallet_sign_in a[href=?]", "https://app.link.com/device/setup?code=apple-banana", count: 1
+    assert_requested(:post, "#{SIGN_IN}/device/code", headers: { "Accept" => "application/json" }) do
+      form = URI.decode_www_form(it.body).to_h
+      form.values_at("client_id", "connection_label", "scope") == [ "lwlpk_example", "Lanyard", DurableAssistants::Link::SCOPE ]
+    end
 
     patch settings_wallet_path
     follow_redirect!
@@ -135,7 +139,29 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
     post settings_wallet_path
     follow_redirect!
     assert_select "#wallet_sign_in", text: /cherry-date/
+    assert_select "#wallet_sign_in a[href=?]", "https://app.link.com/device/setup", count: 1
     assert_equal "dev-2", @alice.reload.link_session["device_code"]
+  end
+
+  test "an install that names no client or test mode shows Link its own name and asks for real cards" do
+    Rails.application.config.x.link = { client_id: "lwlpk_example" }
+    @alice.update!(link_session: nil)
+    stub_request(:post, "#{SIGN_IN}/device/code").to_return(json(device_code: "dev-1", user_code: "apple-banana", expires_in: 600,
+      verification_uri: "https://app.link.com/device/setup"))
+    sign_in_as @alice
+
+    post settings_wallet_path
+    assert_requested(:post, "#{SIGN_IN}/device/code") { URI.decode_www_form(it.body).to_h["connection_label"] == DurableAssistants.config(:app, :name) }
+
+    @alice.update!(link_session: { "access_token" => "access-1", "refresh_token" => "refresh-1", "expires_at" => 2.days.from_now.to_i,
+      "connected_at" => Time.current.to_i })
+    stub_link("pending_approval")
+    invoke
+    payment = @conversation.invocations.sole.payment_request
+    2.times { payment.advance }
+    assert_equal false, @sent.sole["test"]
+    assert_requested(:post, "#{API}/spend_requests", headers: { "Authorization" => "Bearer access-1", "Accept" => "application/json" })
+    assert_requested(:get, "#{API}/spend_requests/lsrq_1", headers: { "Authorization" => "Bearer access-1" }) { it.body.blank? }
   end
 
   test "Start again after Link turned the phrase down starts a new sign-in, and Link out of reach drops nothing" do
@@ -152,7 +178,11 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
 
     @alice.update!(link_session: waiting)
     stub_request(:post, "#{SIGN_IN}/device/token").to_timeout
-    post settings_wallet_path
+    report = assert_error_reported(RuntimeError) { post settings_wallet_path }
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Link::Error"
+    assert_equal @alice.id, report.context[:user_id]
+    assert_not_includes report.inspect, "dev-1"
     follow_redirect!
     assert_select ".flash[role=alert]", text: /Couldn't reach Link/
     assert_equal "dev-1", @alice.reload.link_session["device_code"]
@@ -176,6 +206,39 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
     patch settings_wallet_path
 
     assert_requested revoke
+    assert_equal "refresh-other", @alice.reload.link_session["refresh_token"]
+  end
+
+  test "a failed Link revoke on disconnect reports to Rails.error, alerts the person, and keeps the wallet connected" do
+    stub_request(:post, "#{SIGN_IN}/device/revoke").to_return(json({ error: "unavailable" }, http: 503))
+    sign_in_as @alice
+
+    assert_error_reported(DurableAssistants::Link::Error) do
+      delete settings_wallet_path
+    end
+    follow_redirect!
+    assert_select ".flash[role=alert]"
+    assert @alice.reload.wallet_connected?, "wallet stays connected locally when Link failed to revoke"
+    assert_equal "refresh-1", @alice.link_session["refresh_token"]
+  end
+
+  test "a failed Link revoke on a surplus sign-in reports to Rails.error and does not report success" do
+    @alice.update!(link_session: { "device_code" => "dev-1", "phrase" => "apple-banana", "url" => "https://app.link.com/device/setup",
+      "expires_at" => 10.minutes.from_now.to_i })
+    alice = @alice
+    stub_request(:post, "#{SIGN_IN}/device/token").to_return do
+      alice.class.find(alice.id).update!(link_session: { "access_token" => "access-other", "refresh_token" => "refresh-other",
+        "expires_at" => 1.hour.from_now.to_i, "connected_at" => Time.current.to_i })
+      json(access_token: "access-2", refresh_token: "refresh-2", expires_in: 3600)
+    end
+    stub_request(:post, "#{SIGN_IN}/device/revoke").with(body: hash_including("token" => "refresh-2")).to_return(json({ error: "unavailable" }, http: 503))
+    sign_in_as @alice
+
+    assert_error_reported(DurableAssistants::Link::Error) do
+      patch settings_wallet_path
+    end
+    follow_redirect!
+    assert_select ".flash[role=alert]"
     assert_equal "refresh-other", @alice.reload.link_session["refresh_token"]
   end
 
@@ -228,10 +291,8 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
 
   test "it waits for Link even where the install approves everything, and is never offered Always" do
     stub_link
-    with_setting(:app, :approve_everything, true) do
-      with_setting(:app, :approvals, "allow") do
-        assert_equal "waiting", invoke["status"]
-      end
+    with_setting(:app, :approvals, "everything") do
+      assert_equal "waiting", invoke["status"]
     end
     assert_empty @conversation.invocations.sole.always_choices
     assert_nil @conversation.invocations.sole.approval
@@ -283,6 +344,28 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "the card shows the amount in its currency, the card as Link names it, and a failure as one sentence" do
+    stub_link
+    invoke
+    invocation = @conversation.invocations.sole
+    payment = invocation.payment_request
+    shown = ->(**columns) do
+      payment.update_columns(columns)
+      html = Nokogiri::HTML5.fragment(ApplicationController.render(partial: "invocations/invocation", locals: { invocation: invocation.reload }))
+      [ html.at_css(".payment .ui-card__title").text, html.at_css(".payment__status").text.squish, html.css(".payment dd").map { it.text.squish } ]
+    end
+
+    title, _, fields = shown.(state: "paid", amount: 2450, currency: "jpy", card_brand: "visa", card_last4: "4242")
+    assert_equal "Paid 2,450 JPY to Corner Books", title, "yen has no minor unit"
+    assert_includes fields, "Visa ending 4242"
+    assert_equal "Paid $24.50 to Corner Books", shown.(currency: "USD").first, "the currency in any case"
+    assert_includes shown.(card_brand: nil).last, "Card ending 4242", "a card Link gives no brand for"
+    assert_not shown.(card_last4: nil).last.any? { it.include?("ending") }, "no card before Link gives one"
+
+    assert_equal "Link refused it.", shown.(state: "failed", failure: nil)[1], "a failure Link gave no words for"
+    assert_equal "Declined by the bank.", shown.(failure: "Declined by the bank.")[1], "a sentence keeps its own stop"
+  end
+
   test "not approved within Link's 30 minutes, it is closed at Link and the call says nothing was paid" do
     stub_link("pending_approval")
     invoke
@@ -295,6 +378,160 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
     assert_requested :post, "#{API}/spend_requests/lsrq_1/cancel"
     assert @conversation.invocations.sole.failed?
     assert_match "within 30 minutes", @conversation.invocations.sole.error
+  end
+
+  test "when Link fails to close an expired or failed card, close! reports to Rails.error and leaves the request open to retry" do
+    stub_link("pending_approval")
+    invoke
+    payment = @conversation.invocations.sole.payment_request
+    payment.advance
+    stub_request(:post, "#{API}/spend_requests/lsrq_1/cancel").to_return(json({ error: { code: "unavailable" } }, http: 503))
+
+    travel 31.minutes do
+      assert_error_reported(DurableAssistants::Link::Error) do
+        assert_equal PaymentRequest::WATCH_EVERY, payment.advance
+      end
+      assert payment.reload.waiting?, "stays open while Link still holds the card"
+      assert @conversation.invocations.sole.answerable?, "call is not settled as closed until Link closes it"
+
+      stub_request(:post, "#{API}/spend_requests/lsrq_1/cancel").to_return(json(status: "canceled"))
+      assert_nil payment.advance
+      assert payment.reload.expired?
+      assert @conversation.invocations.sole.failed?
+    end
+
+    stub_link("approved", { "status" => "approved", "payment_status_details" => { "outcome" => "failure", "decline_code" => "insufficient_funds" } }, id: "lsrq_2")
+    invoke(call_id: "toolu_2")
+    failed = @conversation.invocations.find_by!(call_id: "toolu_2").payment_request
+    2.times { failed.advance }
+    stub_request(:post, "#{API}/spend_requests/lsrq_2/cancel").to_return(json({ error: { code: "unavailable" } }, http: 503))
+
+    assert_error_reported(DurableAssistants::Link::Error) do
+      assert_equal PaymentRequest::WATCH_EVERY, failed.advance
+    end
+    assert failed.reload.approved?, "approved card stays open while Link failed to close it"
+  end
+
+  test "when Link fails an unanswered request and also fails to close it, the waiting call stays unanswered until Link closes it" do
+    stub_link({ "status" => "failed", "status_details" => { "failed" => { "code" => "approval_error" } } })
+    stub_request(:post, "#{API}/spend_requests/lsrq_1/cancel").to_return(json({ error: { code: "unavailable" } }, http: 503))
+    invoke
+    payment = @conversation.invocations.sole.payment_request
+    payment.advance
+
+    assert_error_reported(DurableAssistants::Link::Error) do
+      assert_equal PaymentRequest::WATCH_EVERY, payment.advance
+    end
+    assert payment.reload.waiting?, "stays open while Link failed to close it"
+    assert @conversation.invocations.sole.reload.answerable?, "waiting call stays unanswered until close succeeds"
+
+    stub_request(:post, "#{API}/spend_requests/lsrq_1/cancel").to_return(json(status: "canceled"))
+    assert_nil payment.advance
+    assert payment.reload.failed?
+    assert @conversation.invocations.sole.reload.failed?
+    assert_equal "Link refused it (approval_error)", @conversation.invocations.sole.error
+  end
+
+  test "when Link already reports expired or canceled, the request settles and answers the call even when cancel is refused" do
+    stub_link("expired")
+    stub_request(:post, "#{API}/spend_requests/lsrq_1/cancel").to_return(json({ error: { code: "invalid_state" } }, http: 400))
+    invoke
+    payment = @conversation.invocations.sole.payment_request
+    payment.advance
+
+    assert_nil payment.advance
+    assert payment.reload.expired?
+    assert @conversation.invocations.sole.reload.failed?
+    assert_match "within 30 minutes", @conversation.invocations.sole.error
+    assert_not_requested :post, "#{API}/spend_requests/lsrq_1/cancel"
+
+    stub_link("approved", "canceled", id: "lsrq_2")
+    stub_request(:post, "#{API}/spend_requests/lsrq_2/cancel").to_return(json({ error: { code: "invalid_state" } }, http: 400))
+    invoke(call_id: "toolu_2")
+    approved = @conversation.invocations.find_by!(call_id: "toolu_2").payment_request
+    2.times { approved.advance }
+
+    assert_nil approved.advance
+    assert approved.reload.expired?
+    assert_not_requested :post, "#{API}/spend_requests/lsrq_2/cancel"
+  end
+
+  test "close retries stop after CLOSE_FOR on a dead token, settle truthfully, and answer the waiting call" do
+    stub_link("pending_approval")
+    invoke
+    payment = @conversation.invocations.sole.payment_request
+    payment.advance
+    @alice.update!(link_session: nil)
+
+    travel 31.minutes do
+      assert_error_reported(DurableAssistants::Link::Error) do
+        assert_equal PaymentRequest::WATCH_EVERY, payment.advance
+      end
+      assert payment.reload.waiting?
+      assert @conversation.invocations.sole.reload.answerable?
+    end
+
+    travel 31.minutes + PaymentRequest::CLOSE_FOR do
+      assert_error_reported(DurableAssistants::Link::Error) do
+        assert_nil payment.advance
+      end
+    end
+    assert payment.reload.failed?
+    assert_includes payment.failure, PaymentRequest::UNCLOSED
+    assert @conversation.invocations.sole.reload.failed?
+    assert_includes @conversation.invocations.sole.error, PaymentRequest::UNCLOSED
+  end
+
+  test "close retries stop after CLOSE_FOR on an uncloseable card and omit the closed claim on the card" do
+    stub_link("approved", "approved")
+    invoke
+    approved = @conversation.invocations.sole.payment_request
+    2.times { approved.advance }
+    stub_request(:post, "#{API}/spend_requests/lsrq_1/cancel").to_return(json({ error: { code: "unavailable" } }, http: 503))
+
+    travel PaymentRequest::CARD_LASTS + 1.minute do
+      assert_error_reported(DurableAssistants::Link::Error) do
+        assert_equal PaymentRequest::WATCH_EVERY, approved.advance
+      end
+      assert approved.reload.approved?
+    end
+
+    travel PaymentRequest::CARD_LASTS + PaymentRequest::CLOSE_FOR + 1.minute do
+      assert_error_reported(DurableAssistants::Link::Error) do
+        assert_nil approved.advance
+      end
+    end
+    assert approved.reload.failed?
+    assert_includes approved.failure, PaymentRequest::UNCLOSED
+    html = Nokogiri::HTML5.fragment(ApplicationController.render(partial: "invocations/invocation", locals: { invocation: approved.invocation.reload }))
+    status_text = html.at_css(".payment__status").text.squish
+    assert_includes status_text, PaymentRequest::UNCLOSED
+    assert_not_includes status_text, "The card is closed at Link."
+  end
+
+  test "a long Link decline message never pushes UNCLOSED past the 250-character limit" do
+    stub_link("approved", {
+      "status" => "approved",
+      "payment_status_details" => { "outcome" => "failure", "decline_code" => "card_declined" },
+      "status_details" => { "failed" => { "next_action" => { "display_message" => "d" * 300 } } }
+    })
+    invoke
+    approved = @conversation.invocations.sole.payment_request
+    2.times { approved.advance }
+    stub_request(:post, "#{API}/spend_requests/lsrq_1/cancel").to_return(json({ error: { code: "unavailable" } }, http: 503))
+
+    travel PaymentRequest::CARD_LASTS + PaymentRequest::CLOSE_FOR + 1.minute do
+      assert_error_reported(DurableAssistants::Link::Error) do
+        assert_nil approved.advance
+      end
+    end
+    assert approved.reload.failed?
+    assert_includes approved.failure, PaymentRequest::UNCLOSED
+    assert_operator approved.failure.length, :<=, 250
+    html = Nokogiri::HTML5.fragment(ApplicationController.render(partial: "invocations/invocation", locals: { invocation: approved.invocation.reload }))
+    status_text = html.at_css(".payment__status").text.squish
+    assert_includes status_text, PaymentRequest::UNCLOSED
+    assert_not_includes status_text, "The card is closed at Link."
   end
 
   test "declined in Link, the call is declined" do
@@ -371,6 +608,26 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
     assert_requested :post, "#{API}/spend_requests/lsrq_1/cancel"
   end
 
+  test "a Link failure when cancelling a payment reports without leaking tokens and warns the person" do
+    stub_link("pending_approval")
+    sign_in_as @alice
+    invoke
+    invocation = @conversation.invocations.sole
+    invocation.payment_request.advance
+    stub_request(:post, "#{API}/spend_requests/lsrq_1/cancel").to_return(json({ error: { code: "unavailable" } }, http: 503))
+
+    report = assert_error_reported(RuntimeError) do
+      delete conversation_invocation_payment_path(@conversation, invocation)
+    end
+
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Link::Error"
+    assert_equal invocation.id, report.context[:invocation_id]
+    [ "access-1", "refresh-1" ].each { assert_not_includes report.inspect, it }
+    assert_match "Couldn’t cancel it at Link", flash[:alert]
+    assert_not invocation.payment_request.reload.canceled?
+  end
+
   test "a card cancelled after the call ran can no longer be collected" do
     stub_link("approved")
     invoke
@@ -388,7 +645,12 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
   test "Link failing or answering too late leaves the card to collect again, once" do
     approve_card
     down = stub_request(:get, "#{API}/spend_requests/lsrq_1?include=card").to_return(json({ error: { code: "unavailable" } }, http: 503))
-    post "/agent/cards", params: redeem, headers: rails_bearer, as: :json
+    invocation = @conversation.invocations.sole
+    report = assert_error_reported(RuntimeError) { post "/agent/cards", params: redeem, headers: rails_bearer, as: :json }
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Link::Error"
+    assert_equal invocation.id, report.context[:invocation_id]
+    [ NUMBER, CVC, "access-1", "refresh-1" ].each { assert_not_includes report.inspect, it }
     assert_response :bad_gateway
     assert_not @conversation.invocations.sole.result.key?("filled"), "a failure spends nothing"
     remove_request_stub(down)
@@ -523,6 +785,90 @@ class LinkPaymentsTest < ActionDispatch::IntegrationTest
     stub_request(:post, "#{SIGN_IN}/device/token").to_return(json(access_token: "access-3", refresh_token: "refresh-3", expires_in: 3600))
     assert_equal "access-3", @alice.wallet_token
     assert_requested(:post, "#{SIGN_IN}/device/token") { it.body.include?("grant_type=refresh_token") && it.body.include?("refresh_token=refresh-1") }
+  end
+
+  test "advance reports Link::Error once on give-up or expiry with IDs only, never on retries" do
+    post_unavailable = stub_request(:post, "#{API}/spend_requests").to_return(json({ error: { code: "unavailable" } }, http: 503))
+    invoke
+    payment = @conversation.invocations.sole.payment_request
+    reports = capture_error_reports(DurableAssistants::Link::Error) { assert_nil payment.advance }
+    remove_request_stub(post_unavailable)
+    assert_equal 1, reports.size
+    assert reports.sole.handled
+    ctx = reports.sole.context.except(:rails, :job)
+    assert_equal({ payment_request_id: payment.id, invocation_id: payment.invocation_id, state: "requested" }, ctx)
+    [ "2450", "shop.example.com", "app.link.com", "lsrq_" ].each { |sensitive| assert_not_includes ctx.to_json, sensitive }
+
+    stub_link("pending_approval")
+    invoke(call_id: "toolu_waiting")
+    waiting = @conversation.invocations.find_by!(call_id: "toolu_waiting").payment_request
+    waiting.advance
+    stub_request(:get, "#{API}/spend_requests/lsrq_1").to_return(json({ error: { code: "unavailable" } }, http: 503))
+
+    retry_reports = capture_error_reports(DurableAssistants::Link::Error) do
+      2.times { assert_equal PaymentRequest::WATCH_EVERY, waiting.advance }
+    end
+    assert_empty retry_reports, "transient advance retries do not report on every retry"
+
+    expiry_reports = travel 31.minutes do
+      capture_error_reports(DurableAssistants::Link::Error) { assert_nil waiting.advance }
+    end
+    assert_equal 1, expiry_reports.size
+    assert expiry_reports.sole.handled
+    assert waiting.reload.expired?
+    ctx = expiry_reports.sole.context.except(:rails, :job)
+    assert_equal({ payment_request_id: waiting.id, invocation_id: waiting.invocation_id, state: "expired" }, ctx)
+    [ "2450", "shop.example.com", "app.link.com", "lsrq_1" ].each { |sensitive| assert_not_includes ctx.to_json, sensitive }
+    assert_empty capture_error_reports(DurableAssistants::Link::Error) { assert_nil waiting.advance }
+
+    stub_link("pending_approval", id: "lsrq_2")
+    invoke(call_id: "toolu_double")
+    both_fail = @conversation.invocations.find_by!(call_id: "toolu_double").payment_request
+    both_fail.advance
+    stub_request(:get, "#{API}/spend_requests/lsrq_2").to_return(json({ error: { code: "unavailable" } }, http: 503))
+    stub_request(:post, "#{API}/spend_requests/lsrq_2/cancel").to_return(json({ error: { code: "unavailable" } }, http: 503))
+    close_fail_reports = travel 31.minutes do
+      capture_error_reports(DurableAssistants::Link::Error) { assert_equal PaymentRequest::WATCH_EVERY, both_fail.advance }
+    end
+    assert_equal 1, close_fail_reports.size, "failed cancel inside close! reports once, not double-reported by advance"
+  end
+
+  test "invalid time strings fall back without swallowing unexpected parse errors" do
+    approve_card
+    payment = @conversation.invocations.sole.payment_request
+    kept_until = payment.card_valid_until
+    payment.filled!("number" => NUMBER, "valid_until" => "not-a-date")
+    assert_equal kept_until.to_i, payment.reload.card_valid_until.to_i
+
+    stub_request(:post, "#{API}/spend_requests").to_return(json(id: "lsrq_bad_time", status: "pending_approval", expires_at: "not-a-date"))
+    invoke(call_id: "toolu_bad_time")
+    bad_time = @conversation.invocations.find_by!(call_id: "toolu_bad_time").payment_request
+    assert_equal PaymentRequest::ASK_EVERY, bad_time.advance
+    assert_in_delta DurableAssistants::Link::APPROVE_WITHIN.from_now, bad_time.reload.expires_at, 5
+
+    stub_request(:post, "#{API}/spend_requests").to_return(json(id: "lsrq_int_time", status: "pending_approval", expires_at: 123))
+    invoke(call_id: "toolu_int_time")
+    int_time = @conversation.invocations.find_by!(call_id: "toolu_int_time").payment_request
+    assert_equal PaymentRequest::ASK_EVERY, int_time.advance
+    assert_in_delta DurableAssistants::Link::APPROVE_WITHIN.from_now, int_time.reload.expires_at, 5
+
+    orig_zone = Time.method(:zone)
+    broken_zone = orig_zone.call.dup
+    broken_zone.define_singleton_method(:parse) { |*| raise RuntimeError, "unexpected time parse bug" }
+    Time.define_singleton_method(:zone) { broken_zone }
+    begin
+      assert_raises(RuntimeError) { payment.filled!("number" => NUMBER, "valid_until" => "2030-01-01T00:00:00Z") }
+
+      stub_request(:post, "#{API}/spend_requests").to_return(json(id: "lsrq_boom_time", status: "pending_approval", expires_at: "2030-01-01T00:00:00Z"))
+      invoke(call_id: "toolu_boom_time")
+      boom = @conversation.invocations.find_by!(call_id: "toolu_boom_time").payment_request
+      assert_raises(RuntimeError) { boom.advance }
+    ensure
+      Time.define_singleton_method(:zone, orig_zone)
+    end
+
+    payment.filled!("number" => NUMBER, "valid_until" => 123)
+    assert_equal kept_until.to_i, payment.reload.card_valid_until.to_i
   end
 
   private

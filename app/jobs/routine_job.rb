@@ -9,10 +9,13 @@ class RoutineJob < ApplicationJob
       # Waiting on the person, or a run Rails can't vouch for yet, counts as busy too.
       next if routine.agent.conversation.status.in?(%w[ running waiting unknown ])
       next if routine.interrupts?
-      routine.run
-    rescue DurableAssistants::PiDurable::Client::Error, Conversation::Mismatch, Conversation::Submission::Refused => problem
-      # One agent that cannot be reached must not hold up the rest; it stays due.
+      PollingOutage.new("routine/#{routine.id}").ride_out([ DurableAssistants::PiDurable::Client::Error ]) do
+        routine.run
+      end
+    rescue Conversation::Mismatch, Conversation::Submission::Refused => problem
+      # One agent that cannot be reached must not hold up the rest; report at once.
       Rails.logger.warn("Routine #{routine.id} not run: #{problem.class.name}")
+      Rails.error.report(problem, handled: true, context: { routine_id: routine.id, agent_id: routine.agent_id })
     end
   end
 end

@@ -7,6 +7,7 @@ class Settings::WalletsController < ApplicationController
   before_action -> { head :not_found unless DurableAssistants::Link.configured? }
 
   rescue_from DurableAssistants::Link::Error do |error|
+    Rails.error.report(RuntimeError.new("Wallet Link request failed (#{error.class.name})"), handled: true, context: { user_id: Current.user&.id })
     redirect_to settings_wallet_path, alert: error.message, status: :see_other
   end
 

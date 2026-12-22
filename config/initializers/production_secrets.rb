@@ -1,3 +1,5 @@
+require "mail"
+
 # What production cannot boot without, listed once.
 #
 # Per-service configuration stays a config_for line in config/application.rb;
@@ -10,7 +12,9 @@
 # sign in. GlitchTip is optional: without a DSN errors stay in the logs
 # (config/initializers/glitchtip.rb). Web Push is optional too, but half of it
 # is a mistake: one VAPID key without the other, or keys with no subject, would
-# leave notifications silently off (config/web_push.yml).
+# leave notifications silently off (config/web_push.yml). When SMTP is set, the
+# install's own sender (app.mailer_from) must name a real domain, not @localhost,
+# or mail providers reject invitations and alerts at delivery time.
 # The check is a module of its own so test/config_test.rb can run it: the boot
 # never does in a test, and CI's production boot skips it.
 module ProductionSecrets
@@ -27,9 +31,22 @@ module ProductionSecrets
   def self.missing(config = Rails.application.config.x)
     started = REQUIRED_ONCE_STARTED.select { |service, (starts, _)| starts.any? { config.public_send(service)&.[](it).present? } }
     required = REQUIRED.merge(started.transform_values(&:last))
-    required.flat_map do |service, keys|
+    missing = required.flat_map do |service, keys|
       keys.select { config.public_send(service)&.[](it).blank? }.map { "config.x.#{service}.#{it} (see config/#{service}.yml)" }
     end
+    if config.mail&.[](:smtp_address).present? && !deliverable_sender?(config.app&.[](:mailer_from))
+      missing << "config.x.app.mailer_from (set APP__MAILER_FROM or MAIL__DOMAIN, not @localhost; see config/app.yml)"
+    end
+    missing
+  end
+
+  def self.deliverable_sender?(value)
+    return false if value.blank?
+
+    domain = Mail::Address.new(value.to_s).domain.to_s.downcase
+    domain.present? && domain != "localhost" && !domain.end_with?(".localhost")
+  rescue Mail::Field::ParseError
+    false
   end
 
   def self.check!(config = Rails.application.config.x)

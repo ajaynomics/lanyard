@@ -44,7 +44,7 @@ class TelegramBot < ApplicationRecord
     fresh = new_record?
     save! if fresh
     secret = self.class.generate_unique_secure_token(length: 32)
-    found = token
+    _, found = read_token
     me = DurableAssistants::Telegram.me(found)
     DurableAssistants::Telegram.set_webhook(found, url: webhook_url, secret: secret)
     update!(username: me["username"], webhook_secret: secret)
@@ -60,6 +60,7 @@ class TelegramBot < ApplicationRecord
     true
   rescue SignInError, DurableAssistants::Telegram::Error, DurableAssistants::Passbolt::Error => error
     Rails.logger.info "Telegram bot #{id} not told to stop posting: #{error.class.name}"
+    Rails.error.report(RuntimeError.new("Telegram bot #{id} could not disconnect (#{error.class.name})"), handled: true, context: { telegram_bot_id: id })
     false
   end
 
@@ -84,11 +85,11 @@ class TelegramBot < ApplicationRecord
     return if received.empty?
 
     hear(received.chat_id, received.chat_label)
-    messages.keep(received)
+    kept = messages.keep(received)
     reveal_send(received.chat_id, message["reply_to_message"])
     return unless received.to?(username)
 
-    agent.conversation.receive(received.text, from: "#{received.sender} in #{received.chat_name}", via: "Telegram",
+    agent.conversation.receive(received.text(message_id: kept.id), from: "#{received.sender} in #{received.chat_name}", via: "Telegram",
       answer: "To answer, use telegram_send with chat #{received.chat_id}; ending your turn does not answer.",
       sent_at: received.sent_at, request_id: "telegram:#{agent_id}:#{update["update_id"] || "#{received.chat_id}-#{message["message_id"]}"}",
       # Alone or in a group, the agent's own person, by the name Telegram
@@ -179,14 +180,32 @@ class TelegramBot < ApplicationRecord
 
     # Read from the vault for this one call. The entry must be saved for
     # Telegram's API, as a mail account's is for its server: a password
-    # shared with the agent for another site never goes to Telegram.
+    # shared with the agent for another site never goes to Telegram, and a
+    # token belonging to another bot is refused before anything is sent.
     def token
+      entry, found = read_token
+      raise SignInError, "#{vault_entry} has no saved bot username; reconnect the bot." if username.blank?
+      actual = Rails.cache.fetch(bot_username_cache_key(entry, found), expires_in: DurableAssistants::Passbolt::ENTRY_ID_KEPT, skip_nil: true) do
+        me = DurableAssistants::Telegram.me(found)
+        me["username"].to_s.presence if me.is_a?(Hash)
+      end
+      unless actual&.casecmp?(username)
+        raise SignInError, "#{vault_entry} belongs to #{actual ? "@#{actual}" : "an unknown bot"}, not @#{username}; fix the vault entry."
+      end
+      found
+    end
+
+    def read_token
       entry = DurableAssistants::Passbolt.sign_in_by_name(agent, vault_entry)
       raise SignInError, "#{vault_entry} is saved for #{entry.host || "no address"}, not #{DurableAssistants::Telegram::HOST}, so it is not sent there." unless
         entry.host == DurableAssistants::Telegram::HOST
       raise SignInError, "#{vault_entry} has no Telegram bot token as its password." unless DurableAssistants::Telegram.token?(entry.password)
-      entry.password
+      [ entry, entry.password ]
     rescue DurableAssistants::Passbolt::Error => error
       raise SignInError, error.message
+    end
+
+    def bot_username_cache_key(entry, found)
+      [ "telegram-bot-username", entry.id, Digest::SHA256.hexdigest(found) ]
     end
 end

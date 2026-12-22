@@ -11,8 +11,7 @@ class Agent::MailboxTest < ActiveSupport::TestCase
 
   API = "https://api.mxroute.com"
   DAV = "https://dav.mxroute.com"
-  MAIL_HOST = [ [ :mxroute, :server, "mail.example.net" ], [ :mxroute, :username, "example" ], [ :mxroute, :api_key, "synthetic-api-key-1" ], # gitleaks:allow
-    [ :mxroute, :caldav_url, "#{DAV}/%{address}/" ] ].freeze
+  MAIL_HOST = [ [ :mxroute, :server, "mail.example.net" ], [ :mxroute, :username, "example" ], [ :mxroute, :api_key, "example-test" ] ].freeze
 
   setup do
     @maya = create_user(name: "Maya").tap { it.update!(username: "maya") }
@@ -27,7 +26,7 @@ class Agent::MailboxTest < ActiveSupport::TestCase
   test "a new agent gets a mailbox of her own for her calendar, agent-<id>, with no forwarder, once" do
     agent = with_mail_host { perform_enqueued_jobs { @maya.start_agent("Robin") } }.reload
     login = "agent-#{agent.id}@agents.example"
-    headers = { "X-Server" => "mail.example.net", "X-Username" => "example", "X-Api-Key" => "synthetic-api-key-1" } # gitleaks:allow
+    headers = { "X-Server" => "mail.example.net", "X-Username" => "example", "X-Api-Key" => "example-test" }
 
     assert_equal [ [ :post, "/domains/agents.example/email-accounts" ] ], @calls.map { it.first(2) }, "one mailbox, no forwarder"
     assert_equal "agent-#{agent.id}", @calls.first.third["username"]
@@ -116,6 +115,25 @@ class Agent::MailboxTest < ActiveSupport::TestCase
     error = assert_raises(DurableAssistants::Caldav::Error) { caldav.send(:request, Net::HTTP::Get, "#{sam_home}calendar/secret.ics") }
     assert_match(/only its own calendars/, error.message)
     assert_not_requested :any, %r{#{Regexp.escape(sam_home)}}
+  end
+
+  test "a 200 response from the mail host with invalid JSON is refused, saves nothing, and reports without leaking the body" do
+    agent = @maya.start_agent("Robin")
+    stub_request(:post, "#{API}/domains/agents.example/email-accounts").to_return(
+      status: 200, headers: { "Content-Type" => "application/json" }, body: "{broken-canary-mxroute")
+
+    report = assert_error_reported(JSON::ParserError) do
+      assert_raises(Agent::Mailbox::Error) { with_mail_host { Agent::Mailbox.new(agent).create } }
+    end
+
+    assert_not agent.reload.own_mailbox?
+    assert_nil agent.mailbox_created_at
+    assert_nil agent.caldav_password
+    assert_not_requested @calendar
+    assert report.handled
+    assert_nil report.error.cause
+    assert_not_includes report.error.message, "broken-canary-mxroute"
+    assert_not_includes report.error.message, "example-test"
   end
 
   private

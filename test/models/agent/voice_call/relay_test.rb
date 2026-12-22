@@ -226,7 +226,9 @@ class Agent::VoiceCall::RelayTest < ActiveSupport::TestCase
     Sync do |task|
       collector = task.async do
         relay = Agent::VoiceCall::Relay.new(@call, report: @report)
-        @call.send(:listen, Struct.new(:api_key).new("fixture"), report: @report, relay:)
+        assert_error_reported(StandardError) do
+          @call.send(:listen, Struct.new(:api_key).new("fixture"), report: @report, relay:)
+        end
       ensure
         entered.enqueue(:finished)
       end
@@ -256,6 +258,14 @@ class Agent::VoiceCall::RelayTest < ActiveSupport::TestCase
     DurableAssistants::Live.define_singleton_method(:attach, attach) if attach
     Rails.logger.stop_broadcasting_to(listener) if listener
     allow_diagnostics_writes(db) if db
+  end
+
+  test "a sidecar failure while polling for a relay reply reports to Rails.error" do
+    stub_acceptance
+    stub_request(:get, @reply).with(query: hash_including({})).to_return(status: 503, body: { error: "unavailable" }.to_json)
+
+    Sync { assert_error_reported(DurableAssistants::PiDurable::Client::Error) { deliver_question } }
+    assert_equal Agent::VoiceCall::Relay::UNAVAILABLE, @sideband.sent.first.dig(:item, :output)
   end
 
   test "a UUID cannot replace an earlier attempt or move to another generation" do
@@ -463,15 +473,39 @@ class Agent::VoiceCall::RelayTest < ActiveSupport::TestCase
   end
 
   test "a request still in flight times out without resubmitting it" do
-    skip "Quarantined: a 0.25 s timing wait flakes on CI Postgres (red on 0b25691f, green on 83b78d5f); Voice is on hold (open items V1)"
     submission = stub_request(:post, @url).to_return(status: 202, body: { id: 7, status: "placed" }.to_json)
     stub_poll("placed") { diagnostics_for(reply: nil) }
     relay = Agent::VoiceCall::Relay.new(@call, report: @report, wait: 0.25)
-    relay.handle(question, @sideband)
+    # Slow DB write during conversation.receive (past the 0.25 s reply wait) must not
+    # expire the caller's wait before the submission is even sent (CI Postgres 0b25691f).
+    in_timeout, slowed = false, false
+    sideband = Class.new do
+      attr_reader :sent
+      def initialize(on_timeout) = (@sent = []; @on_timeout = on_timeout)
+      def write(event) = @sent << event
+      def async(&block)
+        on_timeout = @on_timeout
+        Sync do |task|
+          task.define_singleton_method(:with_timeout) { |_duration, &inner| on_timeout.call(&inner) }
+          block.call
+        end
+      end
+    end.new(->(&inner) { in_timeout = true; inner.call })
+    # Expire the reply wait on its first poll sleep instead of waiting in real time.
+    relay.define_singleton_method(:sleep) { |_| raise Async::TimeoutError }
+    slow_insert = ->(*, payload) do
+      next if slowed || !payload[:sql].to_s.include?("INSERT") || !payload[:sql].to_s.include?("conversation_submissions")
+      slowed = true
+      raise Async::TimeoutError if in_timeout
+    end
+    ActiveSupport::Notifications.subscribed(slow_insert, "sql.active_record") do
+      relay.handle(question, sideband)
+    end
     collect_diagnostics(relay)
 
+    assert slowed, "the submission insert ran"
     assert_requested submission, times: 1
-    assert_equal Agent::VoiceCall::Relay::NO_ANSWER, @sideband.sent.first.dig(:item, :output)
+    assert_equal Agent::VoiceCall::Relay::NO_ANSWER, sideband.sent.first.dig(:item, :output)
     assert_nil @report.reload.diagnostics
   end
 

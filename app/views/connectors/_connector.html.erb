@@ -67,9 +67,15 @@
         <%= form.email_field :expected_email, class: "input", size: 32, maxlength: 254, autocomplete: "off", required: true %>
         <div>
           <%= form.submit "Create Google sign-in link", class: "button" %>
-          <%= form.button "Text me this link", name: "delivery", value: "text", class: "button", data: { variant: "outline" } %>
+          <%# Only where the text would go (GoogleAccountStart.text_to); otherwise the link is there to copy. -%>
+          <% if GoogleAccountStart.text_to(connector, by: Current.user) %>
+            <%= form.button "Text me this link", name: "delivery", value: "text", class: "button", data: { variant: "outline" } %>
+          <% end %>
         </div>
       <% end %>
+    <% elsif GoogleAccountStart.unavailable_to?(connector, by: Current.user) %>
+      <%# The link can't be made only because the app can't be read: said, not hidden. -%>
+      <p class="flash" data-kind="alert"><%= GoogleAccountStart.unavailable_message %></p>
     <% end %>
     <% if GoogleAccountStart.may_bind_agent?(connector, by: Current.user) %>
       <%= form_with url: connector_google_account_start_path(connector), namespace: "#{dom_id(connector)}_grant", class: "field", data: { turbo: false } do |form| %>

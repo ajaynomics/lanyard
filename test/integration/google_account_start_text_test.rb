@@ -16,7 +16,7 @@ class GoogleAccountStartTextTest < ActionDispatch::IntegrationTest
     agent.update!(phone_number: sender)
     conversation = agent.conversation
     connector = workspace.mcp_servers.create!(user: person, name: "outside_gmail", conversation: conversation, enabled: false,
-      url: "https://gmailmcp.googleapis.com/mcp/v1", oauth_scope: "https://www.googleapis.com/auth/gmail.readonly",
+      url: "https://gmailmcp.googleapis.com/mcp/v1", oauth_scope: "https://www.googleapis.com/auth/gmail.modify",
       oauth_client: { "client_id" => "synthetic-client", "client_secret" => "synthetic-client-secret" })
     path = connector_google_account_start_path(connector)
     expected = "mailbox@example.com"
@@ -80,16 +80,100 @@ class GoogleAccountStartTextTest < ActionDispatch::IntegrationTest
     logger = ActiveSupport::Logger.new(output)
     previous = [ Rails.logger, ActionController::Base.logger, ActiveRecord::Base.logger ]
     Rails.logger = ActionController::Base.logger = ActiveRecord::Base.logger = logger
-    post path, params: text
+    report = assert_error_reported(RuntimeError) { post path, params: text }
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Voipms::Error"
+    assert_equal connector.id, report.context[:mcp_server_id]
     assert_response :service_unavailable
     assert_select "p", "We couldn’t confirm the text was sent. Check your phone before trying again."
     assert_not_includes response.body, failure.message
     assert_equal 2, sends.size
     [ sender, membership.phone_number, expected, sends.last.fetch(:body), failure.message ].each do |private_value|
       assert_not_includes output.string, private_value
+      assert_not_includes report.inspect, private_value
     end
   ensure
     carrier.define_singleton_method(:send_text, original) if original
     Rails.logger, ActionController::Base.logger, ActiveRecord::Base.logger = previous if previous
+  end
+  # 10DLC: a cell given with the texting box unticked is texted only its code and answers (Agent#text); the link stays to copy.
+  test "to a cell whose texting box wasn't ticked, the link isn't texted and stays to copy" do
+    person = create_user
+    workspace = Workspace.create!(name: "Text link workspace", voipms_vault_entry: "Synthetic carrier account")
+    workspace.memberships.create!(user: person, role: :owner, phone_number: "4165550102")
+    agent = person.start_agent("Sender", workspace: workspace)
+    agent.update!(phone_number: "4165550104")
+    ApprovalPhone.create!(user: person, agent: agent, number: "4165550102", confirmed_at: Time.current)
+    connector = workspace.mcp_servers.create!(user: person, name: "outside_gmail", conversation: agent.conversation, enabled: false,
+      url: "https://gmailmcp.googleapis.com/mcp/v1", oauth_scope: "https://www.googleapis.com/auth/gmail.modify",
+      oauth_client: { "client_id" => "synthetic-client", "client_secret" => "synthetic-client-secret" })
+    carrier, sends = DurableAssistants::Voipms, []
+    original = carrier.method(:send_text)
+    carrier.define_singleton_method(:send_text) { |**fields| sends << fields and 123 }
+
+    sign_in_via_ajent(subject: person.oidc_sub, email: person.email, name: person.name)
+    post connector_google_account_start_path(connector), params: { expected_email: "mailbox@example.com", delivery: "text" }
+    assert_response :unprocessable_content
+    assert_select "p", "Texting is not available for this link. You can copy it below."
+    assert css_select("#google-account-start-link").sole["value"].present?
+    assert_empty sends
+  ensure
+    carrier.define_singleton_method(:send_text, original) if original
+  end
+
+  test "an assistant who can't text offers no Text me this link, only the link to copy" do
+    person = create_user
+    owner = create_user(name: "Workspace Owner", email: "owner@example.com")
+    workspace = Workspace.create!(name: "No carrier workspace")
+    workspace.memberships.create!(user: owner, role: :owner, phone_number: "4165550101")
+    workspace.memberships.create!(user: person, role: :member, phone_number: "4165550102")
+    agent = person.start_agent("Sender", workspace: workspace)
+    agent.update!(phone_number: "4165550104")
+    assert_not agent.texts?, "no voip.ms account, on the install or the workspace"
+    conversation = agent.conversation
+    connector = workspace.mcp_servers.create!(user: person, name: "outside_gmail", conversation: conversation, enabled: false,
+      url: "https://gmailmcp.googleapis.com/mcp/v1", oauth_scope: "https://www.googleapis.com/auth/gmail.modify",
+      oauth_client: { "client_id" => "synthetic-client", "client_secret" => "synthetic-client-secret" })
+    path = connector_google_account_start_path(connector)
+
+    sign_in_via_ajent(subject: person.oidc_sub, email: person.email, name: person.name)
+    get conversation_connectors_path(conversation)
+
+    assert_select "form[action='#{path}'][method='post'] input[type=submit][value=?]", "Create Google sign-in link"
+    assert_select "button[name=delivery][value=text]", count: 0
+  end
+
+  # The button and the controller (text_link) keep one rule, the workspace's own voip.ms account.
+  test "an assistant who texts by Telnyx, or on the install's voip.ms, but not on her workspace's own account, offers no Text me this link" do
+    person = create_user
+    owner = create_user(name: "Workspace Owner", email: "owner@example.com")
+    workspace = Workspace.create!(name: "Install carrier workspace")
+    workspace.memberships.create!(user: owner, role: :owner, phone_number: "4165550101")
+    workspace.memberships.create!(user: person, role: :member, phone_number: "4165550102")
+    agent = person.start_agent("Sender", workspace: workspace)
+    agent.update!(phone_number: "4165550104")
+    conversation = agent.conversation
+    connector = workspace.mcp_servers.create!(user: person, name: "outside_gmail", conversation: conversation, enabled: false,
+      url: "https://gmailmcp.googleapis.com/mcp/v1", oauth_scope: "https://www.googleapis.com/auth/gmail.modify",
+      oauth_client: { "client_id" => "synthetic-client", "client_secret" => "synthetic-client-secret" })
+    path = connector_google_account_start_path(connector)
+    sign_in_via_ajent(subject: person.oidc_sub, email: person.email, name: person.name)
+
+    with_setting(:telnyx, :api_key, "SyntheticTelnyxKeyForTests") do
+      with_setting(:telnyx, :pool, [ "4165550104" ]) do
+        assert agent.texts?, "she texts by Telnyx"
+        get conversation_connectors_path(conversation)
+        assert_select "form[action='#{path}'][method='post'] input[type=submit][value=?]", "Create Google sign-in link"
+        assert_select "button[name=delivery][value=text]", count: 0
+      end
+    end
+
+    with_setting(:voipms, :username, "texts@example.com") do
+      with_setting(:voipms, :password, "synthetic-api-password") do
+        assert agent.texts?, "she texts on the install's voip.ms"
+        get conversation_connectors_path(conversation)
+        assert_select "button[name=delivery][value=text]", count: 0
+      end
+    end
   end
 end

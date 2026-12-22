@@ -14,7 +14,7 @@ class OfficeWaitingTest < ApplicationSystemTestCase
     @agent = @user.agents.sole
     @agent.workspace.update!(self_serve: true)
     @conversation = create_conversation(@agent)
-    ApprovalPhone.create!(user: @user, agent: @agent, number: "5555550100")
+    ApprovalPhone.create!(user: @user, agent: @agent, number: "4155550100")
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/[^/]+/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/[^/?]+(\?.*)?\z}).to_return(body: { status: "waiting" }.to_json)
   end

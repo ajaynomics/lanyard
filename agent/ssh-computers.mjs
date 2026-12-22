@@ -17,7 +17,7 @@
 // before keys were per person.
 import { join, posix } from 'node:path';
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, access } from 'node:fs/promises';
+import { mkdir, readFile, access, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { PassThrough, Writable } from 'node:stream';
 import { RemoteExecutionEnv, sshConnection, scanHostKey, acceptHostKey, HostKeyChangedError, openProcess } from '@earendil-works/pi-env';
@@ -86,6 +86,7 @@ export function keyringFiles(dir, keyring) {
 // `ssh`, for tests, is the program pi-env runs in its place.
 export function sshComputers({ dir, ssh, onLog } = {}) {
   if (!dir) throw new Error('ssh_dir_required');
+  const logError = onLog ?? (line => console.error(line));
   const ring = keyring => keyringFiles(dir, keyring);
   const target = ({ host, user, keyring, port }, { identityFile, knownHostsFile } = ring(keyring)) => {
     if (typeof host !== 'string' || !SSH_HOST.test(host) || typeof user !== 'string' || !SSH_USER.test(user) ||
@@ -98,7 +99,11 @@ export function sshComputers({ dir, ssh, onLog } = {}) {
     const { folder, identityFile } = ring(keyring);
     if (!made.has(keyring)) made.set(keyring, (async () => {
       await mkdir(folder, { recursive: true, mode: 0o700 });
-      try { await access(identityFile); } catch {
+      try { await access(identityFile); } catch (error) {
+        if (error.code !== 'ENOENT') {
+          logError(`ssh ${keyring} identity check failed: ${error.message}\n`);
+          throw error;
+        }
         await run('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'durable-assistants', '-f', identityFile]);
       }
     })().catch(error => { made.delete(keyring); throw error; }));
@@ -118,7 +123,16 @@ export function sshComputers({ dir, ssh, onLog } = {}) {
     async hostKey(where) {
       const at = target(where);
       let trusted = '';
-      try { trusted = await run('ssh-keygen', ['-l', '-F', at.hostKeyAlias, '-f', at.knownHostsFile]); } catch {}
+      try {
+        const info = await stat(at.knownHostsFile);
+        if (!info.isFile()) throw Object.assign(new Error('known_hosts is not a regular file'), { code: 'EISDIR' });
+        trusted = await run('ssh-keygen', ['-l', '-F', at.hostKeyAlias, '-f', at.knownHostsFile]);
+      } catch (error) {
+        if (error.code !== 'ENOENT' && error.message !== 'ssh-keygen exited 1') {
+          logError(`ssh ${where.keyring} hostKey lookup failed (${at.hostKeyAlias}): ${error.message}\n`);
+          throw error;
+        }
+      }
       const fingerprints = trusted.split('\n').filter(line => line.trim() && !line.startsWith('#'))
         .map(line => line.trim().split(/\s+/).find(part => part.startsWith('SHA256:'))).filter(Boolean);
       if (fingerprints.length) return { trusted: true, fingerprints };

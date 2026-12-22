@@ -23,6 +23,7 @@ class Workspace < ApplicationRecord
   has_many :conversations, through: :agents, source: :conversations
   has_many :payment_requests, through: :conversations
   has_many :invocations, through: :conversations
+  has_many :outbound_calls, through: :invocations
   has_many :messages, through: :conversations
   has_many :helpers, through: :conversations
   has_many :workflow_runs, through: :conversations
@@ -114,12 +115,16 @@ class Workspace < ApplicationRecord
   validates :name, presence: true, unless: :personal?
   validates :name, length: { maximum: 100 }
 
-  # A self-serve workspace's model spend this UTC month (ModelUsage#cost, the
-  # catalogue's estimate) at or over APP__SELF_SERVE_MONTHLY_COST_CENTS. Asked
-  # afresh each time, so the new month frees it with nothing stored to undo.
-  def over_monthly_ceiling?
+  # A self-serve workspace's spend this UTC month at or over
+  # APP__SELF_SERVE_MONTHLY_COST_CENTS: its model spend (ModelUsage#cost, the
+  # catalogue's estimate) and its calls at cost (OutboundCall#cost_cents, at
+  # config/voice.yml's rates). Asked afresh each time, so
+  # the new month frees it with nothing stored to undo.
+  # at: as it stood then, from the spend recorded by then in that month.
+  def over_monthly_ceiling?(at: Time.current)
     return false unless self_serve? && (ceiling = DurableAssistants.config(:app, :self_serve_monthly_cost_cents))
-    model_usages.during(Time.current.utc.beginning_of_month..).sum(:cost) * 100 >= ceiling
+    month = at.utc.beginning_of_month..at
+    (model_usages.during(month).sum(:cost) * 100) + outbound_calls.where(created_at: month).cost_cents >= ceiling
   end
 
   # Its agents' Sprites, unless an agent sets its own (Computer#size).
@@ -140,6 +145,12 @@ class Workspace < ApplicationRecord
 
   def member?(user) = memberships.exists?(user: user)
 
+  # How many agents `user` may have here: the install's self-serve limit
+  # (APP__SELF_SERVE_AGENT_LIMIT), or nil, no limit, for a team, an admin, or
+  # an install that sets none. The cap on a new agent counts against it, and
+  # a starter told of New agent is one whose person may make another.
+  def agent_limit_for(user) = (DurableAssistants.config(:app, :self_serve_agent_limit) if self_serve? && !user&.admin?)
+
   # Whether a contact is a member's own address or number (Workspace::Membership#contacts).
   def member_contact?(contact) = contact.present? && memberships.includes(:user).any? { it.contacts.include?(contact) }
 
@@ -158,6 +169,13 @@ class Workspace < ApplicationRecord
 
   # Whether the person is its owner or one of its admins (Workspace::Membership#manages?).
   def managed_by?(person) = memberships.any? { it.user_id == person.id && it.manages? }
+
+  # Whether the person is its owner. Uses loaded memberships when present so
+  # the agents list answers without a query per workspace.
+  def owned_by?(person)
+    return false if person.nil?
+    memberships.loaded? ? memberships.any? { it.user_id == person.id && it.owner? } : owner == person
+  end
 
   # While the install lets anyone in, the invitations one person's own
   # approval emails out in a day, whichever workspaces they make them from:
@@ -180,6 +198,8 @@ class Workspace < ApplicationRecord
         invitation.accept(person)
       elsif admin || approves_while_open?(by)
         invitation.approve(by: by)
+      else
+        invitation.ask_admins
       end
     end
   end
@@ -217,12 +237,33 @@ class Workspace < ApplicationRecord
   # install's owner's in a workspace they are in.
   def turns_on_install_connectors?(user) = user == owner || (user.install_owner? && member?(user))
 
+  # The install's Concourse takes it in, through the install's caller: every workspace, but a self-serve one
+  # only on an open sign-up install, whose Concourse is its own. On a listed install a self-serve
+  # workspace is someone let in from its waitlist (Admission.self_serve?), and the Concourse is someone else's.
+  # Its organization (concourse_syncs?) and its concourse_ tools
+  # (Tool::Catalog.self_serve_off) both follow from this.
+  def concourse_member?
+    DurableAssistants::Concourse::Install.configured? && (!self_serve? || Admission.open_sign_up?)
+  end
+
+  # Its organization on Concourse follows its name, owner and members (ConcourseSyncJob),
+  # until its owner names a home, or none.
+  after_update_commit :sync_concourse, if: :saved_change_to_name?
+  def concourse_syncs? = !personal? && concourse_member? && concourse_home_named_at.nil?
+
+  def sync_concourse = (ConcourseSyncJob.perform_later(self) if concourse_syncs?)
+
+  # The install named its home and still keeps it: its agents join that organization (ConcourseEnrolJob)
+  # and move with it (Agent::Movable).
+  def concourse_kept? = concourse_home? && concourse_syncs?
+
   # Names the home network, or none. No identity that spoke stops: each one
-  # outside the new home is a bridge, approved by whoever named it.
-  def name_concourse_home(network, by:)
+  # outside the new home is a bridge, approved by whoever named it. A person
+  # naming it, or none, ends the install's keeping it (concourse_syncs?).
+  def name_concourse_home(network, by:, synced: false)
     speaking = concourse_agents.reject(&:waiting_for_owner?)
     transaction do
-      update(concourse_home: network) or raise ActiveRecord::Rollback
+      update(concourse_home: network, concourse_home_named_at: (Time.current unless synced)) or raise ActiveRecord::Rollback
       speaking.map(&:reload).each { it.approve_bridge(by) if it.waiting_for_owner? }
       true
     end || false
@@ -242,6 +283,9 @@ class Workspace < ApplicationRecord
   # Whether its agents text through the same voip.ms account as `other`'s: the
   # install's for both, or one entry, named as the vault matches names.
   def same_voipms_account?(other) = voipms_vault_entry&.downcase == other.voipms_vault_entry&.downcase
+
+  # Whether any of its agents can text (has a number and a voip.ms account).
+  def texts? = agents.any?(&:texts?)
 
   # The member this agent may not reach at any of these addresses or numbers:
   # one whose only contact here is another of its agents (Membership#sole_contact).
@@ -267,6 +311,14 @@ class Workspace < ApplicationRecord
 
   # Its name until a rename is saved, so a refused one is not shown as its name.
   def saved_name = name_was.presence || owner.to_s
+
+
+  # Lent the install's sign-in (Subscriptions::LendingsController): what its
+  # agents, or `only` that one, were sent while they had no plan goes now
+  # (Conversation#deliver_held_for_plan). Its own agents only.
+  def deliver_held_for_plan(only = nil)
+    Conversation.where(agent: only ? agents.where(id: only) : agents, failure: Conversation::Failure::PLAN_NEEDED).find_each(&:deliver_held_for_plan) # tenancy-ok: this workspace's own agents
+  end
 
   private
     # Counted where Rails' rate_limit counts (the cache), per inviter and each

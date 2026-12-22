@@ -14,6 +14,6 @@ class Conversations::ScreenPassesController < ApplicationController
   def destroy
     conversation = find_in_workspace(:conversations, params[:conversation_id])
     conversation.screen_passes.find(params[:id]).end!
-    redirect_to conversation_screen_path(conversation), notice: "The link is ended."
+    redirect_to conversation_screen_path(conversation), notice: "The link is ended.", status: :see_other
   end
 end

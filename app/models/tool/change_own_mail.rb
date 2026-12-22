@@ -1,8 +1,10 @@
 # Moves, deletes, marks and labels messages in the agent's own mail account
 # (docs/email.md, "Its own mail, changed"), named as read_own_mail gives
 # them: the folder and their uids, or one message_id. Its own mailbox is its
-# to keep, so nothing asks first: a delete moves the mail to the account's
-# Trash, where it can be got back. The tool never empties Trash.
+# to keep, so a move, a mark or a label asks nobody. A delete asks the person
+# every time, even where everything is approved, as a connector's deletes do
+# (McpServer::Google::EVERY_TIME); it moves the mail to the account's Trash,
+# where it can be got back. The tool never empties Trash.
 # Only its own sending accounts with an incoming server, as read_own_mail;
 # this alone opens a folder to write.
 class Tool::ChangeOwnMail < Tool
@@ -23,6 +25,11 @@ class Tool::ChangeOwnMail < Tool
   effect :external
 
   def permitted? = !!agent.mail_account&.reads_sent?
+
+  def asks = (:approval if deleting?)
+  def every_time? = deleting?
+  def even_approving_everything? = deleting?
+  def always? = !deleting?
 
   def call(action:, account: nil, folder: "INBOX", uids: nil, message_id: nil, to: nil, label: nil)
     raise Refusal, "Name the messages: their uids, or a message_id." unless uids || message_id
@@ -49,6 +56,8 @@ class Tool::ChangeOwnMail < Tool
   end
 
   private
+    def deleting? = arguments["action"] == "delete"
+
     def trash_destination(imap, box)
       trash = DurableAssistants::Email.trash_folder(imap) or raise Refusal, "This account has no Trash folder, so nothing was deleted."
       raise Refusal, "Mail in Trash stays there; empty it in the mail app." if box == trash

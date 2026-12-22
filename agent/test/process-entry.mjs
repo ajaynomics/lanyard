@@ -73,7 +73,7 @@ const input = JSON.parse(await readFile(process.argv[2], 'utf8'));
 // never answers, so a fixture can kill the process mid-request.
 const hang = async () => {
   await writeFile(join(input.cwd, 'model-started'), '1');
-  await new Promise(resolve => setTimeout(resolve, 600000));
+  await new Promise(resolve => process.once('disconnect', resolve));
 };
 const scripted = (input.responses ?? []).map(response => response?.fixtureHang ? hang : response);
 const responses = !input.recordContexts ? scripted : scripted.map(response => async (context, ...rest) => {
@@ -93,7 +93,10 @@ const callbacks = input.railsUrl ? railsCallbacks(input) : {
     await appendFile(`${input.cwd}/invocations.jsonl`, JSON.stringify(call) + '\n');
     if (call.tool === input.blockInvocation) await untilAborted(signal);
     if (call.tool !== 'ask') return { status: 'done', result: { ok: true, ...call.arguments } };
-    const decisions = (await readFile(`${input.cwd}/decisions.jsonl`, 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line));
+    const decisions = (await readFile(`${input.cwd}/decisions.jsonl`, 'utf8').catch(error => {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    })).split('\n').filter(Boolean).map(line => JSON.parse(line));
     const decision = decisions.find(d => d.key === `${call.taskId}:${call.callId}`);
     return decision ? { status: 'done', result: decision.result } : { status: 'waiting', key: `${call.taskId}:${call.callId}`, expiresAt: new Date(Date.now() + 600000).toISOString() };
   }
@@ -108,7 +111,6 @@ if (input.crashWhenStopSettles && app.runtime) app.runtime.harness.observeCommit
   }
 });
 const address = await app.listen(0);
-process.send?.({ type: 'ready', port: address.port, readiness: app.readiness() });
 // Test-only IPC inspection of Durable internals. The HTTP API deliberately
 // returns only the browser DTO, so internal evidence never travels over it.
 async function inspect(id) {
@@ -145,3 +147,5 @@ process.on('message', async message => {
   }
 });
 process.once('SIGTERM', async () => { await app.close(); process.disconnect?.(); });
+// Announce ready only after IPC and SIGTERM handlers are installed.
+process.send?.({ type: 'ready', port: address.port, readiness: app.readiness() });

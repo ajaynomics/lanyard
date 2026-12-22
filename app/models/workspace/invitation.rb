@@ -19,7 +19,7 @@ class Workspace::Invitation < ApplicationRecord
   normalizes :email, with: -> { it.strip.downcase }
 
   validates :email, format: { with: URI::MailTo::EMAIL_REGEXP }, uniqueness: { scope: :workspace, message: "is already invited" }
-  validate :not_a_member, :not_for_one_owner, on: :create
+  validate :not_a_member, :not_for_one_owner, :not_self_serve, on: :create
 
   # Someone who has already signed in with this email, verified, and is still
   # let in, joins at once rather than at their next sign-in, which may be weeks away.
@@ -31,6 +31,13 @@ class Workspace::Invitation < ApplicationRecord
   end
 
   def awaiting_approval? = approved_at.nil?
+
+  # Waiting for an admin: each is told by email, and approves it in Settings. Never texted: a card stays in the app.
+  def ask_admins
+    return unless WorkspaceMailer.delivers?
+    admins = DurableAssistants.config(:access, :admins, default: []).select { Admission.admin?(it) }
+    admins.each { WorkspaceMailer.invitation_waiting(self, to: it).deliver_later }
+  end
 
   def refused_for_one_owner? = errors.added?(:base, REFUSED_FOR_ONE_OWNER)
 
@@ -52,5 +59,10 @@ class Workspace::Invitation < ApplicationRecord
 
     def not_for_one_owner
       errors.add(:base, REFUSED_FOR_ONE_OWNER) if Admission.owner
+    end
+
+    # Self-serve takes someone in only by assigning them an agent (Agent::Assignable).
+    def not_self_serve
+      errors.add(:base, "A self-serve workspace takes nobody in by invitation.") if workspace&.self_serve?
     end
 end

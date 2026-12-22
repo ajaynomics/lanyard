@@ -36,6 +36,10 @@ class SelfServeNotificationsTest < ActionDispatch::IntegrationTest
     assert_no_match(/A notice says only the agent/, response.body)
     assert_select ".ui-group__help", text: "Off stops her “Needs you” emails."
     assert_no_match(/Between 9 pm and 8 am/, response.body)
+    # Her page shows the row too, with what she chose.
+    assert_select "#when_missed label[for=user_when_missed]", text: /\A\s*If none of my devices get notifications/
+    assert_equal [ "My devices, or email if none get notifications", "Then text me", "Then email me" ], css_select("select#user_when_missed option").map(&:text)
+    assert_select "select#user_when_missed option[selected]", text: "Then email me", count: 1
   end
 
   test "a self-serve owner's assistant is one row by her name, with no By agent heading or workspace name" do
@@ -76,10 +80,20 @@ class SelfServeNotificationsTest < ActionDispatch::IntegrationTest
     assert_select ".ui-group__help", text: "A notice says only the agent’s name and a line of what it needs or said."
     assert_select "#agent_notification_preferences h2", text: "By agent"
     assert_select "#agent_notification_preferences h3", text: "Bakery"
-    assert_select "#agent_notification_preferences .ui-group__help", text: /Off also stops that agent’s Needs you emails/
+    # The approved words for Off (on #1580): its cards go to the others who can answer them, else Needs you.
+    assert_select "#agent_notification_preferences .ui-group__help", text: "Use default follows your usual choices. On overrides them but doesn’t turn on notifications for a device. " \
+      "Turn one off and its requests for your yes go to the others who can answer them instead. If no one else can, they still show in Needs you."
+    assert_no_match(/its cards still appear in the app/, response.body)
 
     install_push_settings
     post push_subscriptions_path, params: { push_subscription: { endpoint: ENDPOINT, **browser_keys } }
     assert_response :created
+  end
+
+  test "notifications page includes the configured support address for error prompts" do
+    install_push_settings
+    get settings_notifications_path
+    assert_response :success
+    assert_select "#notifications[data-notifications-support-address-value=?]", DurableAssistants.config(:app, :support_address)
   end
 end

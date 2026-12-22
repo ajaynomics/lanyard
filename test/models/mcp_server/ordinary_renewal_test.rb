@@ -29,7 +29,7 @@ class McpServer::OrdinaryRenewalTest < ActiveSupport::TestCase
     assert_equal 1, refreshes
     assert_not_equal expired, @connector.reload.oauth_tokens["access_token"]
     assert_empty refreshers, "no 401, so the gem's refresh after one never ran"
-    assert_empty statements.grep(/refresh_claim/), "no claim column is read or written"
+    assert_empty naming_the_claim(statements), "no claim column is read or written"
   end
 
   test "a token the server turns away is refreshed by the gem's own refresh, and the call goes through" do
@@ -39,7 +39,7 @@ class McpServer::OrdinaryRenewalTest < ActiveSupport::TestCase
 
     assert_equal 1, refreshes
     assert_equal [ MCP::Client::HTTP ], refreshers, "the gem's attempt_refresh, not McpServer::HttpTransport's"
-    assert_empty statements.grep(/refresh_claim/), "no claim column is read or written"
+    assert_empty naming_the_claim(statements), "no claim column is read or written"
     assert_equal [ nil, nil ], @connector.reload.attributes.values_at("refresh_claim", "refresh_claimed_at")
   end
 
@@ -62,6 +62,11 @@ class McpServer::OrdinaryRenewalTest < ActiveSupport::TestCase
 
     # Every SQL statement run, and the class whose attempt_refresh (the
     # gem's refresh after a 401) ran, while the block does.
+    # Statements that write or filter on the claim columns. A SELECT's own
+    # column list names them on every load once the model ignores a column, so
+    # it is left out.
+    def naming_the_claim(statements) = statements.map { it.sub(/\ASELECT .*? FROM /m, "SELECT FROM ") }.grep(/refresh_claim/)
+
     def watching
       statements, refreshers = [], []
       trace = TracePoint.new(:call) { refreshers << it.defined_class if it.method_id == :attempt_refresh }

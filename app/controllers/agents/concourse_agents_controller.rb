@@ -11,9 +11,13 @@ module Agents
       # Named by its network only where there is more than one.
       where = agent.concourse_agents.many? ? concourse_agent.organization : "Concourse"
       concourse_agent.disconnect
-      redirect_to agent_section_path(agent, :channels), notice: "#{agent} is no longer on #{where}."
+      redirect_to agent_section_path(agent, :channels), notice: "#{agent} is no longer on #{where}.", status: :see_other
     rescue DurableAssistants::Concourse::Client::Error => problem
-      redirect_to agent_section_path(agent, :channels), alert: "#{agent} is still on #{where}: #{problem.message}#{" Try again." unless problem.reason == "not_a_connected_agent"}"
+      unless problem.reason == "not_a_connected_agent"
+        Rails.error.report(RuntimeError.new("Concourse agent disconnect failed (#{problem.class.name})"), handled: true,
+          context: { agent_id: agent.id, reason: problem.reason })
+      end
+      redirect_to agent_section_path(agent, :channels), alert: "#{agent} is still on #{where}: #{problem.message}#{" Try again." unless problem.reason == "not_a_connected_agent"}", status: :see_other
     end
   end
 end

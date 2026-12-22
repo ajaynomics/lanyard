@@ -23,7 +23,11 @@ module ScreenRelay
         else
           browser.close
         end
-      rescue DurableAssistants::PiDurable::Client::Error, ActiveRecord::RecordNotFound
+      rescue DurableAssistants::PiDurable::Client::Error => error
+        Rails.logger.warn("Screen relay failed for conversation #{conversation.id}: #{error.class.name}")
+        Rails.error.report(error, handled: true, context: { conversation_id: conversation.id })
+        browser.close
+      rescue ActiveRecord::RecordNotFound
         browser.close
       end
     end

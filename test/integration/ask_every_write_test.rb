@@ -32,7 +32,7 @@ class AskEveryWriteTest < ActionDispatch::IntegrationTest
     assert_nil asking.tool_class.approval_title(asking.arguments), "the card keeps its usual title"
     assert_nil asking.tool_class.approval_note(asking.arguments)
 
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert receive("mcp__chat__post_message", { "text" => "Saturday." }, "c2").succeeded?
     end
   end
@@ -40,7 +40,7 @@ class AskEveryWriteTest < ActionDispatch::IntegrationTest
   test "on, every write asks with no Always, even approving or allowing everything; a read still runs at once" do
     @chat.update!(asks_every_write: true)
 
-    [ nil, [ :approve_everything, true ], [ :approvals, "allow" ] ].each_with_index do |setting, index|
+    [ nil, [ :approvals, "everything" ], [ :approvals, "allow" ] ].each_with_index do |setting, index|
       run = -> {
         post = receive("mcp__chat__post_message", { "text" => "Friday." }, "p#{index}")
         delete = receive("mcp__chat__delete_message", {}, "d#{index}")
@@ -91,7 +91,7 @@ class AskEveryWriteTest < ActionDispatch::IntegrationTest
     @chat.update!(asks_every_write: true)
     @agent.core_connectors.delete_all
 
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert_not_includes @conversation.reload.tools.map(&:tool_name), "mcp__chat__post_message"
       asking = receive("mcp__chat__post_message", { "text" => "Friday." }, "c1")
       assert asking.awaiting_person?
@@ -129,12 +129,12 @@ class AskEveryWriteTest < ActionDispatch::IntegrationTest
     get agent_permissions_path(@agent)
     assert_select "#permissions li", /Every time · added .* · not used: chat asks before every write/
     assert_select ".ui-group__help", /To .*post message \(chat\).*delete message \(chat\).* it asks every time; these are never “Always”/
-    with_setting(:app, :approve_everything, true) { get agent_permissions_path(@agent) }
+    with_setting(:app, :approvals, "everything") { get agent_permissions_path(@agent) }
     assert_select ".ui-group__help", /To .*post message \(chat\).*delete message \(chat\).* it still asks every time\./
     assert_select ".ui-group__help", { text: /read channel/, count: 0 }
 
     @agent.core_connectors.delete_all
-    with_setting(:app, :approve_everything, true) { get agent_permissions_path(@agent) }
+    with_setting(:app, :approvals, "everything") { get agent_permissions_path(@agent) }
     assert_select ".ui-group__help", /post message \(chat\).* it still asks every time\./, "looked up when needed, it is listed too"
     assert_select "#permissions li", /not used: chat asks before every write/
   end

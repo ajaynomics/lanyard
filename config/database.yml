@@ -10,10 +10,18 @@
 # worker needs its threads (config/queue.yml) plus 2 for polling and its
 # heartbeat. RAILS_MAX_THREADS keeps Rails' name so an install that already
 # sets it still works.
+# A busy host's disk can stall a commit past 5 s on primary, cache, queue or
+# cable, so every database waits 15 s. Rails passes timeout: to the sqlite3 gem's
+# busy handler, which sleeps between retries, so PRAGMA busy_timeout still reads 0.
+# A request waits as long for a connection, or it fails at Rails' 5 s behind
+# one that holds the lock; both come from busy_seconds, so they can't drift.
+<% busy_seconds = 15 %>
 default: &default
   adapter: sqlite3
-  max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>
-  timeout: 5000
+  # Falcon fibers, not threads.
+  max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 16 } %>
+  timeout: <%= busy_seconds * 1000 %>
+  checkout_timeout: <%= busy_seconds %>
 
 development:
   <<: *default
@@ -38,7 +46,8 @@ production:
 <% end %>
   <%= store %>:
     url: <%= url.to_json %>
-    max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>
+    # Falcon fibers, not threads.
+    max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 16 } %>
 <% if store == :primary %>
     # Bootstrap from migrations rather than the SQLite schema file.
     schema_dump: false
@@ -54,14 +63,9 @@ production:
     <<: *default
     database: storage/production_cache.sqlite3
     migrations_paths: db/cache_migrate
-  # Solid Queue's dispatcher and workers die on "database is locked", and a
-  # busy host's disk can stall a commit past 5 s, so they wait longer. Rails
-  # passes timeout: to the sqlite3 gem's busy handler, which sleeps between
-  # retries, so PRAGMA busy_timeout still reads 0.
   queue:
     <<: *default
     database: storage/production_queue.sqlite3
-    timeout: 15000
     migrations_paths: db/queue_migrate
   cable:
     <<: *default

@@ -8,7 +8,7 @@ ARG RUBY_VERSION=4.0.10
 # The Pi Durable sidecar's Node, the version its suite runs on
 # (docs/agent.md). Only the node binary reaches the final image; npm is
 # used in the build stage alone.
-FROM docker.io/library/node:24.22.2-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9ed5ab39e11cf6c70e9 AS node
+FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS node
 
 # passbolt-save (passbolt-save/main.go) saves a new sign-in from standard
 # input, since the password manager's command line takes a password only as an

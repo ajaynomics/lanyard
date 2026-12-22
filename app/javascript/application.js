@@ -1,10 +1,11 @@
 // Configure your import map in config/importmap.rb. Read more: https://github.com/rails/importmap-rails
 import { Turbo } from "@hotwired/turbo-rails"
 import "controllers"
+import "cable_handshake"
 
 // The PWA's service worker (app/views/pwa/service-worker.js): installable, and
 // an offline page instead of the browser's error.
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/service-worker", { scope: "/" })
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/service-worker", { scope: "/" }).catch(error => console.error("Service worker registration failed:", error?.name || error))
 
 // data-turbo-confirm asks in a native <dialog> (layouts/_confirm), not the
 // browser's confirm(): it looks like the app, and Escape or Cancel says no.
@@ -18,6 +19,7 @@ Turbo.config.forms.confirm = (message, _element, submitter) => {
   dialog.querySelector("#confirm_accept").textContent = submitter?.textContent?.trim() || "Continue"
   dialog.querySelector("#confirm_dismiss").textContent = submitter?.dataset?.confirmDismiss || "Cancel"
   dialog.returnValue = ""
+  if (dialog.open) dialog.close()
   dialog.showModal()
   return new Promise(resolve => {
     const answered = new AbortController
@@ -60,8 +62,11 @@ async function refetch(target, src) {
   try {
     const response = await fetch(src, { headers: { Accept: "text/vnd.turbo-stream.html" }, credentials: "same-origin" })
     // Not a stream (a sign-in page): Turbo would add it to the page as it is.
-    if (response.ok && response.headers.get("Content-Type")?.startsWith("text/vnd.turbo-stream.html")) Turbo.renderStreamMessage(await response.text())
-  } catch {}
+    if (!response.ok) console.error("Refetch failed:", response.status)
+    else if (response.headers.get("Content-Type")?.startsWith("text/vnd.turbo-stream.html")) Turbo.renderStreamMessage(await response.text())
+  } catch (error) {
+    console.error("Refetch failed", error)
+  }
   const again = refetching.get(target)
   refetching.set(target, null)
   again ? refetch(target, again) : refetching.delete(target)
@@ -73,3 +78,16 @@ document.addEventListener("turbo:before-morph-attribute", event => {
   if (attributeName === "value" && (target.id === "composer_request_id" || target instanceof HTMLTextAreaElement && target === document.activeElement)) event.preventDefault()
   if (attributeName === "open" && target.matches(".message__queued-other")) event.preventDefault()
 })
+
+// iOS Safari and iOS standalone PWAs ignore interactive-widget=resizes-content, so the soft keyboard covers the
+// composer unless --keyboard-inset lifts it (layout.css, native.css).
+const viewport = window.visualViewport
+if (viewport) {
+  const follow = () => {
+    const covered = Math.max(0, Math.round(window.innerHeight - viewport.height - viewport.offsetTop))
+    document.documentElement.style.setProperty("--keyboard-inset", `${covered}px`)
+    document.documentElement.toggleAttribute("data-keyboard-open", covered > 0)
+  }
+  viewport.addEventListener("resize", follow)
+  viewport.addEventListener("scroll", follow)
+}

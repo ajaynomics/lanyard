@@ -7,7 +7,7 @@ module Agents
     include AgentSettings
 
     def update
-      connector = Current.workspace.mcp_servers.global.find(params[:id])
+      connector = Current.workspace.mcp_servers.global.not_held.find(params[:id])
       raise ActiveRecord::RecordNotFound, "The install decides #{connector}" if connector.install_entry&.key?(:loaded)
       if params[:on] == "1"
         core = @agent.core_connectors.find_or_initialize_by(mcp_server: connector)

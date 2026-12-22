@@ -23,7 +23,8 @@ module Conversation::Notifiable
 
   # A card has started waiting on the person: an approval, a question, a sign-in.
   # A person with no device to notify gets it by email instead, from the agent,
-  # so an agent waiting on them is never waiting unseen; not from an agent
+  # so an agent waiting on them is never waiting unseen, and a headless one
+  # with a device gets an approval by email too (Push::Audience#mails?); not from an agent
   # other than the one they hear from alone (Workspace::Membership#sole_contact),
   # whose cards they find in the app.
   def notify_needs_you(invocation)
@@ -31,10 +32,14 @@ module Conversation::Notifiable
     buttons = Buttons.for(invocation)
     workspace.memberships.includes(:user).each do |membership|
       member = membership.user
+      # Turning on setup tools is the owner's alone to allow: only they hear of it.
+      next if invocation.tool_enable? && !invocation.approvable_by?(member)
+      next if invocation.muted_for?(member)
       if Push.reaches?(member)
         notify member, kind: "needs_you", title: title, body: invocation.card_title, invocation_id: invocation.id, **buttons,
           approval_url: Rails.application.routes.url_helpers.approval_path(invocation)
-      elsif (audience = Push::Audience.new(membership, agent)).fallback_mail?
+      end
+      if (audience = Push::Audience.new(membership, agent)).mails?(invocation)
         AgentMailer.with(notice_scope: audience.scope).needs_you(invocation, to: member.email).deliver_later
       end
       # And by text, where they asked for it and the card is small enough to answer there.
@@ -51,6 +56,11 @@ module Conversation::Notifiable
     members.each { notify it, kind: "reply", title: to_s, body: body, category: Buttons::REPLY } if body.present?
   end
 
+  # A message of hers never went (Conversation::Submission#unreachable).
+  def notify_unsent
+    members.each { notify it, kind: "error", title: to_s, body: unsent_words }
+  end
+
   # A run has stopped with an error the thread shows. Said from what kind of
   # failure it was, never the failure's own text, which may hold anything.
   # Once until something goes right: runs that fail again meanwhile (a flaky
@@ -58,13 +68,13 @@ module Conversation::Notifiable
   def notify_error
     return if error_told_at
     update!(error_told_at: Time.current)
-    members.each { notify it, kind: "error", title: to_s, body: Conversation::Failure.sentence(failure, self) }
+    members.each { notify it, kind: "error", title: to_s, body: Conversation::Failure.sentence(failure, self, recipient: it) }
     tell_computers_full if failure == Conversation::Failure::COMPUTERS_BUSY
   end
 
   def broadcast_badge
-    members.each do |member|
-      Turbo::StreamsChannel.broadcast_replace_to member, :badge, target: "app_badge", partial: "layouts/badge", locals: { count: member.needs_you_count }
+    User.needs_you_counts(members).each do |member, count|
+      Turbo::StreamsChannel.broadcast_replace_to member, :badge, target: "app_badge", partial: "layouts/badge", locals: { count: count }
     end
   end
 
@@ -72,11 +82,12 @@ module Conversation::Notifiable
     def members = workspace.members
 
     # At the install's cap on awake computers: her own words back on the
-    # channel the message came in on, beside the thread's, and the install's
+    # channel the message came in on, or, headless, to her owner
+    # (Conversation::AnswerBack.owed), beside the thread's, and the install's
     # alert list (ALERTS__EMAILS) told by email, at most once an hour.
     def tell_computers_full
       submission = submissions.order(:id).last
-      Conversation::AnswerBack.new(submission).say(**Conversation::Failure.computers_full, subject: nil) if submission&.answer_back
+      Conversation::AnswerBack.new(submission).say(**Conversation::Failure.computers_full, subject: nil) if submission && Conversation::AnswerBack.owed(submission)
       return unless Rails.cache.write("computers_full_told", true, unless_exist: true, expires_in: 1.hour)
       DurableAssistants.config(:alerts, :emails, default: []).each { AlertMailer.computers_full(self, to: it).deliver_later }
     end

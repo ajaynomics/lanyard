@@ -5,10 +5,18 @@ import { BridgeComponent } from "@hotwired/hotwire-native-bridge"
 // (Phone/Bridge/TabBadgeComponent.swift). The web's badge reads the same.
 export default class extends BridgeComponent {
   static component = "tab-badge"
-  static values = { tab: String }
+  static values = { count: Number, tab: String }
 
   connect() {
     super.connect()
-    this.send("set", { count: Number(this.element.dataset.badgeCountValue) || 0, tab: this.tabValue })
+    if (!this.hasCountValue) this.sync()
+  }
+
+  countValueChanged() {
+    this.sync()
+  }
+
+  sync() {
+    this.send("set", { count: this.hasCountValue ? this.countValue : (Number(this.element.dataset.badgeCountValue) || 0), tab: this.tabValue })
   }
 }

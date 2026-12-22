@@ -35,9 +35,10 @@ module Agents
     end
 
     private
-      # Concourse reaches people and agents past the daily cap on new recipients (docs/permissions.md).
+      # A join anywhere would reach people and agents past the daily cap on new recipients; a shared
+      # self-serve workspace has only its own organization, from the install (docs/permissions.md).
       def refuse_self_serve(agent)
-        redirect_to agent_section_path(agent, :channels), alert: "Concourse is not available in self-serve workspaces.", status: :see_other
+        redirect_to agent_section_path(agent, :channels), alert: "Joining Concourse is not available in self-serve workspaces.", status: :see_other
       end
   end
 end

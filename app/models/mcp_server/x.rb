@@ -113,17 +113,26 @@ class McpServer::X
       request = Net::HTTP.const_get(method.to_s.capitalize).new(uri, "Accept" => "application/json",
         "Authorization" => self.class.authorization(method, url, credentials, query))
       request.content_type, request.body = "application/json", body.to_json if body
-      response = Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
-      json = parse(response.body)
-      response.is_a?(Net::HTTPSuccess) ? json : raise(Refused, problem(response, json))
+      response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: true, max_retries: 0, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
+      ok = response.is_a?(Net::HTTPSuccess)
+      json = parse(response.body, ok: ok)
+      ok ? json : raise(Refused, problem(response, json))
     rescue SocketError, SystemCallError, Timeout::Error, OpenSSL::SSL::SSLError, IOError => failure
       raise McpServer::Unreachable, "Could not reach X: #{failure.class.name.demodulize}"
     end
 
-    def parse(body)
+    def parse(body, ok:)
       JSON.parse(body.presence || "{}").then { it.is_a?(Hash) ? it : {} }
     rescue JSON::ParserError
-      {}
+      return {} unless ok
+      report_invalid_json
+      raise Refused, "X returned an unreadable response."
+    end
+
+    def report_invalid_json
+      raise JSON::ParserError, "X response is not valid JSON", cause: nil
+    rescue JSON::ParserError => safe
+      Rails.error.report(safe, handled: true)
     end
 
     # X's status and title, its detail, and for a rate limit when it resets:

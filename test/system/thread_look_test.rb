@@ -11,6 +11,7 @@ class ThreadLookTest < ApplicationSystemTestCase
     mock_ajent_auth
     visit "/auth/ajent/callback"
     @agent = User.find_by!(oidc_sub: "42").agents.sole # tenancy-ok: the test reads the person it signed in
+    @agent.user.update!(show_work: true) # the thinking is drawn, and opened, here
     @conversation = create_conversation(@agent, durable_id: "20")
     stub_request(:get, "#{SIDECAR}/v1/conversations/20").with(query: hash_including({}))
       .to_return(body: { status: "idle", failure: nil, pendingInputs: [] }.to_json)
@@ -91,7 +92,6 @@ class ThreadLookTest < ApplicationSystemTestCase
   end
 
   test "wide Markdown tables scroll without breaking short cells or widening the page" do
-    skip "Quarantined: cable stuck connecting on PG system (seed 57892, \"Item does not match the provided selector\"). Owner: core, the cable cause-hunt on fix/system-cable-connected, which removes this skip."
     body = <<~MARKDOWN
       | Item | Description | State |
       | ---- | ----------- | ----- |

@@ -59,24 +59,55 @@ final class NativeSignIn: NSObject {
         let returned: ASWebAuthenticationSession.CompletionHandler = { @Sendable [weak self] callback, error in
             Task { @MainActor in await self?.returned(callback, error: error, request: request, completion: completion) }
         }
+        guard openSheet(request.startURL(base: base), returned) else {
+            signInLog.error("the sheet did not open")
+            return completion(.failed)
+        }
+        signInLog.notice("sheet opened")
+    }
+
+    /// Ends the provider's session too, in the same sheet, whose Safari
+    /// cookies hold it (NativeSignOutsController): the app's web view cannot
+    /// reach them. The session here has ended already, so whatever happens
+    /// (the person declines iOS's alert, or the provider cannot be reached)
+    /// the app goes on signed out.
+    func signOut(completion: @escaping @MainActor @Sendable () -> Void) {
+        guard !isRunning else { return completion() }
+        let returned: ASWebAuthenticationSession.CompletionHandler = { @Sendable [weak self] callback, error in
+            Task { @MainActor in
+                guard let self else { return completion() }
+                self.authentication = nil
+                let ended = callback.map { NativeSignInRequest.isSignedOut($0, scheme: self.scheme) } ?? false
+                signInLog.notice("sign-out sheet came back, ended=\(ended, privacy: .public) error=\((error as NSError?)?.code ?? 0)")
+                completion()
+            }
+        }
+        guard openSheet(NativeSignInRequest.signOutURL(base: base), returned) else {
+            signInLog.error("the sign-out sheet did not open")
+            return completion()
+        }
+        signInLog.notice("sign-out sheet opened")
+    }
+
+    /// The sheet, at `url`, coming back to the app's own scheme. Kept until
+    /// it finishes: a sheet whose session is released closes.
+    private func openSheet(_ url: URL, _ returned: @escaping ASWebAuthenticationSession.CompletionHandler) -> Bool {
         let session: ASWebAuthenticationSession
         if #available(iOS 17.4, *) {
-            session = ASWebAuthenticationSession(url: request.startURL(base: base), callback: .customScheme(scheme), completionHandler: returned)
+            session = ASWebAuthenticationSession(url: url, callback: .customScheme(scheme), completionHandler: returned)
         } else {
-            session = ASWebAuthenticationSession(url: request.startURL(base: base), callbackURLScheme: scheme, completionHandler: returned)
+            session = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme, completionHandler: returned)
         }
         session.presentationContextProvider = self
         // Safari's own sign-ins (Google, passkeys, the provider's) are wanted:
-        // they are what make signing in work here.
+        // they are what make signing in work here, and signing out there.
         session.prefersEphemeralWebBrowserSession = false
         authentication = session
         guard session.start() else {
-            signInLog.error("the sheet did not open")
             authentication = nil
-            completion(.failed)
-            return
+            return false
         }
-        signInLog.notice("sheet opened")
+        return true
     }
 
     private func returned(_ callback: URL?, error: Error?, request: NativeSignInRequest,

@@ -139,6 +139,13 @@ class Workspace::MailDomainTest < ActiveSupport::TestCase
     assert_equal 1, enqueued_jobs.count { it["job_class"] == "MailDeliveryJob" }, "queued again"
   end
 
+  test "reads_catch_all? is true only when imap_host is configured" do
+    assert_not @field.mail_domain.reads_catch_all?
+
+    @field.mail_domain.update!(imap_host: SERVER)
+    assert_predicate @field.mail_domain, :reads_catch_all?
+  end
+
   private
     def invite(workspace) = workspace.invitations.create!(email: "newcomer@example.com", inviter: @alice)
 

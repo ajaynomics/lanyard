@@ -2,10 +2,7 @@
 # manifest, before anyone signs in. Not an ApplicationController: an icon is
 # not a visit, and an old phone fetching one is not turned away.
 class IconsController < ActionController::Base
-  # An icon never shows the flash. Rails puts the flash in every ETag, and reading
-  # it spends it: a browser's favicon fetch between a redirect and its page (the
-  # phone app's refresh_historical_location) would eat the page's message.
-  self.etaggers = []
+  include WithoutSession
 
   def show
     return send_ak if Icon.ak?

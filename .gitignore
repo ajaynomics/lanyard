@@ -36,3 +36,4 @@
 
 # The sidecar's installed packages.
 /agent/node_modules
+/db/postgresql_ci_schema.rb

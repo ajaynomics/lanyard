@@ -193,3 +193,12 @@ test('no computer opens for a denied callback; only a still-running foreground f
   signal.abort();
   assert.equal(live.get(own), undefined);
 });
+
+test('a denied or torn forge transfer logs its underlying error before raising forge_file_transfer_failed', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+  const guest = await computer(t);
+  const cb = await callbacks(t, (_request, response) => { response.writeHead(403).end(); });
+  await assert.rejects(guest.run(cb, call('stage')), /forge_file_transfer_failed/);
+  assert.ok(errors.some(line => /forge-files: stage failed: Error: /.test(line)), errors.join('\n'));
+});

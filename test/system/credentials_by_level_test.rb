@@ -36,7 +36,7 @@ class CredentialsByLevelTest < ApplicationSystemTestCase
   end
 
   test "an admin lends the install's sign-in to a workspace and puts one on the gateway's models alone" do
-    %w[ anthropic openai-codex openai-chatgpt anthropic-api ].each do |provider|
+    %w[ anthropic openai-codex openai-chatgpt google-ai-ultra anthropic-api ].each do |provider|
       stub_request(:get, "#{SIDECAR}/v1/subscriptions/#{provider}")
         .to_return(body: { connected: false, configured: true, version: 0, hint: nil, pending: nil, fallback: false }.to_json)
     end

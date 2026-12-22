@@ -13,12 +13,14 @@ class Invocation < ApplicationRecord
   class StaleApproval < Conflict; end
   # Someone other than the one person who may allow this call (Tool#approver).
   class NotTheApprover < StandardError; end
+  # First outbound text to a new number requires the owner's verbal consent confirmation.
+  class ConsentRequired < Conflict; end
 
   STATES = %w[ pending awaiting_person approved running checking_gmail_reply denied succeeded failed ].freeze
   CALL_ID = %r{\A[\w.:|+/=-]{1,512}\z}
   WAIT = 1.day # the sidecar's own wait bound (agent/runtime.mjs humanTimeoutMs)
   RESULTS_KEPT = 7.days
-  RESULTS_READ_LATER = %w[ forge write_document edit_document request_phone_location send_email ].freeze
+  RESULTS_READ_LATER = %w[ write_document edit_document request_phone_location send_email ].freeze
   # An outside call still running this long after its job began it was lost
   # to a crash before its result was recorded, perhaps after it happened. It
   # fails rather than runs again: MCP has no idempotency key, so a second run
@@ -48,6 +50,8 @@ class Invocation < ApplicationRecord
   # What it handed to an outside provider, recorded before it asked (Dispatch::TOOLS).
   has_one :dispatch, dependent: :destroy
   has_one :sign_in_link, dependent: :delete
+  # Its card offered by text, to each member who may answer it (ApprovalText).
+  has_many :approval_texts, dependent: :delete_all
   # The whole of what a call found, waiting for the sidecar to save it on the
   # agent's computer (#download_file): an answer too long to read whole
   # (Tool::Mcp::LongAnswer), the bytes a connector sent in its answer
@@ -72,12 +76,14 @@ class Invocation < ApplicationRecord
   # The badge counts cards, so each one starting or stopping waiting changes it.
   after_commit -> { conversation.broadcast_badge }, on: %i[ create update ], if: -> { "awaiting_person".in?(saved_change_to_state.to_a) }
   # After show_progress, which shows the thread waiting, so the notice's badge counts it.
-  after_commit :notify_person, on: %i[ create update ], if: -> { saved_change_to_state?(to: "awaiting_person") && !tool_enable? }
+  after_commit :notify_person, on: %i[ create update ], if: -> { saved_change_to_state?(to: "awaiting_person") }
   after_commit :preview_later, on: %i[ create update ], if: -> { awaiting_person? && preview.nil? && tool_class && tool.previews? }
   # A payment waits on the person in Link's app, so it is sent there as soon as it waits.
   after_commit -> { PaymentRequest.open!(self) }, on: %i[ create update ], if: -> { saved_change_to_state?(to: "awaiting_person") && asks == :payment }
   # A call handed back (#hand_back) is told to the agent once it ends, however it ends.
   after_commit -> { InvocationReportJob.perform_later(self) }, on: :update, if: -> { handed_back_at && saved_change_to_state? && finished? && !withdrawn? }
+  # A try that went through hides the failed ones before it from a self-serve owner's open page (#retried_after?).
+  after_commit :redraw_retried, on: %i[ create update ], if: -> { saved_change_to_state?(to: "succeeded") && workspace.self_serve? }
 
   # Calls a person may still allow or deny, oldest first: not questions,
   # sign-ins or payments, which have their own cards.
@@ -85,11 +91,13 @@ class Invocation < ApplicationRecord
     awaiting_person.where(expires_at: Time.current..).includes(:approval, conversation: :agent).order(:created_at).select { it.asks == :approval }
   end
 
+  scope :open_for_person, -> { awaiting_person.where(expires_at: Time.current..) }
+
   # Every card waiting on the person, oldest first: approvals, questions,
   # sign-ins and payments alike (ApprovalsController, the phone's Needs you).
   # A card from before #asked was kept is asked live.
   def self.waiting_on_person
-    awaiting_person.where(expires_at: Time.current..).includes(:approval, conversation: :agent).order(:created_at).select { it.asked? || it.asks }
+    open_for_person.includes(:approval, conversation: :agent).order(:created_at).select { it.asked? || it.asks }
   end
 
   # The digest binds the whole call (who, which agent, which conversation, which
@@ -100,8 +108,7 @@ class Invocation < ApplicationRecord
   end
 
   def self.receive(conversation, task_id:, call_id:, tool:, arguments:, digest:, hand_back: false, screen_sign_in: nil)
-    raise Conflict if tool.in?([ Approval::OutsideSend::KIND, Approval::ToolEnable::KIND ]) ||
-      task_id.in?([ Approval::OutsideSend::TASK, Approval::ToolEnable::TASK ])
+    raise Conflict if tool == Approval::ToolEnable::KIND || task_id == Approval::ToolEnable::TASK
     raise Conflict unless (task_id.is_a?(Integer) || (task_id.is_a?(String) && task_id.match?(CALL_ID))) &&
       call_id.is_a?(String) && call_id.match?(CALL_ID) && tool.is_a?(String) && arguments.is_a?(Hash)
     expected = digest_for(conversation, task_id:, call_id:, tool:, arguments:)
@@ -123,15 +130,14 @@ class Invocation < ApplicationRecord
 
   def self.forge_live?(conversation, **identity)
     DurableAssistants::PiDurable::Client.new.active_invocation?(conversation.access, conversation.durable_id, **identity)
-  rescue DurableAssistants::PiDurable::Client::Error
+  rescue DurableAssistants::PiDurable::Client::Error => error
+    Rails.error.report(error, handled: true, context: { conversation_id: conversation.id })
     false
   end
 
   def forge_live?
     running? && started_at? && self.class.forge_live?(conversation, task_id: task_id, call_id: call_id, digest: digest)
   end
-
-  def resolve_forge_write!(resolution, by:) = ForgeWrite.new(self).resolve!(resolution, by: by)
 
   # An outside call still running once the sidecar's own wait has ended: its run
   # was cancelled or ended mid-call, so no replay comes to settle it (#advance).
@@ -153,13 +159,26 @@ class Invocation < ApplicationRecord
     where(tool_name: names).or(wrapped)
   end
 
+  # Calls whose root call id (before any "/") is in `roots`, matching
+  # index_invocations_on_conversation_id_and_call_root on both adapters.
+  def self.for_call_roots(roots)
+    roots = Array(roots).filter_map { it.to_s.split("/").first.presence }.uniq
+    return none if roots.empty?
+
+    root = if connection_pool.db_config.adapter == "postgresql"
+      "split_part(call_id, '/', 1)"
+    else
+      "substr(call_id, 1, instr(call_id || '/', '/') - 1)"
+    end
+    where("#{root} IN (?)", roots)
+  end
+
   # A finished call keeps its result and preview for a week, past any replay
   # or file fetch; then the row stays as the record and its payload goes.
-  # Some results are still read later, so those calls keep theirs: a forge
-  # write's is its ledger (Invocation::ForgeWrite), a document's links the
-  # card to it, a location request's is what its card shows, files found or
-  # handed over are fetched again by their place (#found_files), and a send
-  # still being checked reads its own (Dispatch).
+  # Some results are still read later, so those calls keep theirs: a document's
+  # links the card to it, a location request's is what its card shows, files
+  # found or handed over are fetched again by their place (#found_files), and a
+  # send still being checked reads its own (Dispatch).
   def self.prune_results(before: RESULTS_KEPT.ago)
     kept = with_call_name(*RESULTS_READ_LATER)
     expired = where(state: %i[ succeeded failed denied ], updated_at: ...before) # tenancy-ok: the recurring sweep covers every conversation
@@ -272,6 +291,16 @@ class Invocation < ApplicationRecord
 
   def saved_sign_in = SavedSignIn.new(self)
 
+  # Whether the password manager already holds an entry with the name this
+  # ask_for_sign_in card would save, so the form can say it is updating it.
+  def saved_sign_in_exists?
+    name = arguments["name"].to_s
+    return false if name.blank? || agent.reserved_sign_in?(name) || !DurableAssistants::Passbolt.configured?(agent)
+    DurableAssistants::Passbolt.sign_ins(agent, report: false).any? { it.name.casecmp?(name) }
+  rescue DurableAssistants::Passbolt::Error
+    false
+  end
+
   # The approved card, for the sidecar to type into the checkout page, once
   # and soon after the call ran (Tool::PayByCard): nil when it was used, is too
   # old, or there is no approved card. Link is asked for it each time; it is
@@ -317,8 +346,9 @@ class Invocation < ApplicationRecord
     return unless file? && updated_at.after?(FILE_WITHIN.ago)
     return found_download(index) if found_files.any?
     return unless index.zero?
-    return tool.download(**call_arguments.symbolize_keys, file: result["file"]) if tool_class.try(:saves_file?)
+    return tool.download(**call_arguments.symbolize_keys, saved: result["file"]) if tool_class.try(:saves_file?)
     server = mcp_file_tool.server
+    return if server.held?
     return McpServer::WikiAttachment.new(server).download(call_arguments, conversation: conversation) unless server.google
     name = mcp_file_tool.listing["name"]
     McpServer::Google.new(server, conversation: conversation, tool: name).download(name, call_arguments)
@@ -338,25 +368,40 @@ class Invocation < ApplicationRecord
   # only this call's recipients) remembers the answer (Permission).
   # `kind` is the answer given (asks): a card answers only the kind it still
   # asks for, checked live, so a tool turned off since stops every path.
-  def approve!(by:, always: nil, version: nil, kind: :approval)
+  def approve!(by:, always: nil, version: nil, kind: :approval, verbal_consent: false)
     raise Conflict unless asks == kind
     raise ArgumentError, "#{always} is not offered for #{tool_name}" if always && !always_choices.include?(always)
     return tool_enable.decide!(by: by, decision: "approve", version: version) if tool_enable?
     return approve_instruction_change!(by: by) if instruction_change?
     raise Conflict unless approvable?
     raise NotTheApprover unless approvable_by?(by)
-    decide!("approve", by: by) do
+    raise ConsentRequired, Agent::FirstTextConsent::APPROVAL_ERROR if first_text_consent_needed? && !verbal_consent
+    decide!("approve", by: by, verbal_consent: verbal_consent) do
       raise StaleApproval if (version || exact_preview_approval?) && !Card.new(self).current?(version)
       remember(always, by) if always
       yield if block_given?
     end
   end
 
+  def first_text_consent_needed? = Agent::FirstTextConsent.needed?(self)
+
   def deny!(by:)
     tool_enable? ? tool_enable.decide!(by: by, decision: "deny") : decide!("deny", by: by)
   end
 
   def approvable_by?(person) = tool_enable? ? tool_enable.permitted_approver?(person) : !approver || approver == person
+
+  # A member who turned this agent off (Settings, Notifications: Agent::NotificationPreference) hears of its card
+  # nowhere, not by notice, mail or text, nor in Needs you, while another member who hears from it may answer it
+  # With nobody else to answer, it reaches her as before, so it is never lost.
+  def muted_for?(person)
+    memberships = workspace.memberships.includes(:user).to_a
+    off = agent.notification_preferences.where(membership: memberships, enabled: false).pluck(:membership_id)
+    mine = memberships.find { it.user_id == person.id }
+    return false unless mine && off.include?(mine.id)
+
+    memberships.any? { it != mine && !off.include?(it.id) && it.hears_from?(agent) && approvable_by?(it.user) }
+  end
   def approver = tool_enable? ? workspace.owner : tool_class && tool.approver
 
   def exact_preview_approval? = tool_enable? || tool_class.try(:exact_preview_approval?)
@@ -377,9 +422,6 @@ class Invocation < ApplicationRecord
   # (Tool#previews?), or else its arguments, as the tool would get them.
   def details
     return tool_enable.details if tool_enable?
-    if outside_send?
-      return arguments.slice("site", "method", "path").merge("fields" => arguments.fetch("fields").map { |name, value| "#{name}: #{value}" })
-    end
 
     return answerable? ? instruction_proposal.details : {} if instruction_change?
     return { "Saved sign-in" => saved_sign_in.item_name, "HTTPS origin" => saved_sign_in.origin } if saved_sign_in.pinned_card?
@@ -404,7 +446,6 @@ class Invocation < ApplicationRecord
   # A call's own approval policy may depend on its agent; connector metadata
   # still supplies the title and note when the call has none of its own.
   def approval_title
-    return Approval::OutsideSend::TITLE if outside_send?
     return tool_enable.title if tool_enable?
     return unless (titled = title_class) # a turned-off tool, or an instruction change, has no title of its own; Card falls back to card_title
     # A self-serve owner reads a tool's own title only where it has one in her words (#self_serve_title); else #allow_title.
@@ -414,7 +455,7 @@ class Invocation < ApplicationRecord
 
   def approval_note
     return "This changes tool settings only. Each setup action keeps its own approval rules." if tool_enable?
-    return if outside_send? || (instruction_change? && !tool_class)
+    return if instruction_change? && !tool_class
     tool.try(:approval_note, arguments) || tool_class.try(:approval_note, arguments)
   end
 
@@ -423,8 +464,10 @@ class Invocation < ApplicationRecord
   def approvable?
     return answerable? && tool_enable.current? if tool_enable?
     return answerable? && instruction_proposal.current? if instruction_change?
-    !(tool_class && tool.previews?) || preview&.key?("digest")
+    !(tool_class && tool.preview_required?) || preview&.key?("digest")
   end
+
+  def delete_preview? = tool_class && tool.previews? && !tool.preview_required?
 
   # Fetches what the card shows, outside any transaction (InvocationPreviewJob).
   # A failure is shown on the card, which can then only be denied.
@@ -450,28 +493,44 @@ class Invocation < ApplicationRecord
     approval&.created_at || (created_at if !app_owned_approval? && agent.allows?(tool))
   end
 
+  # Whether its agent's approvals let it run unasked now (Agent#allows?), read again each time.
+  def allowed_unasked? = agent.allows?(tool)
+
   def answer!(selections:, text:, by:)
     settle_person { create_answer!(selections: selections, text: text.to_s, decided_by: by) && approved! }
   end
 
-  def outside_send? = tool_name == Approval::OutsideSend::KIND && task_id == Approval::OutsideSend::TASK
   def tool_enable? = tool_name == Approval::ToolEnable::KIND && task_id == Approval::ToolEnable::TASK
-  def app_owned_approval? = outside_send? || tool_enable?
+  def app_owned_approval? = tool_enable?
   def tool_enable = Approval::ToolEnable.new(self)
-  def approval_kind = outside_send? ? :outside_send : :approval
   def asks = app_owned_approval? ? :approval : tool_class && tool.asks
 
   # The card's title, as the thread shows it (invocations/_invocation): what a
   # notice says the agent needs. The tool's name, never its arguments, except
   # a question, which is the agent's words to the person.
   def card_title
-    return Approval::OutsideSend::TITLE if outside_send?
+    return tool_enable.title if tool_enable?
     case asked&.to_sym || asks
     when :question then arguments["question"].to_s
     when :location then "Share your location once?"
     when :sign_in then "Save a sign-in for #{agent}?"
     when :payment then "Approve a payment in Link?"
     else allow_title
+    end
+  end
+
+  # What a self-serve owner's card was to send, by its call: the noun her failed card names.
+  SENT_NOUNS = { "send_email" => "email", "send_text" => "text" }.freeze
+
+  # A self-serve owner's card she allowed that then failed: what didn't happen and what she can do, never the error.
+  # Asked again, her agent tries the call again (it was told the failure, Invocation#failure).
+  def failed_line
+    if (noun = SENT_NOUNS[call_name])
+      "This #{noun} didn’t go out. Ask #{agent.name} to send it again."
+    elsif call_name == "calendar_save_event"
+      "This event wasn’t saved. Ask #{agent.name} to try again."
+    else
+      "This didn’t go through. Ask #{agent.name} to try again."
     end
   end
 
@@ -504,6 +563,24 @@ class Invocation < ApplicationRecord
   def answerable? = awaiting_person? && expires_at&.future?
 
   def finished? = succeeded? || failed? || denied?
+
+  # Failed, then made again later in its turn, and that went through: a self-serve owner sees how the turn ended,
+  # not each try (invocations/_invocation). Made again is the same tool (#call_name), for the
+  # same people and the same words: a send to someone else that went never hides one that didn't.
+  # Moved in time (RETRY_MAY_MOVE) only after a refusal of its time (Tool::AddRoutine.retimed?): "Take meds" at 8am
+  # that failed for any other reason is not the 8pm one.
+  RETRY_MAY_MOVE = %w[ at schedule ].freeze
+  def retried_after? = failed? && later_successes.any? { it.same_call?(self) }
+
+  # The calls that went through later in its turn (#retried_after?). A page sets it for its failed cards from one
+  # lookup (Conversation::Page#invocations).
+  attr_writer :later_successes
+
+  def later_successes
+    return @later_successes if defined?(@later_successes)
+    @later_successes = later_in_turn.succeeded.to_a
+  end
+
   # Its result went with the week's prune (.prune_results).
   def result_cleared? = succeeded? && result.nil? && updated_at.before?(RESULTS_KEPT.ago)
   def calling_outside? = running? || checking_gmail_reply?
@@ -623,7 +700,7 @@ class Invocation < ApplicationRecord
   # finish; one lost past RUN_LIMIT has already failed.
   def call_outside
     return unless start
-    raise Tool::Refusal, "#{tool_name} is no longer available." unless tool_class
+    raise Tool::Refusal, "#{tool_name} is no longer available." unless tool_class && tool.permitted?
     return if checking_gmail_reply? && !prepare_gmail_reply
     return if changed_since_approved?
     result = tool.call(**action_arguments.symbolize_keys)
@@ -679,7 +756,13 @@ class Invocation < ApplicationRecord
   def self.agents_own?(call_id) = !parent_call_id(call_id) || call_id.to_s.match?(%r{\A[^/]+/c\d+\z})
 
   # The run a run_workflow call started (Tool::RunWorkflow), drawn on its line.
-  def workflow_run = (conversation.workflow_runs.find_by(call_id: call_id) if tool_name == "run_workflow" && succeeded?)
+  # A page sets it from the runs it preloads (Conversation::Page#invocations).
+  attr_writer :workflow_run
+
+  def workflow_run
+    return @workflow_run if defined?(@workflow_run)
+    @workflow_run = (conversation.workflow_runs.find_by(call_id: call_id) if tool_name == "run_workflow" && succeeded?)
+  end
 
   # The person's message the reply that made this call answered. A page sets
   # it for its cards from the turns it holds (Conversation::Page#invocations).
@@ -702,8 +785,27 @@ class Invocation < ApplicationRecord
     end
   end
 
-  # The background helper that made this call, if one did (Helper).
-  def helper = conversation.helpers.find_by(call_id: self.class.line_call_id(call_id))
+  # The background helper that made this call, if one did (Helper). A page sets
+  # it from the helpers it preloads (Conversation::Page#invocations).
+  attr_writer :helper
+
+  def helper
+    return @helper if defined?(@helper)
+    line = self.class.line_call_id(call_id)
+    @helper = (conversation.helpers.find_by(call_id: line) if line)
+  end
+
+  # The document a write_document or edit_document call left (DocumentsHelper).
+  attr_writer :document
+
+  def document_id
+    result.stringify_keys["document_id"] if tool_name.in?(%w[ write_document edit_document ]) && result.is_a?(Hash)
+  end
+
+  def document
+    return @document if defined?(@document)
+    @document = (agent.documents.find_by(id: document_id) if document_id.present?)
+  end
   def parent_call_id = self.class.parent_call_id(call_id)
 
   # The line a nested call is listed in: the outermost, the call the agent's
@@ -742,12 +844,28 @@ class Invocation < ApplicationRecord
       # Listed inside its line; appending an element already there replaces it.
       broadcast_append_to conversation, target: "#{self.class.dom_target(line)}_calls", partial: "invocations/invocation", locals: { invocation: self }
     else
-      broadcast_replace_to conversation, target: dom_target, partial: "invocations/invocation", locals: { invocation: self }
+      broadcast_action_to conversation, action: :refetch, target: dom_target, render: false,
+        attributes: { src: Rails.application.routes.url_helpers.conversation_invocation_path(conversation, self) }
     end
   end
 
+  protected
+    def same_call?(other)
+      moved = (failed? ? self : other).retimed? ? RETRY_MAY_MOVE : []
+      other.call_name == call_name && other.call_arguments.except(*moved) == call_arguments.except(*moved)
+    end
+
+    def retimed? = Tool::AddRoutine.retimed?(error)
+
   private
     def tool = @tool ||= tool_class&.new(self) # nil once its tool is turned off; a waiting card still shows until it expires
+
+    def later_in_turn = conversation.invocations.where(task_id:, id: id.next..)
+
+    # Its failed tries earlier in the turn, redrawn now that they no longer show (#retried_after?).
+    def redraw_retried
+      conversation.invocations.failed.where(task_id:, id: ...id).select { same_call?(it) }.each(&:show)
+    end
 
     def instruction_proposal = Tool::ChangeYourself::Proposal.new(self)
 
@@ -1037,9 +1155,10 @@ class Invocation < ApplicationRecord
       update!(state: :failed, error: message.to_s.truncate(1_000))
     end
 
-    def decide!(decision, by:)
+    def decide!(decision, by:, verbal_consent: false)
       settle_person do
-        create_approval!(decision: decision, decided_by: by)
+        create_approval!(decision: decision, decided_by: by,
+          verbal_consent_at: (Time.current if decision == "approve" && verbal_consent))
         yield if block_given?
         if decision == "approve" && saved_sign_in_check
           saved_sign_in.finish_approved
@@ -1062,6 +1181,6 @@ class Invocation < ApplicationRecord
         raise Conflict unless answerable?
         decision.call
       end
-      InvocationWakeJob.perform_later(self) unless outside_send?
+      InvocationWakeJob.perform_later(self)
     end
 end

@@ -11,10 +11,10 @@
 <% id = state ? "notifications_#{state}" : "notifications" %>
 <% state ||= "unconfigured" unless Push.configured? %>
 <% data = state ? { state: state } : { state: "checking", controller: "notifications", notifications_key_value: Push.public_key,
-         notifications_url_value: push_subscriptions_path, action: "turbo:morph@document->notifications#refresh" } %>
-<%= javascript_import_module_tag "settings" unless state %>
-<%= tag.div id: id, class: "notifications", data: { **data, turbo_permanent: ("" unless state) } do %>
-<section class="ui-group" aria-labelledby="<%= id %>_title">
+         notifications_url_value: push_subscriptions_path, notifications_support_address_value: DurableAssistants.config(:app, :support_address),
+         action: "turbo:morph@document->notifications#refresh" } %>
+<%= tag.div id: id, class: "notifications", data: data.merge(turbo_permanent: ("" unless state)) do %>
+<section id="<%= id %>_device" class="ui-group" aria-labelledby="<%= id %>_title">
   <h2 class="ui-group__title" id="<%= id %>_title">Notifications</h2>
   <ul class="ui-group__rows">
     <li class="ui-row">
@@ -61,14 +61,7 @@
     <p class="notifications__reason" data-when="unsupported install">Notifications can’t be on for this device; see above.</p>
     <%# Disabled until the browser says this device's are on. -%>
     <fieldset class="notifications__choices" data-notifications-target="choices" disabled>
-    <ul class="ui-group__rows">
-      <% { push_messages: [ "Messages", "An agent finished a reply while you were away." ],
-           push_needs_you: [ "Needs you", "An agent is waiting for your approval, an answer or a sign-in." ],
-           push_errors: [ "Errors", "An agent stopped because something went wrong." ] }.each do |choice, (label, detail)| %>
-        <%= render "settings/switch_row", id: choice, url: settings_notifications_path, on: Current.user.public_send(choice),
-              param: "user[#{choice}]", label: label, detail: detail %>
-      <% end %>
-    </ul>
+      <%= render "settings/notifications/choices" %>
     </fieldset>
     <p class="ui-group__help">On every device where notifications are on. Kept as you set them while they’re off.</p>
   </section>

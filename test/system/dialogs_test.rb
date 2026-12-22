@@ -62,11 +62,10 @@ class DialogsTest < ApplicationSystemTestCase
 
   # A toast floats at the page's foot, never over its heading (#241).
   test "a notice goes by itself, an alert stays until closed, and neither covers the page's heading" do
-    skip "Quarantined: cable stuck connecting on PG system (seed 57892, \"Item does not match the provided selector\"). Owner: core, the cable cause-hunt on fix/system-cable-connected, which removes this skip."
     visit components_path
     page.execute_script(<<~JS)
       document.getElementById("flash").innerHTML = document.querySelector(".components__toasts .toasts").innerHTML
-        .replace('data-toast-dismiss-after-value="6000"', 'data-toast-dismiss-after-value="300"')
+        .replace(/data-toast-dismiss-after-value="\\d+"/, 'data-toast-dismiss-after-value="300"')
     JS
     assert_selector "#flash .flash[role=alert]"
     assert_operator page.evaluate_script("document.querySelector('h1').getBoundingClientRect().bottom"), :<=,

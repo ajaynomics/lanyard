@@ -1,5 +1,6 @@
 require "application_system_test_case"
 require_relative "../test_helpers/agent_test_helper"
+require_relative "../test_helpers/email_test_helper"
 require_relative "../test_helpers/fake_oauth_mcp"
 
 # In a real browser: she texts her owner a link, the owner opens
@@ -7,10 +8,12 @@ require_relative "../test_helpers/fake_oauth_mcp"
 # machine), and lands back on her thread connected. She then asks to
 # disconnect it, and it goes only once the owner allows the card.
 class AgentConnectorsSystemTest < ApplicationSystemTestCase
-  include AgentTestHelper
+  include AgentTestHelper, EmailTestHelper
   include ActiveJob::TestHelper
 
   setup do
+    # Her links go to her owner by email here (Tool::LinkToConnect).
+    install_email_settings
     install_sidecar_settings
     sign_in_via_ajent
     @person = User.find_by!(oidc_sub: "42") # tenancy-ok: the test reads the person it signed in
@@ -29,20 +32,24 @@ class AgentConnectorsSystemTest < ApplicationSystemTestCase
   end
 
   teardown do
+    remove_email_settings
     Rails.application.config.x.connectors = @connectors
     remove_sidecar_settings
     OmniAuth.config.mock_auth[:ajent] = nil
   end
 
-  test "her link opens on one Connect button, the owner signs in at the service and lands back on her thread connected" do
-    link = receive("link_to_connect", { "service" => "wiki" }, "toolu_1").dig("result", "link")
+  test "her link opens on one Connect button, the owner signs in at the service and lands on the plain connected page" do
+    assert_equal "Sent the link to your email", receive("link_to_connect", { "service" => "wiki" }, "toolu_1").dig("result", "sent")
+    link = Tool::LinkToConnect.link(@agent, "wiki")
 
     visit URI(link).path
     assert_selector "h1", text: "Connect Wiki"
     assert_text "#{@agent.name} asked to connect your Wiki."
     click_on "Connect Wiki"
 
-    assert_current_path conversation_path(@conversation)
+    assert_selector "h1", text: "Connected."
+    assert_text "You can close this page."
+    assert_no_selector "nav"
     assert @agent.workspace.mcp_servers.find_by!(name: "wiki").signed_in?
   end
 

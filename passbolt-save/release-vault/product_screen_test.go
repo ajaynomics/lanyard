@@ -71,8 +71,8 @@ func TestProductScreenMetadataUsesAuthenticatedAccountWithoutAnExtraLookup(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if metadata.(resourceMetadata).VaultUserID != readerUser || f.userLookups != 2 {
-		t.Fatal("exact metadata did not identify the account from its login")
+	if metadata.(resourceMetadata).VaultUserID != readerUser || f.userLookups != 1 {
+		t.Fatal("exact metadata did not identify the account from its reused login")
 	}
 	if !slices.Equal(f.requests, []string{"/resources/" + readerID + ".json", "/resource-types/" + readerType + ".json"}) {
 		t.Fatalf("metadata reached unexpected paths: %v", f.requests)

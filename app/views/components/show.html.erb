@@ -1,5 +1,14 @@
 <% content_for :title, "Components" %>
-<% content_for :head, stylesheet_link_tag("settings") %>
+<% content_for :head do %>
+  <%= stylesheet_link_tag "settings", "connectors" %>
+  <style>
+    @layer app {
+      .components { display: grid; gap: 1rem; }
+      .components__row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+      .components__toasts .toasts { position: static; inset: auto; }
+    }
+  </style>
+<% end %>
 
 <section class="page components">
   <header class="page__header"><h1>Components</h1></header>
@@ -97,7 +106,7 @@
   <%= render "ui/skeleton" %>
 
   <h2 id="trace">Trace and Code block</h2>
-  <% [ [ "Ran remember note", nil ], [ "Running search (wiki)…", :running ], [ "Waiting for you", :pending ], [ "Failed to run send email", :error ] ].each do |title, status| %>
+  <% [ [ "Ran remember note", nil ], [ "Running search (wiki)…", :running ], [ "Waiting for you", :pending ], [ "Cancelled send email", :cancelled ], [ "Failed to run send email", :error ] ].each do |title, status| %>
     <%= render "ui/trace", title: title, status: status, open: status == :error do %>
       <%= render "ui/code_block", code: "{\n  \"key\": \"plan\"\n}", label: "Input" %>
     <% end %>
@@ -112,7 +121,7 @@
 
   <h2 id="settings">Settings: Group, Row, Switch, Status, Meter and Tile</h2>
   <p class="components__row">
-    <% { "Connected" => "connected", "Needs sign-in" => "attention", "Error" => "error", "Off" => "off" }.each do |text, kind| %>
+    <% { "Connected" => "connected", "Working" => "working", "Needs sign-in" => "attention", "Error" => "error", "Off" => "off" }.each do |text, kind| %>
       <%= render "ui/status", text: text, kind: kind %>
     <% end %>
   </p>
@@ -135,11 +144,7 @@
     <p class="ui-group__help">One line of help under the group.</p>
   </section>
   <% [ [ 38, "ok" ], [ 58, "near" ], [ 70, "over" ] ].each do |count, level| %>
-    <div class="ui-meter" data-level="<%= level %>">
-      <span class="ui-meter__label" id="components_meter_<%= level %>"><%= count %> of 64 tools</span>
-      <span class="ui-meter__bar" role="meter" aria-valuemin="0" aria-valuemax="64" aria-valuenow="<%= count %>"
-            aria-labelledby="components_meter_<%= level %>" style="--value: <%= [ count * 100 / 64, 100 ].min %>%"></span>
-    </div>
+    <%= render "ui/meter", value: count, max: 64, level: level, label: "#{count} of 64 tools", label_id: "components_meter_#{level}" %>
   <% end %>
   <div class="settings__empty"><p>An empty state teaches the next step.</p><a class="button" href="#settings">One primary action</a></div>
 

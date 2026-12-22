@@ -9,6 +9,8 @@ import UIKit
 /// size, and it holds still while shown. The library's holds inside an
 /// animation's delay, and a UI test waits for animations to end before it
 /// looks, by which time the toast is gone (seen on the M4).
+/// A notice goes by itself; an alert stays until tapped, as the web's stays
+/// until closed (native/toast_controller sends which).
 final class NoticeComponent: BridgeComponent {
     override nonisolated class var name: String { "toast" }
 
@@ -18,10 +20,11 @@ final class NoticeComponent: BridgeComponent {
 
     override func onReceive(message: Message) {
         guard message.event == "show", let notice: Notice = message.data(), let view = viewController?.view else { return }
-        show(notice.message, in: view)
+        show(notice, in: view)
     }
 
-    private func show(_ text: String, in view: UIView) {
+    private func show(_ notice: Notice, in view: UIView) {
+        let text = notice.message
         let label = NoticeLabel(text: text)
         view.addSubview(label)
         NSLayoutConstraint.activate([
@@ -31,6 +34,10 @@ final class NoticeComponent: BridgeComponent {
         ])
         UIAccessibility.post(notification: .announcement, argument: text)
         UIView.animate(withDuration: 0.25) { label.alpha = 1 }
+        if notice.kind == "alert" {
+            label.staysUntilTapped()
+            return
+        }
         Task { @MainActor [weak label] in
             try? await Task.sleep(for: Self.shownFor)
             UIView.animate(withDuration: 0.25, animations: { label?.alpha = 0 }) { _ in label?.removeFromSuperview() }
@@ -39,6 +46,8 @@ final class NoticeComponent: BridgeComponent {
 
     private struct Notice: Decodable {
         let message: String
+        /// The flash's kind: "alert" or "notice". None from an older page: a notice.
+        let kind: String?
     }
 }
 
@@ -65,6 +74,25 @@ private final class NoticeLabel: UILabel {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    /// An alert: no timer, closed by a tap, or VoiceOver's double-tap.
+    func staysUntilTapped() {
+        isUserInteractionEnabled = true
+        accessibilityTraits.insert(.button)
+        accessibilityHint = "Double-tap to dismiss."
+        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(close)))
+    }
+
+    override func accessibilityActivate() -> Bool {
+        guard isUserInteractionEnabled else { return false }
+        close()
+        return true
+    }
+
+    @objc private func close() {
+        isUserInteractionEnabled = false
+        UIView.animate(withDuration: 0.25, animations: { self.alpha = 0 }) { _ in self.removeFromSuperview() }
+    }
 
     override func drawText(in rect: CGRect) { super.drawText(in: rect.inset(by: inset)) }
 

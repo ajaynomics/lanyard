@@ -6,18 +6,23 @@ shared:
   url: <%= Rails.app.creds.option(:app, :url) %>
   # Other hostnames, comma-separated, that only send people to the url.
   redirects: <%= Rails.app.creds.option(:app, :redirects) %>
-  mailer_from: <%= Rails.app.creds.option(:app, :mailer_from) || "durable_assistants@localhost" %>
+  # Where the install's own mail (invitations, exports, alerts) comes from.
+  # Unset, no-reply@<MAIL__DOMAIN> when the install has a mail domain, or a local
+  # placeholder in development and test.
+  mailer_from: <%= (Rails.app.creds.option(:app, :mailer_from).presence ||
+                    Rails.app.creds.option(:mail, :domain).presence&.then { "no-reply@#{it}" } ||
+                    "durable_assistants@localhost").to_json %>
   # The hue of the app's one colour, 0 to 360 (oklch): buttons, the person's
   # messages, the focus ring and the icon's tile. Anything else fails the boot.
   accent_hue: <%= Rails.app.creds.option(:app, :accent_hue) || 255 %>
-  web_push_icon: <%= (Rails.app.creds.option(:app, :web_push_icon) || "install").to_json %>
   # How a link to the app reads where it is shared, and in search and the installed app: one line, and an image
   # (1200x630, a full https address) for the preview. Without an image the preview is the line alone.
   description: <%= (Rails.app.creds.option(:app, :description) || "Your agents, each with its own computer, connectors and notes.").to_json %>
   share_image: <%= Rails.app.creds.option(:app, :share_image).to_json %>
   share_title: <%= Rails.app.creds.option(:app, :share_title).to_json %>
   share_image_alt: <%= Rails.app.creds.option(:app, :share_image_alt).to_json %>
-  # The app's icon: drawn in the accent (install, the default) or the approved brand mark (ak), as web_push_icon.
+  # The app's icon, and its browser notifications' art: drawn in the accent (install, the default) or the approved
+  # brand mark (ak).
   icon: <%= (Rails.app.creds.option(:app, :icon) || "install").to_json %>
   # The folder under config/agents a new person's first agent is made from.
   starter_agent: <%= Rails.app.creds.option(:app, :starter_agent) || "assistant" %>
@@ -28,25 +33,16 @@ shared:
   # The model and thinking level a new agent starts on, instead of its agent.yml's.
   default_model: <%= Rails.app.creds.option(:app, :default_model).to_json %>
   default_thinking_level: <%= Rails.app.creds.option(:app, :default_thinking_level).to_json %>
+  # How an agent's end-of-turn words reach its owner (Delivery): unset, as always; or "headless", where a turn with
+  # no one to answer (her alarm, a routine) goes to her by text or email. A user's, a workspace's and an agent's own
+  # setting win over it.
+  delivery: <%= Rails.app.creds.option(:app, :delivery).to_json %>
   # The default approval policy, for a workspace that has chosen none
   # (Workspace::ApprovalPolicy). "allow": every call that would ask the
-  # person's approval runs at once (Agent#allows?). Anything else: they ask.
-  approvals: <%= Rails.app.creds.option(:app, :approvals) || "ask" %>
-  # "true": by default no call waits for an approval card, not even those that
-  # ask every time (Agent#allows?). Each is still recorded in its thread. Off
-  # by default.
-  approve_everything: <%= Rails.app.creds.option(:app, :approve_everything).to_s == "true" %>
-  # Email names of agents that approve everything whatever their workspace's
-  # policy (Agent#approvals). Core never asks on their behalf; give each one
-  # instructions for when to ask its owner by text or email. Blank: each
-  # follows its workspace.
-  owner_approval_agents: <%= list.(Rails.app.creds.option(:app, :owner_approval_agents)).to_json %>
-  # Concourse networks (organizations) whose agents are the install's own:
-  # under "Ask before what reaches other people" a send on one doesn't ask
-  # (Tool::ConcourseSend#reaches_outsiders?). Blank: every send asks.
-  inside_concourse_networks: <%= list.(Rails.app.creds.option(:app, :inside_concourse_networks)).to_json %>
-  disabled_tools: <%= list.(Rails.app.creds.option(:app, :disabled_tools)).to_json %>
-  asks_every: <%= list.(Rails.app.creds.option(:app, :asks_every)).to_json %>
+  # person's approval runs at once, except what asks every time.
+  # "everything": those run too. Each is still recorded in its thread.
+  # "ask", the default: they ask.
+  approvals: <%= DurableAssistants.enum_setting("APP__APPROVALS", Rails.app.creds.option(:app, :approvals), allowed: %w[ ask allow everything ], default: "ask").to_json %>
   <% daily_recipients = Rails.app.creds.option(:app, :self_serve_daily_new_recipients).presence %>
   <% daily_limit = Integer(daily_recipients.to_s, 10, exception: false) if daily_recipients %>
   <% raise ArgumentError, "APP__SELF_SERVE_DAILY_NEW_RECIPIENTS must be a non-negative integer or blank" if daily_recipients && (!daily_limit || daily_limit.negative?) %>
@@ -71,7 +67,7 @@ shared:
   # leave out the line about "/" commands. Blank: Core's own.
   greeting: <%= Rails.app.creds.option(:app, :greeting).to_json %>
   suggestions: <%= Rails.app.creds.option(:app, :suggestions).to_s.split("|").map(&:strip).compact_blank.to_json %>
-  commands_hint: <%= Rails.app.creds.option(:app, :commands_hint).to_s != "false" %>
+  commands_hint: <%= DurableAssistants.bool_setting("APP__COMMANDS_HINT", Rails.app.creds.option(:app, :commands_hint), default: true) %>
   # The first paragraph of a starter agent's instructions, in place of its
   # instructions.md's ({{name}} is its name): who it is and how it talks.
   starter_intro: <%= Rails.app.creds.option(:app, :starter_intro).to_json %>
@@ -83,27 +79,28 @@ shared:
   # "true": the install has Campfire (DurableAssistants::Campfire.on?) or
   # Concourse (DurableAssistants::Concourse.on?), set up as each needs. Off by
   # default: no section, channel, join, tool or page for it.
-  campfire: <%= Rails.app.creds.option(:app, :campfire).to_s == "true" %>
-  concourse: <%= Rails.app.creds.option(:app, :concourse).to_s == "true" %>
-  # "false": no CRM among the office's connectors (McpServer.crm?): no section,
-  # tool or page for it. On by default.
-  crm: <%= Rails.app.creds.option(:app, :crm).to_s != "false" %>
+  campfire: <%= DurableAssistants.bool_setting("APP__CAMPFIRE", Rails.app.creds.option(:app, :campfire)) %>
+  concourse: <%= DurableAssistants.bool_setting("APP__CONCOURSE", Rails.app.creds.option(:app, :concourse)) %>
   # Says how to get past Google's unverified-app screen, until Google verifies
   # the app: under each Connect Gmail, and in the welcome email.
-  google_unverified: <%= Rails.app.creds.option(:app, :google_unverified).to_s == "true" %>
+  google_unverified: <%= DurableAssistants.bool_setting("APP__GOOGLE_UNVERIFIED", Rails.app.creds.option(:app, :google_unverified)) %>
   # "true": someone signed out at / sees the install's marketing site (MarketingPagesController) instead of the
   # sign-in page. Off by default.
-  marketing_pages: <%= Rails.app.creds.option(:app, :marketing_pages).to_s == "true" %>
-  # "true": the install serves its Terms (/terms) and Privacy (/privacy), open to
-  # anyone, and the sign-in page links them (LegalPagesController). Off by
-  # default, when neither page is there.
-  legal_pages: <%= Rails.app.creds.option(:app, :legal_pages).to_s == "true" %>
+  marketing_pages: <%= DurableAssistants.bool_setting("APP__MARKETING_PAGES", Rails.app.creds.option(:app, :marketing_pages)) %>
+  # A folder of the install's own Terms and Privacy, in its approved words: privacy.md, terms.md and
+  # terms.fr-CA.md, as markdown (LegalText). Set, the install serves them (/terms, /terms/fr, /privacy,
+  # and /sms), open to anyone, and the sign-in page links them (LegalPagesController). The app ships
+  # none. Unset, the default, no such page is there.
+  legal_dir: <%= Rails.app.creds.option(:app, :legal_dir).presence.to_json %>
+  # "true": search engines may index the install's public site, its marketing pages and prices.
+  # Every other page stays noindex. Off by default.
+  indexable_site: <%= DurableAssistants.bool_setting("APP__INDEXABLE_SITE", Rails.app.creds.option(:app, :indexable_site)) %>
   # "true": a new person signs up on one card after sign-in (SignUp): their name, email and cell, and the two
   # agreements, instead of the username page; their username comes from their email. Off by default.
-  sign_up_card: <%= Rails.app.creds.option(:app, :sign_up_card).to_s == "true" %>
+  sign_up_card: <%= DurableAssistants.bool_setting("APP__SIGN_UP_CARD", Rails.app.creds.option(:app, :sign_up_card)) %>
   # "true": the app wears the office's paperwork (tokens.css, :root.paperwork): its ground, paper, ink and faces, and
   # Settings call the assistant "her". Off by default, when the app looks and reads as it always has.
-  paperwork_look: <%= Rails.app.creds.option(:app, :paperwork_look).to_s == "true" %>
+  paperwork_look: <%= DurableAssistants.bool_setting("APP__PAPERWORK_LOOK", Rails.app.creds.option(:app, :paperwork_look)) %>
 
 development:
   url: "http://localhost:3000"

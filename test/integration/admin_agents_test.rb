@@ -24,6 +24,8 @@ class AdminAgentsTest < ActionDispatch::IntegrationTest
     assert_response :not_found
     get admin_agent_path(@older, reason: "curious")
     assert_response :not_found
+    post admin_agent_views_path(@older), params: { admin_view: { reason: "curious" } }
+    assert_response :not_found
     assert_equal 0, Agent::AdminView.count
   end
 
@@ -62,34 +64,69 @@ class AdminAgentsTest < ActionDispatch::IntegrationTest
     assert_no_match(/nobody@agents\.example|maya@example\.com/, response.body)
   end
 
-  test "an admin says why before the thread shows, and each opening is recorded" do
+  test "an admin says why in the form's body, never the address, and each opening is one row" do
     sign_in_via_ajent
     with_setting(:access, :admins, %w[ operator@example.com ]) do
-      get admin_agent_path(@older)
+      get admin_agent_path(@older, reason: "Bob says it stopped answering")
       assert_response :success
-      assert_select "form input[name=reason]"
+      assert_select "form#admin_agent_reason[method=post] input[name='admin_view[reason]']"
       assert_no_match "Book my dentist", response.body
       assert_equal 0, Agent::AdminView.count
 
-      get admin_agent_path(@older, reason: "Bob says it stopped answering")
-      assert_response :success
+      log = logged { post admin_agent_views_path(@older), params: { admin_view: { reason: "Bob says it stopped answering" } } }
+      assert_match "Parameters", log
+      assert_no_match "Bob says", log
+      view = Agent::AdminView.sole
+      assert_redirected_to admin_agent_view_path(@older, view)
+      assert_equal [ @older, "operator@example.com", User.find_by!(oidc_sub: "42"), "Bob says it stopped answering" ], # tenancy-ok: the person this test signed in
+        [ view.agent, view.email, view.user, view.reason ]
+
+      follow_redirect!
       assert_match "Book my dentist", response.body
       assert_match "Booked for Tuesday.", response.body
+      assert_select "turbo-cable-stream-source[channel='Turbo::StreamsChannel'][signed-stream-name=?]",
+        Turbo::StreamsChannel.signed_stream_name([ @older.conversation, :admin ])
       assert_select "#admin_agent_status", text: /idle/i
+      get admin_agent_view_path(@older, view)
+      assert_match "Book my dentist", response.body
+      assert_equal 1, Agent::AdminView.count, "seeing the same opening again is not another opening"
 
-      view = Agent::AdminView.sole
-      assert_equal @older, view.agent
-      assert_equal "operator@example.com", view.email
-      assert_equal User.find_by!(oidc_sub: "42"), view.user # tenancy-ok: the person this test signed in
-      assert_equal "Bob says it stopped answering", view.reason
-
-      get admin_agent_path(@older, reason: "Checking again")
-      assert_equal 2, Agent::AdminView.count
+      post admin_agent_views_path(@older), params: { admin_view: { reason: "Checking again" } }
+      follow_redirect!
       assert_select "#admin_agent_views li", count: 2
+      post admin_agent_views_path(@older), params: { admin_view: { reason: " " } }
+      assert_response :unprocessable_content
+      assert_equal 2, Agent::AdminView.count
+    end
+  end
+
+  test "an opening shows the thread only to its own admin, for its own agent, for an hour" do
+    sign_in_via_ajent
+    with_setting(:access, :admins, %w[ operator@example.com ]) do
+      mine = Agent::AdminView.create!(agent: @older, user: User.find_by!(oidc_sub: "42"), email: "operator@example.com", reason: "Support") # tenancy-ok: the person this test signed in
+      theirs = Agent::AdminView.create!(agent: @older, user: @bob, email: "bob@example.com", reason: "Support")
+
+      get admin_agent_view_path(@older, theirs)
+      assert_redirected_to admin_agent_path(@older)
+      get admin_agent_view_path(@newer, mine)
+      assert_redirected_to admin_agent_path(@newer)
+      travel Agent::AdminView::OPEN_FOR + 1.second
+      get admin_agent_view_path(@older, mine)
+      assert_redirected_to admin_agent_path(@older)
+      assert_equal 2, Agent::AdminView.count
     end
   end
 
   private
+    def logged
+      io = StringIO.new
+      previous, ActionController::Base.logger = ActionController::Base.logger, ActiveSupport::Logger.new(io)
+      yield
+      io.string
+    ensure
+      ActionController::Base.logger = previous
+    end
+
     def inbound(from, to, id)
       ActionMailbox::InboundEmail.create_and_extract_message_id!(
         Mail.new(from: from, to: to, subject: "Secret plans", body: "Meet at noon.", message_id: "<#{id}@example.com>").to_s)

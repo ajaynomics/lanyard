@@ -36,7 +36,7 @@ class CampfireOffSignUpTest < ActionDispatch::IntegrationTest
         card_on do
           assert_no_enqueued_jobs(only: CampfireBotJob) do
             sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
-            patch sign_up_path, params: { sign_up: { name: "Marco Example", email: EMAIL, number: "6045550199", address: "12 Main Street",
+            patch sign_up_path, params: { sign_up: { name: "Marco Example", email: EMAIL, number: "6045550199",
               emergency_notice: "1", terms: "1" } }
             assert_redirected_to root_path
             follow_redirect!

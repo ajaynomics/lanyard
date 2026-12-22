@@ -33,6 +33,8 @@ class Workspace::Import::Source
 
   def count(table) = table?(table) ? db.get_first_value("SELECT COUNT(*) FROM #{quote(table)}") : 0
 
+  def ids(table, where) = table?(table) ? db.execute("SELECT id FROM #{quote(table)} WHERE #{where}").map { it["id"] }.to_set : Set.new
+
   # Each row as a Hash of its column names, in id order.
   def each(table, &)
     return unless table?(table)

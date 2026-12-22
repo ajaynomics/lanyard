@@ -41,4 +41,18 @@ class Agent::CalendarServerTest < ActiveSupport::TestCase
     @agent.destroy!
     assert_not Agent::CalendarServer.exists?(agent_id: @agent.id) # tenancy-ok: the deleted agent's own row
   end
+
+  test "invalid URL strings fail validation cleanly while unexpected URI errors raise" do
+    bad = Agent::CalendarServer.new(agent: @agent, url: "https://dav.example.com/bad url", vault_entry: "Desk calendar")
+    assert_not bad.valid?
+    assert_includes bad.errors[:url], "must be an https address"
+
+    server = Agent::CalendarServer.new(agent: @agent, url: "https://dav.example.com/desk/", vault_entry: "Desk calendar")
+    orig = URI.method(:parse)
+    URI.define_singleton_method(:parse) { |*| raise RuntimeError, "uri bug" }
+    error = assert_raises(RuntimeError) { server.valid? }
+    assert_equal "uri bug", error.message
+  ensure
+    URI.define_singleton_method(:parse, orig) if orig
+  end
 end

@@ -1,4 +1,4 @@
-<%# locals: (invocation:) -%>
+<%# locals: (invocation:, sheet: false) -%>
 <% options = Array(invocation.arguments["options"]) %>
 <%= render "ui/card", title: invocation.arguments["question"], class: "question" do %>
   <% if (helper = invocation.helper) %>
@@ -11,6 +11,7 @@
             data: { controller: "local-time" } %>.</p>
   <% end %>
   <%= form_with url: conversation_invocation_answer_path(invocation.conversation, invocation), class: "question__form" do %>
+    <%= hidden_field_tag :from, "approvals", id: nil if sheet %>
     <% if options.any? %>
       <fieldset class="question__options">
         <legend class="visually-hidden">Options</legend>

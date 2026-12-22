@@ -22,8 +22,16 @@ class McpServer::WikiAttachment
     found = answer.key?("text") ? JSON.parse(answer["text"].to_s) : answer
     found if found.is_a?(Hash) && found["signedUrl"].present?
   rescue JSON::ParserError
+    report_invalid_json
     nil
   end
+
+  def self.report_invalid_json
+    raise JSON::ParserError, "Wiki attachment response is not valid JSON", cause: nil
+  rescue JSON::ParserError => safe
+    Rails.error.report(safe, handled: true)
+  end
+  private_class_method :report_invalid_json
 
   def initialize(server)
     @server = server
@@ -72,7 +80,7 @@ class McpServer::WikiAttachment
     def get(link)
       address = URI(@server.url)
       request = Net::HTTP::Get.new(link.request_uri, @server.request_headers.merge("Host" => link.host, "X-Forwarded-Proto" => link.scheme))
-      Net::HTTP.start(address.host, address.port, use_ssl: address.scheme == "https", max_retries: 0,
+      Net::HTTP.start(address.host, address.port, nil, use_ssl: address.scheme == "https", max_retries: 0,
         open_timeout: McpServer::TIMEOUT, read_timeout: McpServer::TIMEOUT, write_timeout: McpServer::TIMEOUT) do |http|
         http.request(request) do |response|
           body = read(response) if response.is_a?(Net::HTTPSuccess)

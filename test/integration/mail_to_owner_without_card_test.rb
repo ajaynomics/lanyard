@@ -30,6 +30,7 @@ class MailToOwnerWithoutCardTest < ActiveSupport::TestCase
     @wren = @owner.agents.sole
     @wren.update!(name: "Wren", time_zone: EASTERN, caldav_username: "agent-1", caldav_password: "app-password", alarms_read_until: ASKED)
     @wren.workspace.update!(self_serve: true)
+    @owner.update!(username: "mara")
     @conversation = create_conversation(@wren)
     @told = []
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|

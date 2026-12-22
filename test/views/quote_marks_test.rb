@@ -16,8 +16,9 @@ class QuoteMarksTest < ActiveSupport::TestCase
   TEXTS = [
     *Agent::Welcome.constants.map { Agent::Welcome.const_get(it) }.grep(String),
     *Agent::IncomingText::STOPPED.values,
+    *Agent::IncomingText::STARTED,
     *Agent::IncomingText::HELPED.values,
-    I18n.t("own_plan.text"),
+    Agent::IncomingText::OWNERS_HELPED,
     Conversation::Failure::COMPUTERS_FULL.fetch(:text)
   ].freeze
 
@@ -73,15 +74,6 @@ class QuoteMarksRenderedTest < ActionDispatch::IntegrationTest
 
   teardown { remove_sidecar_settings }
 
-  test "the no-plan email, built in Ruby, uses curly quote marks; its text stays straight" do
-    @agent.update!(email_name: "robin")
-    words = Conversation::Failure.plan_needed(@agent)
-    mail = AgentMailer.message_from(@agent, to: [ "owner@example.com" ], subject: words[:subject], body: words[:email])
-
-    assert_no_match STRAIGHT, mail.text_part.decoded.gsub(%r{https?://\S+}, "")
-    assert_no_match(/[’“”]/, words[:text])
-  end
-
   test "a self-serve owner's pages show curly quote marks, words built in Ruby too" do
     @workspace.update!(self_serve: true)
 
@@ -107,7 +99,7 @@ class QuoteMarksRenderedTest < ActionDispatch::IntegrationTest
     install_voipms_settings
     texts = stub_voipms
     @agent.update_column(:phone_number, "4165550123")
-    perform_enqueued_jobs { post settings_approval_phone_path, params: { approval_phone: { number: "(604) 555-0199" } } }
+    perform_enqueued_jobs { post settings_approval_phone_path, params: { approval_phone: { number: "(604) 555-0199" }, text_consent: "1" } }
     code = @agent.user.reload.approval_phone.code
 
     patch settings_approval_phone_path, params: { approval_phone: { code: format("%06d", (code.to_i + 1) % 1_000_000) } }

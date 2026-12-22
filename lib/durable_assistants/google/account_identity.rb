@@ -20,8 +20,8 @@ module DurableAssistants
           raise Error, "Google did not return an account identity token"
         end
         request = Net::HTTP::Get.new(USER_INFO, "Authorization" => "Bearer #{access_token}", "Accept" => "application/json")
-        response = Net::HTTP.start(USER_INFO.host, USER_INFO.port, use_ssl: true, verify_mode: OpenSSL::SSL::VERIFY_PEER,
-          open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
+        response = Net::HTTP.start(USER_INFO.host, USER_INFO.port, nil, use_ssl: true, verify_mode: OpenSSL::SSL::VERIFY_PEER,
+          max_retries: 0, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
         raise Error, "Google declined the account identity request" unless response.is_a?(Net::HTTPSuccess)
         JSON.parse(response.body.to_s)
       rescue JSON::ParserError, SocketError, SystemCallError, Timeout::Error, OpenSSL::SSL::SSLError, IOError, Net::ProtocolError

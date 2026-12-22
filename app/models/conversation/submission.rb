@@ -13,6 +13,11 @@ class Conversation::Submission < ApplicationRecord
   end
 
   LIMIT = 65_536
+  # How long a send its agent's server never took is sent again (.left_behind);
+  # past it, for as long again, it is given up and answered as failed (.given_up).
+  RESEND_FOR = 1.hour
+  # How long a send saved and not yet stamped is left to its sender (.unaccepted).
+  ON_ITS_WAY = 1.minute
 
   belongs_to :conversation
   encrypts :payload, support_unencrypted_data: false
@@ -22,13 +27,37 @@ class Conversation::Submission < ApplicationRecord
   attr_readonly :conversation_id, :request_id, :input_digest, :payload_digest, :definition_digest, :context
   validates :request_id, :input_digest, :payload_digest, :definition_digest, presence: true
   validate :envelope_is_immutable
+  # Answered means its sender was; one with no one to answer is only given up (#give_up).
+  validates :answered_back_at, absence: true, unless: :answer_back
+
+  # Never accepted. Stamped for its thread (#deliver! sets durable_id before
+  # it dispatches): the dispatch failed, as while the agent's server
+  # restarts, and a caller that doesn't retry (mail, the web) or ran out of
+  # tries (a text's job) leaves it there. Or never stamped, and saved over a
+  # minute ago: the process ended between .prepare and #deliver, as in a
+  # deploy; one saved this minute is still its sender's to send. Not one
+  # waiting for its computer, which the computer's release sends
+  # (Computer#release!), nor, the sweep checks, one kept back (#kept_back?).
+  scope :unaccepted, -> {
+    where.not(durable_id: nil).or(where(created_at: ...ON_ITS_WAY.ago)).where(accepted_at: nil, waiting_for_computer: false, answered_back_at: nil, given_up_at: nil)
+  }
+  scope :left_behind, -> { unaccepted.where(created_at: RESEND_FOR.ago..) }
+  # Taken, its receipt kept (#accept!), and its process ended before
+  # #acknowledge! recorded it: the sweep finishes it, never sending it again.
+  # Not one taken this minute, which its sender is still acknowledging (and
+  # settling its run), nor one past the hour.
+  scope :unacknowledged, -> { where(acknowledged_at: nil, accepted_at: RESEND_FOR.ago...ON_ITS_WAY.ago).where.not(receipt: nil) }
+  # Past the hour (or on a permanent refusal at once), not sent late: told as failed once (#give_up).
+  # Only one that passed it within the last RESEND_FOR, so those left long before are
+  # left as they are, neither sent nor answered days late.
+  scope :given_up, -> { unaccepted.where(created_at: (RESEND_FOR * 2).ago...RESEND_FOR.ago) }
 
   # author: who said it, kept on the sidecar's entry for it (agent/state.mjs's
   # MessageEntry): { userId: } for a person, { sender: } for a channel's sender.
   # owners_own: the workspace owner's own words, typed in the app in her signed-in
   # session or mailed from her address and authenticated as hers (#owners_own?).
   def self.prepare(conversation, content, request_id:, when_busy:, images: [], files: [], document_changes: true, by_person: true,
-    source: nil, author: nil, voice_call: nil, owners_own: false, quiet_ok: false, owners_reminder: false, &presentation)
+    source: nil, author: nil, voice_call: nil, owners_own: false, quiet_ok: false, owners_reminder: false, answer_back: nil, &presentation)
     raise TooLarge if source.nil? && content.to_s.bytesize > LIMIT
     raise ArgumentError unless voice_call ? when_busy == "reject" : when_busy.in?(Conversation::BUSY_MODES)
     unless request_id.is_a?(String) && request_id.present? && Conversation.utf16_length(request_id) <= 1_024
@@ -36,7 +65,8 @@ class Conversation::Submission < ApplicationRecord
     end
     conversation.reload
     blocks, digests = pictures(images)
-    attachments = Conversation::Attachments.new(conversation, files, request_id: request_id)
+    # Pictures sent in the app's chat (no source) are saved like its files; a channel's pictures are left as they were.
+    attachments = Conversation::Attachments.new(conversation, files, request_id: request_id, pictures: (source ? [] : images))
     access = conversation.access
     # When a message was sent is how it is shown, not which message it is: a
     # channel may only learn it from something that moves, as a Concourse
@@ -70,9 +100,10 @@ class Conversation::Submission < ApplicationRecord
     # Expansions, file reads and diffs can be slow. Only publishing a complete
     # candidate takes the conversation lock; simultaneous prepares use its winner.
     candidate = conversation.submissions.new(request_id: request_id, input_digest: digest)
-    candidate.prepare_payload(presentation ? presentation.call : content, blocks, when_busy, document_changes, by_person, outside: !source.nil?, author: author,
+    candidate.prepare_payload(presentation ? presentation.call : content, blocks, when_busy, document_changes, by_person, outside: !source.nil?,
+      channel: source&.dig(:channel), author: author,
       attached: attachments.note, human_principal: principal, voice_call_id: voice_call&.id, owners_own: owners_own, quiet_ok: quiet_ok,
-      owners_reminder: owners_reminder)
+      owners_reminder: owners_reminder, answer_back: answer_back)
     attachments.attach_to(candidate)
     # SQLite's write lock busy past its wait is tried once more: the request id
     # makes that safe, since it finds the send if another published it meanwhile.
@@ -132,6 +163,18 @@ class Conversation::Submission < ApplicationRecord
     @phone_current = nil
   end
 
+  # Never answered, try after try (ConversationDeliveryJob): unless it went
+  # after all, it is this message that failed, not a run, so it says so under
+  # itself (Conversation#unsent) and in a notice; any turn running goes on.
+  def unreachable
+    return if reload.accepted_at
+    # Its words already came back from the sidecar (Conversation#went found nothing failed then): it went.
+    return if conversation.messages.where(role: "user").any? { self.class.first_sent(it.request_id) == request_id }
+    update!(failed_at: Time.current)
+    conversation.broadcast_unsent
+    conversation.notify_unsent
+  end
+
   def computer_hold_expired
     computer = conversation.agent.reload_computer
     return unless computer
@@ -141,7 +184,7 @@ class Conversation::Submission < ApplicationRecord
 
       update!(waiting_for_computer: false)
       conversation.update!(failure: Conversation::Failure::COMPUTER_HOLD_EXPIRED)
-      conversation.settle(execution: "error")
+      conversation.settle(execution: "error", owed: false)
     end
   end
 
@@ -153,8 +196,8 @@ class Conversation::Submission < ApplicationRecord
     raise Paused if conversation.parent_id && conversation.agent.reload.paused?
     # Not held: nothing would send it when the month turns. The thread says why.
     return conversation.stop_for_monthly_ceiling if conversation.agent.workspace.over_monthly_ceiling?
-    # Nothing to think on: no model call, and she says where to add a sign-in or key.
-    return conversation.stop_for_no_plan(self) unless conversation.agent.can_think?
+    # Only a taken agent can lack a plan here (Agent#can_think?): nothing would send it, so the thread says where to add one.
+    return conversation.stop_for_own_plan unless conversation.agent.can_think?
     return deliver!(wait_for_computer: wait_for_computer) unless held?
     conversation.broadcast_held
     nil
@@ -176,7 +219,7 @@ class Conversation::Submission < ApplicationRecord
       # The words go as first prepared; the agent's settings go as they are
       # now, so a late retry never puts back instructions or tools since changed.
       # The sidecar's own duplicate check does not count the definition.
-      definition = conversation.definition
+      definition = (@prepared_definition.tap { @prepared_definition = nil } if @prepared_now) || conversation.definition
       response = begin
         dispatch(definition)
       rescue DurableAssistants::PiDurable::Client::Error => error
@@ -203,14 +246,68 @@ class Conversation::Submission < ApplicationRecord
     label = phone? ? "Phone submission" : "Send #{id} to conversation #{conversation_id}"
     Rails.logger.warn "#{label} failed: #{error.status} #{error.category || "no category"}"
     raise Conflict if error.category == "request_conflict"
-    # Refused before the sidecar admitted it: the same id may carry words only.
-    destroy! if error.category == "images_unsupported" && !accepted_at
+    # Refused before the sidecar admitted it: the same id may carry words only,
+    # unless a channel submission needs its row to claim and answer back once.
+    destroy! if error.category == "images_unsupported" && !accepted_at && !answer_back
     raise Conversation::ImagesRefused, "#{conversation.agent}'s model can't look at pictures. Send words only, or choose another model in its settings." if error.category == "images_unsupported"
     Rails.logger.error "Agent #{conversation.agent_id} exceeded the declared tool limit" if error.category == "tool_limit"
     raise
   end
 
   def phone? = context["phone"] == true
+
+  # Never stamped because #deliver stopped it on purpose, each with its own
+  # way back or none: held while its agent is paused (the resume sends it),
+  # on a paused agent's branch thread (refused), on a thread that stands
+  # stopped for no plan (Conversation#deliver_held_for_plan), or saved while
+  # its workspace was over the month's ceiling, which is never sent late. That
+  # one is judged as the workspace stood when it was saved, from the spend
+  # recorded, not from the thread's mark, which a later reply clears.
+  # Neither sent by the sweep nor told as failed.
+  def kept_back?
+    return false if durable_id
+    held? || (conversation.parent_id && conversation.agent.paused?) ||
+      conversation.failure.in?([ Conversation::Failure::PLAN_NEEDED, Conversation::Failure::TAKEN_PLAN_NEEDED ]) ||
+      conversation.agent.workspace.over_monthly_ceiling?(at: created_at)
+  end
+
+  # Never taken, and past the hour: given up (given_up_at), so the sweep tries
+  # it no more. A message's sender gets, on its channel, the plain line that
+  # it couldn't finish (Conversation::AnswerBack#unfinished, which claims it
+  # once); one typed in the app was told at once that the agent wasn't
+  # reachable. Her own alarm or routine answers no one (no answer_back;
+  # headless delivery picks one only as a run that ran is answered,
+  # AnswerBack.owed), so nobody is told of a missed one.
+  def give_up
+    return if destroyed?
+    update!(given_up_at: Time.current)
+    Conversation::AnswerBack.new(self).unfinished if answer_back
+  end
+
+  # Refused as a conflict: the sidecar holds its request id already, with other
+  # words, so it may well have reached the agent (Lanyard, GlitchTip 2544).
+  # Given up, so the sweep tries it no more, and its sender is told nothing:
+  # the line that it couldn't finish (#give_up) would ask for it again.
+  def conflicted = update!(given_up_at: Time.current)
+
+  # Taken from the sidecar's queue, its words never came (Conversation#let_go_of_taken_in):
+  # withdrawn with a run, unread. Said once, as one that never went is; recorded
+  # first, so one not recorded is never said. Given up, and a channel's sender
+  # answered once (#give_up); words typed in the app have no one to answer.
+  def lost
+    update!(failed_at: Time.current)
+    conversation.notify_unsent
+    give_up
+  end
+
+  # Meant for a thread it can't go to (Conversation::Mismatch): it never will.
+  # Said under itself as not sent (Conversation#unsent), and given up, so the
+  # sweep tries it no more.
+  def mismatched
+    update!(failed_at: Time.current)
+    conversation.broadcast_unsent
+    give_up
+  end
 
   # The workspace owner's own words, as Rails knew when it prepared them, never
   # from what they say (Conversation#owners_message).
@@ -223,6 +320,27 @@ class Conversation::Submission < ApplicationRecord
   # Woken by a reminder her self-serve owner set herself (Agent::OwnersReminder), checked as it came in.
   def owners_reminder? = context["owners_reminder"] == true
 
+  # The channel a message from outside came in on ("Text", "Task alarm"); nil for words typed in the app.
+  def channel = context["channel"]
+
+  # The call that began the work this reports, where it is the agent's own reporting back: a card or question of hers
+  # answered (Invocation), a helper or a workflow of hers done. Nil for anyone's message.
+  def reported_call_id
+    kind, id = self.class.first_sent(request_id).split(":", 2)
+    case [ channel, kind ]
+    when [ "Approval", "invocation" ], [ "Question", "invocation" ] then conversation.invocations.find_by(id: id)&.call_id
+    when [ "Helper", "helper" ] then id
+    when [ "Workflow", "workflow" ] then conversation.workflow_runs.find_by(id: id)&.call_id
+    end
+  end
+
+  # Whether her words here answer a text from `number`: they go back to it by text, and this isn't an
+  # alarm's or routine's turn (AnswerBack.headless). How the texting gate (Agent#text) knows an answer.
+  def answers_text_from?(number)
+    !channel.in?(Conversation::AnswerBack::HEADLESS_CHANNELS) &&
+      answer_back&.values_at("via", "to") == [ "Text", Workspace::Contact.normalize(number) ]
+  end
+
   def verified_voice_member(proof)
     return unless phone? && durable_id.present? && durable_id == conversation.durable_id &&
       ActiveSupport::SecurityUtils.secure_compare(payload_digest, proof.fetch("submissionDigest"))
@@ -232,20 +350,26 @@ class Conversation::Submission < ApplicationRecord
     member if member&.id&.to_s == proof.fetch("membershipId")
   end
 
-  def prepare_payload(text, images, when_busy, document_changes, by_person, outside: false, author: nil, attached: "", human_principal: nil, voice_call_id: nil,
-    owners_own: false, quiet_ok: false, owners_reminder: false)
+  def prepare_payload(text, images, when_busy, document_changes, by_person, outside: false, channel: nil, author: nil, attached: "", human_principal: nil,
+    voice_call_id: nil,
+    owners_own: false, quiet_ok: false, owners_reminder: false, answer_back: nil)
     agent = conversation.agent
     summary = summary_key
-    definition = conversation.definition
+    @prepared_definition = definition = conversation.definition
     expanded = agent.expand(text)
-    documents = document_changes ? agent.documents.changed_since_seen.filter_map(&:context) : []
+    documents = document_changes ? Document.changed_contexts(agent) : []
     helpers = conversation.helpers.untold.to_a
     runs = conversation.workflow_runs.untold.to_a
+    helpers = runs = [] unless (helpers.any? || runs.any?) && (!outside || from_her_side?(answer_back, owners_own))
     date = conversation.today
     note = conversation.date_note(on: date)
     notices = +""
     notices << Helper.cancellations_for_agent(helpers) if helpers.any?
     notices << Workflow::Run.cancellations_for_agent(runs) if runs.any?
+    # Typed in the app (no source): when she wrote it, as a channel's header says (Conversation.typed_at).
+    notices << Conversation.typed_at(Time.current, agent.time_zone) unless outside
+    # Written earlier, from outside (Conversation.now_at): the time now, too.
+    notices << Conversation.now_at(Time.current, agent.time_zone) if outside && expanded.match?(Conversation::WRITTEN_EARLIER)
     notices << note if note
     # A message from outside is cut to the room the notices leave, saying so:
     # nobody is there to shorten it, and a refusal would come back every retry.
@@ -256,11 +380,6 @@ class Conversation::Submission < ApplicationRecord
     changes = documents.any? ? Document.changes_for_agent(documents, room: room) : ""
     text = "#{expanded}#{changes}#{notices}"
     raise TooLarge if Conversation.utf16_length(text) > LIMIT
-    # Last, and only where it fits: it never refuses a message, and one it
-    # doesn't fit leaves it for the next.
-    older_image = agent.computer&.untold_older_image? &&
-      Conversation.utf16_length(text + Computer::OLDER_IMAGE_NOTICE) <= LIMIT
-    text += Computer::OLDER_IMAGE_NOTICE if older_image
     transmitted = images.empty? ? text : [ ({ type: "text", text: text } if text.present?), *images ].compact
     access = conversation.access
     # The person's own words, not a channel's: the sidecar puts his steer ahead of others'.
@@ -273,12 +392,14 @@ class Conversation::Submission < ApplicationRecord
       "helpers" => helpers.map(&:id), "runs" => runs.map(&:id), "date" => (date.iso8601 if note),
       "summary" => summary, "time_zone" => agent.time_zone,
       "document_changes" => document_changes, "by_person" => by_person }
-    self.context = context.merge("older_image" => true) if older_image
     self.context = context.merge("phone" => true, "voice_call_id" => voice_call_id) if human_principal
     self.context = context.merge("owners_own" => true) if owners_own
     # Kept with the context, which outlives the payload (#compact!), so a send in the turn can still read it.
     self.context = context.merge("quiet_ok" => true) if quiet_ok
     self.context = context.merge("owners_reminder" => true) if owners_reminder
+    self.context = context.merge("channel" => channel) if channel
+    # Kept for Agent#texted_by?.
+    self.context = context.merge("sender" => author[:sender]) if channel == "Text" && author&.dig(:sender)
   end
 
   # Prepared since its agent was paused, and unsent: Conversation#held, asked
@@ -287,6 +408,10 @@ class Conversation::Submission < ApplicationRecord
     since = conversation.holding_since
     !accepted_at && since.present? && created_at >= since
   end
+
+  # The id a send first went under, for one that went as a held copy: a
+  # second pause copies the copy, so any number of ":held" come off.
+  def self.first_sent(request_id) = request_id.to_s.sub(/(:held)+\z/, "")
 
   # A copy of this envelope, unsent, for one the sidecar gave back as its agent
   # was paused, in the mode it waited in, or took in a run the pause refused.
@@ -341,10 +466,9 @@ class Conversation::Submission < ApplicationRecord
       raise Conversation::Mismatch unless accepted_at && receipt.present?
       conversation.reload
       acknowledge_documents
-      conversation.helpers.where(id: context.fetch("helpers"), told_at: nil).update_all(told_at: Time.current)
-      conversation.workflow_runs.where(id: context.fetch("runs"), told_at: nil).update_all(told_at: Time.current)
+      conversation.helpers.where(id: context.fetch("helpers"), told_at: nil).update_all(told_at: Time.current) if context.fetch("helpers").any?
+      conversation.workflow_runs.where(id: context.fetch("runs"), told_at: nil).update_all(told_at: Time.current) if context.fetch("runs").any?
       acknowledge_date
-      conversation.agent.computer&.image_told! if context["older_image"]
       conversation.update!(error_told_at: nil) if context["document_changes"]
       conversation.agent.workspace.campfire_rooms.person_wrote! if context["by_person"]
       later = conversation.submissions.where.not(accepted_at: nil).where("id > ?", id).exists?
@@ -359,6 +483,12 @@ class Conversation::Submission < ApplicationRecord
   end
 
   private
+    # Whether a channel's message is from the workspace's own people, who alone are told what they cancelled: its answer
+    # goes to one of them, or it goes nowhere and the channel vouches that the owner wrote it. Else the note waits.
+    def from_her_side?(answer_back, owners_own)
+      answer_back ? Conversation::AnswerBack.member?(conversation.workspace, answer_back["to"]) : owners_own
+    end
+
     def require_released_computer
       # Preparation may have cached the computer before it was held or released.
       computer = conversation.agent.reload_computer
@@ -403,19 +533,27 @@ class Conversation::Submission < ApplicationRecord
 
     def accept!(response, sent_definition)
       raise DurableAssistants::PiDurable::Client::Error.new(502) unless response.is_a?(Hash) && Agent::Access.valid_id?(response["id"].to_s)
+      said_unsent = false
       with_lock do
         next if accepted_at
-        update!(receipt: response, accepted_at: Time.current)
+        said_unsent = failed_at.present?
+        update!(receipt: response, accepted_at: Time.current, failed_at: nil)
         @accepted_now = true
       end
       conversation.update!(definition_digest: sent_definition)
+      # Taken, it went, and so did any said before it not to have (Conversation#unsent): the open page hears the line go.
+      conversation.broadcast_unsent if said_unsent || (@accepted_now && conversation.submissions.where.not(failed_at: nil).where(id: ...id).exists?)
     end
 
     def acknowledge_documents
-      context.fetch("documents").each do |reference|
-        document = conversation.agent.documents.find_by(id: reference.fetch("document_id"))
-        version = document&.versions&.find_by(id: reference.fetch("version_id"))
-        document.seen!(version: version) if version
+      references = context.fetch("documents")
+      return if references.empty?
+      documents = conversation.agent.documents.includes(:seen_version).where(id: references.map { it.fetch("document_id") }).index_by(&:id)
+      versions = conversation.agent.document_versions.where(id: references.map { it.fetch("version_id") }).index_by(&:id)
+      references.each do |reference|
+        document = documents[reference.fetch("document_id")]
+        version = versions[reference.fetch("version_id")]
+        document.seen!(version: version) if document && version && version.document_id == document.id
       end
     end
 

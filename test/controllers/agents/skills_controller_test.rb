@@ -42,6 +42,17 @@ class Agents::SkillsControllerTest < ActionDispatch::IntegrationTest
     assert_select ".flash", /32 KB/
   end
 
+  test "a skill the agent archived says so, and offers no approval" do
+    skill = @agent.skills.create!(name: "trip", description: "Plans trips.", body: "Steps", state: "archived")
+
+    get agent_skills_path(@agent)
+    assert_select ".ui-row##{ActionView::RecordIdentifier.dom_id(skill)} .ui-status", "Archived by #{@agent}"
+    get agent_skill_path(@agent, skill)
+    assert_select ".flash[role=status]", "#{@agent} archived this skill and no longer uses it. It still counts toward the 32-skill limit. It comes back if #{@agent} saves a skill with this name. You can remove it."
+    assert_select "button", text: "Approve", count: 0
+    assert_select "button", text: "Remove"
+  end
+
   test "another person's agent and skills are not found" do
     theirs = create_user(name: "Mallory").agents.sole
     skill = theirs.skills.create!(name: "theirs", description: "d", body: "b")

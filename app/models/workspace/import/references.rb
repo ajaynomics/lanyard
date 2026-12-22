@@ -6,7 +6,7 @@
 class Workspace::Import::References
   WORDS = {
     "agents" => %w[ instructions ],
-    "notes" => %w[ body ],
+    "memory_lines" => %w[ body ],
     "prompts" => %w[ body ],
     "skills" => %w[ description body ],
     "skill_bundled_files" => %w[ content ],
@@ -33,10 +33,12 @@ class Workspace::Import::References
     # Each row's words, read as the import reads them (Table#read_source).
     def rows(table, columns)
       found = []
-      definition = Workspace::Import::Table.named(table)
-      @run.source.each(table) do |row|
-        next unless (id = @run.id(table, row["id"]))
-        found << [ id, columns.index_with { definition.read_source(it, row[it], @run.keys) } ]
+      Workspace::Import::Table.all.select { it.model.table_name == table }.each do |definition|
+        next unless @run.source.table?(definition.name)
+        @run.source.each(definition.name) do |row|
+          next unless (id = @run.id(definition.name, row["id"]))
+          found << [ id, columns.index_with { definition.read_source(it, row[it], @run.keys) } ]
+        end
       end
       found
     end

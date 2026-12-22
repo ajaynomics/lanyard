@@ -37,6 +37,7 @@ class Connectors::GmailReplyGrantsController < ApplicationController
   private
     def set_connector
       @connector = find_in_workspace(:connectors, params[:connector_id])
+      raise ActiveRecord::RecordNotFound if @connector.held?
       require_workspace_owner
     end
 

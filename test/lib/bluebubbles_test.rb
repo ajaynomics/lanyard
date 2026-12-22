@@ -111,7 +111,7 @@ class BluebubblesTest < ActiveSupport::TestCase
   # in a URL: so nothing but this file holds it, it asks for five things, and
   # no error it raises repeats the URL.
   test "it asks BlueBubbles for chats, messages, contacts, an attachment and one send, and is the only code that can ask" do
-    assert_equal %w[ /api/v1/chat/query /api/v1/message/query /api/v1/contact /api/v1/message/text /api/v1/attachment/%s /api/v1/attachment/%s/download ],
+    assert_equal %w[ /api/v1/chat/query /api/v1/chat/new /api/v1/message/query /api/v1/contact /api/v1/message/text /api/v1/attachment/%s /api/v1/attachment/%s/download ],
       DurableAssistants::Bluebubbles::PATHS
     %w[ /api/v1/chat/iMessage;-;+1/leave /api/v1/server/restart /api/v1/message/attachment ].each do |path|
       assert_raises(ArgumentError) { DurableAssistants::Bluebubbles.send(:request, path) }
@@ -126,5 +126,57 @@ class BluebubblesTest < ActiveSupport::TestCase
     callers = Dir[Rails.root.join("{app,lib,config,agent}/**/*.{rb,mjs,js,yml,erb}")].reject { it.include?("node_modules") }
       .select { File.read(it).match?(/:bluebubbles, :password|setting\(:password\)/) }
     assert_equal [ "config/bluebubbles.yml", "lib/durable_assistants/bluebubbles.rb", "lib/durable_assistants/voipms.rb" ], callers.map { it.delete_prefix("#{Rails.root}/") }.sort
+  end
+
+  test "non-JSON response reports JSON::ParserError without quoting raw body and raises Bluebubbles::Error" do
+    stub_bluebubbles
+    stub_request(:post, "#{BLUEBUBBLES}/api/v1/chat/query")
+      .with(query: { password: "synthetic-mac-password" })
+      .to_return(status: 502, body: "<html>bad bb-secret-1</html>")
+
+    report = assert_error_reported(JSON::ParserError) do
+      assert_raises(DurableAssistants::Bluebubbles::Error) do
+        DurableAssistants::Bluebubbles.chats
+      end
+    end
+
+    assert report.handled
+    assert_not_includes report.inspect, "bb-secret-1"
+  end
+
+  test "unexpected JSON.parse failure propagates out of Bluebubbles.request" do
+    stub_bluebubbles
+    stub_request(:post, "#{BLUEBUBBLES}/api/v1/chat/query")
+      .with(query: { password: "synthetic-mac-password" })
+      .to_return(status: 200, body: "trigger-bug")
+    singleton = JSON.singleton_class
+    singleton.alias_method :original_parse_for_bluebubbles_test, :parse
+    singleton.define_method(:parse) do |source, **opts|
+      raise NoMethodError, "unexpected parse failure" if source == "trigger-bug"
+      original_parse_for_bluebubbles_test(source, **opts)
+    end
+
+    assert_raises(NoMethodError) { DurableAssistants::Bluebubbles.chats }
+  ensure
+    if singleton.method_defined?(:original_parse_for_bluebubbles_test)
+      singleton.alias_method :parse, :original_parse_for_bluebubbles_test
+      singleton.remove_method :original_parse_for_bluebubbles_test
+    end
+  end
+
+  test "create_chat posts apple-script chat/new" do
+    bb, n = DurableAssistants::Bluebubbles, "+155501"; call = ->(**k) { bb.create_chat(n, "Hi", **k) }
+    assert_raises(ArgumentError) { bb.send(:request, bb::CHAT_NEW, {}) }
+    reqs = stub_chat_new
+    assert_equal({ chat_guid: "iMessage;-;#{n}", guid: "c1", delivered: true }, call.call(service: "iMessage"))
+    assert_equal [ [ n ], "Hi", "apple-script", "iMessage" ], reqs.sole.values_at("addresses", "message", "method", "service")
+    assert_match(/\Aagent-/, reqs.sole["tempGuid"])
+    assert_raises(ArgumentError) { call.call(service: "any") }
+    stub_chat_new(status: 500, body: { error: { message: "Private API is not enabled!" } }.to_json)
+    err = assert_raises(bb::PrivateApiOff) { call.call }
+    assert_kind_of bb::NotSent, err; assert_match(/Private API/i, err.message); assert_no_match(/password|synthetic|mac\.example/, err.message)
+    stub_chat_new(guid: "c2", error: 22); assert_raises(bb::Error) { call.call }
+    stub_chat_new(error: 0); assert_raises(bb::Unknown) { call.call }
+    stub_chat_new(->(_) { raise Net::ReadTimeout }); assert_raises(bb::Unknown) { call.call }
   end
 end

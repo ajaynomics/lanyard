@@ -7,8 +7,7 @@ module Agents
   # nothing here takes or shows it.
   class MailAccountsController < ApplicationController
     include AgentSettings
-    # Not found for a self-serve owner (SettingsHelper#agent_sections), whatever the action.
-    before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
+    hidden_in_self_serve
     before_action { head :not_found unless @agent.owned_by?(Current.user) && DurableAssistants::Passbolt.configured?(@agent) }
 
     def update

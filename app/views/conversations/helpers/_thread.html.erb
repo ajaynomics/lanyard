@@ -1,0 +1,104 @@
+<%# A single background helper shown as its own focused thread, live-replaced as
+    the sidecar reports tool calls, messages, or completion (Helper#show). -%>
+<%# locals: (helper:) -%>
+<% conversation = helper.conversation %>
+<% agent = conversation.agent %>
+<% calls = Array(helper.calls).map { it.merge("callId" => "#{helper.call_id}/#{it['callId']}") } %>
+<% prefix = "#{helper.call_id}/" %>
+<% ledger = conversation.invocations.includes(:approval, :answer, :dispatch, :sign_in_link, :payment_request)
+      .where("substr(call_id, 1, ?) = ?", prefix.length, prefix).order(:id).to_a %>
+<% ledger_by_call_id = ledger.index_by(&:call_id) %>
+<div class="chat" id="<%= dom_id(helper, :thread) %>" data-state="<%= helper.state %>">
+  <header class="chat__header">
+    <%= link_to agent.name, conversation_page_path(conversation), class: "app-header__back", data: { up: true } %>
+    <button type="button" class="button chat-panel__open" data-variant="ghost" data-size="sm"
+            aria-haspopup="dialog" aria-controls="agents_panel" data-action="panel#open">
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+      Agents
+    </button>
+    <button type="button" class="button chat__sidebar-toggle" data-variant="ghost" data-size="icon"
+            aria-label="Hide sidebar" aria-controls="agents_panel" aria-expanded="true" title="Toggle sidebar (⌘\)"
+            data-sidebar-resize-target="toggle" data-action="sidebar-resize#toggle">
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+    </button>
+    <div class="chat__heading">
+      <h1 class="chat__title">Helper · <%= agent.name %></h1>
+    </div>
+    <div class="chat__status" data-status="<%= helper.running? ? "running" : helper.state %>">
+      <%= work_status(helper) %>
+      <% if (on = ran_on(helper.model, helper.thinking_level)) %><span><%= on %></span><% end %>
+      <% if helper.call_count.positive? %><span><%= pluralize(helper.call_count, "call") %></span><% end %>
+      <%= render "helpers/cancel", helper: helper if helper.running? %>
+    </div>
+  </header>
+
+  <div class="chat__viewport" role="log" aria-live="polite">
+    <div class="chat__messages">
+      <%= render "ui/incoming", sender: agent.name, channel: "Helper task", trusted: true do %>
+        <%= render("ui/bubble") { tag.p(helper.task, class: "ui-bubble__text") } %>
+      <% end %>
+
+      <% if calls.any? || ledger.any? %>
+        <%= render "ui/message", align: :start, role: "assistant", avatar: agent do %>
+          <% calls.each do |tool| %>
+            <% if (invocation = ledger_by_call_id[tool["callId"]]) %>
+              <%= render "invocations/invocation", invocation: invocation %>
+            <% else %>
+              <%= render "messages/live_tool_call", tool: tool %>
+            <% end %>
+          <% end %>
+          <% (ledger - calls.filter_map { ledger_by_call_id[it["callId"]] }).each do |invocation| %>
+            <%= render "invocations/invocation", invocation: invocation %>
+          <% end %>
+        <% end %>
+      <% end %>
+
+      <% Array(helper.messages).each do |message| %>
+        <%= render "ui/message", align: :end, role: "user" do %>
+          <%= render("ui/bubble", variant: :primary) { tag.p(message["text"], class: "ui-bubble__text") } %>
+        <% end %>
+      <% end %>
+
+      <% if helper.running? %>
+        <%= render "ui/message", align: :start, role: "assistant", avatar: agent do %>
+          <%= render "ui/typing" %>
+          <% if (step = render("helpers/step", helper: helper).presence) %>
+            <p class="helper__note"><%= step %></p>
+          <% end %>
+        <% end %>
+      <% elsif helper.done? && helper.answer.present? %>
+        <%= render "ui/message", align: :start, role: "assistant", avatar: agent do %>
+          <%= render("ui/bubble") { render "ui/markdown", text: helper.answer.to_s.truncate(20_000) } %>
+        <% end %>
+      <% elsif helper.failed? %>
+        <%= render "ui/message", align: :start, role: "assistant", avatar: agent do %>
+          <p class="message__unanswered">It stopped without an answer: <%= helper.why %>.</p>
+        <% end %>
+      <% elsif helper.cancelled? %>
+        <%= render "ui/message", align: :start, role: "assistant", avatar: agent do %>
+          <p class="helper__note"><%= render "helpers/cancelled", helper: helper %></p>
+        <% end %>
+      <% end %>
+    </div>
+  </div>
+
+  <% if helper.running? %>
+    <div class="chat__footer">
+      <%= form_with url: conversation_helper_messages_path(conversation, helper), class: "composer",
+            data: { turbo_permanent: true } do |form| %>
+        <div class="composer__row">
+          <%= form.text_field :text, required: true, maxlength: Helper::MESSAGE_LIMIT, autocomplete: "off",
+                placeholder: "Tell this helper…", aria: { label: "Message this helper" }, class: "composer__input" %>
+          <%= form.submit "Send", class: "button", data: { size: "sm" } %>
+        </div>
+      <% end %>
+    </div>
+  <% else %>
+    <div class="chat__footer">
+      <div class="status-line">
+        <span>Back to <%= link_to conversation.agent.name, conversation_page_path(conversation) %></span>
+        <span><%= link_to "All helpers", agent_section_path(agent, :helpers) %></span>
+      </div>
+    </div>
+  <% end %>
+</div>

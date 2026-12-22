@@ -1,6 +1,6 @@
 <%# Her calendar on her owner's phone, for the workspace's owner alone: her mailbox's login, its password shown once (Agents::CalendarPasswordsController), or a read-only feed (CalendarFeedsController). A self-serve owner has the feed alone. -%>
 <% self_serve = agent.workspace.self_serve? %>
-<% feed = "webcal://#{URI(DurableAssistants.config(:app, :url)).host}#{calendar_feed_path(token: agent.calendar_feed_token)}" %>
+<% feed = "webcal://#{URI(install_url("/")).host}#{calendar_feed_path(token: agent.calendar_feed_token)}" %>
 <section class="ui-group" id="phone_calendar" aria-labelledby="channel_phone_calendar">
   <h2 class="ui-group__title" id="channel_phone_calendar">Add to your phone</h2>
   <ul class="ui-group__rows">

@@ -2,7 +2,7 @@ require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/concourse_test_helper"
 
-# Concourse's push webhook (its contract: task d7c63efc, 2026-11-08): a notice
+# Concourse's push webhook (its contract: task d7c63efc): a notice
 # with no mail, admitted by its token, that wakes a read of the event log.
 class ConcoursePushesControllerTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
@@ -32,13 +32,20 @@ class ConcoursePushesControllerTest < ActionDispatch::IntegrationTest
     assert_not_includes ConcourseAgent.connection.select_value("SELECT push_token FROM concourse_agents WHERE id = #{@concourse_agent.id}"), @concourse_agent.push_token
   end
 
-  test "an address Concourse can't reach, or a refusal, keeps the listener" do
+  test "an address Concourse can't reach, or a refusal, keeps the listener and reports refusals" do
     stub_concourse_session
-    @concourse_agent.check
+    assert_no_error_reported { @concourse_agent.check }
     assert_not @concourse_agent.reload.pushed?, "http://localhost: nothing asked"
 
     stub_concourse(:put, "api/push_config", { error: "invalid_params" }, status: 422)
-    with_setting(:app, :url, "https://agents.example.test") { @concourse_agent.check }
+    report = assert_error_reported(DurableAssistants::Concourse::Client::Error) do
+      with_setting(:app, :url, "https://agents.example.test") { @concourse_agent.check }
+    end
+    assert report.handled
+    assert_equal(
+      { concourse_agent_id: @concourse_agent.id, agent_id: @concourse_agent.agent_id, error_class: "DurableAssistants::Concourse::Client::Error" },
+      report.context.except(:rails, :job)
+    )
     assert_not @concourse_agent.reload.pushed?
     ConcourseSweepJob.perform_now
     assert_enqueued_with job: ConcourseListenJob, args: [ @concourse_agent ]
@@ -53,7 +60,7 @@ class ConcoursePushesControllerTest < ActionDispatch::IntegrationTest
 
     notice.("a" * 32)
     assert_response :no_content
-    assert_enqueued_with job: ConcourseListenJob, args: [ @concourse_agent ]
+    assert_enqueued_with job: ConcourseRingJob, args: [ @concourse_agent ]
 
     clear_enqueued_jobs
     [ "b" * 32, nil, "a" * 31 ].each { notice.(it); assert_response :unauthorized }
@@ -62,7 +69,7 @@ class ConcoursePushesControllerTest < ActionDispatch::IntegrationTest
     assert_response :unauthorized, "an agent with no push takes no notice"
     notice.("a" * 32, id: 0)
     assert_response :unauthorized
-    assert_no_enqueued_jobs only: ConcourseListenJob
+    assert_no_enqueued_jobs only: ConcourseRingJob
   end
 
   test "a flood is answered 429, which Concourse retries later" do
@@ -77,11 +84,11 @@ class ConcoursePushesControllerTest < ActionDispatch::IntegrationTest
     reads = stub_request(:get, "#{ORIGIN}/api/events?limit=100&wait=0")
       .to_return(body: { events: [], cursor: 0, more: false, oldest: 1 }.to_json)
 
-    ConcourseListenJob.perform_now(@concourse_agent)
+    ConcourseRingJob.perform_now(@concourse_agent)
     ConcourseSweepJob.perform_now
 
     assert_requested reads, times: 1
-    assert_no_enqueued_jobs only: ConcourseListenJob
+    assert_no_enqueued_jobs only: [ ConcourseListenJob, ConcourseRingJob ]
   end
 
   test "taking the agent off Concourse stops the pushes before it is retired, and a later ring is refused" do

@@ -31,10 +31,11 @@ class ReminderReachesOwnerTest < ActiveSupport::TestCase
     @jane = @owner.agents.sole
     @jane.update!(name: "Jane", time_zone: "Pacific Time (US & Canada)", phone_number: "6475550123",
       caldav_username: "agent-1", caldav_password: "app-password", alarms_read_until: ASKED)
-    @phone = ApprovalPhone.create!(user: @owner, agent: @jane, number: CELL, confirmed_at: ASKED)
+    @phone = ApprovalPhone.create!(user: @owner, agent: @jane, number: CELL, confirmed_at: ASKED, texts_agreed_at: ASKED)
     @conversation = create_conversation(@jane)
     @told = []
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
+      next { status: 503, body: { error: "agent_unavailable" }.to_json } if @down # its server restarting
       @told << JSON.parse(request.body)
       { status: 202, body: { id: @told.size, status: "queued" }.to_json } }
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/12/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
@@ -75,6 +76,47 @@ class ReminderReachesOwnerTest < ActiveSupport::TestCase
     assert_nil @told.last["quietOk"]
   end
 
+  # Lanyard 84431: her alarm came due as the agent's server restarted, and its
+  # turn was never accepted (the mailbox only logs a failed delivery). Within
+  # the hour the minute's sweep sends it again under its own request id.
+  test "an alarm that comes due while the agent's server restarts is sent once it is back, once" do
+    travel_to(ASKED) { save_task("Call the dentist") }
+    @down = true
+    alarm_comes_due
+    turn = @conversation.submissions.sole
+    assert_equal [ "12", nil ], [ turn.durable_id, turn.accepted_at ], "stamped for the thread, never accepted, as 84431"
+
+    @down = false
+    travel_to(DUE + 5.minutes) { ConversationRecoveryJob.perform_now }
+    assert turn.reload.accepted_at, "accepted once the agent is back"
+    assert @told.sole["content"].start_with?("[Task alarm from "), "her own alarm, as it came"
+    assert_equal true, @told.sole["quietOk"]
+
+    travel_to(DUE + 6.minutes) { ConversationRecoveryJob.perform_now }
+    assert_equal 1, @told.size, "sent once"
+  end
+
+  # Past the hour it is not sent late: marked failed. Her own alarm is hers
+  # alone, so her owner hears nothing of a missed one, headless delivery or not.
+  test "an alarm past the hour is not sent late: it is marked failed, and her owner hears nothing of it" do
+    @jane.update!(delivery: "headless")
+    travel_to(ASKED) { save_task("Call the dentist") }
+    @down = true
+    alarm_comes_due
+    travel_to(DUE + 30.minutes) { ConversationRecoveryJob.perform_now }
+    @down = false
+    travel_to(DUE + 62.minutes) { perform_enqueued_jobs { ConversationRecoveryJob.perform_now } }
+    travel_to(DUE + 63.minutes) { perform_enqueued_jobs { ConversationRecoveryJob.perform_now } }
+
+    turn = @conversation.submissions.sole
+    assert_empty @told, "never sent late"
+    assert_nil turn.accepted_at
+    assert turn.given_up_at, "marked failed"
+    assert_nil turn.answered_back_at, "her own alarm answers no one"
+    assert_empty texts_to_owner
+    assert_empty mail_to_owner
+  end
+
   test "with no confirmed cell her owner gets no email either" do
     @phone.update!(confirmed_at: nil)
     travel_to(ASKED) { save_task("Call the dentist") }
@@ -88,6 +130,7 @@ class ReminderReachesOwnerTest < ActiveSupport::TestCase
 
   test "a reminder her owner asked for herself answers no one either: her words stay with her" do
     @jane.workspace.update!(self_serve: true)
+    @owner.update!(username: "alice")
     travel_to(ASKED) do
       @conversation.submit("Remind me to call the dentist in 10 minutes.", request_id: "asked", author: @owner, typed: true)
       save_task("Call the dentist")
@@ -279,6 +322,14 @@ class ReminderReachesOwnerTest < ActiveSupport::TestCase
       # Her own reminder, never outside mail from a no-reply address, which
       # she would take for an automatic message and leave unanswered.
       assert @told.last["content"].start_with?("[Task alarm from "), @told.last["content"].lines.first
+    end
+
+    # The clock mails her own address, and the mailbox takes it, whatever the agent's server says.
+    def alarm_comes_due
+      travel_to(DUE + 30.seconds) { perform_enqueued_jobs(only: AlarmMailerJob) { AlarmSweepJob.perform_now } }
+      reminder = ActionMailer::Base.deliveries.sole
+      ActionMailer::Base.deliveries.clear
+      travel_to(DUE + 40.seconds) { receive_inbound_email_from_source(reminder.to_s) }
     end
 
     # Her run on the last message ends in `reply` (Conversation#answer_back).

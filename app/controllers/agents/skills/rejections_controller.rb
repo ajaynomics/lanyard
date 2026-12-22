@@ -4,8 +4,7 @@ module Agents
     # remove it or approve it after all.
     class RejectionsController < ApplicationController
       include AgentSettings
-      # Not found for a self-serve owner (SettingsHelper#agent_sections).
-      before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
+      hidden_in_self_serve
       before_action { @skill = @agent.skills.find(params[:skill_id]) }
 
       def create

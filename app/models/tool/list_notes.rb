@@ -17,8 +17,9 @@ class Tool::ListNotes < Tool
   # reading it and saving it back, and remember_note replaces the whole body,
   # so a preview read back would cut the note short for good.
   def call(query: nil, before: nil)
-    whole = agent.notes.find_by(key: query) if query.present?
-    notes, limit = agent.notes.where.not(id: whole), LIMIT - (whole ? 1 : 0)
+    held = agent.memory_lines.current
+    whole = held.find_by(key: query) if query.present?
+    notes, limit = held.where.not(id: whole), LIMIT - (whole ? 1 : 0)
     if query.present?
       notes, more = search_newest_first(notes, query, limit:, before:) { [ it.key, it.body ] }
     else

@@ -1,7 +1,9 @@
 import { defineExtension, defineTool, defineTask, configure, LiveDoc, UsageDoc, ConversationIdle } from '@earendil-works/pi-durable';
 import { getSupportedThinkingLevels, clampThinkingLevel } from '@earendil-works/pi-ai/models';
 import { App, Definitions, Helpers } from './state.mjs';
-import { DESKTOP_EXTENSION, RETAINED_DESKTOP_EXTENSION } from './desktop.mjs';
+import { DESKTOP_EXTENSION, RETAINED_DESKTOP_EXTENSION, BROWSER_UPLOAD_EXTENSION } from './desktop.mjs';
+import { terminalClientError, formatError } from './error-code.mjs';
+import { BASH_TASKS_EXTENSION } from './bash-tasks.mjs';
 
 // Helpers: the `subagent` tool runs a child conversation that
 // the tool call owns, in the foreground, and returns its answer. The child is
@@ -26,6 +28,18 @@ import { DESKTOP_EXTENSION, RETAINED_DESKTOP_EXTENSION } from './desktop.mjs';
 export const SUBAGENT_EXTENSION = 'omakase.subagents';
 export const HELPER_INSTRUCTIONS = 'You are a helper: another assistant gave you one self-contained task. ' +
   'Finish it, then report back concisely; your final answer is all it will see.';
+// A research helper (mode "research"): a light helper for a focused lookup. In
+// place of the agent's instructions it gets this brief, and only these tools,
+// those of them the agent has (pi-durable's `tools` allowlist): nothing that
+// writes, sends, runs code or acts for a person. Its extensions are any
+// helper's, so the secret mask, whole results, its scope and the root's
+// request bound hold as they do for any helper.
+export const RESEARCH_INSTRUCTIONS = HELPER_INSTRUCTIONS + ' It is research: read and search, then report what you found ' +
+  'and where each fact came from. You can only look; say so if the task needs more.';
+export const RESEARCH_TOOLS = Object.freeze(['read', 'grep', 'find', 'web_search', 'web_fetch']);
+const NOTHING_TO_RESEARCH = 'This agent has nothing to research with: no file reading or web search. Leave the mode out for a full helper.';
+const research = args => args.mode === 'research';
+const canResearch = agent => (agent.tools ?? []).some(tool => RESEARCH_TOOLS.includes(tool.name));
 // How often at most the helper's running tools are copied to its call's line.
 const MIRROR_MS = 100;
 // The newest calls shown while it works; each holds at most a 4 KB output tail.
@@ -76,35 +90,44 @@ const answerText = entry => (entry?.model ?? []).filter(message => message.role 
 // calls are copied into this call's details, so the root's frames carry them.
 // `report(data)`: a background helper's news for Rails (POST /agent/helpers).
 // `modelOf(route)`: the model of a route this sidecar runs, else undefined.
-export function subagentExtension({ toolLine, report, retryMs = 5000, reportForMs = 86400000, now = Date.now, modelOf }) {
-  const helper = helperTask({ toolLine, report, retryMs, reportForMs, now });
+// `beatMs`: while the helper's model is generating, its line changes at least
+// this often, so the root's frames go on while it only thinks (Rails ends a
+// run that sends none for 12 minutes, Conversation::QUIET_LIMIT).
+export function subagentExtension({ toolLine, report, retryMs = 5000, reportForMs = 86400000, now = Date.now, modelOf, beatMs = 60000, log = line => console.error(line), logError = log }) {
+  const helper = helperTask({ toolLine, report, retryMs, reportForMs, now, log, logError });
   const tool = defineTool({
     name: 'subagent',
     description: 'Hand a self-contained piece of work to a helper with your tools, and get its answer back. ' +
-      'The helper sees only what you give it here, not this conversation.',
+      'The helper sees only what you give it here, not this conversation. ' +
+      'For a focused read-only lookup in files or on the web, use mode "research", with a faster offered model when that fits.',
     parameters: { type: 'object', additionalProperties: false, required: ['task'], properties: {
       task: { type: 'string', description: 'What the helper must do and what to report back.' },
       context: { type: 'string', description: 'Facts from this conversation the helper needs.' },
       background: { type: 'boolean', description: 'Run it in the background for a long job: the call returns at once, ' +
         'you carry on, and the answer comes later as a message. At most ' + HELPERS_PER_CONVERSATION + ' at a time.' },
       model: { type: 'string', description: MODEL_ARGUMENT },
-      thinking: { type: 'string', description: THINKING_ARGUMENT } } },
+      thinking: { type: 'string', description: THINKING_ARGUMENT },
+      mode: { type: 'string', enum: ['research'], description: 'research: a light helper that can only read and search files and the web, ' +
+        'with a short brief instead of your instructions, so put any limits it must keep in task. Leave it out for a full helper.' } } },
     // A rerun after a crash finds the same child and the same submission.
     replay: 'safe',
     execute: async (args, api, ctx) => {
       if (args.background === true) return startHelper(helper, api, ctx, modelOf, args);
-      const extensions = helperExtensions(await api.agent(ctx));
+      const agent = await api.agent(ctx);
+      const extensions = helperExtensions(agent);
       const made = await api.commit(async tx => {
         const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];
         if (existing) return { child: existing.id };
+        if (research(args) && !canResearch(agent)) return { refusal: NOTHING_TO_RESEARCH };
         const chosen = chooseModel(await definitionOf(tx, api.conversationId), modelOf, args);
         if (chosen.refusal) return chosen;
-        return { child: await createChild(tx, { owner: api.taskId, conversationId: api.conversationId, callId: api.callId, extensions, chosen }) };
+        return { child: await createChild(tx, { owner: api.taskId, conversationId: api.conversationId, callId: api.callId, extensions, chosen,
+          research: research(args) }) };
       }, ctx);
       if (made.refusal) return { output: [{ type: 'text', text: made.refusal }], isError: true };
       const { child } = made;
       await api.details({ conversationId: child, tools: [], count: 0 }, ctx);
-      const stopMirror = await mirror(entryPages(api, ctx, child), api, ctx, child, toolLine, value => api.details(value, ctx));
+      const stopMirror = await mirror(entryPages(api, ctx, child), api, ctx, child, toolLine, value => api.details(value, ctx), MIRROR_MS, beatMs, logError);
       let settled, calls;
       try {
         const handle = await api.conversation(child, ctx);
@@ -191,15 +214,18 @@ export function chooseModel(definition, modelOf, { model, thinking }) {
 const ranOn = chosen => chosen ? { model: chosen.id, thinking: chosen.thinkingLevel } : {};
 const ranLine = chosen => chosen?.named ? `\n\n(The helper ran on ${chosen.label}, thinking: ${chosen.thinkingLevel}.)` : '';
 
-const helperExtensions = agent => agent.extensions.filter(extension => ![SUBAGENT_EXTENSION, DESKTOP_EXTENSION, RETAINED_DESKTOP_EXTENSION].includes(extension.name));
+// Nor background commands (bash-tasks.mjs): they would outlive the call that owns the helper.
+const helperExtensions = agent => agent.extensions.filter(extension => ![SUBAGENT_EXTENSION, DESKTOP_EXTENSION, RETAINED_DESKTOP_EXTENSION, BROWSER_UPLOAD_EXTENSION,
+  BASH_TASKS_EXTENSION].includes(extension.name));
 const taskText = ({ task, context }) => context ? `${task}\n\nContext:\n${context}` : task;
 
 // The helper's conversation: the parent's agent without helpers or the
 // desktop, whose calls reach Rails as the root conversation's, under the call
 // that started it. `background`: its requests count against its own bound.
 // `chosen`: its model and level (chooseModel); one started before helpers had
-// a choice has none and runs on the agent's, which it copies.
-async function createChild(tx, { owner, conversationId, callId, extensions, background = false, chosen }) {
+// a choice has none and runs on the agent's, which it copies. `research`: the
+// short brief and the reading and search tools only (RESEARCH_TOOLS).
+async function createChild(tx, { owner, conversationId, callId, extensions, background = false, chosen, research = false }) {
   const parent = await tx.doc(App, conversationId);
   if (!parent.actorId || !parent.workspaceId) throw new Error('scope_missing');
   const created = await tx.createConversation({ ownership: { kind: 'task', taskId: owner } });
@@ -211,28 +237,32 @@ async function createChild(tx, { owner, conversationId, callId, extensions, back
   const stored = await tx.doc(Definitions);
   const digest = stored.conversations[conversationId];
   if (digest) stored.conversations[created.id] = digest;
-  const instructions = [stored.byDigest[digest]?.instructions, HELPER_INSTRUCTIONS].filter(Boolean).join('\n\n');
+  const instructions = research ? RESEARCH_INSTRUCTIONS : [stored.byDigest[digest]?.instructions, HELPER_INSTRUCTIONS].filter(Boolean).join('\n\n');
   const route = chosen && { provider: chosen.id.slice(0, chosen.id.indexOf('/')), modelId: chosen.id.slice(chosen.id.indexOf('/') + 1) };
-  await configure(tx, created.id, { extensions, instructions, ...(chosen ? { model: route, thinkingLevel: chosen.thinkingLevel } : {}) });
+  await configure(tx, created.id, { extensions, instructions, ...(research ? { tools: RESEARCH_TOOLS.map(name => ({ name })) } : {}),
+    ...(chosen ? { model: route, thinkingLevel: chosen.thinkingLevel } : {}) });
   if (chosen) scope.model = chosen;
   return created.id;
 }
 
 // Starts a background helper, at most once for the call (a rerun after a crash
 // finds the one it started), unless as many as the caps allow already run.
-async function startHelper(helper, api, ctx, modelOf, { task, context, model, thinking }) {
+async function startHelper(helper, api, ctx, modelOf, { task, context, model, thinking, mode }) {
   // Its line on the page is the call's own, which a script's call has not.
   if (api.callId.includes('/')) {
     return { output: [{ type: 'text', text: 'Start a helper in the background with a call of your own, not from a script.' }], isError: true };
   }
+  const lookup = research({ mode }) ? { mode } : {};
+  const able = !lookup.mode || canResearch(await api.agent(ctx));
   const refusal = await api.commit(async tx => {
     const helpers = await tx.doc(Helpers);
     if (helpers.byCall[api.taskId] !== undefined) return null;
+    if (!able) return NOTHING_TO_RESEARCH;
     const chosen = chooseModel(await definitionOf(tx, api.conversationId), modelOf, { model, thinking });
     if (chosen.refusal) return chosen.refusal;
     const full = await noRoom(tx, api.conversationId);
     if (full) return full;
-    helpers.byCall[api.taskId] = await tx.createTask(helper, { callId: api.callId, task, context: context ?? null, model: chosen },
+    helpers.byCall[api.taskId] = await tx.createTask(helper, { callId: api.callId, task, context: context ?? null, model: chosen, ...lookup },
       { ownership: { kind: 'conversation' }, conversationId: api.conversationId, background: true });
     return null;
   }, ctx);
@@ -312,7 +342,7 @@ export async function startNamedHelper(tx, helper, { conversationId, callId, tas
 // gives it the task and waits, telling Rails what it does, and `report` tells
 // Rails how it ended, again later while Rails cannot take it. Aborting it (a
 // person's Cancel) aborts the conversation it owns with it.
-function helperTask({ toolLine, report, retryMs, reportForMs, now }) {
+function helperTask({ toolLine, report, retryMs, reportForMs, now, log = line => console.error(line), logError = log }) {
   const send = async (runtime, ctx, data) => {
     const scope = await runtime.snapshot(App, runtime.conversationId, ctx);
     if (typeof report !== 'function') throw new Error('rails_helper_callback_required');
@@ -344,14 +374,21 @@ function helperTask({ toolLine, report, retryMs, reportForMs, now }) {
         const { callId, task: text, model } = task.input;
         try {
           await send(runtime, ctx, { callId, task: text, state: 'running', tools: [], count: 0, ...ranOn(model) });
-        } catch {
-          return retry(task, runtime, ctx) ?? notRecorded(task, runtime, ctx);
+        } catch (error) {
+          if (terminalClientError(error)) {
+            logError(`sidecar: ERROR: helper ${callId} start rejected for conversation ${runtime.conversationId}: ${formatError(error)}`, { category: 'helper_start_rejected' });
+            return finish(runtime, ctx, { reason: NOT_RECORDED });
+          }
+          const next = retry(task, runtime, ctx);
+          if (next) return next;
+          logError(`sidecar: ERROR: helper ${callId} start report exhausted retries for conversation ${runtime.conversationId}: ${formatError(error)}`, { category: 'helper_report_exhausted' });
+          return notRecorded(task, runtime, ctx);
         }
         const extensions = helperExtensions(await runtime.agent(ctx));
         await runtime.commit(async tx => {
           const existing = (await tx.scanConversations({ ownerTaskId: runtime.taskId }, 1)).items[0];
           const child = existing?.id ?? await createChild(tx, { owner: runtime.taskId, conversationId: runtime.conversationId,
-            callId: task.input.callId, extensions, background: true, chosen: task.input.model });
+            callId: task.input.callId, extensions, background: true, chosen: task.input.model, research: research(task.input) });
           return { status: 'running', checkpoint: { phase: 'run', child } };
         }, ctx);
       },
@@ -359,8 +396,9 @@ function helperTask({ toolLine, report, retryMs, reportForMs, now }) {
         const { child } = task.state.checkpoint;
         const { callId } = task.input;
         const ran = ranOn(task.input.model);
-        const progress = ({ tools, count }) => send(runtime, ctx, { callId, state: 'running', task: task.input.task, tools, count, ...ran }).catch(() => {});
-        const stopMirror = await mirror(contextPages(runtime, ctx, child), runtime, ctx, child, toolLine, progress, PROGRESS_MS);
+        const progress = ({ tools, count }) => send(runtime, ctx, { callId, state: 'running', task: task.input.task, tools, count, ...ran })
+          .catch(error => mirrorFailed(runtime.signal, logError, `sidecar: ERROR: helper ${callId} progress report failed for conversation ${runtime.conversationId}`, error));
+        const stopMirror = await mirror(contextPages(runtime, ctx, child), runtime, ctx, child, toolLine, progress, PROGRESS_MS, undefined, logError);
         let settled, calls;
         try {
           const handle = await runtime.conversation(child, ctx);
@@ -382,8 +420,15 @@ function helperTask({ toolLine, report, retryMs, reportForMs, now }) {
       },
       report: async (task, runtime, ctx) => {
         const { report: last } = task.state.checkpoint;
-        try { await send(runtime, ctx, last); } catch {
-          return retry(task, runtime, ctx) ?? finish(runtime, ctx, last);
+        try { await send(runtime, ctx, last); } catch (error) {
+          if (terminalClientError(error)) {
+            logError(`sidecar: ERROR: helper ${task.input.callId} final report rejected for conversation ${runtime.conversationId}: ${formatError(error)}`, { category: 'helper_report_rejected' });
+            return finish(runtime, ctx, last);
+          }
+          const next = retry(task, runtime, ctx);
+          if (next) return next;
+          logError(`sidecar: ERROR: helper ${task.input.callId} final report exhausted retries for conversation ${runtime.conversationId}: ${error?.message ?? error}`, { category: 'helper_report_exhausted' });
+          return finish(runtime, ctx, last);
         }
         return finish(runtime, ctx, last);
       }
@@ -428,10 +473,15 @@ function contextPages(runtime, ctx, child) {
 // its calls change; its progress is its slot. A call that leaves its slot with
 // no result recorded ended all the same, so no line says "Running" after its
 // call is over. Stopping returns every call, settled, for the helper's result.
-async function mirror(pages, observer, ctx, child, toolLine, publish, intervalMs = MIRROR_MS) {
+// `beatMs`: while the child's model is generating (its live doc's
+// `generation`), `beat` goes up this often, so the line changes even when
+// nothing it shows does; none without it. Not in a tool round: a wait on a
+// person is one, and a beat there would keep the root's quiet clock from
+// ever running out.
+export async function mirror(pages, observer, ctx, child, toolLine, publish, intervalMs = MIRROR_MS, beatMs = undefined, logError = line => console.error(line)) {
   const watch = await observer.watchDoc(LiveDoc, child, ctx);
   const lines = new Map();
-  let latest = watch.value, read = 0, count = 0, seen = '', shown = '', timer, writing = Promise.resolve(), stopped = false;
+  let latest = watch.value, read = 0, count = 0, beat = 0, seen = '', shown = '', timer, writing = Promise.resolve(), stopped = false;
   const line = (callId, name) => {
     if (!lines.has(callId)) { count++; lines.set(callId, { callId, name, status: 'running', output: '' }); }
     for (const old of [...lines.keys()].slice(0, -KEPT_CALLS)) lines.delete(old);
@@ -460,24 +510,39 @@ async function mirror(pages, observer, ctx, child, toolLine, publish, intervalMs
     timer = undefined;
     if (stopped) return;
     await update();
-    const tools = [...lines.values()].slice(-MIRROR_LINES), key = JSON.stringify([tools, count]);
+    const tools = [...lines.values()].slice(-MIRROR_LINES), key = JSON.stringify([tools, count, beat]);
     if (key === shown) return;
     shown = key;
-    writing = writing.then(() => publish({ conversationId: child, tools, count })).catch(() => {});
+    writing = writing.then(() => publish({ conversationId: child, tools, count, ...(beat ? { beat } : {}) }))
+      .catch(error => logError(`sidecar: ERROR: helper mirror publish failed for child ${child}: ${formatError(error)}`, { category: 'helper_mirror_failed' }));
   };
   let updating = Promise.resolve();
+  const beating = beatMs && setInterval(() => {
+    if (stopped || latest?.generation === undefined) return;
+    beat++;
+    timer ??= setTimeout(() => { updating = updating.then(write).catch(error => logError(`sidecar: ERROR: helper mirror beat write failed for child ${child}: ${formatError(error)}`, { category: 'helper_mirror_failed' })); }, 0);
+  }, beatMs);
   watch.start(async call => {
     if (call.kind !== 'value') return;
     latest = call.retired ? undefined : call.value;
-    timer ??= setTimeout(() => { updating = updating.then(write).catch(() => {}); }, intervalMs);
+    timer ??= setTimeout(() => { updating = updating.then(write).catch(error => logError(`sidecar: ERROR: helper mirror watch write failed for child ${child}: ${formatError(error)}`, { category: 'helper_mirror_failed' })); }, intervalMs);
   });
   return async () => {
-    stopped = true; clearTimeout(timer); await watch.stop(); await updating; await writing;
+    stopped = true; clearTimeout(timer); clearInterval(beating); await watch.stop(); await updating; await writing;
     latest = undefined;
-    await readEntries().catch(() => {});
+    await readEntries().catch(error => mirrorFailed(observer.signal, logError, `sidecar: ERROR: helper mirror final read failed for child ${child}`, error));
     for (const each of lines.values()) if (each.status === 'running') each.status = 'done';
     return { tools: [...lines.values()].map(each => ({ ...each, output: tail(each.output, KEPT_BYTES) })), count };
   };
+}
+
+// A mirror's read or progress report that failed. Once the helper's run has
+// ended (Stop, an abort, a sidecar shutdown), its signal has aborted and every
+// read it makes rejects, so the failure is only logged; while the run is live it
+// is reported. `signal`: the task runtime's, which aborts when its invocation ends.
+export function mirrorFailed(signal, logError, line, error) {
+  if (signal?.aborted) logError(`${line}: ${formatError(error)} (its run had ended)`);
+  else logError(`${line}: ${formatError(error)}`, { category: 'helper_mirror_failed' });
 }
 
 // One model message's calls, as `line(callId, name)` keeps them: what each was

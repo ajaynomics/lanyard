@@ -12,6 +12,7 @@ module Sidecar
       response.set_header("Cache-Control", "no-store")
       render json: card
     rescue DurableAssistants::Link::Error => error
+      Rails.error.report(RuntimeError.new("Sidecar card redemption failed (#{error.class.name})"), handled: true, context: { invocation_id: invocation.id })
       render json: { error: "link", message: error.message }, status: :bad_gateway
     end
   end

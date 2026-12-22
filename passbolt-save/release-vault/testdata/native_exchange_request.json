@@ -1,0 +1,1 @@
+{"origin":"https://vault.example.test","key":"fixture-private-key","passphrase":"fixture-passphrase","operation":"screen-read","id":"22222222-2222-4222-8222-222222222222","internal_hosts":"vault.example.test:443","include_vault_user":true,"expected_vault_user":"11111111-1111-4111-8111-111111111111"}

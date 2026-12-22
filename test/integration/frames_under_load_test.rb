@@ -80,6 +80,9 @@ class FramesUnderLoadTest < ActiveSupport::TestCase
   ensure
     Turbo::StreamsChannel.singleton_class.remove_method(:broadcast_stream_to) if Turbo::StreamsChannel.singleton_class.method_defined?(:broadcast_stream_to, false)
     writes&.<< false
-    writer&.join(WAIT)
+    if writer && !writer.join(WAIT)
+      writer.kill
+      raise "writer thread did not stop after #{WAIT}s" unless $!
+    end
   end
 end

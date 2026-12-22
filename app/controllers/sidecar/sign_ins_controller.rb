@@ -13,12 +13,13 @@ module Sidecar
       return render json: { error: "sign_in_used" }, status: :gone unless sign_in
       response.set_header("Cache-Control", "no-store")
       if invocation.result["step"] == "security_question"
-        render json: { host: sign_in.host, answers: sign_in.answers }
+        render json: { site: sign_in.address, answers: sign_in.answers }
       else
         render json: { site: sign_in.address, sites: sign_in.addresses, host: sign_in.host, username: sign_in.username,
           password: sign_in.password, account: sign_in.account }
       end
     rescue DurableAssistants::Passbolt::Error => error
+      Rails.error.report(RuntimeError.new("Sidecar sign-in fetch failed (#{error.class.name})"), handled: true, context: { invocation_id: invocation.id })
       render json: { error: "password_manager", message: error.message }, status: :bad_gateway
     end
   end

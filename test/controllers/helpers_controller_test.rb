@@ -47,7 +47,7 @@ class HelpersControllerTest < ActionDispatch::IntegrationTest
       assert_select ".ui-row__detail", text: /\APam · Started\s+1 minute ago · 2 calls\z/
       assert_select ".helper__step", "Now: running web search"
       assert_select ".ui-status", "Working"
-      assert_select "a[href=?]", conversation_path(@conversation), text: "Open thread"
+      assert_select "a[href=?]", conversation_path(@conversation), text: "Open conversation"
       assert_select "form.helper__message[action=?][data-controller=keeps-typing]", conversation_helper_messages_path(@conversation, @conversation.helpers.find_by!(call_id: "toolu_c"))
       assert_select "form[action=?] button", conversation_helper_path(@conversation, @conversation.helpers.find_by!(call_id: "toolu_c")), text: "Cancel helper"
     end
@@ -58,7 +58,7 @@ class HelpersControllerTest < ActionDispatch::IntegrationTest
       assert_select "form", count: 0
     end
     assert_select ".ui-row", text: /Rex · Ended.*It stopped without an answer: it reached its limit of model requests\..*Stopped/m do
-      assert_select "a[href=?]", conversation_path(@other), text: "Open thread"
+      assert_select "a[href=?]", conversation_path(@other), text: "Open conversation"
     end
     assert_select "#helper_#{cancelled.id}", text: /Before you cancelled it, it had run web search\..*Cancelled/m
   end
@@ -227,7 +227,7 @@ class HelpersControllerTest < ActionDispatch::IntegrationTest
       assert_select ".ui-row__detail", text: /\APam · 3 helpers at once ·\s+started\s+1 minute ago\z/
       assert_select ".ui-row__detail", text: "1 of 3 steps done · 2 working"
       assert_select ".ui-status", "Working"
-      assert_select "a[href=?]", conversation_path(@conversation), text: "Open thread"
+      assert_select "a[href=?]", conversation_path(@conversation), text: "Open conversation"
       assert_select "form[action=?] button", conversation_workflow_run_path(@conversation, hotels), text: "Cancel workflow"
     end
     assert_select "#workflow_run_#{trip.id} .ui-row__detail", text: "1 of 3 steps done · Now: step 2, Find hotels in Florence."

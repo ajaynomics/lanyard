@@ -29,14 +29,7 @@ class NativeOverflowTest < ApplicationSystemTestCase
     | #{(1..10).map { "cell-#{it}-#{"wide" * 4}" }.join(" | ")} |
   MARKDOWN
 
-  driven_by :selenium, using: :headless_chrome, screen_size: [ 390, 844 ], options: { name: :native_overflow } do |options|
-    chromium = ENV.fetch("CHROME_BIN") { %w[/usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome /usr/bin/google-chrome-stable].find { |path| File.executable?(path) } }
-    options.binary = chromium if chromium
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--user-agent=#{APP}")
-    options.add_emulation(device_metrics: { width: 390, height: 844, pixelRatio: 3, touch: true })
-  end
+  emulate_native_app APP
 
   setup do
     install_sidecar_settings
@@ -45,6 +38,7 @@ class NativeOverflowTest < ApplicationSystemTestCase
     click_button "Continue with SSO"
     assert_current_path "/refresh_historical_location"
     @user = User.find_by!(oidc_sub: "42") # tenancy-ok: the test reads the person it signed in
+    @user.update!(show_work: true) # Details is measured here
     @agent = @user.agents.sole
     @conversation = create_conversation(@agent)
     @conversation.update!(title: "Thread #{LONG_TOKEN}")
@@ -66,7 +60,7 @@ class NativeOverflowTest < ApplicationSystemTestCase
         page.visit path # Measure the rendered page without waiting for Turbo's live streams.
         assert_selector "html[data-native-app]", visible: :all
         execute_script(DYNAMIC_TYPE, pixels)
-        sleep 0.2 # images and fonts settle the layout
+        wait_for_layout
         wide = page.evaluate_script(WIDEST)
         "#{name} (#{size} text, #{scheme}, #{path}): page #{wide["page"]} wide in #{wide["screen"]}; #{wide["culprits"].join(", ")}" if wide["page"] > wide["screen"]
       end
@@ -117,7 +111,7 @@ class NativeOverflowTest < ApplicationSystemTestCase
       execute_script(DYNAMIC_TYPE, pixels)
       [ "before", "focused" ].filter_map do |moment|
         find(".composer__input").click if moment == "focused"
-        sleep 0.2
+        wait_for_layout
         assert_equal "content", evaluate_script("document.activeElement.name") if moment == "focused"
         details = evaluate_script("document.querySelector('.status-line__details > summary').getBoundingClientRect().right")
         wide = page.evaluate_script(WIDEST)
@@ -136,7 +130,7 @@ class NativeOverflowTest < ApplicationSystemTestCase
       visit conversation_path(@conversation)
       assert_selector ".composer__input[placeholder='Message']"
       execute_script(DYNAMIC_TYPE, pixels)
-      sleep 0.2 # the new size lays out
+      wait_for_layout
       box = evaluate_script("(t => ({ scroll: t.scrollHeight, client: t.clientHeight }))(document.querySelector('.composer__input'))")
       "#{pixels}px text: the box shows #{box["client"]}px of its #{box["scroll"]}px" if box["scroll"] > box["client"]
     end
@@ -152,9 +146,11 @@ class NativeOverflowTest < ApplicationSystemTestCase
     failures = TEXT_SIZES.values.filter_map do |pixels|
       visit conversation_path(@conversation)
       assert_selector "#messages > :last-child", text: "Another question 2."
-      sleep 0.2 # the thread has opened at its end
+      wait_until("the thread to open at its latest message") do
+        evaluate_script("(s => s.scrollHeight - s.scrollTop - s.clientHeight)(document.scrollingElement)") <= 2
+      end
       execute_script(DYNAMIC_TYPE, pixels)
-      sleep 0.3 # the new size lays out
+      wait_for_layout
       short = evaluate_script("(s => s.scrollHeight - s.scrollTop - s.clientHeight)(document.scrollingElement)")
       "#{pixels}px text: #{short}px short of the latest message" if short > 2
     end
@@ -173,6 +169,13 @@ class NativeOverflowTest < ApplicationSystemTestCase
   FIELD_TEXT_SIZES = [ 14, 15, 17 ].freeze
 
   private
+    def wait_for_layout
+      evaluate_async_script(<<~JS)
+        const done = arguments[0]
+        document.fonts.ready.then(() => requestAnimationFrame(() => requestAnimationFrame(done)))
+      JS
+    end
+
     def main_pages
       {
         "agents" => "/",

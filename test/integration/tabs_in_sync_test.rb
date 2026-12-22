@@ -24,7 +24,7 @@ class TabsInSyncTest < ActionDispatch::IntegrationTest
   test "the agent and its parts each refresh the agent's pages when they change" do
     assert_turbo_stream_broadcasts(@agent, count: 1) { perform_enqueued_jobs { @agent.update!(instructions: "Be brief.") } }
     assert_turbo_stream_broadcasts(@agent, count: 1) { perform_enqueued_jobs { @agent.skills.create!(name: "trips", description: "Trips", body: "Plan them.") } }
-    assert_turbo_stream_broadcasts(@agent, count: 1) { perform_enqueued_jobs { @agent.notes.create!(key: "seats", body: "Likes window seats") } }
+    assert_turbo_stream_broadcasts(@agent, count: 1) { perform_enqueued_jobs { @agent.memory_lines.remember("seats", "Likes window seats") } }
     refresh = capture_turbo_stream_broadcasts(@agent) { perform_enqueued_jobs { @agent.update!(instructions: "Be briefer.") } }.sole
     assert_equal "refresh", refresh["action"]
   end

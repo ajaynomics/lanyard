@@ -1,0 +1,16 @@
+<%# Active background helpers nested under their parent assistant in the sidebar,
+    each opening its own focused thread (Conversations::HelpersController#show). -%>
+<%# locals: (conversation:, helpers:, current_helper: nil) -%>
+<ul class="tree-helpers" id="<%= dom_id(conversation, :helpers) %>" aria-label="Helpers for <%= conversation.agent %>">
+  <% helpers.each do |helper| %>
+    <li>
+      <%= link_to conversation_helper_path(conversation, helper), class: "tree-helper",
+            aria: { current: ("page" if helper == current_helper) },
+            data: { state: helper.state, list_nav_target: "link" } do %>
+        <span class="tree-helper__dot" aria-hidden="true"></span>
+        <span class="tree-helper__title"><%= helper.task.to_s.squish.truncate(64) %></span>
+        <span class="tree-helper__meta"><%= helper.call_count.positive? ? pluralize(helper.call_count, "call") : (helper.running? ? "Working" : helper.state.humanize) %></span>
+      <% end %>
+    </li>
+  <% end %>
+</ul>

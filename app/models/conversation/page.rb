@@ -18,31 +18,28 @@ class Conversation::Page
 
   def messages
     @messages ||= begin
-      scope = shown.includes(conversation: :agent).with_attached_images.with_attached_files
-      (start ? scope.where(entry_id: start..) : scope).to_a
+      scope = shown.includes(:author, conversation: { agent: :workspace }).with_attached_images.with_attached_files
+      in_turn_order((start ? scope.where(entry_id: start..) : scope).to_a)
     end
   end
 
-  # The entry the next page up ends before; nil at the start of the thread.
+  # The entry the next page up ends before; nil at the start of the thread. The lowest on the page, not the first:
+  # a summary drawn above its turn comes first with a later entry.
   def earlier
-    first = messages.first&.entry_id
+    first = messages.map(&:entry_id).min
     first if first && shown.where(entry_id: ...first).exists?
   end
 
   # Ledger rows by call id: the page's calls, the results it shows and the
   # calls a script or a helper made inside one of them.
   def invocations
-    @invocations ||= begin
-      # Match the expression index so a page only looks up the roots it shows.
-      root = if Invocation.connection_pool.db_config.adapter == "postgresql"
-        "split_part(call_id, '/', 1)"
-      else
-        "substr(call_id, 1, instr(call_id || '/', '/') - 1)"
-      end
-      conversation.invocations.includes(:approval, :answer, :dispatch)
-        .where("#{root} IN (?)", call_ids).index_by(&:call_id)
-        .each_value { |invocation| prompts[invocation.call_id.split("/").first]&.then { invocation.prompt = it } }
-    end
+    load_invocations
+    @invocations
+  end
+
+  def helpers
+    load_invocations
+    @helpers
   end
 
   # The person's message each of the page's replies answered, by the calls the
@@ -74,4 +71,44 @@ class Conversation::Page
     end
 
     def call_ids = placed.to_a + results.keys.compact
+
+    def load_invocations
+      return if defined?(@invocations)
+
+      @invocations = conversation.invocations
+        .includes(:approval, :answer, :dispatch, :sign_in_link, :payment_request, conversation: { agent: :workspace })
+        .for_call_roots(call_ids).index_by(&:call_id)
+      helper_ids = (background_helper_call_ids + @invocations.keys.filter_map { Invocation.line_call_id(it) }).uniq
+      @helpers = helper_ids.any? ? conversation.helpers.where(call_id: helper_ids).index_by(&:call_id) : {}
+      doc_ids = @invocations.values.filter_map { Integer(it.document_id, exception: false) }.uniq
+      documents = doc_ids.any? ? conversation.agent.documents.where(id: doc_ids).index_by(&:id) : {}
+      run_call_ids = @invocations.values.select { it.tool_name == "run_workflow" && it.succeeded? }.map(&:call_id)
+      failed = @invocations.values.select(&:failed?)
+      went = failed.any? ? conversation.invocations.succeeded.where(task_id: failed.map(&:task_id).uniq).group_by(&:task_id) : {}
+      runs = run_call_ids.any? ? conversation.workflow_runs.where(call_id: run_call_ids).index_by(&:call_id) : {}
+
+      @invocations.each_value do |invocation|
+        prompts[invocation.call_id.split("/").first]&.then { invocation.prompt = it }
+        line = Invocation.line_call_id(invocation.call_id)
+        invocation.helper = line ? @helpers[line] : nil
+        invocation.workflow_run = runs[invocation.call_id]
+        doc_id = Integer(invocation.document_id, exception: false)
+        invocation.document = doc_id ? documents[doc_id] : nil
+        invocation.later_successes = went.fetch(invocation.task_id, []).select { it.id > invocation.id }
+      end
+    end
+
+    def background_helper_call_ids
+      messages.flat_map(&:tool_calls).filter_map do |call|
+        call["id"] if call["name"] == "subagent" && call.dig("arguments", "background") == true
+      end
+    end
+
+    # By entry, but for a summary recorded after a finished turn, which shows above that turn (Message.summary_anchor_in).
+    def in_turn_order(by_entry)
+      by_entry.each_with_object([]) do |message, shown|
+        anchor = Message.summary_anchor_in(shown) if message.role == "summary"
+        anchor ? shown.insert(shown.index(anchor), message) : shown << message
+      end
+    end
 end

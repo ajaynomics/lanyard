@@ -49,6 +49,36 @@ class PiDurableScreenTest < ActiveSupport::TestCase
     Async::HTTP::Endpoint.define_singleton_method(:parse, original)
   end
 
+  test "a computer on a named Sprites service says service= on its screen, and a retained screen never does" do
+    urls = []
+    original = Async::HTTP::Endpoint.method(:parse)
+    Async::HTTP::Endpoint.define_singleton_method(:parse) { |url, *| urls << url; raise IOError }
+    [ { computer: "c" }, { computer: "c", service: "example" }, { computer: nil, service: "example" } ].each do |options|
+      assert_raises(DurableAssistants::PiDurable::Client::Error) do
+        DurableAssistants::PiDurable::Client.new.screen(Access.new("1", "1"), "12", **options) { flunk "no screen opened" }
+      end
+    end
+
+    assert_equal [ nil, "example", nil ], urls.map { URI.decode_www_form(URI(it).query).to_h["service"] }
+  ensure
+    Async::HTTP::Endpoint.define_singleton_method(:parse, original)
+  end
+
+  test "a boxd computer's screen says platform=boxd to the sidecar; a Sprite's and a retained screen never do" do
+    urls = []
+    original = Async::HTTP::Endpoint.method(:parse)
+    Async::HTTP::Endpoint.define_singleton_method(:parse) { |url, *| urls << url; raise IOError }
+    [ { computer: "c" }, { computer: "c", platform: "boxd" }, { computer: nil, platform: "boxd" } ].each do |options|
+      assert_raises(DurableAssistants::PiDurable::Client::Error) do
+        DurableAssistants::PiDurable::Client.new.screen(Access.new("1", "1"), "12", **options) { flunk "no screen opened" }
+      end
+    end
+
+    assert_equal [ nil, "boxd", nil ], urls.map { URI.decode_www_form(URI(it).query).to_h["platform"] }
+  ensure
+    Async::HTTP::Endpoint.define_singleton_method(:parse, original)
+  end
+
   test "a test's websocket never leaves this machine" do
     error = assert_raises(WebMock::NetConnectNotAllowedError) do
       Async::WebSocket::Client.connect(Async::HTTP::Endpoint.parse("http://example.com/screen")) { flunk "connected" }

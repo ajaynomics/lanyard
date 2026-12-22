@@ -23,8 +23,6 @@ class Agent::VoiceCall::Transcript
     self
   end
 
-  def empty? = turns.empty?
-
   # One line per turn: "Caller: ..." or the agent's name.
   def lines(agent_name)
     turns.map { |speaker, words| "#{speaker == :caller ? "Caller" : agent_name}: #{words}" }.join("\n")

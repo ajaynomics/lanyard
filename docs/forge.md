@@ -88,9 +88,3 @@ A `refused` reply is the only automatic proof of no attempted ref update;
 any error, including a failed compare-and-swap, keeps the uncertain hold.
 The wrapper audits the attempt but Core must never log original bundle bytes
 or credentials. None of this dispatches in Stage A.
-
-Existing unresolved writes are not changed by Stage A. Once a call has
-stopped, only the workspace owner may reconcile it after checking the wrapper
-and forge. A local operator can load it through `workspace.invocations` and
-record `invocation.resolve_forge_write!("applied", by: workspace.owner)` or
-`"not_applied"`. This never resends it.

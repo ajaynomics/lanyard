@@ -1,6 +1,6 @@
 # Installs
 
-This repository is the **durable-assistants** product: the code, its tests and
+This repository is the **Lanyard** product: the code, its tests and
 the images built from it. It deploys nothing itself and holds no install's
 hosts, addresses, people, vault ids or credentials.
 
@@ -16,7 +16,7 @@ install:
 
 | What | Where |
 |---|---|
-| The images | `<registry>/ajaynomics/durable-assistants:<sha>` (the app: web, job and the agent sidecar) and `…/durable-assistants-agent:<sha>` (an agent's computer), built by `bin/build`. |
+| The images | `<registry>/<owner>/lanyard:<sha>` (the app: web, job and the agent sidecar) and `…/lanyard-agent:<sha>` (an agent's computer), built by `bin/build`. |
 | The settings | `.env.example`, each one documented. |
 | The storage layout | One volume at `/rails/storage`: the SQLite databases, uploads, and `agent/` (the sidecar's store, socket and model-account file). |
 | The office | `config/deploy.example.yml`'s accessories, each pinned (`docs/office.md`). |
@@ -24,10 +24,13 @@ install:
 **Building.** Nothing runs on the forge. A release is:
 
 1. `bin/ci` on the commit, locally.
-2. `CORE_IMAGE=<registry>/<owner>/durable-assistants bin/build <sha>`: for a commit on main, it builds the app (`Dockerfile`)
-   and the computer (`Dockerfile.agent`), runs `bin/check-core-images` on both,
-   then pushes both tagged with the full sha. A commit is the only tag: there
-   is no `latest`.
+2. `CORE_IMAGE=<registry>/<owner>/lanyard bin/build <sha>`: for a commit on main, it builds the app (`Dockerfile`)
+   and the computer (`Dockerfile.agent`) and runs `bin/check-core-images` on both.
+   Then `bin/push <sha>`, with the same `CORE_IMAGE`, redoes the on-main check
+   and `bin/check-core-images`, pushes both tagged with the full sha and
+   prints the pins. The two can run on different machines
+   (`docker save` and `docker load` in between). A commit is the only tag:
+   there is no `latest`.
 3. In the install, change the pinned sha (below) and run `bin/kamal deploy`.
 4. If it goes wrong, `bin/kamal rollback <previous version>`.
 
@@ -43,7 +46,7 @@ one temporary image archive at a time. This is not a full secret or licence
 audit.
 
 An install pins one commit for both: its Dockerfile's `FROM` and its
-`SPRITES_IMAGE`. Updating is changing that commit, making the same change as
+`PI_DURABLE__COMPUTER_IMAGE`. Updating is changing that commit, making the same change as
 `git diff <old> <new> -- config/deploy.example.yml` to its destination file
 (the office's pins, `docs/office.md`), and deploying.
 
@@ -72,7 +75,7 @@ acme/assistants/              (any folder in the install's repository)
 The Dockerfile:
 
 ```dockerfile
-FROM <registry>/ajaynomics/durable-assistants:<sha>
+FROM <registry>/<owner>/lanyard:<sha>
 COPY config/credentials.yml.enc config/credentials.yml.enc
 COPY config/agents/robin config/agents/robin
 ```
@@ -108,13 +111,10 @@ normally sets in its destination files:
 | `OIDC__ISSUER`, `OIDC__CALLBACK_URI`, `ACCESS__ADMINS` | Its sign-in provider and admins (README.md, Signing in). The client id and secret come from its vault, through `.kamal/secrets.<destination>`. |
 | `ALERTS__EMAILS` | Optional: comma-separated addresses emailed, at most once an hour, when every computer allowed is awake (docs/agent.md). Only a list; it grants no powers. Empty emails nobody. |
 | `APP__STARTER_AGENT` | The folder under `config/agents` a new person's first agent is made from. |
-| `APP__APPROVALS` | The default for each workspace whose owner chose no approval policy. `ask` (the default) or `allow`: skip most approval cards, except what asks every time (such as an iMessage). See [Permissions](permissions.md#a-workspaces-approval-policy). |
-| `APP__APPROVE_EVERYTHING` | Overrides `APP__APPROVALS` for workspaces whose owner chose no approval policy. `false` (the default) or `true`: skip more cards, including iMessage. Payments, sign-ins and the first call with each saved API key still show a card, as do the other exceptions in [Permissions](permissions.md#a-workspaces-approval-policy). Every call is recorded in its thread. |
-| `APP__OWNER_APPROVAL_AGENTS` | Comma-separated agent email names. Each named agent approves everything whatever its workspace's policy. Core never asks on their behalf; give each one instructions for when to ask its owner by text or email. Blank (the default): each agent follows its workspace. See [Permissions](permissions.md#a-workspaces-approval-policy). |
-| `APP__INSIDE_CONCOURSE_NETWORKS` | Comma-separated Concourse organizations whose agents are the install's own. Under **Ask before what reaches other people**, a send on one doesn't ask; a bridge never counts. Blank (the default): every send asks. See [Permissions](permissions.md#a-workspaces-approval-policy). |
+| `APP__APPROVALS` | The default for each workspace whose owner chose no approval policy. `ask` (the default); `allow`: skip most approval cards, except what asks every time (such as an iMessage); or `everything`: skip those too. Payments, sign-ins and the first call with each saved API key still show a card, as do the other exceptions in [Permissions](permissions.md#a-workspaces-approval-policy). Every call is recorded in its thread. |
 | `PI_DURABLE__COMPUTERS`, `PI_DURABLE__SPRITE_PREFIX`, `SPRITES_*` | Its agents' computers. The prefix names its Sprites on the platform. |
 | The office's keys | `CAMPFIRE__ADMIN_*`, `WIKI__API_KEY`, `CRM__API_KEY`, `PASSBOLT__PRIVATE_KEY`, `PASSBOLT__PASSPHRASE`, from its vault. The office's addresses need no setting (`docs/office.md`). |
-| `CONCOURSE__ORIGIN`, `CONCOURSE__TOKEN_URL` | Optional: the agents' mail network and its token address. Without both, and `APP__CONCOURSE=true`, no agent is offered Concourse. |
+| `CONCOURSE__ORIGIN`, `CONCOURSE__TOKEN_URL` | Optional: the agents' mail network and its token address. Without both, and `APP__CONCOURSE=true`, no agent is offered Concourse. With the install's own caller (`CONCOURSE__INSTALL_CLIENT_*`), a self-serve workspace gets an organization and the `concourse_` tools only on an open sign-up install (no `ACCESS__EMAILS` or `ACCESS__OWNER_EMAIL`), whose Concourse is its own. On an install with a list, a self-serve workspace is someone let in from its waitlist: it gets neither, whatever the caller (`Workspace#concourse_member?`). |
 | `MAIL__DOMAIN`, `MAIL__SMTP_*`, `MAIL__IMAP_*` | Optional: the agents' email (`docs/email.md`). A workspace may have its own domain, which the operator sets in a console (`docs/email.md`, "A workspace's own mail domain"). |
 | `CALDAV__URL` | Optional: calendars and task lists, each agent as its own account (`docs/calendar.md`). |
 | `VOIPMS__USERNAME`, `VOIPMS__PASSWORD` | Optional: texts from an agent's own number (`docs/phone.md`). |
@@ -235,10 +235,10 @@ each, and shows both. Recheck it when Kamal's major version changes.
 ## The agent image
 
 The computer's image (`Dockerfile.agent`) is built from the same commit as
-the app. Pin the same commit in `SPRITES_IMAGE`, so the sidecar and the
+the app. Pin the same commit in `PI_DURABLE__COMPUTER_IMAGE`, so the sidecar and the
 computers it drives always come from one commit.
 
-A new `SPRITES_IMAGE` reaches only computers made after it. A Sprite gets its
+A new `PI_DURABLE__COMPUTER_IMAGE` reaches only computers made after it. A Sprite gets its
 image once, when the bridge creates it (`agent/sprites-bridge.mjs`,
 `ensureRunning`); an existing one is only started, never moved to a newer
 image. Nothing here upgrades one in place. The one way to remove a computer,
@@ -286,6 +286,6 @@ edit. Before the first deploy under new names:
 - **Computers.** A new `PI_DURABLE__SPRITE_PREFIX` names new Sprites only; an
   existing computer keeps its stored name. Agent images from before
   8 November 2026 greet the relay under an older name, not `AGENT-RELAY`, so
-  after pinning a newer `SPRITES_IMAGE` those computers must be made again.
+  after pinning a newer `PI_DURABLE__COMPUTER_IMAGE` those computers must be made again.
 - **Backups.** Point the backup units at the new `BACKUP_SERVICE`.
 - **Telemetry.** A new `OTEL_SERVICE_NAME` starts a new series.

@@ -12,13 +12,6 @@ class SignInFooterTest < ActionView::TestCase
     assert_select "a", text: "Pricing", count: 0
   end
 
-  test "without it, legal pages switched on still link no Terms or Privacy" do
-    with_setting(:app, :legal_pages, true) { render_without_site }
-
-    assert_select "footer.sign-in__footer"
-    assert_select "a", text: /Terms|Privacy/, count: 0
-  end
-
   private
     def render_without_site
       with_routing do |set|

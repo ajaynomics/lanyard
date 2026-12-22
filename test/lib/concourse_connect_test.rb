@@ -122,6 +122,61 @@ class ConcourseConnectTest < ActiveSupport::TestCase
     assert_nothing_raised { client.revoke }
   end
 
+  test "retiring a leftover agent reports failures with agent_id and error class while staying best-effort" do
+    stub_concourse_token
+    stub_request(:post, "#{ORIGIN}/connect/revoke").to_return(status: 500)
+
+    report = assert_error_reported(DurableAssistants::Concourse::Client::Error) do
+      assert_nothing_raised do
+        DurableAssistants::Concourse::Client.retire(client_id: "client-1", client_secret: "secret-1", address: "acme/iris", agent_id: 42)
+      end
+    end
+    assert report.handled
+    assert_equal({ agent_id: 42, error_class: "DurableAssistants::Concourse::Client::Error" }, report.context.except(:rails, :job))
+    assert_not_includes report.context.except(:rails, :job).to_json, "secret-1"
+  end
+
+  test "redeem passes agent_id through when retiring a rejected join shape fails" do
+    code = approve
+    @concourse.wire_address = ->(agent, _) { "https://elsewhere.example/a2a/acme/acme/#{agent.handle}" }
+    stub_request(:post, "#{ORIGIN}/connect/revoke").to_return(status: 500)
+
+    report = assert_error_reported(DurableAssistants::Concourse::Client::Error) do
+      error = assert_raises(DurableAssistants::Concourse::Client::Error) do
+        DurableAssistants::Concourse::Connect.redeem(code: code, redirect_uri: REDIRECT, code_verifier: VERIFIER, agent_id: 42)
+      end
+      assert_equal "Concourse answered the join in a shape this app does not understand, so nothing was kept.", error.message
+    end
+    assert report.handled
+    assert_equal({ agent_id: 42, error_class: "DurableAssistants::Concourse::Client::Error" }, report.context.except(:rails, :job))
+  end
+
+  test "invite_review_url returns the invite destination for a valid HTTPS origin and nil without reporting when unset" do
+    with_setting(:concourse, :origin, "https://concourse.example.test") do
+      assert_no_error_reported do
+        assert_equal "https://concourse.example.test/invite_destination", DurableAssistants::Concourse.invite_review_url
+      end
+    end
+
+    [ nil, "" ].each do |unset|
+      with_setting(:concourse, :origin, unset) do
+        assert_no_error_reported { assert_nil DurableAssistants::Concourse.invite_review_url }
+      end
+    end
+  end
+
+  test "malformed Concourse origin reports URI::InvalidURIError without quoting the origin" do
+    with_setting(:concourse, :origin, "https://concourse.example.test/bad url/secret-origin") do
+      report = assert_error_reported(URI::InvalidURIError) do
+        assert_nil DurableAssistants::Concourse.invite_review_url
+      end
+
+      assert report.handled
+      assert_equal "Concourse origin is not a valid URI", report.error.message
+      assert_not_includes report.inspect, "secret-origin"
+    end
+  end
+
   private
     # The person approves on Concourse's page; the code it sends back.
     def approve(handle: "iris")

@@ -11,8 +11,22 @@ module Skill::Review
   class Stale < StandardError; end
 
   included do
-    enum :state, %w[ ready needs_review rejected ].index_by(&:itself), default: "ready", validate: true
-    before_save :ask_again, if: :instructions_changed?
+    # archived: put away by the agent itself (Tool::ArchiveSkill); listed and read no more.
+    enum :state, %w[ ready needs_review rejected archived ].index_by(&:itself), default: "ready", validate: true
+    before_save :ask_again, if: :instructions_changed?, unless: :saved_by_agent
+  end
+
+  attr_accessor :saved_by_agent
+
+  # A version the agent saved itself (Tool::SaveSkill), under the rule that
+  # changes its instructions (Tool::SelfEdit): allowed on its card, or by its
+  # setting, so it is ready. It is the agent's own now, no longer a commit
+  # pinned on GitHub.
+  def take_from_agent(folder)
+    incoming = self.class.from_markdown(folder.markdown)
+    assign_attributes(incoming.slice(:name, :description, :body).merge(github_repo: nil, github_path: nil, github_ref: nil, github_sha: nil))
+    take_files(folder)
+    self.state, self.saved_by_agent = "ready", true
   end
 
   # The folder's files, replacing any it had; with any files, before or

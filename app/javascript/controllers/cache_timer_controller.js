@@ -5,9 +5,9 @@ import { Controller } from "@hotwired/stimulus"
 export default class extends Controller {
   static values = { until: String, tokens: String, warning: { type: Number, default: 60 } }
 
-  connect() {
-    this.tick()
-    this.timer = setInterval(() => this.tick(), 10_000)
+  untilValueChanged() {
+    clearInterval(this.timer)
+    if (this.tick() > 0) this.timer = setInterval(() => this.tick(), 10_000)
   }
 
   disconnect() { clearInterval(this.timer) }
@@ -22,5 +22,6 @@ export default class extends Controller {
       : left <= this.warningValue ? `Cache lapses in ${soon}. After that, your next message reads all ${this.tokensValue} tokens again.`
       : `Cache warm for ${minutes} more ${minutes === 1 ? "minute" : "minutes"}.`
     if (left <= 0) clearInterval(this.timer)
+    return left
   }
 }

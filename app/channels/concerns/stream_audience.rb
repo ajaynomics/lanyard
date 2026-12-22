@@ -5,7 +5,9 @@
 # What is in a workspace (its lists, an agent, a thread) is heard by its
 # members, asked at every subscription; removing someone closes their
 # connections (Workspace::Membership), and subscribing again is refused. A
-# person's own streams (their badge, their connectors) are theirs alone.
+# person's own streams (their badge, their connectors) are theirs alone. A
+# thread's admin stream ([conversation, :admin]: refreshes only, for
+# Admin::Agents::ViewsController) is heard by install admins alone.
 # config/initializers/stream_audience.rb puts it in front of Turbo's channel,
 # and so of WorkspaceStreamsChannel.
 module StreamAudience
@@ -15,7 +17,10 @@ module StreamAudience
 
   private
     def audience?
-      case record = GlobalID::Locator.locate(verified_stream_name_from_params.to_s.split(":").first)
+      gid, suffix = verified_stream_name_from_params.to_s.split(":", 2)
+      return current_user.admin? && GlobalID::Locator.locate(gid, only: Conversation).present? if suffix == "admin"
+
+      case record = GlobalID::Locator.locate(gid)
       when User then record == current_user
       when Workspace then current_user.workspaces.include?(record)
       else (workspace = record.try(:workspace)) && current_user.workspaces.include?(workspace)

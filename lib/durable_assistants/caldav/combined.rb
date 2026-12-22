@@ -36,11 +36,24 @@ module DurableAssistants
       # Whether a list is one only read, so a tool refuses to write there.
       def read_only?(list) = !linked(list) && @read_only.any? { it.list?(list) }
 
+      # Whether a call on `list` goes to the agent's own account and that
+      # account owns it (Caldav#lists' own:, false in doubt): not a linked or a
+      # read-only list of the same name, nor one only shared into its home.
+      # False, and reported, when its own account can't say.
+      def own_list?(list)
+        return false unless @own && client(list).equal?(@own)
+        @own.lists.any? { it[:list] == list && it[:own] }
+      rescue Error => error
+        Rails.error.report(error, handled: true)
+        false
+      end
+
       private
         def lists_of(source)
           lists = source.lists
           source.equal?(@own) ? lists.reject { linked(it[:list]) } : lists
         rescue Error => error
+          Rails.error.report(error, handled: true)
           @unreachable << error
           []
         end

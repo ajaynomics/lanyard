@@ -65,7 +65,8 @@ class WatchCompanionTest < ActionDispatch::IntegrationTest
   end
 
   test "the list is the person's agents and their waiting approvals, each card whole" do
-    forget = waiting("forget_note", { "key" => "trip" })
+    @agent.memory_lines.remember("trip", "Pack charger")
+    forget = waiting("forget_note", { "key" => "trip" }).tap(&:fetch_preview)
     waiting("ask_person", { "question" => "Which day?", "options" => %w[ Monday Tuesday ] }, call_id: "toolu_2")
     mallory = create_user(name: "Mallory")
     waiting("forget_note", { "key" => "theirs" }, conversation: create_conversation(mallory.agents.sole, durable_id: "99"))
@@ -79,7 +80,7 @@ class WatchCompanionTest < ActionDispatch::IntegrationTest
     assert_equal forget.id, card["id"]
     assert_equal @agent.to_s, card["agent"]
     assert_equal "Allow forget note?", card["title"]
-    assert_equal [ { "label" => "Key", "text" => "trip" } ], card["fields"]
+    assert_equal [ { "label" => "Name", "text" => "trip" }, { "label" => "Note", "text" => "Pack charger" } ], card["fields"]
     assert_equal "awaiting_person", card["state"]
     assert card["small"]
     assert_equal Invocation::Card.new(forget).version, card["version"]
@@ -110,6 +111,68 @@ class WatchCompanionTest < ActionDispatch::IntegrationTest
     on_watch :post, conversation_invocation_approval_path(conversation, other), params: { decision: "deny", version: Invocation::Card.new(other).version }
     assert_response :not_found
     assert other.reload.awaiting_person?
+  end
+
+  # A member's Watch offered Allow once on a card only the owner may allow,
+  # and Rails then refused it with 403. Each card says whether this person may
+  # allow it and decline it from the Watch.
+  test "a card only the owner may allow is offered to a member to decline alone, and allowing it is refused as not theirs" do
+    shared = Workspace.create!(name: "Household")
+    shared.memberships.create!(user: create_user(name: "Alice"), role: "owner")
+    shared.memberships.create!(user: @user, role: "member")
+    conversation = create_conversation(shared.owner.start_agent("Iris", workspace: shared), durable_id: "50")
+    owners = waiting("change_yourself", { "instructions" => "Keep replies short.", "scope" => "workspace" }, conversation: conversation)
+    mine = waiting("forget_note", { "key" => "trip" })
+
+    on_watch :get, conversations_path
+    cards = response.parsed_body.fetch("approvals").index_by { it.fetch("id") }
+    assert cards.fetch(owners.id).fetch("small"), "short enough for the Watch"
+    assert_equal false, cards.fetch(owners.id).fetch("approvable")
+    assert_equal true, cards.fetch(owners.id).fetch("declinable")
+    assert_equal true, cards.fetch(mine.id).fetch("approvable")
+    assert_equal true, cards.fetch(mine.id).fetch("declinable")
+
+    on_watch :post, conversation_invocation_approval_path(conversation, owners),
+      params: { decision: "approve", version: cards.fetch(owners.id).fetch("version") }
+    assert_response :forbidden
+    assert_equal "not_the_approver", response.parsed_body.fetch("error")
+    assert_equal false, response.parsed_body.fetch("approvable")
+    assert owners.reload.awaiting_person?
+  end
+
+  test "turning on setup tools is answered on the phone, so the owner's Watch offers neither button" do
+    shared = Workspace.create!(name: "Studio")
+    shared.memberships.create!(user: @user, role: "owner")
+    agent = @user.start_agent("Planner", workspace: shared)
+    card = Approval::ToolEnable.open!(workspace: shared, agent_id: agent.id, owner: @user, request_id: SecureRandom.uuid)
+
+    on_watch :get, conversations_path
+    listed = response.parsed_body.fetch("approvals").find { it.fetch("id") == card.id }
+    assert_not listed.fetch("small")
+    assert_equal false, listed.fetch("declinable")
+
+    on_watch :post, conversation_invocation_approval_path(card.conversation, card), params: { decision: "deny", version: listed.fetch("version") }
+    assert_response :forbidden
+    assert card.reload.awaiting_person?
+  end
+
+  test "answering a card as JSON returns the viewer's answered card with the remaining wait count" do
+    sign_in_via_ajent
+    first = waiting("forget_note", { "key" => "trip" })
+    waiting("forget_note", { "key" => "home" })
+
+    2.times do
+      post conversation_invocation_approval_path(@conversation, first),
+        params: { decision: "deny", version: Invocation::Card.new(first).version },
+        as: :json, headers: JSON_HEADERS.merge("Sec-Fetch-Site" => "same-origin")
+      assert_response :ok
+      body = response.parsed_body
+      assert_equal "denied", body.fetch("state")
+      assert_equal "deny", body.fetch("decision")
+      assert_equal false, body.fetch("approvable")
+      assert_equal false, body.fetch("declinable")
+      assert_equal 1, body.fetch("waiting")
+    end
   end
 
   test "instruction edits still enforce the Watch's size and version checks" do
@@ -249,6 +312,32 @@ class WatchCompanionTest < ActionDispatch::IntegrationTest
     assert_response :conflict
     assert_equal "answered_or_expired", response.parsed_body["error"]
     assert invocation.reload.approved?
+  end
+
+  test "an answer someone else already gave is a conflict, not this person's answer again" do
+    shared = Workspace.create!(name: "Household")
+    alice = create_user(name: "Alice")
+    shared.memberships.create!(user: alice, role: "owner")
+    shared.memberships.create!(user: @user, role: "member")
+    conversation = create_conversation(alice.start_agent("Iris", workspace: shared), durable_id: "51")
+    invocation = waiting("forget_note", { "key" => "trip" }, conversation: conversation)
+    version = Invocation::Card.new(invocation).version
+    invocation.approve!(by: alice, version: version)
+
+    on_watch :post, conversation_invocation_approval_path(conversation, invocation), params: { decision: "approve", version: version }
+    assert_response :conflict
+    assert_equal "answered_or_expired", response.parsed_body["error"]
+    assert_equal alice, invocation.reload.approval.decided_by
+  end
+
+  test "a question is answered by choosing, so the Watch is never offered Decline for one" do
+    question = waiting("ask_person", { "question" => "Which day suits?", "options" => [ "Monday", "Tuesday" ] })
+
+    on_watch :post, conversation_invocation_approval_path(@conversation, question), params: { decision: "deny", version: Invocation::Card.new(question).version }
+    assert_response :conflict
+    assert_equal false, response.parsed_body.fetch("declinable")
+    assert_equal false, response.parsed_body.fetch("approvable")
+    assert question.reload.awaiting_person?
   end
 
   test "a card that changed since it was shown, or no card named, is refused" do
@@ -489,6 +578,25 @@ class WatchCompanionTest < ActionDispatch::IntegrationTest
 
     post conversation_submissions_path(@conversation), params: { content: "Sounds good", request_id: "notice-1" }, as: :json, headers: JSON_HEADERS
     assert_response :accepted
+  end
+
+  # Answered in the background, no page loads to set the phone's icon badge:
+  # the answer says how many cards still wait, as the badge counts them.
+  test "an answer to a card says how many cards still wait on the person" do
+    sign_in_via_ajent
+    first = waiting("forget_note", { "key" => "trip" })
+    second = waiting("forget_note", { "key" => "home" })
+    answer = ->(card) {
+      post conversation_invocation_approval_path(@conversation, card), params: { decision: "deny", version: Invocation::Card.new(card).version },
+        as: :json, headers: JSON_HEADERS.merge("Sec-Fetch-Site" => "same-origin")
+      assert_response :ok
+      response.parsed_body["waiting"]
+    }
+
+    assert_equal 2, @user.needs_you_count
+    assert_equal 1, answer.(first)
+    assert_equal 1, answer.(first), "the same answer again"
+    assert_equal 0, answer.(second)
   end
 
   test "the token never reaches the log" do

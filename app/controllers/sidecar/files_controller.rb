@@ -10,6 +10,7 @@ module Sidecar
 
     def create
       return forge_download if forge_mode
+      return send_notes if request.request_parameters["kind"] == "notes"
       invocation = conversation.invocations.find_by!(task_id: request.request_parameters["taskId"].to_s,
         call_id: request.request_parameters["callId"].to_s)
       index = request.request_parameters["index"]
@@ -22,14 +23,25 @@ module Sidecar
       response.content_type = "application/octet-stream"
       self.response_body = Body.new(found)
     rescue DurableAssistants::Google::Error, McpServer::SignInNeeded => error
+      Rails.error.report(RuntimeError.new("Sidecar file download failed (#{error.class.name})"), handled: true, context: { invocation_id: invocation.id })
       render json: { error: "google", message: error.message.truncate(300) }, status: :bad_gateway
     rescue McpServer::Unreachable => error
+      Rails.error.report(RuntimeError.new("Sidecar file download failed (#{error.class.name})"), handled: true, context: { invocation_id: invocation.id })
       render json: { error: "connector", message: error.message.truncate(300) }, status: :bad_gateway
     rescue DurableAssistants::Bluebubbles::Error => error
+      Rails.error.report(RuntimeError.new("Sidecar file download failed (#{error.class.name})"), handled: true, context: { invocation_id: invocation.id })
       render json: { error: "bluebubbles", message: error.message.truncate(300) }, status: :bad_gateway
     rescue DurableAssistants::Telegram::Error, TelegramBot::SignInError => error
+      Rails.error.report(RuntimeError.new("Sidecar file download failed (#{error.class.name})"), handled: true, context: { invocation_id: invocation.id })
       render json: { error: "telegram", message: error.message.truncate(300) }, status: :bad_gateway
     end
+
+    private
+      def send_notes
+        notes = conversation.agent.memory_lines.current.order(:id).map { |line| { key: line.key, body: line.body } }
+        response.set_header("Cache-Control", "no-store")
+        render json: { notes: notes }
+      end
 
     # A Tempfile as a Rack body: read a MiB at a time (or sent by its path),
     # and deleted when the server closes the body, however the send ended.

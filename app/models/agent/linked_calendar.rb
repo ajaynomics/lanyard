@@ -40,7 +40,11 @@ module Agent::LinkedCalendar
   private
     def linked_calendars_are_collections
       return errors.add(:linked_calendar, "needs both the server and the calendar") unless linked_calendar_server && linked_calendar
-      server = URI(linked_calendar_server) rescue nil
+      server = begin
+        URI(linked_calendar_server)
+      rescue URI::InvalidURIError
+        nil
+      end
       problems = linked_calendar_collections.filter_map { collection_problem(it, server) }.uniq
       # Each is a list named by its address's last part (Caldav::Scoped#list).
       names = linked_calendar_collections.compact.map { it.path.split("/").last }

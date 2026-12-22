@@ -14,7 +14,7 @@ module Agents
       if @agent.update(account)
         saved agent_section_path(@agent, :channels)
       else
-        redirect_to agent_section_path(@agent, :channels), alert: @agent.errors.full_messages.to_sentence
+        redirect_to agent_section_path(@agent, :channels), alert: @agent.errors.full_messages.to_sentence, status: :see_other
       end
     end
   end

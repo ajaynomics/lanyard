@@ -46,16 +46,18 @@ class KeepsTypingTest < ApplicationSystemTestCase
 
   # The page asks before leaving with changes unsaved; a refresh is not leaving.
   test "a message sent empties the box at once, and a refresh afterwards neither fills it again nor sends it twice" do
-    sent = []
-    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").with { sent << words(JSON.parse(it.body)["content"]) }
-      .to_return(status: 202, body: { id: 3 }.to_json)
+    sent = Queue.new
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
+      sent << words(JSON.parse(request.body)["content"])
+      { status: 202, body: { id: 3 }.to_json }
+    }
     visit conversation_path(@conversation)
     assert_no_selector "turbo-cable-stream-source:not([connected])", visible: :all
     find("#composer textarea").send_keys("Book the room", :enter)
 
     assert_equal "", find("#composer textarea").value
     assert_nil page.evaluate_script("localStorage.getItem('draft:#{@conversation.id}')")
-    wait_until { sent.any? }
+    first = take_request(sent, "the first message")
     counting_morphs
 
     Turbo::StreamsChannel.broadcast_refresh_to @agent.user, :connectors
@@ -64,8 +66,9 @@ class KeepsTypingTest < ApplicationSystemTestCase
     assert_equal "", find("#composer textarea").value
     assert_equal "content", page.evaluate_script("document.activeElement.name"), "still typing in the box"
     find("#composer textarea").send_keys(:enter, "Thanks", :enter)
-    wait_until { sent.include?("Thanks") }
-    assert_equal [ "Book the room", "Thanks" ], sent, "the first message went once"
+    second = take_request(sent, "the second message")
+    assert_equal [ "Book the room", "Thanks" ], [ first, second ], "the first message went once"
+    assert_empty sent
   end
 
   test "a refresh brings a new saved prompt into the / list, and words typed in a box that lost focus come back" do

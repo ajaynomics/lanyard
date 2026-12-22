@@ -43,7 +43,8 @@ export function lendingServer({ socketPath, secret, custody, lender, provider = 
       const access = await custody.accessToken();
       const { expiresAt } = await custody.status();
       send(response, 200, { access, expiresAt, lender });
-    } catch {
+    } catch (error) {
+      console.error(`subscription-lending: lend failed for ${provider} (${error?.name ?? 'Error'})`);
       send(response, 503, { error: 'subscription_unavailable', lender });
     }
   });
@@ -69,7 +70,9 @@ function ask({ socketPath, secret, provider }) {
       response.on('data', chunk => chunks.push(chunk));
       response.on('end', () => {
         let data = {};
-        try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {}
+        try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (error) {
+          console.error(`subscription-lending: invalid lender JSON for ${provider} (HTTP ${response.statusCode}: ${error?.name ?? 'Error'})`);
+        }
         resolve({ status: response.statusCode, data });
       });
     });
@@ -96,14 +99,16 @@ export function borrowedCustody({ socketPath, secret, provider = 'anthropic', ac
         if (typeof data?.lender === 'string') lender = data.lender;
         const expires = Date.parse(data?.expiresAt ?? '');
         if (status === 503 && typeof data?.error === 'string') refusal = data.error;
+        else if (status === 502) refusal = 'subscription_unavailable';
         if (status !== 200 || typeof data.access !== 'string' || !data.access || !accepts(data.access)) throw Error(UNAVAILABLE);
         const until = Math.min(now() + KEEP_MS, Number.isFinite(expires) ? expires - BEFORE_EXPIRY_MS : 0);
         kept = until > now() ? { access: data.access, until } : null;
         return data.access;
       } catch (error) {
+        console.error(`subscription-lending: borrow failed for ${provider} (${error?.name ?? 'Error'}${error?.code ? ` ${error.code}` : ''})`);
         kept = null;
         // No socket, or nobody listening on it, is the lender being away, as
-        // its 503 is; any other failure (a wrong secret, a bad answer) is not.
+        // its 503 or a relay's 502 is; any other failure (a wrong secret, a bad answer) is not.
         const away = ABSENT.includes(error?.code) ? { refusal: 'subscription_unavailable', code: error.code } : {};
         throw Object.assign(Error(UNAVAILABLE), refusal ? { refusal } : away);
       } finally { asking = null; }
@@ -114,6 +119,8 @@ export function borrowedCustody({ socketPath, secret, provider = 'anthropic', ac
   return {
     borrowed: true,
     accessToken: borrow,
+    // A token the API refused (401) is stale: the next borrow asks the lender again (claude-routes.mjs).
+    forget() { kept = null; },
     async status() {
       const connected = await borrow().then(() => true, () => false);
       return { configured: true, connected, borrowed: true, lender, version: 0, expiresAt: null, reconnectRequired: false,

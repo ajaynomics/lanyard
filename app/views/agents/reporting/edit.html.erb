@@ -1,5 +1,6 @@
 <% content_for :title, "Move #{@agent}" %>
 <%= turbo_frame_tag "reporting_picker" do %>
+  <%= javascript_import_module_tag "settings" %>
   <% if turbo_frame_request? %>
     <%= tag.dialog class: "ui-dialog tree-picker", aria: { labelledby: "reporting_title", describedby: "reporting_context" },
           data: { controller: "reporting-picker", reporting_picker_agent_value: @agent.id,

@@ -2,32 +2,50 @@
 
 <header class="settings__header"><h1>Concourse tasks</h1></header>
 
-<% groups = { "outbound" => "Waiting on others", "inbound" => "Waiting on #{@agent.name}" } %>
+<% if @identities.many? %>
+  <nav class="settings__tabs" aria-label="Concourse addresses">
+    <%= link_to "All addresses", agent_peer_tasks_path(@agent), class: "button",
+          data: { variant: @identity.nil? ? "primary" : "ghost", size: "sm" },
+          aria: (@identity.nil? ? { current: "page" } : {}) %>
+    <% @identities.each do |identity| %>
+      <%= link_to "#{identity.handle} (#{identity.organization})", agent_peer_tasks_path(@agent, identity: identity.id), class: "button",
+            data: { variant: @identity == identity ? "primary" : "ghost", size: "sm" },
+            aria: (@identity == identity ? { current: "page" } : {}) %>
+    <% end %>
+  </nav>
+<% end %>
+
+<% groups = [
+     [ "needs_answer", "Asked a question", @outbound_groups["needs_answer"] ],
+     [ "unread_replies", "New replies", @outbound_groups["unread_replies"] ],
+     [ "waiting_on_peer", "Waiting on others", @outbound_groups["waiting_on_peer"] ],
+     [ "inbound", "Sent to #{@agent.name}", @inbound_tasks ]
+   ].select { |_, _, tasks| tasks.present? } %>
 <%# A task's network shows once the agent has more than one. -%>
-<% networks = @agent.concourse_agents.many? %>
-<% if @tasks.any? %>
-  <% groups.each do |direction, heading| %>
-    <% next unless (tasks = @tasks[direction]) %>
-    <section class="ui-group" aria-labelledby="<%= direction %>_tasks">
-      <h2 class="ui-group__title" id="<%= direction %>_tasks"><%= heading %></h2>
+<% networks = @identities.many? %>
+<% if groups.any? %>
+  <% groups.each do |key, heading, tasks| %>
+    <section class="ui-group" aria-labelledby="<%= key %>_tasks">
+      <h2 class="ui-group__title" id="<%= key %>_tasks"><%= heading %></h2>
       <ul class="ui-group__rows">
         <% tasks.each do |task| %>
+          <% outbound = task.direction == "outbound" %>
           <li class="ui-row" id="<%= dom_id(task) %>">
-            <span class="ui-row__label"><%= direction == "outbound" ? "To" : "From" %> <%= task.peer %>
-              <span class="ui-row__detail"><%= task.state_words %> · <%= direction == "outbound" ? "sent" : "came in" %> <%= time_ago_in_words(task.created_at) %> ago<% if task.updated_at > task.created_at + 1.minute %>, last news <%= time_ago_in_words(task.updated_at) %> ago<% end %></span>
-              <span class="ui-row__detail">Task <%= task.task_id.first(8) %><% if networks %> · on <%= task.channel&.organization || "a network it has left" %><% end %></span>
+            <span class="ui-row__label"><%= outbound ? "To" : "From" %> <%= task.peer %>
+              <span class="ui-row__detail"><%= task.state_words %> · <%= outbound ? "sent" : "came in" %> <%= time_ago_in_words(task.created_at) %> ago<% if task.updated_at > task.created_at + 1.minute %>, last update <%= time_ago_in_words(task.updated_at) %> ago<% end %></span>
+              <span class="ui-row__detail">Task <%= task.task_id.first(8) %><% if networks %> · on <%= task.channel&.organization || "a network #{@agent.name} has left" %><% end %></span>
             </span>
             <span class="ui-row__value">
-              <%= link_to task.conversation.parent_id ? "Open branch" : "Open thread", conversation_page_path(task.conversation), class: "button", data: { variant: "ghost", size: "sm" } %>
+              <%= link_to task.conversation.parent_id ? "Open earlier conversation" : "Open conversation", conversation_page_path(task.conversation), class: "button", data: { variant: "ghost", size: "sm" } %>
             </span>
           </li>
         <% end %>
       </ul>
     </section>
   <% end %>
-  <p class="ui-group__help">Tasks drop off this list once they are completed, failed, rejected or cancelled. <%= @agent.name %> settles its own.</p>
+  <p class="ui-group__help">Tasks leave this list once they’re completed, failed, rejected or cancelled. <%= @agent.name %> settles them.</p>
 <% else %>
   <div class="settings__empty">
-    <p>No open tasks. Requests <%= @agent.name %> sends over Concourse, and requests it receives, show here until they are settled.</p>
+    <p>No open tasks. Tasks <%= @agent.name %> sends or receives on Concourse show here until they’re settled.</p>
   </div>
 <% end %>

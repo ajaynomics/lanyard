@@ -24,7 +24,8 @@ const authorized = async (id, address) => await remembered() === id && (await no
 const noTab = () => answer({ ok: false, error: 'Open the sign-in page with visit_website first.' });
 const changed = () => answer({ ok: false, error: 'The sign-in tab or page changed, so nothing was filled. Open the page with visit_website and ask again.' });
 const idPattern = /^[\w-]+$/;
-if (screen) setTimeout(() => process.exit(3), 15000).unref();
+// Its caller waits for no more than this; why it stopped goes to the log, naming no address or page.
+if (screen) setTimeout(() => { process.stderr.write('The fill stopped after 15 seconds: the browser did not answer in time.\n'); process.exit(3); }, 15000).unref();
 
 let signIn, pinned;
 if (!probe) {
@@ -32,7 +33,10 @@ if (!probe) {
     const input = JSON.parse(process.env[guarded ? 'AGENT_SCREEN_SIGN_IN' : 'AGENT_SIGN_IN'] ?? '');
     if (guarded) ({ signIn, target: pinned } = input);
     else signIn = input;
-  } catch { answer({ ok: false, error: 'No sign-in was given.' }, 1); }
+  } catch (error) {
+    console.error(`fill: invalid sign-in input (${error?.name ?? 'Error'})`);
+    answer({ ok: false, error: 'No sign-in was given.' }, 1);
+  }
 }
 delete process.env.AGENT_SIGN_IN;
 delete process.env.AGENT_SCREEN_SIGN_IN;
@@ -42,7 +46,10 @@ if (screen) {
     origins = probe ? JSON.parse(process.env.AGENT_SCREEN_ORIGINS) : [pinned?.origin];
     if (!Array.isArray(origins) || !origins.length || !origins.every(value =>
       typeof value === 'string' && value.startsWith('https://') && new URL(value).origin === value)) noTab();
-  } catch { noTab(); }
+  } catch (error) {
+    console.error(`fill: invalid screen origins (${error?.name ?? 'Error'})`);
+    noTab();
+  }
 }
 const site = screen ? pinned?.origin : String(signIn?.host ?? '').toLowerCase().replace(/\.$/, '');
 const boxes = signIn?.boxes;
@@ -57,18 +64,26 @@ function sameSite(url, siteHost) {
   return url.protocol === 'https:' && (page === siteHost || page.endsWith(`.${siteHost}`));
 }
 
+// The one origin besides the saved https one is the vault's own browser extension's, by its Chrome Web
+// Store id, didegimhafipceonhjepacocaffmoppf. Its passphrase box is in its own frame inside the vault
+// site's page; isCurrent holds that frame to a page on the saved origin itself. No other extension, and
+// no list. (Run in the page, so the id is written here.)
 function sameOrigin(url, allowed) {
   // A sandboxed frame can display the right URL while its origin is opaque.
-  return url.protocol === 'https:' && url.origin === allowed && globalThis.origin === allowed;
+  const own = url.protocol === 'https:' ? allowed : 'chrome-extension://didegimhafipceonhjepacocaffmoppf';
+  return url.origin === own && globalThis.origin === own;
 }
 const allowed = screen ? sameOrigin : sameSite;
 
 // One DevTools connection. Frames from another site run in their own process,
 // reached as their own target (Target.setAutoAttach, flattened into this
-// connection).
+// connection). Chrome says each frame already there is attached before it
+// answers setAutoAttach, so a frame's own setAutoAttach answering means its
+// frames are attached too: attached() waits for those answers, each bounded
+// by send's time limit.
 async function connect(url) {
   const socket = new WebSocket(url);
-  const waiting = new Map(), attached = [];
+  const waiting = new Map(), attached = [], attachedTargets = new Set(), attaching = new Set();
   const worlds = new Map();
   const worldKey = (session, id) => `${session ?? ''}/${id}`;
   let next = 0;
@@ -82,7 +97,11 @@ async function connect(url) {
     const message = JSON.parse(event.data);
     if (message.method === 'Target.attachedToTarget' && message.params.targetInfo?.type === 'iframe') {
       attached.push(message.params.sessionId);
-      send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, message.params.sessionId).catch(() => {});
+      attachedTargets.add(message.params.targetInfo.targetId);
+      const done = send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, message.params.sessionId)
+        .catch(error => console.error(`fill: iframe Target.setAutoAttach failed: ${error?.name ?? 'Error'}: ${error?.message ?? error}`));
+      attaching.add(done);
+      done.finally(() => attaching.delete(done));
     }
     if (screen && message.method === 'Runtime.executionContextCreated') {
       const context = message.params.context;
@@ -94,7 +113,8 @@ async function connect(url) {
     message.error ? waiter.reject(new Error(message.error.message)) : waiter.resolve(message.result);
   });
   await new Promise((resolve, reject) => { socket.addEventListener('open', resolve); socket.addEventListener('error', () => reject(new Error('no connection'))); });
-  return { send, attached, world: (session, id) => worlds.get(worldKey(session, id)), close: () => socket.close() };
+  const settled = async () => { while (attaching.size) await Promise.all([...attaching]); };
+  return { send, attached, attachedTargets, settled, world: (session, id) => worlds.get(worldKey(session, id)), close: () => socket.close() };
 }
 
 // AGENT_TAB is the headless worker's, not a way to choose a screen tab.
@@ -115,7 +135,12 @@ try {
     const expected = `ws://${endpoint.host}${endpoint.pathname.replace(/\/$/, '')}/devtools/page/${id}`;
     if (tab.webSocketDebuggerUrl !== expected || !['http:', 'https:'].includes(new URL(tab.url).protocol) || !await authorized(id, tab.url)) noTab();
   }
-} catch { process.exit(3); }
+} catch (error) {
+  // Why, for the log: the error's kind and its socket code, or the status. Never an address, a page or a value.
+  const why = /^status \d+$/.test(error?.message) ? error.message : [error?.name, error?.cause?.code].filter(Boolean).join(' ');
+  process.stderr.write(`The browser's DevTools did not answer (${why}).\n`);
+  process.exit(3);
+}
 if (!tab) own ? answer({ ok: false, error: 'Your browser has no tab open.' }) : noTab();
 const TAB = own ? 'The tab your browser used last' : 'The tab visit_website last opened';
 const hostOf = tab => { try { const url = new URL(tab.url); return url.hostname ? `${url.protocol}//${url.hostname}` : tab.url || 'no page'; } catch { return tab.url || 'no page'; } };
@@ -210,22 +235,52 @@ function set(field, stage) {
 }
 
 // The boxes the agent named, in one frame on the sign-in's site, as fill()
-// is. Each must be a password box a person can see and reach: a text box would
-// show the password on the screen, which the model sees. One that is not, or
+// is. Each must be a visible password, text, tel or number box; one that is not, or
 // is missing, fills none of them. Without `step` it only says so; with one it
 // readies or finishes the box at that index, as fill() does.
 function fillBoxes(sameSite, reachable, set, host, selectors, step) {
   if (!sameSite(location, host)) return null;
-  const found = [];
+  // innerText leaves out what boxes hold, so a value copied into another box
+  // a person can see counts too. A password box or one in dots shows none,
+  // nor, in the frame filled (`own`), the named boxes.
+  if (step?.stage === 'text') {
+    const named = step.own ? selectors.map(s => { try { return document.querySelector(s); } catch { return null; } }) : [];
+    const shown = [...document.querySelectorAll('input, textarea')].filter(e => !named.includes(e) && !['password', 'hidden'].includes(e.type) &&
+      e.checkVisibility?.({ visibilityProperty: true }) !== false && getComputedStyle(e).getPropertyValue('-webkit-text-security') !== 'disc');
+    return { origin: location.origin, text: [document.body?.innerText ?? '', ...shown.map(e => e.value)].join('\n') };
+  }
+  const found = [], refused = [];
   for (const selector of selectors) {
     let box = null;
-    try { box = document.querySelector(selector); } catch {}
-    if (!box) return { missing: selector };
-    if (box.tagName !== 'INPUT' || box.type !== 'password' || !reachable(box)) return { notPassword: selector };
-    found.push(box);
+    try { box = document.querySelector(selector); } catch { refused.push([selector, 'invalid']); continue; }
+    const why = !box ? 'missing' : box.tagName !== 'INPUT' || !['password', 'text', 'tel', 'number'].includes(box.type) ? 'type' :
+      box.disabled || box.readOnly ? 'locked' : reachable(box) ? null : 'hidden';
+    if (why) refused.push([selector, why]); else found.push(box);
   }
-  return { filled: selectors.map(selector => `password box ${selector}`), url: `${location.origin}${location.pathname}`,
-    ...(step ? { ready: Boolean(found[step.box]) && set(found[step.box], step.stage) } : {}) };
+  if (refused.length) return { origin: location.origin, refused };
+  if (step?.stage === 'clear') {
+    const clear = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    for (const e of found) { clear.call(e, ''); for (const t of ['input', 'change']) e.dispatchEvent(new Event(t, { bubbles: true })); }
+    return { cleared: true };
+  }
+  if (step?.stage === 'blur') {
+    for (const e of found) e.blur();
+    return { blurred: true };
+  }
+  const box = step && found[step.box], P = '-webkit-text-security';
+  const cover = () => {
+    if (box.type === 'number') { try { box.type = 'password'; } catch {} }
+    else if (box.type !== 'password' && (box.style.getPropertyValue(P) !== 'disc' || box.style.getPropertyPriority(P) !== 'important')) box.style.setProperty(P, 'disc', 'important');
+  };
+  if (box) cover();
+  const masked = Boolean(box) && (box.type === 'password' || (box.type !== 'number' && getComputedStyle(box).getPropertyValue(P) === 'disc'));
+  if (box && !masked) box.value = '';
+  // The dots stay in this script's own world, not only in CSS the page can
+  // change: a page that strips them or turns a box, password boxes too, to
+  // text gets them again before anything is drawn.
+  if (masked && step.stage === 'ready') new MutationObserver(cover).observe(box, { attributes: true, attributeFilter: ['style', 'type'] });
+  return { filled: found.map((b, i) => `${['password', 'number'].includes(b.type) ? 'password' : 'masked'} box ${selectors[i]}`),
+    url: `${location.origin}${location.pathname}`, ...(step ? { ready: masked && set(box, step.stage) } : {}) };
 }
 
 const ACCOUNT_MISSING = 'Nothing was filled: the page also asks for an account number (or a customer or member number), and the saved sign-in has none. ' +
@@ -267,10 +322,19 @@ async function typeInto(world, ask, plan, values) {
   }
   return done;
 }
-const NOT_A_BOX = selector => `${selector} is not a password box a person can see, so nothing was filled. ` +
-  'Only a password box is filled, so the password never shows on the screen.';
+const WHY = { missing: 'is not on it', invalid: 'is not a CSS selector', type: 'is not a password, text, phone or number box',
+  locked: 'is disabled or read-only', hidden: 'is hidden: show its part of the form first' };
+const ECHOED = 'the page shows the value outside the box; not filled';
+const echoedIn = (t, v) => {
+  if (!t || !v) return false;
+  const raw = String(t), sep = '[\\s\\-\\u2010-\\u2015]*', c = s => String(s).replace(/[\s\-\u2010-\u2015]+/g, '');
+  const p = c(v), d = String(v).replace(/\D+/g, '');
+  const whole = d.length >= 6 && new RegExp(`(?<!\\d)${[...d].join(sep)}(?!\\d)`).test(raw);
+  return (p.length >= 6 && !/^\d+$/.test(p) && c(raw).includes(p)) || whole;
+};
 
-async function fillNamedBoxes(worlds) {
+// `elsewhere`: the frames not on the site, which --screen-fill drops before this.
+async function fillNamedBoxes(worlds, elsewhere = null) {
   const found = [];
   for (const world of worlds) {
     const would = await runBoxes(world);
@@ -278,15 +342,39 @@ async function fillNamedBoxes(worlds) {
   }
   if (found.length === 0) answer({ ok: false, error: notOnSite() });
   const chosen = found.find(each => each.would.filled);
+  // Each frame on the site says what it lacks, by its origin only.
   if (!chosen) {
-    const wrong = found.find(each => each.would.notPassword);
-    answer({ ok: false, error: wrong ? NOT_A_BOX(wrong.would.notPassword) : `Nothing on the page matches ${found[0].would.missing}, so nothing was filled.` });
+    const here = new Set(found.flatMap(each => boxes.selectors.filter(s => !each.would.refused.some(([r]) => r === s))));
+    const lines = found.map(({ would }, index) => `- frame ${index + 1} of ${found.length}, ${would.origin}: ` +
+      would.refused.map(([s, why]) => `${s} ${why === 'missing' && here.has(s) ? 'is in another frame' : WHY[why]}`).join('; '));
+    elsewhere ??= worlds.length - found.length;
+    if (elsewhere) lines.push(`- ${elsewhere} frame${elsewhere > 1 ? 's' : ''} on other sites, which are never filled`);
+    answer({ ok: false, error: ['Nothing was filled.', ...lines].join('\n') });
   }
   if (guarded) await beforeFill(chosen.world);
   const done = await typeInto(chosen.world, runBoxes, chosen.would.filled, new Map(boxes.selectors.map((_, index) => [index, boxes.password])));
+  const hasEcho = async origin => {
+    for (const w of worlds) {
+      const r = await runBoxes(w, { stage: 'text', own: w === chosen.world });
+      if (r?.origin === origin && echoedIn(r.text, boxes.password)) return true;
+    }
+    return false;
+  };
+  let shown = false;
+  if (!done.error) {
+    const origin = new URL(done.url).origin;
+    shown = await hasEcho(origin);
+    if (!shown) {
+      await runBoxes(chosen.world, { stage: 'blur' });
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      shown = await hasEcho(origin);
+    }
+    if (shown) await runBoxes(chosen.world, { stage: 'clear' });
+  }
   signIn = undefined;
   page.close();
   if (done.error) answer({ ok: false, error: done.error });
+  if (shown) answer({ ok: false, error: ECHOED });
   answer({ ok: true, filled: done.filled, url: done.url });
 }
 const notOnSite = () => screen ? 'The sign-in tab has no page or frame on the saved HTTPS origin, so nothing was filled.' :
@@ -297,14 +385,18 @@ const frameKey = ({ id, loaderId }) => idPattern.test(id ?? '') && idPattern.tes
 
 async function frameWorlds() {
   await page.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
-  await new Promise(resolve => setTimeout(resolve, 500));
+  await page.settled();
   const worlds = [];
   for (const sessionId of [undefined, ...page.attached]) {
     if (screen && !await page.send('Runtime.enable', {}, sessionId).then(() => true, () => false)) continue;
     const tree = await treeIn(sessionId);
     for (const frame of tree ? framesOf(tree) : []) {
       // A frame in another process is reached through its own target, not here.
-      const world = await page.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: 'agent-fill' }, sessionId).catch(() => null);
+      const world = await page.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: 'agent-fill' }, sessionId)
+        .catch(error => {
+          console.error(`fill: Page.createIsolatedWorld failed: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
+          return null;
+        });
       if (!world) continue;
       const context = page.world(sessionId, world.executionContextId);
       // Numeric IDs can be reused in another renderer after navigation.
@@ -315,14 +407,79 @@ async function frameWorlds() {
   return worlds;
 }
 
+// Whether the tab has a frame the fill did not run in: one no world was made
+// for, one not on the saved origin, or, guarded, one the check did not pin;
+// or a frame of another process no session was attached to, or a frame list
+// that cannot be read. With a line for each frame (FRAME_LINES of them at
+// most): its origin only, never a path, a query or anything on the page.
+const FRAME_LINES = 8;
+const originOnly = address => {
+  try {
+    const url = new URL(address);
+    if (url.protocol === 'chrome-extension:') return `chrome-extension://${url.hostname}`;
+    return ['https:', 'http:'].includes(url.protocol) ? url.origin : url.protocol;
+  } catch { return 'no address'; }
+};
+const hasPasswordBox = async (frame, sessionId) => {
+  const world = await page.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: 'agent-fill' }, sessionId)
+    .catch(error => {
+      console.error(`fill: password-check createIsolatedWorld failed: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
+      return null;
+    });
+  const found = world && await page.send('Runtime.evaluate', { expression: 'document.querySelector(\'input[type="password"]\') !== null',
+    contextId: world.executionContextId, returnByValue: true }, sessionId)
+    .catch(error => {
+      console.error(`fill: password-check Runtime.evaluate failed: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
+      return null;
+    });
+  return typeof found?.result?.value === 'boolean' ? found.result.value : undefined;
+};
+async function frameFacts(checked, found) {
+  const ran = new Set(checked.map(world => world.frame?.split('/')[0]));
+  const password = new Set(found.filter(each => each.would.filled.includes('password')).map(each => each.world.frame?.split('/')[0]));
+  const lines = [], seen = new Set();
+  let unchecked = false;
+  for (const sessionId of [undefined, ...page.attached]) {
+    const tree = await treeIn(sessionId);
+    if (!tree) { unchecked = true; lines.push('a frame whose list of frames could not be read: attached, not checked, password box not known'); continue; }
+    for (const frame of framesOf(tree)) {
+      if (seen.has(frame.id)) continue;
+      seen.add(frame.id);
+      const isChecked = ran.has(frame.id);
+      if (!isChecked) unchecked = true;
+      const box = isChecked ? password.has(frame.id) : await hasPasswordBox(frame, sessionId);
+      lines.push(`${originOnly(frame.url)}: attached, ${isChecked ? 'checked' : 'not checked'}, ${box === undefined ? 'password box not known' : box ? 'a password box' : 'no password box'}`);
+    }
+  }
+  // A frame of another process is in no tree until a session is attached to it.
+  const targets = await page.send('Target.getTargets').then(reply => reply?.targetInfos ?? [], () => []);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const target of targets) {
+      if (target.type !== 'iframe' || seen.has(target.targetId) || !seen.has(target.parentFrameId)) continue;
+      seen.add(target.targetId);
+      grew = unchecked = true;
+      lines.push(`${originOnly(target.url)}: ${page.attachedTargets.has(target.targetId) ? 'attached' : 'not attached'}, not checked, password box not known`);
+    }
+  }
+  const more = lines.length - FRAME_LINES;
+  return { unchecked, lines: more > 0 ? [...lines.slice(0, FRAME_LINES), `and ${more} more`] : lines };
+}
+const PASSWORD_UNREACHED = 'The page has no password box the fill could reach, but it has a frame the fill could not check, ' +
+  'which may hold the password box, so nothing was filled. Its frames:';
+
 async function isCurrent(root, world) {
   const tree = await treeIn();
   if (!tree || frameKey(tree.frame) !== root) return false;
   let current = true;
   if (world) {
     const frames = world.sessionId ? await treeIn(world.sessionId) : tree;
-    if (!frames || !framesOf(frames).some(frame => frameKey(frame) === world.frame)) return false;
+    const frame = frames && framesOf(frames).find(each => frameKey(each) === world.frame);
+    if (!frame) return false;
     current = await matching(world);
+    // A frame not on https (only the vault extension's passes sameOrigin) counts only in a page on a
+    // saved origin, the one it fills for.
+    if (current && !String(frame.url).startsWith('https:')) current = onSavedOrigin(tree.frame.url) && new URL(tree.frame.url).origin;
   }
   return await authorized(id, tree.frame.url) && current;
 }
@@ -343,7 +500,7 @@ try {
     if (!root) noTab();
     if (guarded && root !== pinned.root) changed();
   }
-  let worlds = await frameWorlds();
+  let worlds = await frameWorlds(), elsewhere = null;
   if (screen) {
     const matches = new Map();
     for (const world of worlds) {
@@ -353,13 +510,14 @@ try {
     }
     const origin = origins.find(each => matches.has(each));
     if (!origin || !await isCurrent(root)) answer({ ok: false, error: notOnSite() });
+    elsewhere = worlds.length - matches.get(origin).length;
     worlds = matches.get(origin);
     if (probe) {
       page.close();
       answer({ ok: true, check: 'exact-origin-v1', target: { tab: id, origin, root, frames: worlds.map(world => world.frame) } });
     }
   }
-  if (named) await fillNamedBoxes(worlds);
+  if (named) await fillNamedBoxes(worlds, elsewhere);
   // First what each frame would fill, with no username or password sent; then
   // the sign-in goes to the one frame chosen: one with a password field
   // first, the page before its frames.
@@ -371,6 +529,12 @@ try {
   if (found.length === 0) answer({ ok: false, error: notOnSite() });
   const chosen = found.find(each => each.would.accountMissing || each.would.filled.includes('password')) ?? found.find(each => each.would.filled.length);
   if (!chosen) answer({ ok: false, error: 'There is no password field on the page, and no field clearly for the username, so nothing was filled.' });
+  // A username alone is right on a page that asks for the password next, not
+  // when the password box may be in a frame the fill could not check.
+  if (screen && signIn.password && !chosen.would.filled.includes('password') && !chosen.would.accountMissing) {
+    const facts = await frameFacts(worlds, found);
+    if (facts.unchecked) answer({ ok: false, error: [PASSWORD_UNREACHED, ...facts.lines.map(line => `- ${line}`)].join('\n') });
+  }
   if (chosen.would.accountMissing) answer({ ok: false, error: ACCOUNT_MISSING });
   if (chosen.would.filled.includes('account') && (/\s/.test(signIn.account) || signIn.account.length > ACCOUNT_LONGEST)) answer({ ok: false, error: ACCOUNT_ODD });
   if (guarded) await beforeFill(chosen.world);

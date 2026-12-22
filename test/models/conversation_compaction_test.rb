@@ -15,6 +15,12 @@ class ConversationCompactionTest < ActiveSupport::TestCase
   end
   teardown { remove_sidecar_settings }
 
+  # A person's message and the reply that finished it.
+  def finished_turn(asked_at, replied_at)
+    [ @conversation.messages.create!(entry_key: asked_at.to_s, entry_id: asked_at, role: "user", content: "Plan Lisbon"),
+      @conversation.messages.create!(entry_key: replied_at.to_s, entry_id: replied_at, role: "assistant", content: "Here's Lisbon.") ]
+  end
+
   test "a summary shows closed, titled, with its own words and not the frame the model reads it in" do
     summary = @conversation.messages.create!(entry_key: "9", entry_id: 9, role: "summary",
       content: "The conversation history before this point was compacted into the following summary:\n\n<summary>\nThey planned **Lisbon**.\n</summary>")
@@ -28,6 +34,64 @@ class ConversationCompactionTest < ActiveSupport::TestCase
     assert_equal "Earlier messages summarized", details.at_css("summary").text.strip
     assert_equal "Lisbon", details.at_css("strong").text
     assert_not_includes html.text, "compacted into the following summary"
+  end
+
+  # Copied from core/compaction-stall-tests.
+  # A summary made beside the reply (background) or asked for after it lands
+  # after the reply in entry order; the page must not then end on the marker,
+  # which reads as a turn that stopped.
+  test "a summary finished after the reply doesn't leave the page ending on it" do
+    @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "user", content: "Plan Lisbon")
+    @conversation.messages.create!(entry_key: "2", entry_id: 2, role: "assistant", content: "Booked.")
+    @conversation.messages.create!(entry_key: "3", entry_id: 3, role: "summary", content: "<summary>\nLisbon\n</summary>")
+
+    shown = Conversation::Page.new(@conversation).messages
+    assert_includes shown.map(&:role), "summary", "the summary stays on the page"
+    assert_equal "assistant", shown.last.role, "the reply, not the marker, ends the page"
+  end
+
+
+  # The sidecar records a summary once the reply it was made during is done, so by entry it comes after that reply
+  # (383 of 387 in production). Drawn there, the page ends on "Earlier messages summarized" and looks stuck.
+  test "a summary recorded after a finished reply shows above that last turn, so the page ends on the reply" do
+    asked, reply = finished_turn(1, 2)
+    summary = @conversation.messages.create!(entry_key: "3", entry_id: 3, role: "summary", content: "<summary>\nx\n</summary>")
+
+    page = Conversation::Page.new(@conversation)
+    assert_equal [ summary, asked, reply ], page.messages
+    assert_nil page.earlier, "nothing before the thread's first turn, though the summary is drawn first"
+  end
+
+  test "a summary drawn above its turn doesn't move where the next page up ends" do
+    (1..Conversation::Page::SIZE + 2).each do |n|
+      @conversation.messages.create!(entry_key: n.to_s, entry_id: n, role: n.odd? ? "user" : "assistant", content: "Message #{n}")
+    end
+    @conversation.messages.create!(entry_key: "summary", entry_id: Conversation::Page::SIZE + 3, role: "summary", content: "<summary>\nx\n</summary>")
+    page = Conversation::Page.new(@conversation)
+
+    assert_equal "summary", page.messages[-3].role
+    assert_equal page.messages.map(&:entry_id).min, page.earlier, "the next page up ends before the page's lowest entry"
+    assert_empty Conversation::Page.new(@conversation, before: page.earlier).messages & page.messages, "no turn on both pages"
+  end
+
+  test "a summary after a turn that isn't finished stays where it was recorded" do
+    asked = @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "user", content: "Plan Lisbon")
+    working = @conversation.messages.create!(entry_key: "2", entry_id: 2, role: "assistant", content: "",
+      tool_calls: [ { "id" => "call-1", "name" => "web_search", "arguments" => {} } ])
+    summary = @conversation.messages.create!(entry_key: "3", entry_id: 3, role: "summary", content: "<summary>\nx\n</summary>")
+
+    assert_equal [ asked, working, summary ], Conversation::Page.new(@conversation).messages
+  end
+
+  test "a summary recorded after a finished reply goes in live above that turn, not at the bottom" do
+    asked, _reply = finished_turn(1, 2)
+    streams = capture_turbo_stream_broadcasts(@conversation) do
+      @conversation.messages.create!(entry_key: "3", entry_id: 3, role: "summary", content: "<summary>\nx\n</summary>")
+    end
+
+    summary = streams.find { it.to_html.include?("message-summary") }
+    assert summary, "the summary is broadcast"
+    assert_equal [ "before", ActionView::RecordIdentifier.dom_id(asked) ], [ summary["action"], summary["target"] ]
   end
 
   test "the context meter measures the newest reply against the model's size and where it summarizes, and waits after a summary" do
@@ -48,16 +112,18 @@ class ConversationCompactionTest < ActiveSupport::TestCase
   end
 
   test "no meter before a reply, or when the sidecar can't say how large the model is" do
-    skip "Quarantined: flaky on main (\"900 tokens\" at :57, seed 48991). Owner: core, hunting its cause on fix/rails-flakes, which removes this skip."
-    stub_models(compact_at: 262_144)
-    assert_includes usage_html, "Measured after the first reply"
-    assert_not_includes usage_html, "status-line__room"
+    Rails.cache.with_local_cache do
+      stub_models(compact_at: 262_144)
+      assert_includes usage_html, "Measured after the first reply"
+      assert_not_includes usage_html, "status-line__room"
 
-    stub_request(:get, "#{SIDECAR}/v1/models").to_return(status: 503, body: { error: "not_ready" }.to_json)
-    @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "assistant", content: "Hi", usage: { "totalTokens" => 900 })
-    assert_includes usage_html, "900 tokens"
-    assert_not_includes usage_html, "status-line__room"
-    assert_not_includes usage_html, "Summarizing"
+      ModelCatalog.forget
+      stub_request(:get, "#{SIDECAR}/v1/models").to_return(status: 503, body: { error: "not_ready" }.to_json)
+      @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "assistant", content: "Hi", usage: { "totalTokens" => 900 })
+      assert_includes usage_html, "900 tokens"
+      assert_not_includes usage_html, "status-line__room"
+      assert_not_includes usage_html, "Summarizing"
+    end
   end
 
   test "a frame says a summary is being made, then that it failed; a page load asks the sidecar" do

@@ -11,6 +11,7 @@ class LongThreadTest < ApplicationSystemTestCase
     mock_ajent_auth
     visit "/auth/ajent/callback"
     @conversation = create_conversation(User.find_by!(oidc_sub: "42").agents.sole) # tenancy-ok: the test reads the person it signed in
+    @conversation.agent.user.update!(show_work: true) # a declined step is drawn here
     stub_request(:get, %r{#{SIDECAR}/v1/conversations/12/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
     stub_request(:get, %r{#{SIDECAR}/v1/conversations/12(\?.*)?\z}).to_return(body: { status: "idle" }.to_json)
     100.times do |n|
@@ -68,6 +69,20 @@ class LongThreadTest < ApplicationSystemTestCase
     assert_text "Message 21"
   end
 
+  test "a message the reader sends takes them to the newest message, though they had scrolled up" do
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 202, body: { id: 3, status: "queued" }.to_json)
+    visit conversation_path(@conversation)
+    wait_until { from_end < 2 }
+    execute_script("document.querySelector('.chat__viewport').scrollBy(0, -900)")
+    assert_selector ".chat__jump"
+
+    find("#composer textarea").set("Where were we?")
+    click_on "Send"
+    assert_selector "#messages > *:last-child", text: "Where were we?"
+    wait_until("the thread at its end", observed: -> { from_end }) { from_end < 2 }
+    assert_no_selector ".chat__jump"
+  end
+
   test "overlapping history pages keep the original reading position" do
     visit conversation_path(@conversation)
     assert_selector "turbo-frame.chat__earlier[src]", visible: :all
@@ -99,7 +114,6 @@ class LongThreadTest < ApplicationSystemTestCase
   end
 
   test "on a computer too, Jump to latest hides while the latest message shows, so a card just above the composer keeps its buttons clear" do
-    skip "Quarantined: cable stuck connecting on PG system (seed 57892, \"Item does not match the provided selector\"). Owner: core, the cable cause-hunt on fix/system-cable-connected, which removes this skip."
     @conversation.messages.create!(entry_key: "card", entry_id: 101, role: "assistant", content: "I'd like to forget an old note.",
       tool_calls: [ { "id" => "call_card", "name" => "forget_note" } ])
     payload = invocation_payload(@conversation, tool: "forget_note", arguments: { "key" => "old" }, call_id: "call_card")

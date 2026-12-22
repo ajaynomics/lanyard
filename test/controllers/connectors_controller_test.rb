@@ -149,6 +149,67 @@ class ConnectorsControllerTest < ActionDispatch::IntegrationTest
     assert_not @user.mcp_servers.sole.signed_in?
   end
 
+  # Google advertises RFC 9207's `iss`, and its Cancel comes back with
+  # error=access_denied and no `iss`: said plainly, not as the `iss` refusal.
+  test "a person who cancels at the service's sign-in is told so, nothing is connected, and Sign in is still there" do
+    @fake.iss_supported = true
+    post connectors_path, params: { connector: { name: "fake", url: OAUTH_URL } }
+    connector = @user.mcp_servers.sole
+    state = Rack::Utils.parse_query(URI(response.location).query)["state"]
+
+    get connectors_callback_path(error: "access_denied", state: state)
+    assert_redirected_to connector_path(connector)
+    assert_equal "You cancelled signing in to fake, so nothing was connected. You can connect it again here any time.", flash[:alert]
+    assert_empty @fake.token_requests
+    assert_not connector.reload.signed_in?
+    follow_redirect!
+    assert_select ".settings__problem button", "Sign in"
+  end
+
+  # A Google Workspace that blocks apps its admin hasn't approved sends the person back
+  # with admin_policy_enforced and no `iss`: a plain line, never the `iss` refusal or the provider's words.
+  test "a sign-in the person's organisation blocks is told plainly, nothing is connected, and Sign in is still there" do
+    @fake.iss_supported = true
+    post connectors_path, params: { connector: { name: "fake", url: OAUTH_URL } }
+    connector = @user.mcp_servers.sole
+    state = Rack::Utils.parse_query(URI(response.location).query)["state"]
+
+    with_setting(:app, :name, "Acorn") do
+      get connectors_callback_path(error: "admin_policy_enforced", error_description: "synthetic provider message", state: state)
+    end
+    assert_redirected_to connector_path(connector)
+    assert_equal "fake couldn’t connect because the sign-in was blocked. If your organization’s admin limits which services " \
+      "can use your account, ask them to allow Acorn, or connect a different account.", flash[:alert]
+    assert_no_match(/synthetic provider message|iss|admin_policy_enforced/, flash[:alert])
+    assert_empty @fake.token_requests
+    assert_not connector.reload.signed_in?
+    follow_redirect!
+    assert_select ".settings__problem button", "Sign in"
+  end
+
+  test "a blocked sign-in names the install by its own configured name" do
+    @fake.iss_supported = true
+    post connectors_path, params: { connector: { name: "fake", url: OAUTH_URL } }
+    state = Rack::Utils.parse_query(URI(response.location).query)["state"]
+
+    with_setting(:app, :name, "Example Helpers") do
+      get connectors_callback_path(error: "admin_policy_enforced", state: state)
+    end
+    assert_match "ask them to allow Example Helpers, or connect a different account.", flash[:alert]
+    assert_no_match(/Acorn/, flash[:alert])
+  end
+
+  test "where the service advertises `iss`, a callback with a code and no `iss` is still refused" do
+    @fake.iss_supported = true
+    post connectors_path, params: { connector: { name: "fake", url: OAUTH_URL } }
+    query = Rack::Utils.parse_query(URI(Rack::MockRequest.new(@fake).get(response.location).location).query)
+
+    get connectors_callback_path(code: query["code"], state: query["state"])
+    assert_match(/carried no `iss`/, flash[:alert])
+    assert_empty @fake.token_requests
+    assert_not @user.mcp_servers.sole.signed_in?
+  end
+
   test "signing out forgets the tokens and offers sign-in again" do
     post connectors_path, params: { connector: { name: "fake", url: OAUTH_URL } }
     get URI(Rack::MockRequest.new(@fake).get(response.location).location).request_uri
@@ -354,7 +415,7 @@ class ConnectorsControllerTest < ActionDispatch::IntegrationTest
     post connectors_path, params: { connector: { name: "gmail", gallery: "gmail", url: MCP_URL } }
     gmail = @user.mcp_servers.find_by!(name: "gmail")
     assert_equal [ "https://gmailmcp.googleapis.com/mcp/v1", "google" ], [ gmail.url, gmail.oauth_app ]
-    assert_match(/gmail\.readonly/, gmail.oauth_scope)
+    assert_equal McpServer.gallery_attributes(:gmail)[:oauth_scope], gmail.oauth_scope
   ensure
     x.connectors = saved if saved
   end
@@ -379,13 +440,27 @@ class ConnectorsControllerTest < ActionDispatch::IntegrationTest
 
     post connectors_path, params: { connector: { name: "gmail_work", gallery: "gmail", client_id: "my-google-app", url: MCP_URL } }
     work = @user.mcp_servers.find_by!(name: "gmail_work")
-    assert_equal [ "https://gmailmcp.googleapis.com/mcp/v1", "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose" ],
+    assert_equal [ "https://gmailmcp.googleapis.com/mcp/v1", "https://www.googleapis.com/auth/gmail.modify" ],
       [ work.url, work.oauth_scope ], "the address and scope come from the gallery, never the form"
     get connectors_path
-    assert_select "#connectors .ui-row__label", text: /\A\s*Gmail\s+0 tools/
+    listed = @user.mcp_servers.find_by!(name: "gmail").listing.size
+    assert_select "#connectors .ui-row__label", { text: /\A\s*Gmail\s+#{listed} tools/ }, "the tools the app lists for it, as its page shows"
     assert_select "#connectors .ui-row__label", text: /\A\s*Gmail · gmail_work\s/
     assert_select "#connectors .ui-tile[data-initials=G]", 2
     get connector_path(work)
     assert_select "h1", "Gmail · gmail_work"
+  end
+
+  test "an unreachable connector on sign-in start reports without leaking tokens and redirects with an alert" do
+    connector = @user.mcp_servers.create!(name: "fake_down", url: OAUTH_URL)
+    stub_request(:any, %r{\Ahttps://oauth\.example\.test/}).to_timeout
+
+    report = assert_error_reported(RuntimeError) { post connector_sign_in_path(connector) }
+
+    assert report.handled
+    assert_includes report.error.message, "McpServer::Unreachable"
+    assert_equal connector.id, report.context[:mcp_server_id]
+    assert_redirected_to connector_path(connector)
+    assert_match(/Could not reach fake_down/, flash[:alert])
   end
 end

@@ -81,7 +81,7 @@ class Tool::WorkspaceToolsTest < ActiveSupport::TestCase
   end
 
   test "invite_to_workspace invites as the Invite button does, asking even where the install approves everything" do
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert_equal "waiting", call("invite_to_workspace", { "workspace" => "Team", "email" => "carol@example.com" }, call_id: "inv")[:status]
     end
     assert_not @team.invitations.exists?

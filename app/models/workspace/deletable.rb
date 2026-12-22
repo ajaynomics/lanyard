@@ -3,8 +3,6 @@ module Workspace::Deletable
 
   IDENTITY_COLUMNS = %w[ id name personal created_at updated_at ].freeze
 
-  def deletable? = empty_for_deletion?(memberships.owner.first)
-
   def deletion_confirmation(by:, verified_email:)
     if (membership = deletion_owner(by, verified_email)) && empty_for_deletion?(membership)
       deletion_verifier.generate(deletion_version(membership), expires_in: 15.minutes)

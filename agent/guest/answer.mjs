@@ -3,9 +3,10 @@
 // from an older image have it too). It reads the question on the page
 // visit_website last opened, finds the saved answer whose question is the
 // same, and fills and sends only that one, only if the page is on the
-// sign-in's own site or under it, as fill.mjs does.
+// saved address's exact HTTPS origin, as a sign-in's fill is: never a
+// subdomain, another port or http.
 //
-//   AGENT_SIGN_IN='{"host":…,"answers":[{"question":…,"answer":…}]}' node answer.mjs
+//   AGENT_SIGN_IN='{"origin":"https://…","answers":[{"question":…,"answer":…}]}' node answer.mjs
 //
 // The questions are the same when they differ only in case or spacing (the
 // spaces around them, and runs of spaces as one): no closer guessing, so
@@ -25,20 +26,24 @@ const answer = (reply, code = 0) => { process.stdout.write(`${JSON.stringify(rep
 let signIn;
 try { signIn = JSON.parse(process.env.AGENT_SIGN_IN ?? ''); } catch { answer({ ok: false, error: 'No sign-in was given.' }, 1); }
 delete process.env.AGENT_SIGN_IN;
-const host = String(signIn?.host ?? '').toLowerCase().replace(/\.$/, '');
+// Only a canonical https origin is taken (agent/sign-in.mjs sends one); anything else is no sign-in.
+const given = signIn?.origin;
+const origin = typeof given === 'string' && given.startsWith('https://') && URL.canParse(given) && new URL(given).origin === given ? given : '';
 const saved = Array.isArray(signIn?.answers) ? signIn.answers.filter(it => typeof it?.question === 'string' && typeof it.answer === 'string') : [];
-if (!host) answer({ ok: false, error: 'No sign-in was given.' }, 1);
+if (!origin) answer({ ok: false, error: 'No sign-in was given.' }, 1);
 
 const same = text => String(text).trim().replace(/\s+/g, ' ').toLowerCase();
 
-function sameSite(url, siteHost) {
-  const page = url.hostname.toLowerCase().replace(/\.$/, '');
-  return url.protocol === 'https:' && (page === siteHost || page.endsWith(`.${siteHost}`));
+function sameSite(url, siteOrigin) {
+  return url.protocol === 'https:' && url.origin === siteOrigin;
 }
 
 let tab;
 try {
-  const id = (await readFile(TAB_FILE, 'utf8').catch(() => '')).trim();
+  const id = (await readFile(TAB_FILE, 'utf8').catch(error => {
+    if (error?.code !== 'ENOENT') console.error(`answer: failed to read tab file (${error?.code ?? error?.name ?? 'Error'})`);
+    return '';
+  })).trim();
   const listed = await fetch(`${CDP}/json/list`, { signal: AbortSignal.timeout(5000) });
   if (!listed.ok) throw new Error(`status ${listed.status}`);
   tab = (await listed.json()).find(open => open.id === id && open.type === 'page' && open.webSocketDebuggerUrl);
@@ -50,14 +55,14 @@ if (!tab) answer({ ok: false, error: 'Open the sign-in page with visit_website f
 let page;
 try { page = new URL(tab.url); } catch { page = new URL('about:blank'); }
 // The refusal names the tab and the site it saw, so the agent knows which page to open.
-if (!sameSite(page, host)) answer({ ok: false, error: `The tab visit_website last opened, ${JSON.stringify(String(tab.title ?? '').slice(0, 100))}, ` +
-  `is on ${page.hostname ? `${page.protocol}//${page.hostname}` : tab.url || 'no page'}, not on ${host} over https, so nothing was filled.` });
+if (!sameSite(page, origin)) answer({ ok: false, error: `The tab visit_website last opened, ${JSON.stringify(String(tab.title ?? '').slice(0, 100))}, ` +
+  `is on ${page.hostname ? page.origin : tab.url || 'no page'}, not on ${origin}, so nothing was filled.` });
 
 // Runs in the page, and is given no answer: the visible fields an answer
 // could go in, each with the words that name it, and the page's short lines
 // of text, for a question that is not a field's label.
-function read(sameSite, host) {
-  if (!sameSite(location, host)) return null;
+function read(sameSite, origin) {
+  if (!sameSite(location, origin)) return null;
   const visible = node => node.getClientRects().length > 0;
   const fields = [...document.querySelectorAll('input')]
     .filter(field => ['text', 'password', 'search'].includes(field.type) && !field.disabled && !field.readOnly && visible(field));
@@ -76,8 +81,8 @@ function read(sameSite, host) {
 
 // The page may change between the read and this command. Bind the answer to
 // the same question, unambiguous field and form before any write or event.
-function fill(sameSite, read, same, host, index, question, expected, text) {
-  const shown = read(sameSite, host);
+function fill(sameSite, read, same, origin, index, question, expected, text) {
+  const shown = read(sameSite, origin);
   if (!shown || shown.url !== expected.url) return null;
   const named = shown.names.flatMap((names, i) => names.some(name => same(name) === same(question)) ? [i] : []);
   if (expected.named ? named.length !== 1 || named[0] !== index :
@@ -113,7 +118,7 @@ const evaluate = expression => new Promise((resolve, reject) => {
 
 try {
   await new Promise((resolve, reject) => { socket.addEventListener('open', resolve); socket.addEventListener('error', reject); });
-  const shown = await evaluate(`(${read})(${sameSite}, ${JSON.stringify(host)})`);
+  const shown = await evaluate(`(${read})(${sameSite}, ${JSON.stringify(origin)})`);
   if (!Array.isArray(shown?.names) || !Array.isArray(shown?.texts)) answer({ ok: false, error: 'The page changed while reading it, so nothing was filled.' });
   const savedFor = text => saved.find(it => same(it.question) && same(it.question) === same(text));
 
@@ -133,7 +138,7 @@ try {
     answer({ ok: false, question: question ?? null });
   }
   const expected = { url: shown.url, field: shown.fields[index], names: shown.names[index].map(same), named: named.length === 1 };
-  const filled = await evaluate(`(${fill})(${sameSite}, ${read}, ${same}, ${JSON.stringify(host)}, ${index}, ${JSON.stringify(match.question)}, ${JSON.stringify(expected)}, ${JSON.stringify(match.answer)})`);
+  const filled = await evaluate(`(${fill})(${sameSite}, ${read}, ${same}, ${JSON.stringify(origin)}, ${index}, ${JSON.stringify(match.question)}, ${JSON.stringify(expected)}, ${JSON.stringify(match.answer)})`);
   socket.close();
   if (!filled) answer({ ok: false, error: 'The page changed while filling, so nothing was filled.' });
   answer({ ok: true, url: `${page.origin}${page.pathname}`, sent: filled.sent === true });

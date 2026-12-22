@@ -17,7 +17,7 @@
 <% else %>
 <section class="ui-group" id="agent_notification_preferences" aria-labelledby="agent_notification_preferences_title">
   <h2 class="ui-group__title" id="agent_notification_preferences_title">By agent</h2>
-  <p class="ui-group__help">Use default follows your usual choices. On overrides them but doesn’t turn on notifications for a device. Off also stops that agent’s Needs you emails; its cards still appear in the app.</p>
+  <p class="ui-group__help">Use default follows your usual choices. On overrides them but doesn’t turn on notifications for a device. Turn one off and its requests for your yes go to the others who can answer them instead. If no one else can, they still show in Needs you.</p>
   <% memberships.each do |membership| %>
     <% workspace = membership.workspace %>
     <% next if workspace.agents.empty? %>

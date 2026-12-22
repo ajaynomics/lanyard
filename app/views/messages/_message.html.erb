@@ -1,17 +1,27 @@
 <%# A page passes its conversation's ledger calls, tool results by call id and the call ids its replies made,
     once; a broadcast looks them up. Each turn carries when it was made (data-at): the thread's times, day
     separators and runs are drawn from it in the reader's own zone (thread_times_controller). -%>
-<%# locals: (message:, invocations: message.conversation.invocations.index_by(&:call_id),
-             results: message.conversation.messages.where(role: "toolResult", tool_call_id: message.tool_calls.pluck("id")).index_by(&:tool_call_id),
-             placed: Set.new([ message.placed_call&.dig("id") ].compact)) -%>
+<%# locals: (message:, invocations: message.conversation.invocations.includes(:approval, :answer, :dispatch, :sign_in_link, :payment_request).for_call_roots([ *message.tool_calls.pluck("id"), message.tool_call_id ]).index_by(&:call_id),
+             results: message.tool_calls.any? ? message.conversation.messages.where(role: "toolResult", tool_call_id: message.tool_calls.pluck("id")).index_by(&:tool_call_id) : {},
+             placed: Set.new([ message.placed_call&.dig("id") ].compact),
+             helpers: nil) -%>
 <%# Someone else's words through a channel come in as the person's turn; they show as their sender's. -%>
 <% incoming = message.incoming %>
 <% case incoming ? "incoming" : message.role %>
 <% when "incoming" %>
-  <%= render "ui/incoming", sender: incoming.sender, channel: incoming.channel, trusted: !message.from_someone_else?, id: dom_id(message), data: { entry_id: message.entry_id, at: message.created_at.iso8601 } do %>
+  <% owner_agent = message.conversation.agent %>
+  <%= render "ui/incoming", sender: incoming.sender,
+        channel: (owner_agent.workspace.self_serve? && message.owner_report(owner_agent.name)) || incoming.channel,
+        trusted: !message.from_someone_else?, id: dom_id(message), data: { entry_id: message.entry_id, at: message.created_at.iso8601 } do %>
     <% if incoming.channel == "Concourse" %>
       <%# A peer agent's mail opens like a thought: closed to one line of who, where the task stands and its first words. -%>
       <%= render("ui/reasoning", summary: [ incoming.sender, message.concourse_state, Message.plain_text(incoming.body).truncate(80) ].compact_blank.join(" · ")) do %>
+        <%= render "messages/incoming_body", incoming: incoming %>
+      <% end %>
+    <% elsif incoming.channel.in?([ "Task alarm", "Routine" ]) && incoming.body.length > 240 %>
+      <%# Long scheduled prompts fold to their subject or opening line so they don't bury the conversation. -%>
+      <% headline = incoming.body[/\ASubject:\s*(.+)/, 1]&.strip || Message.plain_text(incoming.body) %>
+      <%= render("ui/reasoning", summary: headline.truncate(80)) do %>
         <%= render "messages/incoming_body", incoming: incoming %>
       <% end %>
     <% else %>
@@ -36,21 +46,26 @@
   <% end %>
 <% when "assistant" %>
   <% text = message.content.gsub(/\[tool: [\w-]+\]/, "").strip %>
+  <%# The checklist's calls are the live view's (conversations/_live), never lines of their own. -%>
+  <% calls = message.tool_calls.reject { it["name"] == Message::STEPS_TOOL } %>
   <%# A reply that failed, or ended with no words and nothing done, says so: the status that explained it is
       gone by the next message. A stopped one (no error, nothing in it) leaves nothing to show. -%>
-  <% unanswered = text.blank? && message.tool_calls.none? && (message.error || message.thinking.present?) %>
-  <% if text.present? || message.thinking.present? || message.tool_calls.any? || unanswered %>
+  <% unanswered = text.blank? && calls.none? && (message.error || (message.thinking.present? && message.tool_calls.none?)) %>
+  <% if text.present? || message.thinking.present? || calls.any? || unanswered %>
     <%= render "ui/message", align: :start, role: "assistant", avatar: message.conversation.agent, id: dom_id(message), data: { entry_id: message.entry_id, at: message.created_at.iso8601 } do %>
-      <%= render "ui/reasoning", text: message.thinking if message.thinking.present? %>
+      <%= render "ui/reasoning", text: message.thinking, work: true if message.thinking.present? %>
       <%= render("ui/bubble") { render "ui/markdown", text: text } if text.present? %>
       <%# A failed try may be retried, and answered just below: no advice to send again. -%>
       <%= tag.p(message.error ? "This reply failed." : "This reply ended without any words.", class: "message__unanswered") if unanswered %>
-      <% message.tool_calls.each do |call| %>
-        <% if (invocation = invocations[call["id"]]) %>
+      <% entries = Message::ToolCallGroup.for_turn(calls:, invocations:, results:, label_for: ->(name, arguments) { tool_label(name, arguments) }) %>
+      <% entries.each do |entry| %>
+        <% if entry.is_a?(Message::ToolCallGroup::Group) %>
+          <%= render "messages/tool_call_group", group: entry, invocations: invocations, results: results, helpers: helpers %>
+        <% elsif entry.kind == :invocation %>
           <%# Named, not `render invocation`: from a Conversations:: controller Rails would look under conversations/. -%>
-          <%= render "invocations/invocation", invocation: invocation %>
+          <%= render "invocations/invocation", invocation: entry.payload %>
         <% else %>
-          <%= render "messages/tool_call", call: call, result: results[call["id"]], invocations: invocations %>
+          <%= render "messages/tool_call", call: entry.payload, result: results[entry.payload["id"]], invocations: invocations, helpers: helpers %>
         <% end %>
       <% end %>
       <%# What it used, and any cache miss, is in Details, under the status line, as the last reply's: a reply ends with its time alone. -%>
@@ -65,9 +80,9 @@
   <% end %>
 <% when "toolResult" %>
   <%# A result shows in its call's place; on its own only when that call is not on the page. -%>
-  <% unless invocations.key?(message.tool_call_id) || placed.include?(message.tool_call_id) %>
+  <% unless invocations.key?(message.tool_call_id) || placed.include?(message.tool_call_id) || message.tool_name == Message::STEPS_TOOL %>
     <%= render "ui/message", align: :start, role: "tool", id: dom_id(message), data: { entry_id: message.entry_id } do %>
-      <%= render "ui/trace", title: "#{message.error ? 'Failed' : 'Ran'} #{message.tool_name.to_s.humanize(capitalize: false)}", status: (:error if message.error) do %>
+      <%= render "ui/trace", title: "#{message.error ? 'Failed' : 'Ran'} #{message.tool_name.to_s.humanize(capitalize: false)}", status: (:error if message.error), class: "work" do %>
         <%= render "ui/code_block", code: message.content.truncate(4_000) %>
       <% end %>
       <%= render "ui/images", images: message.images, alt: "What #{message.tool_name.to_s.humanize(capitalize: false)} saw" if message.images.attached? %>

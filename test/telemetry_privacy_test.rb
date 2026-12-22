@@ -92,6 +92,28 @@ class TelemetryPrivacyTest < ActiveSupport::TestCase
     assert_equal 200, result.fetch("status")
   end
 
+  test "fails loudly if OpenTelemetry is unavailable when an endpoint is configured" do
+    script = <<~'RUBY'
+      require "bundler/setup"
+      require "active_support/core_ext/object/blank"
+      module Kernel
+        alias_method :real_require, :require
+        def require(name)
+          raise LoadError, "missing opentelemetry/sdk" if name == "opentelemetry/sdk"
+          real_require(name)
+        end
+      end
+      load "config/initializers/opentelemetry.rb"
+    RUBY
+    _output, error, status = Open3.capture3(
+      { "OTEL_EXPORTER_OTLP_ENDPOINT" => "https://collector.invalid" },
+      RbConfig.ruby, "-e", script, chdir: Rails.root
+    )
+
+    assert_not status.success?
+    assert_includes error, "opentelemetry/sdk"
+  end
+
   private
     def telemetry_probe(script, convention: "", endpoint: "https://collector.invalid")
       boot = <<~'RUBY'

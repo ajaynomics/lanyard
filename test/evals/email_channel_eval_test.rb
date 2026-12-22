@@ -150,10 +150,13 @@ class EmailChannelEvalTest < ActiveSupport::TestCase
       perform_enqueued_jobs(only: InvocationCallJob)
       perform_enqueued_jobs
       assert_equal "failed", sent.reload.state, "a refused address reads as not sent"
+      assert_equal "not_sent", sent.dispatch.state
+      error = sent.outcome.dig(:result, :error)
+      assert_equal "The mail server refused the address (SMTP 550), so nothing was sent. Check the address and tell your person it was not sent.", error
+      assert_no_match(/may or may not have happened|x@example\.com|Recipient address rejected/i, error)
     end
 
     assert_equal 1, attempts, "the refused send was tried again"
-    skip "The not-sent words wait for the bridge's refused-address fix (docs/flaky-tests.md, email row 9)."
   ensure
     AgentMailer.delivery_method = previous if previous
   end

@@ -1,0 +1,15 @@
+<%# One queued or held message row inside conversations/_queued. -%>
+<%# locals: (message:, pictures:, details_id:, state:, actions: nil) -%>
+<% if (incoming = message.incoming) %>
+  <details id="<%= details_id %>" class="message__queued-other">
+    <summary><%= [ incoming.sender, incoming.channel, incoming.body.strip.lines.first.to_s.truncate(200) ].compact_blank.join(" · ") %></summary>
+    <%= state %>
+    <%= render "messages/incoming_body", incoming: incoming %>
+    <%= actions %>
+  </details>
+<% else %>
+  <%= state %>
+  <%= render("ui/bubble", variant: :primary) { tag.p(linked(message.said), class: "ui-bubble__text") } if message.said.present? %>
+<% end %>
+<%= tag.p pluralize(pictures, "picture"), class: "message__skill" if pictures.positive? %>
+<%= actions unless incoming %>

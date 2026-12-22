@@ -12,7 +12,7 @@ class ForgedIdentityTest < ActionDispatch::IntegrationTest
   PERSON = "operator@example.com".freeze
 
   FORGED = {
-    "Cf-Access-Authenticated-User-Email" => PERSON, "Cf-Access-Jwt-Assertion" => "eyJhbGciOiJub25lIn0.e30.",
+    "Cf-Access-Authenticated-User-Email" => PERSON, "Cf-Access-Jwt-Assertion" => "eyJhbGciOiJub25lIn0.e30.", # gitleaks:allow
     "Cf-Access-Authenticated-User-Id" => "1", "X-Forwarded-User" => PERSON, "X-Forwarded-Email" => PERSON,
     "X-Forwarded-Preferred-Username" => PERSON, "X-Auth-Request-User" => PERSON, "X-Auth-Request-Email" => PERSON,
     "X-Remote-User" => PERSON, "Remote-User" => PERSON, "Remote-Email" => PERSON, "X-Authenticated-User" => PERSON,

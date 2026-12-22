@@ -11,6 +11,7 @@ import { App } from '../state.mjs';
 import { railsStandIn, definition, LOCAL_COMPUTER } from './rails-stand-in.mjs';
 import { scriptedProvider, fauxAssistantMessage as message, fauxToolCall as call } from './scripted-provider.mjs';
 import { eventually, privateDir } from './processes.mjs';
+import { waitFor } from './wait-for.mjs';
 const scope = { actorId: 'alice', workspaceId: 'one' };
 async function setup(t, responses, config = {}, deps = {}) {
   const cwd = await privateDir('omakase-advanced-');
@@ -57,13 +58,10 @@ test('Stop runs an already queued follow-up without a new delivery', async t => 
 
   // Read status without a new submission or a wait that asks Durable to resume work.
   const queued = await f.runtime.harness.submission(follow.id, ctx);
-  const finished = await eventually(async () => {
+  const finished = await waitFor(async () => {
     const result = await queued.status(ctx);
     return ['done', 'unanswered'].includes(result.status) && result;
-  }).catch(error => {
-    if (error.message !== 'fixture_deadline') throw error;
-    return queued.status(ctx);
-  });
+  }, 8000, 'queued follow-up did not finish after Stop without a new delivery', 10);
   assert.equal(finished.status, 'done', 'the queued input must finish without any new delivery');
   assert.equal(f.provider.faux.state.callCount, 2);
   const { entries } = await f.runtime.entries(f.id, scope);
@@ -89,13 +87,10 @@ for (const whenBusy of ['steer', 'followUp']) {
 
     // Read status only: a wait or a new send would start work Stop should have started.
     const queued = await f.runtime.harness.submission(b.id, ctx);
-    const finished = await eventually(async () => {
+    const finished = await waitFor(async () => {
       const result = await queued.status(ctx);
       return ['done', 'unanswered'].includes(result.status) && result;
-    }).catch(error => {
-      if (error.message !== 'fixture_deadline') throw error;
-      return queued.status(ctx);
-    });
+    }, 8000, `waiting ${whenBusy} did not finish after Stop`, 10);
     assert.equal(finished.status, 'done', `the waiting ${whenBusy} must run after Stop, not stay parked`);
     assert.equal(streaming.faux.state.callCount, 2);
     assert.deepEqual((await f.runtime.snapshot(f.id, scope)).queued, []);
@@ -104,6 +99,40 @@ for (const whenBusy of ['steer', 'followUp']) {
     assert.equal(entries.at(-1).content, 'B answered.');
   });
 }
+
+test('continueAfterStop stays quiet on 403 or paused, and reports transport or 5xx failures through logError', async t => {
+  for (const scenario of [
+    { name: '403', fail: () => { throw Object.assign(new Error('rails_callback_failed'), { status: 403 }); }, expectReport: false },
+    { name: 'paused', fail: requested => ({ ...requested, allowed: false, paused: true }), expectReport: false },
+    { name: '503', fail: () => { throw Object.assign(new Error('rails_callback_failed'), { status: 503 }); }, expectReport: true },
+    { name: 'transport', fail: () => { throw new TypeError('fetch failed'); }, expectReport: true }
+  ]) {
+    const reported = [];
+    let afterStop = false;
+    const cwd = await privateDir('omakase-stop-');
+    const f = await setup(t, [message(call('ask', { question: 'Wait here?' }), { stopReason: 'toolUse' }), message('Should not run')], {}, {
+      logError: (line, opts) => reported.push({ line, category: opts?.category }),
+      authorize: async requested => {
+        if (afterStop) return scenario.fail(requested);
+        return { ...requested, allowed: true, cwd };
+      }
+    });
+    const submit = (requestId, content, extra) => f.runtime.submit(f.id, { ...scope, requestId, content, ...extra });
+    await submit('active', 'First turn', { definition: definition() });
+    await eventually(async () => (await f.runtime.snapshot(f.id, scope)).pendingInputs[0]);
+    const follow = await submit('follow', 'Queued after stop', { whenBusy: 'followUp', fromPerson: true });
+    assert.equal(follow.status, 'queued');
+
+    afterStop = true;
+    await f.runtime.cancel(f.id, { ...scope, requestId: `stop-${scenario.name}`, preserveQueue: true });
+    if (scenario.expectReport) {
+      assert.equal(reported.length, 1, `${scenario.name}: ${JSON.stringify(reported)}`);
+      assert.equal(reported[0].category, 'continue_after_stop_failed', scenario.name);
+    } else {
+      assert.equal(reported.length, 0, `${scenario.name}: ${JSON.stringify(reported)}`);
+    }
+  }
+});
 
 // A background task that runs until it is aborted, created by a tool the way any
 // extension could: conversation-owned and excluded from ordinary aborts.

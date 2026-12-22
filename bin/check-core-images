@@ -64,7 +64,9 @@ def check_source_paths():
                 check_path(os.readlink(path))
     except Marker as marker:
         return str(marker)
-    except (OSError, subprocess.CalledProcessError):
+    except subprocess.CalledProcessError as error:
+        return f"could not read source paths (git exited {error.returncode})"
+    except OSError:
         return "could not read source paths"
     return None
 
@@ -101,12 +103,20 @@ def check_layer(layer):
 
 
 def check_config(config):
+    if not isinstance(config, dict) or not isinstance(config.get("config"), dict):
+        raise ValueError
     settings = config["config"]
-    commands = [step.get("created_by", "") for step in config.get("history", [])]
-    for text in [*settings.get("Env", []), *commands]:
-        if SECRET_ASSIGNMENT.search(text):
+    history = config.get("history", [])
+    if not isinstance(history, list) or not all(isinstance(step, dict) for step in history):
+        raise ValueError
+    commands = [step.get("created_by", "") for step in history]
+    env = settings.get("Env", [])
+    if not isinstance(env, list):
+        raise ValueError
+    for text in [*env, *commands]:
+        if SECRET_ASSIGNMENT.search(str(text)):
             raise Marker("credential or secret indicator")
-    if any(PRO_COMPONENT.search(text) or PRO_LICENCE.search(text) for text in [json.dumps(settings), *commands]):
+    if any(PRO_COMPONENT.search(text) or PRO_LICENCE.search(text) for text in [json.dumps(settings), *map(str, commands)]):
         raise Marker("Pro component or licence marker")
 
 
@@ -118,20 +128,30 @@ def check_image(image):
         saved.seek(0)
         with tarfile.open(fileobj=saved, mode="r:") as archive:
             members = {entry.name: entry for entry in entries(archive)}
-            if len(members) != len(archive.members):
+            if len(members) != len(archive.members) or "manifest.json" not in members:
                 raise ValueError
             with archive_file(archive, members["manifest.json"]) as manifest_file:
-                [manifest] = json.load(manifest_file)
-            tags, layers = manifest["RepoTags"], manifest["Layers"]
+                manifests = json.load(manifest_file)
+            if not isinstance(manifests, list) or len(manifests) != 1 or not isinstance(manifests[0], dict):
+                raise ValueError
+            manifest = manifests[0]
+            tags, layers, config_name = manifest.get("RepoTags"), manifest.get("Layers"), manifest.get("Config")
             if not isinstance(tags, list) or image not in tags or not isinstance(layers, list) or not layers:
                 raise ValueError
-            with archive_file(archive, members[manifest["Config"]]) as config_file:
+            if not isinstance(config_name, str) or config_name not in members:
+                raise ValueError
+            with archive_file(archive, members[config_name]) as config_file:
                 config = json.load(config_file)
-            if len(layers) != len(config["rootfs"]["diff_ids"]):
+            if not isinstance(config, dict) or not isinstance(config.get("rootfs"), dict):
+                raise ValueError
+            diff_ids = config["rootfs"].get("diff_ids")
+            if not isinstance(diff_ids, list) or len(layers) != len(diff_ids):
                 raise ValueError
             check_config(config)
             # Whiteouts in a later layer do not remove what a registry receives.
             for name in layers:
+                if not isinstance(name, str) or name not in members:
+                    raise ValueError
                 with archive_file(archive, members[name]) as layer:
                     check_layer(layer)
 
@@ -144,8 +164,10 @@ def main(images):
             check_image(image)
         except Marker as marker:
             return str(marker)
-        except Exception:
+        except subprocess.CalledProcessError as error:
             # Archive errors can include filenames or image metadata. Don't log either.
+            return f"could not read Docker image archive (docker exited {error.returncode})"
+        except (tarfile.TarError, json.JSONDecodeError, ValueError, OSError):
             return "could not read Docker image archive"
     return None
 

@@ -8,36 +8,26 @@ module DurableAssistants
   # for each request. It only asks the provider for the operations declared here.
   module Voipms
     URL = URI("https://voip.ms/api/v1/rest.php")
-    METHODS = %w[ sendSMS sendMMS getSMS getMMS getDIDsInfo setSMS getVoicemails setVoicemail getRecordings setRecording getRecordingFile
-                  getRateCentersCAN getDIDsCAN searchDIDsCAN orderDID ].freeze
-    # One SMS: voip.ms's sendSMS takes up to 160 characters. That is 160 in
-    # GSM-7, the default SMS alphabet, where each of GSM7_ESCAPED takes two; a
-    # text with any character outside GSM-7 goes as UCS-2, 70 to an SMS.
-    # A text that fits one SMS goes as one (sms?). SMS_LIMIT is what one SMS
-    # holds whatever its characters, and what each part of a longer text holds
-    # (parts): standalone SMS, unnumbered, never MMS. In December 2026 a 187-character MMS never arrived, a 200-character
-    # answer sent as four numbered 70-character SMS reached the phone as two,
-    # and numbered 160-character parts were dropped (docs/phone.md).
+    METHODS = %w[ sendSMS sendMMS getSMS getMMS getDIDsInfo setSMS getVoicemails setVoicemail
+                  getRateCentersCAN getDIDsCAN searchDIDsCAN orderDID getBalance setDIDRouting ].freeze
+    CALL_ROUTING = /\A(?:sys:noservice|vm:[0-9]+)\z/
+    # One SMS: voip.ms's sendSMS takes up to 160 characters in GSM-7 (where each
+    # of GSM7_ESCAPED takes two), or 70 in UCS-2 with any character outside
+    # GSM-7. A text that fits one SMS goes as one sendSMS (sms?); anything
+    # longer, up to TEXT_LIMIT characters, goes as one whole sendMMS on the same
+    # number (docs/phone.md).
     GSM7_LIMIT = 160
     SMS_LIMIT = 70
     GSM7 = "@\u00a3$\u00a5\u00e8\u00e9\u00f9\u00ec\u00f2\u00c7\n\u00d8\u00f8\r\u00c5\u00e5\u0394_\u03a6\u0393\u039b\u03a9\u03a0\u03a8\u03a3\u0398\u039e\u00c6\u00e6\u00df\u00c9 !\"#\u00a4%&'()*+,-./0123456789:;<=>?" \
       "\u00a1ABCDEFGHIJKLMNOPQRSTUVWXYZ\u00c4\u00d6\u00d1\u00dc\u00a7\u00bfabcdefghijklmnopqrstuvwxyz\u00e4\u00f6\u00f1\u00fc\u00e0".freeze
     GSM7_ESCAPED = "\f^{}\\[~]|\u20ac".freeze
-    TEXT_LIMIT = 2048 # the longest text, in parts
+    TEXT_LIMIT = 2048 # the longest text voip.ms accepts as one MMS
     # Typographic characters outside GSM-7, as the GSM-7 a phone shows for them. One curly apostrophe made a text
     # UCS-2, 70 to an SMS, and a 90-character answer went as two texts; folded, it goes whole as one (#plain).
     PLAIN = { "\u2019" => "'", "\u2018" => "'", "\u201c" => '"', "\u201d" => '"', "\u2013" => "-", "\u2014" => "-",
               "\u2026" => "...", "\u00a0" => " " }.freeze
-    # Seconds between the parts of one text. Inferred, not proven: voip.ms
-    # gives no delivery receipts, but two parts sent a second apart reached a
-    # phone with the first late or lost, while two sent five seconds apart
-    # arrived in order. Nothing that must be read whole, a code or an ask for
-    # a yes, goes in parts (ApprovalPhone#code_text, ApprovalText#ask).
+    # Seconds between distinct texts sent from one call (e.g. an approval ask and its screen link).
     PART_GAP = 5
-    # Between sentences, never at a line's end: a reply of ten short lines split at each went as ten texts.
-    SENTENCE_END = /(?<=[.!?])\s+/
-    # In her own reply: between sentences on one line, never after a list's number ("1. Monday").
-    LINE_SENTENCE_END = /(?<=[.!?])(?<!^\d\.)(?<!^\d\d\.)[ \t]+/
     TIMEOUT = 15 # seconds to connect, and to answer a lookup
     # voip.ms has answered a send after 17 to 19 seconds, having sent it.
     SEND_TIMEOUT = 45
@@ -157,13 +147,11 @@ module DurableAssistants
     ].each(&:freeze).freeze
     private_constant :KNOWN_REFUSAL_STATUSES
 
-    # A send that may have gone stays separate from an Error. Its caller may
-    # look for the text but must never submit it again.
-    class Unconfirmed < StandardError
-      def initialize(attempt:, readback: nil)
-        super("Delivery is unknown. Send: #{attempt.diagnostic}. Readback: #{readback&.diagnostic || 'no matching text was listed'}.")
-      end
-    end
+    # Raised before any HTTP call when route_calls receives a routing outside sys:noservice or vm:<digits>.
+    class InvalidRouting < Error; end
+
+    # A send that may have gone stays separate from an Error (Carrier::Unconfirmed).
+    class Unconfirmed < Carrier::Unconfirmed; end
 
     # A workspace's own account (Workspace#voipms_account): the vault entry
     # holding its API username and password, read as `reader`, one of its
@@ -178,12 +166,15 @@ module DurableAssistants
     # A workspace's own account needs none of the install's.
     def self.configured?(account = nil) = account.present? || (setting(:username).present? && setting(:password).present?)
 
+    # The install's own numbers place calls, as themselves, through the voice gateway (Tool::PlaceCall) where it
+    # is set up. The gateway dials on the install's account alone, so a workspace's own account never calls.
+    def self.calls?(account = nil) = account.nil? && configured?
+
+    # voip.ms answers no keyword itself on a plain number (docs/phone.md): the app answers STOP and START.
+    def self.answers_opt_outs? = false
+
     def self.number_settings(account:)
       NumberSettings.new(->(method, **fields) { request(method, account:, **fields) })
-    end
-
-    def self.greetings(account:)
-      Greetings.new(->(method, **fields) { request(method, account:, **fields) })
     end
 
     # Finding and buying a number (PhoneNumberOrder), on the install's account.
@@ -225,31 +216,41 @@ module DurableAssistants
       request("setSMS", account: nil, did: number, enable: 1, **asks.to_h)
     end
 
+    # Sets how incoming calls to `number` route on the install's account (setDIDRouting).
+    # Accepts only sys:noservice or vm:<digits>; anything else raises InvalidRouting
+    # before any HTTP request. Fails loudly on voip.ms errors with no retry.
+    def self.route_calls(number, routing:)
+      unless routing.is_a?(String) && routing.match?(CALL_ROUTING)
+        raise InvalidRouting, "Call routing must be sys:noservice or vm:<digits>"
+      end
+
+      request("setDIDRouting", account: nil, retries: 0, did: number, routing:)
+    end
+
     # The install's account's numbers, as ten digits (getDIDsInfo).
     def self.account_numbers
       Array(request("getDIDsInfo", account: nil, nothing: %w[ no_did ])["dids"]).select { it.is_a?(Hash) }.map { it["did"].to_s }
     end
 
-    TOO_LONG = "Nothing was sent: part of this text, a link most likely, is longer than one text can hold. " \
-      "Send the link by email, or ask for a shorter one.".freeze
+    # The install's account's current balance in dollars; raises rather than reading a missing one as 0.
+    def self.balance = Float(request("getBalance", account: nil).dig("balance", "current_balance"))
+
+    TOO_LONG = "Nothing was sent: this message is too long for a text. " \
+      "Send it by email, or make it shorter.".freeze
 
     # One text from `from` to `to`, both ten digits, through `account`, or the
-    # install's without one: one SMS, or standalone SMS parts past it (parts).
-    # `body` may be several texts, which go as one run of parts. The first
-    # part goes now; each later one is yielded, in order, with whether it is
-    # the last, for its sender to send one at a time (Agent#text): nothing
-    # waits here.
-    # voip.ms's id for the first part. A part voip.ms refuses (a JSON status:
-    # nothing went) is sent again, alone, up to `tries` in all; one it took,
-    # or may have, never is.
-    # Every part of a text, in order, PART_GAP seconds apart, here and now: one
-    # caller sends them all, so nothing else it sends lands between them. The
-    # last part's id. A part after the first that fails or may not have gone
-    # stops the rest and leaves the text unconfirmed, never refused: the first went.
-    def self.send_text(from:, to:, body:, account: nil, tries: 1, reply: false)
-      first, *later = all = Array(body).flat_map { parts(it, reply:) }
-      # voip.ms refuses a part past one SMS, and one refused after the first leaves the text half gone: checked first.
-      raise Error.new(TOO_LONG, reason: :too_long), cause: nil unless all.all? { sms?(it) }
+    # install's without one: whole as one SMS when it fits `sms?`, or one MMS
+    # past it up to TEXT_LIMIT. `body` may be several distinct items, which go
+    # in order PART_GAP seconds apart so nothing lands between them.
+    # Returns voip.ms's id for the last item. An item voip.ms refuses (a JSON
+    # status: nothing went) is sent again up to `tries` in all unless the
+    # account is exhausted; one it took, or may have, never is (send_part
+    # raises Unconfirmed). A later item refused re-raises the Error with how
+    # many parts went, and sends no further parts.
+    def self.send_text(from:, to:, body:, account: nil, tries: 1)
+      first, *later = all = Array(body).map { plain(it) }
+      # Reject oversized items before sending anything so a second item never leaves the first half-gone.
+      raise Error.new(TOO_LONG, reason: :too_long), cause: nil unless all.all? { it.length <= TEXT_LIMIT }
       id = send_part_tried(from:, to:, body: first, account:, tries:)
       sent(1, all.size, id)
       later.each.with_index(2) do |part, number|
@@ -257,7 +258,7 @@ module DurableAssistants
         id = send_part_tried(from:, to:, body: part, account:, tries:)
         sent(number, all.size, id)
       rescue Error => error
-        raise Unconfirmed.new(attempt: error), cause: nil
+        raise error.after_sent(number - 1), cause: nil
       end
       id
     end
@@ -273,52 +274,6 @@ module DurableAssistants
     # A text as it is sent: its typographic characters in their GSM-7 forms (PLAIN); anything else past GSM-7 stays.
     def self.plain(text) = text.to_s.gsub(Regexp.union(PLAIN.keys), PLAIN)
 
-    # A text that fits one SMS (sms?) goes whole as one; live, part 1 of a
-    # two-part approval ask was taken by voip.ms and never reached the phone.
-    # Past one SMS, standalone parts of at most SMS_LIMIT, each read alone:
-    # split between sentences, then between words, unnumbered. A word longer
-    # than a part (a link) goes alone, whole.
-    #
-    # Her own reply (reply: true) goes in the fewest SMS: each part one SMS
-    # (GSM7_LIMIT, or SMS_LIMIT past GSM-7) of whole lines with their breaks,
-    # a longer line split between sentences, then words. Live, a numbered
-    # answer split between sentences went as seven texts, its numbers lost.
-    def self.parts(body, reply: false)
-      body = plain(body)
-      return [ body ] if sms?(body)
-      return reply_parts(body) if reply
-      pack(body.strip.split(SENTENCE_END).flat_map { units(it, false) > SMS_LIMIT ? pack(it.split) : [ it ] })
-    end
-
-    def self.pack(pieces)
-      pieces.reject(&:blank?).each_with_object([]) do |piece, parts|
-        if parts.any? && units("#{parts.last} #{piece}", false) <= SMS_LIMIT then parts.last << " " << piece
-        else parts << +piece
-        end
-      end
-    end
-
-    def self.reply_parts(body)
-      return [ body ] if sms?(body)
-      gsm7 = gsm7?(body)
-      limit = gsm7 ? GSM7_LIMIT : SMS_LIMIT
-      pieces = body.strip.split(/(\n+)/).each_slice(2).flat_map do |line, breaks|
-        words = units(line, gsm7) > limit ? line.split(LINE_SENTENCE_END).flat_map { units(it, gsm7) > limit ? it.split : [ it ] } : [ line ]
-        words.reject(&:blank?).each_with_index.map { |word, index| [ word, index == words.size - 1 ? breaks.to_s : " " ] }
-      end
-      pack_lines(pieces, limit, gsm7)
-    end
-
-    # Pieces, each with what follows it (a space, or its line's breaks), in as few parts within `limit` as they go.
-    def self.pack_lines(pieces, limit, gsm7)
-      pieces.each_with_index.each_with_object([]) do |((piece, _), index), parts|
-        joined = "#{parts.last}#{pieces[index - 1].last}#{piece}" if parts.any?
-        if joined && units(joined, gsm7) <= limit then parts[-1] = joined
-        else parts << piece
-        end
-      end
-    end
-
     def self.gsm7?(text) = text.each_char.all? { GSM7.include?(it) || GSM7_ESCAPED.include?(it) }
 
     # Its length in one SMS: GSM-7 septets, or UCS-2 units past GSM-7.
@@ -326,20 +281,23 @@ module DurableAssistants
       gsm7 ? text.length + text.each_char.count { GSM7_ESCAPED.include?(it) } : text.encode(Encoding::UTF_16LE).bytesize / 2
     end
 
+    def self.kind_for(body) = sms?(body) ? "SMS" : "MMS"
+
     # One line per part voip.ms took: its number and voip.ms's id, never the words or the numbers.
     def self.sent(number, of, id) = Rails.logger.info("voipms sent part #{number}/#{of} id=#{id}")
 
     def self.again_if_refused(tries)
       yield
     rescue Error => error
-      raise unless error.reason == :refused && (tries -= 1).positive?
+      raise unless error.reason == :refused && !error.exhausted? && (tries -= 1).positive?
       pause(PART_GAP)
       retry
     end
 
     def self.send_part(from:, to:, body:, account:)
+      kind = kind_for(body)
       started = Time.current
-      request("sendSMS", account:, read_timeout: SEND_TIMEOUT, did: from, dst: to, message: body)["sms"]
+      request("send#{kind}", account:, read_timeout: SEND_TIMEOUT, did: from, dst: to, message: body)[kind.downcase]
     rescue Error => error
       raise unless error.outcome_unknown?
 
@@ -352,17 +310,21 @@ module DurableAssistants
     end
 
     # The id of the text `from` sent `to` with these words since `since`, as
-    # voip.ms lists its last part, asked of the account that sent it; nil when
-    # it doesn't. An Error when the list can't be had, which says nothing either way.
-    def self.sent_id(from:, to:, body:, since:, account: nil, reply: false)
-      listed_id(from:, to:, body: parts(body, reply:).last, since:, account:)
+    # voip.ms lists it (getSMS when it fits one SMS, getMMS past it), asked of
+    # the account that sent it; nil when it doesn't. An Error when the list
+    # can't be had, which says nothing either way. voip.ms finds a text by its
+    # words, so `provider_id` (Telnyx.sent_id's) is not needed.
+    def self.sent_id(from:, to:, body:, since:, provider_id: nil, account: nil)
+      listed_id(from:, to:, body: plain(Array(body).last), since:, account:)
     end
 
-    # One part as voip.ms lists it.
+    # One sent text (SMS or MMS) as voip.ms lists it.
     def self.listed_id(from:, to:, body:, since:, account:)
-      answer = request("getSMS", account:, nothing: %w[ no_sms ], did: from, contact: to, type: 0, timezone: 0, limit: 50,
+      kind = kind_for(body)
+      key = kind.downcase
+      answer = request("get#{kind}", account:, nothing: [ "no_#{key}" ], did: from, contact: to, type: 0, timezone: 0, limit: 50,
         from: (since - 1.day).utc.to_date.iso8601, to: 1.day.from_now.utc.to_date.iso8601)
-      found = Array(answer["sms"]).select do |message|
+      found = Array(answer[key]).select do |message|
         message.is_a?(Hash) && message["did"].to_s == from && message["contact"].to_s == to && message["type"].to_s == "0" &&
           message["message"].to_s == body && sent_at(message["date"])&.after?(since - CLOCK_SLACK)
       end
@@ -372,7 +334,10 @@ module DurableAssistants
     # A text the install's account received, by voip.ms's id for it, as voip.ms
     # itself lists it: { from:, to:, body:, at: }, or nil when it lists none.
     # Asked only when the callback leaves out the text's words (TextReceiveJob.received).
-    Received = Data.define(:from, :to, :body, :at)
+    # `answered` is a carrier's own mark that it answered the text (Telnyx's autoresponse_type); voip.ms gives none.
+    Received = Data.define(:from, :to, :body, :at, :answered) do
+      def initialize(from:, to:, body:, at:, answered: nil) = super
+    end
     def self.received_text(id)
       answer = request("getSMS", account: nil, nothing: %w[ no_sms ], sms: id, type: 1, timezone: 0,
         from: 1.day.ago.utc.to_date.iso8601, to: 1.day.from_now.utc.to_date.iso8601)
@@ -382,16 +347,21 @@ module DurableAssistants
     end
 
     # Asked for in UTC (timezone 0).
-    def self.sent_at(date) = (Time.find_zone!("UTC").strptime(date.to_s, "%Y-%m-%d %H:%M:%S") rescue nil)
+    def self.sent_at(date)
+      Time.find_zone!("UTC").strptime(date.to_s, "%Y-%m-%d %H:%M:%S")
+    rescue ArgumentError, Date::Error
+      Rails.error.report(ArgumentError.new("voip.ms SMS timestamp could not be parsed"), handled: true)
+      nil
+    end
 
     def self.pause(seconds) = sleep(seconds)
-    private_class_method :sent_at, :send_part, :listed_id, :pause, :gsm7?, :units, :sent, :again_if_refused, :pack, :reply_parts, :pack_lines
+    private_class_method :sent_at, :send_part, :listed_id, :pause, :gsm7?, :units, :kind_for, :sent, :again_if_refused
 
     # A POST, so the password is never in a URL that something might log. As
     # multipart/form-data: voip.ms answers a URL-encoded form with a SOAP
     # "Bad Request" (HTTP 500), and takes the same fields as multipart.
     # `nothing`: the statuses voip.ms answers a list with when it has none.
-    def self.request(method, account:, read_timeout: TIMEOUT, nothing: [], **params)
+    def self.request(method, account:, read_timeout: TIMEOUT, nothing: [], retries: nil, **params)
       raise ArgumentError, "Not an allowed voip.ms operation" unless METHODS.include?(method)
 
       username, password = credentials(account)
@@ -399,7 +369,7 @@ module DurableAssistants
       multipart(post, api_username: username, api_password: password, method: method, **params)
       text_send = %w[ sendSMS sendMMS ].include?(method)
       # Surface an explicit IP refusal on a send instead of trying another connection.
-      retries_left = text_send ? 0 : 2
+      retries_left = retries.nil? ? (text_send ? 0 : 2) : retries
 
       loop do
         response = perform_post(post, read_timeout:)
@@ -430,7 +400,7 @@ module DurableAssistants
 
     def self.perform_post(post, read_timeout:)
       attempted = false
-      Net::HTTP.start(URL.host, URL.port, use_ssl: true, open_timeout: TIMEOUT, read_timeout:) do |http|
+      Net::HTTP.start(URL.host, URL.port, nil, use_ssl: true, open_timeout: TIMEOUT, read_timeout:) do |http|
         attempted = true
         http.request(post)
       end

@@ -159,6 +159,75 @@ class PhoneLocationTest < ActionDispatch::IntegrationTest
     assert_nil call.reload.result
   end
 
+  test "a fix is refused unless every number is finite and in range and its time is short, well formed and current" do
+    travel_to Time.utc(2026, 11, 22, 12)
+    call = ask_location
+    route = location_path(call)
+    phone = sign_in_phone
+    phone.post route, as: :json
+    phone.assert_response :no_content
+    good = { "latitude" => 49.25, "longitude" => -123.12, "accuracy_m" => 16.5, "timestamp" => Time.current.utc.iso8601 }
+    [
+      { "latitude" => "49.25" }, { "longitude" => 180.5 }, { "accuracy_m" => -1 }, { "accuracy_m" => "Infinity" },
+      { "timestamp" => 1_795_000_000 }, { "timestamp" => "2026-11-22T12:00:00.00000000000000000000Z" },
+      { "timestamp" => 1.minute.from_now.utc.iso8601 }, { "timestamp" => 1.minute.ago.utc.iso8601 }
+    ].each do |bad|
+      body = { outcome: "shared", location_fix: good.merge(bad) }.to_json.sub('"Infinity"', "1e400")
+      phone.patch route, params: body, headers: { "CONTENT_TYPE" => "application/json", "ACCEPT" => "application/json" }
+      phone.assert_response :unprocessable_entity, bad.inspect
+      assert_nil call.reload.result, bad.inspect
+    end
+
+    exact = good.merge("accuracy_m" => 0, "timestamp" => "2026-11-22T12:00:00.0000000000000000000Z")
+    phone.patch route, params: { outcome: "shared", location_fix: exact }, as: :json
+    phone.assert_response :no_content
+    assert_equal [ 0, "shared" ], call.reload.result.values_at("accuracy_m", "status"), "a perfect fix, with a 40-byte time"
+  end
+
+  test "only a waiting location request from this person's own agent can be claimed or answered" do
+    note = @conversation.invocations.create!(task_id: "7", call_id: "toolu_note", tool_name: "forget_note", arguments: { "key" => "trip" },
+      digest: "d", state: "awaiting_person", expires_at: 1.hour.from_now)
+    phone = sign_in_phone
+    phone.post location_path(note), as: :json
+    phone.assert_response :conflict
+    phone.patch location_path(note), params: share, as: :json
+    phone.assert_response :conflict
+    assert_nil note.reload.location_session_digest
+    assert_predicate note, :awaiting_person?
+
+    expired = ask_location(call_id: "toolu_expired", entry_id: 2)
+    expired.update!(expires_at: 1.minute.ago)
+    phone.post location_path(expired), as: :json
+    phone.assert_response :conflict
+    assert_nil expired.reload.location_session_digest
+
+    workspace = Workspace.make(name: "Household", owner: @user)
+    @agent.update!(workspace: workspace)
+    member = User.sign_in!(sub: "location-member", email: "member@example.com", name: "Member")
+    workspace.memberships.create!(user: member, role: "member")
+    call = ask_location(call_id: "toolu_member", entry_id: 3)
+    other = sign_in_phone(user: member)
+    other.post location_path(call), as: :json
+    other.assert_response :conflict
+    assert_nil call.reload.location_session_digest
+  end
+
+  test "a request being shared can't be closed from the page, and only declined or no-phone close it" do
+    call = ask_location
+    route = location_path(call)
+    delete route, params: { outcome: "denied" }
+    assert_response :unprocessable_entity
+    assert_nil call.reload.result
+
+    phone = sign_in_phone
+    phone.post route, as: :json
+    phone.assert_response :no_content
+    delete route, params: { outcome: "declined" }
+    assert_response :conflict
+    assert_nil call.reload.result, "the phone is sharing it"
+    assert_predicate call, :awaiting_person?
+  end
+
   test "the phone alone declares the exact when-in-use purpose without background location" do
     spec = YAML.safe_load_file(Rails.root.join("ios/project.yml"))
     phone = spec.dig("targets", "LanyardPhone", "info", "properties")

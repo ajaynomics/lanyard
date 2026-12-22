@@ -12,7 +12,14 @@ class Tool::AskForSignIn < Tool
   argument :why, :string, required: false, max_length: 300, description: "One line for the person: what you need it for."
   asks :sign_in
 
+  RESERVED = Tool::SignInWithSavedPassword::RESERVED.sub("filled in a browser", "saved from a chat card").freeze
+
+  def refusal
+    RESERVED if agent.reserved_sign_in?(arguments["name"])
+  end
+
   def call(name:, site:, **)
+    raise Refusal, RESERVED if agent.reserved_sign_in?(name)
     invocation.approval&.decision == "approve" or raise Refusal, "The person did not save it."
     { saved: name, site: site }
   end

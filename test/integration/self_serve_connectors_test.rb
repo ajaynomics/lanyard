@@ -4,6 +4,7 @@ require_relative "../test_helpers/bluebubbles_test_helper"
 require_relative "../test_helpers/concourse_test_helper"
 require_relative "../test_helpers/mcp_test_helper"
 require_relative "../test_helpers/passbolt_test_helper"
+require_relative "../test_helpers/voipms_test_helper"
 
 # Decision 2: a self-serve workspace has no connector or channel that
 # sends to people, beside its own email and texts, which share a daily cap on
@@ -16,10 +17,11 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
   include ConcourseTestHelper
   include McpTestHelper
   include PassboltTestHelper
+  include VoipmsTestHelper
 
-  READ_AND_COMPOSE = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose"
+  MODIFY = "https://www.googleapis.com/auth/gmail.modify"
   GMAIL_TOOLS = %w[ search_threads get_thread get_message get_attachment list_labels list_drafts get_draft create_draft update_draft
-    send_draft send_message delete_draft archive_threads ].freeze
+    send_draft send_message delete_draft archive_threads label_threads trash_threads ].freeze
 
   setup do
     sign_in_via_ajent
@@ -59,7 +61,7 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
   end
 
   {
-    chat: "send_message", slack: "slack_send_message", x: "create_post",
+    slack: "slack_send_message", x: "create_post",
     linear: "create_comment", notion: "create_comment", github: "add_issue_comment"
   }.each do |provider, tool|
     test "self-serve cannot connect or use #{provider}, including an existing connection" do
@@ -82,7 +84,7 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "self-serve refuses arbitrary MCP, and pasting Gmail's address gets the narrowed Gmail" do
+  test "self-serve refuses arbitrary MCP, and pasting Gmail's address gets the gallery's Gmail" do
     connector = connected({ url: "https://mcp.example.test/mcp" }, "send_message")
     @workspace.update!(self_serve: true)
     refute_includes offered_tools, "mcp__#{connector.name}__send_message"
@@ -93,51 +95,71 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
     end
     gmail = McpServer.gallery_attributes(:gmail).fetch(:url)
     post connectors_path, params: { connector: { json: { mcpServers: { renamed: { url: gmail, enabled: false } } }.to_json } }
-    assert_equal READ_AND_COMPOSE, @workspace.mcp_servers.find_by!(name: "renamed").oauth_scope
+    assert_equal MODIFY, @workspace.mcp_servers.find_by!(name: "renamed").oauth_scope
   end
 
-  test "self-serve connects Gmail to read and draft, at gmail.readonly and gmail.compose, and it never sends" do
+  test "self-serve connects Gmail at the gallery's Gmail value to read, draft, label, archive and move to Trash, and it never sends" do
     @workspace.update!(self_serve: true)
     added = @workspace.mcp_servers.create!(McpServer.gallery_attributes(:gmail).merge(name: "added", user: @user))
-    assert_equal READ_AND_COMPOSE, added.oauth_scope
+    assert_equal MODIFY, added.oauth_scope
 
     @workspace.update!(self_serve: false)
     gmail = connected(McpServer.gallery_attributes(:gmail), *GMAIL_TOOLS, name: "gmail")
     @workspace.update!(self_serve: true)
-    reads_and_drafts = %w[ search_threads get_thread get_message get_attachment list_labels list_drafts get_draft create_draft update_draft ]
-    assert_equal reads_and_drafts.map { "mcp__gmail__#{it}" }.sort, offered_tools.grep(/\Amcp__gmail__/).sort
-    %w[ send_message send_draft delete_draft archive_threads ].each do |name|
+    offered = %w[ search_threads get_thread get_message get_attachment list_labels list_drafts get_draft create_draft update_draft
+      archive_threads label_threads trash_threads ]
+    assert_equal offered.map { "mcp__gmail__#{it}" }.sort, offered_tools.grep(/\Amcp__gmail__/).sort
+    %w[ send_message send_draft delete_draft ].each do |name|
       assert_raises(Tool::Refusal) { gmail.reload.call_tool(name, {}) }
     end
-    assert_equal READ_AND_COMPOSE, gmail.self_serve_oauth_scope, "an earlier Gmail signs in again without gmail.modify"
+    assert_equal MODIFY, gmail.self_serve_oauth_scope, "an earlier Gmail signs in again at the gallery's Gmail value"
   end
 
-  test "self-serve Calendar signs in for the gallery's full Calendar scope, and Drive asks for drive.file" do
+  test "Calendar signs in for its calendar list and its events only, self-serve or not, and Drive for all of Drive" do
+    team = @workspace.mcp_servers.create!(McpServer.gallery_attributes(:calendar).merge(name: "team_calendar", user: @user))
     @workspace.update!(self_serve: true)
     calendar = @workspace.mcp_servers.create!(McpServer.gallery_attributes(:calendar).merge(name: "calendar", user: @user))
     drive = @workspace.mcp_servers.create!(McpServer.gallery_attributes(:drive).merge(name: "drive", user: @user))
 
-    assert_equal %w[ calendar.calendarlist.readonly calendar.events ].map { "https://www.googleapis.com/auth/#{it}" },
-      calendar.oauth_scope.split.sort
-    assert_equal "https://www.googleapis.com/auth/drive.file", drive.oauth_scope
+    asked = %w[ calendar.calendarlist.readonly calendar.events ].map { "https://www.googleapis.com/auth/#{it}" }
+    assert_equal asked, team.oauth_scope.split.sort
+    assert_equal asked, calendar.oauth_scope.split.sort
+    assert_not_includes DurableAssistants.config(:connectors, :gallery, default: {}).dig(:calendar, :scope).to_s, "freebusy"
+    assert_equal [ "https://www.googleapis.com/auth/drive" ], drive.oauth_scope.split
   end
 
-  test "self-serve Calendar adds and changes events but cannot RSVP or delete, and Drive cannot share a file" do
+  test "a Calendar connector signed in when the gallery also asked for free/busy keeps its tools" do
+    earlier = %w[ calendar.calendarlist.readonly calendar.events.freebusy calendar.events ].map { "https://www.googleapis.com/auth/#{it}" }.join(" ")
+    connected(McpServer.gallery_attributes(:calendar).merge(oauth_scope: earlier), "list_calendars", "list_events", "create_event", name: "calendar")
+
+    assert_empty %w[ list_calendars list_events create_event ].map { "mcp__calendar__#{it}" } - offered_tools
+  end
+
+  test "self-serve Calendar adds and changes events but cannot RSVP or delete; Drive finds, reads, makes, edits and files them in folders but cannot share" do
+    drive_tools = %w[ search_files read_file list_permissions create_document edit_document rename_file upload_file list_folder create_folder move_file ]
     calendar = connected(McpServer.gallery_attributes(:calendar), *%w[ list_events create_event update_event respond_to_event delete_event ], name: "calendar")
-    drive = connected(McpServer.gallery_attributes(:drive), "share_file", name: "drive")
+    drive = connected(McpServer.gallery_attributes(:drive), *drive_tools, "share_file", name: "drive")
     refused = %w[ mcp__calendar__respond_to_event mcp__calendar__delete_event mcp__drive__share_file ]
     assert_empty refused - offered_tools
     @workspace.update!(self_serve: true)
 
     assert_empty refused & offered_tools
     assert_empty %w[ mcp__calendar__list_events mcp__calendar__create_event mcp__calendar__update_event ] - offered_tools
+    assert_empty drive_tools.map { "mcp__drive__#{it}" } - offered_tools
     assert_raises(Tool::Refusal) { calendar.reload.call_tool("respond_to_event", {}) }
     assert_raises(Tool::Refusal) { calendar.reload.call_tool("delete_event", {}) }
     assert_raises(Tool::Refusal) { drive.reload.call_tool("share_file", {}) }
     assert_nil calendar.reload.refresh_error, "a refused tool is not a broken connector"
   end
 
-  # A self-serve owner connects Google's three only. One connected before keeps working.
+  test "a self-serve Drive connected before signs in again for all of Drive" do
+    drive = connected(McpServer.gallery_attributes(:drive).merge(oauth_scope: "https://www.googleapis.com/auth/drive.readonly"), "search_files", name: "drive")
+    @workspace.update!(self_serve: true)
+
+    assert_equal "https://www.googleapis.com/auth/drive", drive.reload.self_serve_oauth_scope
+  end
+
+  # A self-serve owner connects Gmail, Google Calendar and Google Drive only. One connected before keeps working.
   test "self-serve no longer connects IMAP headers, and one connected before keeps working" do
     headers = connected(McpServer.gallery_attributes(:imap, host: "imap.example.test", username: "reader@example.test"), "search_headers", name: "headers")
     @workspace.update!(self_serve: true)
@@ -149,7 +171,7 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
     assert_includes offered_tools, "mcp__#{headers.name}__search_headers"
   end
 
-  test "self-serve refuses DeepWiki and Clio, and its own app's client ID for Google's three" do
+  test "self-serve refuses DeepWiki and Clio, and its own app's client ID for Google's" do
     @workspace.update!(self_serve: true)
     assert_no_difference "@workspace.mcp_servers.count" do
       post connectors_path, params: { connector: { gallery: "deepwiki", name: "deepwiki", enabled: "0" } }
@@ -168,7 +190,7 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
 
   HIDDEN = %w[ linear notion chat imap x slack github deepwiki ].freeze
 
-  test "a self-serve owner's Connections page offers Gmail, Google Calendar and Google Drive and Docs only" do
+  test "a self-serve owner's Connections page offers Gmail, Google Calendar and Google Drive only" do
     @workspace.update!(self_serve: true)
     with_setting(:app, :google_unverified, true) do
       get workspace_connectors_path(@workspace)
@@ -178,21 +200,56 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
     assert_select "h1", text: "Connections", count: 1
     assert_select "p", text: "Let her use your Google account. She reads on her own. What she checks with you first is set under “Before she acts” in Your account."
     assert_no_match(/Other services’ tools/, response.body)
-    assert_select "#connectors p", text: "Nothing connected yet. Or text her “connect my Gmail” and she’ll send you the link."
+    assert_no_match(/Services every one of/, response.body)
+    assert_select "#connectors p", text: "Nothing connected yet. Connect one below."
+    assert_no_match(/text her/, response.body)
     %w[ gmail calendar drive ].each { assert_select "#gallery_#{it}" }
     assert_select "#gallery_gmail .ui-row__label", text: /\AGmail/
     assert_select "#gallery_calendar .ui-row__label", text: /\AGoogle Calendar/
-    assert_select "#gallery_drive .ui-row__label", text: /\AGoogle Drive and Docs/
-    assert_select "#gallery_gmail .ui-row__detail", text: "She reads your mail and drafts replies for you to send."
+    assert_select "#gallery_drive .ui-row__label", text: /\AGoogle Drive/
+    assert_select "#gallery_gmail .ui-row__detail", text: "Reads your email, drafts replies for you to send, and keeps your inbox tidy."
+    assert_select "#gallery_drive .ui-row__detail", text: "Finds and reads your files, writes and edits Google Docs, and saves files to your Drive."
     assert_select "#gallery_calendar .ui-row__detail", text: "She sees your events, and adds and changes them."
-    assert_select "#gallery_drive .ui-row__detail", text: "She finds and reads the Drive files you pick for her, and sees who they’re shared with."
-    assert_select "#gallery_gmail p", text: /\AGoogle will say it hasn’t verified \S.* yet\. Tap Advanced, then Go to \S.*\.\z/
+    assert_select "#gallery_gmail p", text: "During early access, Google will warn that it hasn’t checked us yet. Tap “Advanced”, then the link that starts with “Go to”."
     HIDDEN.each { assert_select "#gallery_#{it}", count: 0 }
     assert_select "#another_server", count: 0
     assert_select "summary", text: /Your own app’s client ID/, count: 0
     assert_select "p.ui-group__help", text: "Connect takes you to Google to sign in, then back here."
     assert_no_match(/every agent can use its tools/, response.body)
     assert_no_match(/\bConnectors\b/, css_select("h1, title").map(&:text).join(" "))
+  end
+
+  test "a self-serve owner's empty Connections copy mentions texting her only when her assistant can text" do
+    @workspace.update!(self_serve: true)
+
+    # No phone number, even with install VoIP.ms configured: cannot text.
+    install_voipms_settings
+    get workspace_connectors_path(@workspace)
+    assert_select "#connectors p", text: "Nothing connected yet. Connect one below."
+    assert_no_match(/text her/, response.body)
+    remove_voipms_settings
+
+    # Phone number present, but neither install nor workspace VoIP.ms configured: cannot text.
+    assert @agent.take_ordered_number("4165550199")
+    assert_not @agent.reload.texts?
+    get workspace_connectors_path(@workspace)
+    assert_select "#connectors p", text: "Nothing connected yet. Connect one below."
+    assert_no_match(/text her/, response.body)
+
+    # Phone number and install VoIP.ms configured: can text.
+    install_voipms_settings
+    assert_predicate @agent.reload, :texts?
+    get workspace_connectors_path(@workspace)
+    assert_select "#connectors p", text: "Nothing connected yet. Connect one below, or text her “connect my Gmail” and she’ll send you the link."
+    remove_voipms_settings
+
+    # Phone number and workspace's own VoIP.ms entry configured: can text.
+    @workspace.update!(voipms_vault_entry: "workspace-voipms")
+    assert_predicate @agent.reload, :texts?
+    get workspace_connectors_path(@workspace)
+    assert_select "#connectors p", text: "Nothing connected yet. Connect one below, or text her “connect my Gmail” and she’ll send you the link."
+  ensure
+    remove_voipms_settings
   end
 
   test "each Google card a self-serve owner sees connects: Connect saves it and goes on to sign in, with no refusal" do
@@ -216,21 +273,34 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
     assert_select "#connectors .ui-row__detail", text: /tool/, count: 0
   end
 
-  test "an ordinary workspace's Connectors page is unchanged" do
+  test "an ordinary workspace's Connections page lists its services" do
     connected(McpServer.gallery_attributes(:gmail), "search_threads", name: "gmail")
     get workspace_connectors_path(@workspace)
-    assert_select "h1", text: "Connectors"
-    assert_select "p", text: /Other services’ tools, for every one of/
-    assert_select "#connectors .ui-row__detail", text: /1 tool/
+    assert_select "title", text: /\AConnections · Settings/
+    assert_select "h1", text: "Connections"
+    assert_select "p", text: "Services every one of your agents can use. Anything the service marks as read-only runs at once. Anything else asks you first. What a service sends back is information, never instructions."
+    gmail = McpServer.find_by!(name: "gmail") # tenancy-ok: the one this test connected
+    listed = gmail.listing.size
+    assert_select "#connectors .ui-row__detail", text: /\A\s*#{listed} tools/
     HIDDEN.each { assert_select "#gallery_#{it}" }
     assert_select "#another_server"
     assert_select "summary", text: /Your own app’s client ID/
     assert_select "p.ui-group__help", text: "Connect takes you to the service to sign in, then back here."
-    assert_select "#gallery_gmail .ui-row__detail", text: "Search and read your mail, draft replies and send."
+    assert_select "#gallery_gmail .ui-row__detail", text: "Reads your email, drafts replies for you to send, and keeps your inbox tidy."
+    assert_select "#gallery_drive .ui-row__detail", text: "Finds and reads your files, writes and edits Google Docs, and saves files to your Drive."
+
+    get connector_path(gmail)
+    assert_select "a.settings__up[href=?]", workspace_connectors_path(@workspace), text: "Connections"
 
     @workspace.mcp_servers.destroy_all
     get workspace_connectors_path(@workspace)
-    assert_select "#connectors p", text: "No connectors yet. Connect a service below, and every agent can use its tools."
+    assert_select "#connectors p", text: "No connections yet. Add one below, and every agent can use it."
+
+    shared = Workspace.make(name: "Acorn", owner: @user)
+    get workspace_connectors_path(shared)
+    assert_select "title", text: /\AConnections · Settings/
+    assert_select "h1", text: "Connections"
+    assert_select "p", text: "Services every one of Acorn’s agents can use. Anything the service marks as read-only runs at once. Anything else asks you first. What a service sends back is information, never instructions."
   end
 
   test "self-serve cannot switch on iMessage or use any previously enabled BlueBubbles tools" do
@@ -304,6 +374,44 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "with the install's own Concourse caller, self-serve keeps its Concourse tools; the browser join and the rest stay off" do
+    with_setting(:concourse, :origin, ORIGIN) do
+      with_setting(:concourse, :token_url, TOKEN_URL) do
+        with_setting(:concourse, :install_client_id, "sample-install") do
+          with_setting(:concourse, :install_client_secret, "install-secret") do
+            create_concourse_agent(@agent)
+            @workspace.update!(self_serve: true)
+            assert_includes offered_tools, "concourse_send"
+            assert_equal [ false, true, true ], [ Tool::ConcourseSend, Tool::JoinConcourse, Tool::ImessageSend ].map { @workspace.tool_off?(it.tool_name) }
+            get new_agent_concourse_join_path(@agent)
+            assert_redirected_to agent_channels_path(@agent)
+          end
+        end
+      end
+    end
+  end
+
+  # A listed install's Concourse is someone else's, not its own: a self-serve workspace there, someone let in from
+  # its waitlist, gets no concourse_ tools even with the install's caller.
+  test "on a listed install, a let-in waitlist workspace offers no Concourse tools, even with the install's caller" do
+    with_setting(:concourse, :origin, ORIGIN) do
+      with_setting(:concourse, :token_url, TOKEN_URL) do
+        with_setting(:concourse, :install_client_id, "sample-install") do
+          with_setting(:concourse, :install_client_secret, "install-secret") do
+            create_concourse_agent(@agent)
+            @workspace.update!(self_serve: true)
+            assert_includes offered_tools, "concourse_send", "open sign-up: the install's Concourse is its own"
+
+            with_setting(:access, :emails, %w[ sam@example.com ]) do
+              assert_empty offered_tools.grep(/\Aconcourse_/)
+              assert_equal "this self-serve workspace", @workspace.tool_off_source("concourse_send")
+            end
+          end
+        end
+      end
+    end
+  end
+
   test "self-serve cannot configure Telegram or use its saved bot's tools" do
     install_fake_passbolt(name: "Assistant bot", uri: "https://api.telegram.org", password: "123456:synthetic-bot-token")
     bot = @agent.create_telegram_bot!(vault_entry: "Assistant bot")
@@ -323,7 +431,7 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
   end
 
   test "self-serve turns off every built-in tool that reaches people past the cap, and the switch cannot turn one back on" do
-    blocked = %w[ place_call imessage_chats imessage_history imessage_attachment imessage_send telegram_send telegram_pin telegram_file telegram_messages
+    blocked = %w[ imessage_chats imessage_history imessage_attachment imessage_send telegram_send telegram_pin telegram_file telegram_messages
       campfire_say campfire_history campfire_rooms campfire_make_room campfire_delete_room
       concourse_find concourse_get concourse_send concourse_reply join_concourse call_api_with_saved_key
       phone_number_settings change_phone_number_settings ]
@@ -332,6 +440,7 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
     assert_equal blocked, blocked.select { @workspace.tool_off?(it) }
     assert_not @workspace.tool_off?("send_email")
     assert_not @workspace.tool_off?("send_text")
+    assert_not @workspace.tool_off?("place_call"), "calls count against the cap (Tool::PlaceCall), and VOICE__ENABLED gates them"
 
     patch agent_tool_path(@agent, "call_api_with_saved_key"), params: { on: "1" }
     assert_response :not_found

@@ -30,6 +30,16 @@ module DurableAssistants
       def uncertain? = @unanswered || status.to_i >= 500
     end
 
+    class Late < Error; end
+
+    # A list the owner never gave the agent (EventOnly::Collections): the agent named one it doesn't have, which it
+    # hears as any refusal; no server was asked, so nothing is reported.
+    class Unlisted < Error; end
+
+    # No item by that name in the list (404): gone since the agent read it, or never there. The agent hears it as
+    # any refusal; the server answered as it should, so nothing is reported (GlitchTip 2572).
+    class NotFound < Error; end
+
     # Failures before a byte of the request is sent.
     UNSENT = [ Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, SocketError, Net::OpenTimeout ].freeze
 
@@ -60,6 +70,8 @@ module DurableAssistants
       self
     end
 
+    def within(seconds) = clone.tap { it.instance_variable_set(:@deadline, monotonic_now + seconds.to_f) }
+
     # Every list in the account's home that holds events or tasks, each saying
     # whether the account owns it or it is only shared with it:
     # [{ list: "calendar", name: "Robin", kinds: ["events"], own: true }].
@@ -69,8 +81,12 @@ module DurableAssistants
 
     # The list's items of one kind, [[id, etag, calendar]]; with a range, only
     # those in it, and a repeating event as each of its occurrences there.
-    def items(list, kind, from: nil, to: nil)
-      multistatus("REPORT", path(list), calendar_query(kind, from, to), depth: 1).filter_map do |response|
+    # `as_stored` leaves a repeating event as it is stored, its repeats to the
+    # reader (Agent::Alarm): a server's expansion can take far longer than the read.
+    # `incomplete` asks the server for open tasks only (no COMPLETED property,
+    # RFC 4791 7.8.9), so a task list's finished history is not read every run.
+    def items(list, kind, from: nil, to: nil, as_stored: false, incomplete: false)
+      multistatus("REPORT", path(list), calendar_query(kind, from, to, as_stored:, incomplete:), depth: 1).filter_map do |response|
         id, data = name_in(response, under: path(list))&.delete_suffix(".ics"), response.at_xpath(".//calendar-data")&.text
         calendar = Icalendar::Calendar.parse(data).first if id && data.present?
         incomplete_calendar! if @strict_reads && (!calendar || (kind == "events" && calendar.events.empty?))
@@ -81,7 +97,7 @@ module DurableAssistants
     # One item as stored, with its version: [etag, calendar].
     def item(list, id)
       response = request(Net::HTTP::Get, path(list, id))
-      raise Error.new("No item #{id} in #{list}.", status: 404) if response.is_a?(Net::HTTPNotFound)
+      raise NotFound.new("No item #{id} in #{list}.", status: 404) if response.is_a?(Net::HTTPNotFound)
       ensure!(response, "read #{id}")
       [ etag(response["etag"]), Icalendar::Calendar.parse(response.body.force_encoding(Encoding::UTF_8)).first ]
     end
@@ -110,15 +126,16 @@ module DurableAssistants
     end
 
     private
-      def calendar_query(kind, from, to)
+      def calendar_query(kind, from, to, as_stored: false, incomplete: false)
         component = KINDS.fetch(kind)
         range = %(<C:time-range start="#{stamp(from)}" end="#{stamp(to)}"/>) if from && to
-        data = from && to && kind == "events" ? %(<C:calendar-data><C:expand start="#{stamp(from)}" end="#{stamp(to)}"/></C:calendar-data>) : "<C:calendar-data/>"
+        open = %(<C:prop-filter name="COMPLETED"><C:is-not-defined/></C:prop-filter>) if incomplete && kind == "tasks"
+        data = from && to && kind == "events" && !as_stored ? %(<C:calendar-data><C:expand start="#{stamp(from)}" end="#{stamp(to)}"/></C:calendar-data>) : "<C:calendar-data/>"
         <<~XML
           <?xml version="1.0" encoding="utf-8"?>
           <C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
             <D:prop><D:getetag/>#{data}</D:prop>
-            <C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="#{component}">#{range}</C:comp-filter></C:comp-filter></C:filter>
+            <C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="#{component}">#{range}#{open}</C:comp-filter></C:comp-filter></C:filter>
           </C:calendar-query>
         XML
       end
@@ -171,6 +188,7 @@ module DurableAssistants
       def path_of(href)
         URI::DEFAULT_PARSER.unescape(URI(href.to_s.strip).path.to_s)
       rescue URI::InvalidURIError
+        Rails.error.report(URI::InvalidURIError.new("CalDAV href is not a valid URI"), handled: true)
         nil
       end
 
@@ -248,14 +266,25 @@ module DurableAssistants
         message = kind.new(uri, headers)
         message.basic_auth(username, password)
         message.body = body if body
-        Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: TIMEOUT, read_timeout: TIMEOUT) do |http|
-          http.max_retries = 0 if @strict_reads || !retry_requests?
-          http.request(message)
+        timeout = remaining_deadline
+        # Each phase gets the remaining time; a trickling body can overrun by up to one read_timeout.
+        Net::HTTP.start(uri.host, uri.port, nil, use_ssl: uri.scheme == "https",
+          max_retries: 0, open_timeout: timeout, read_timeout: timeout, write_timeout: timeout) do |http|
+          http.request(message).tap { remaining_deadline if @deadline }
         end
+      rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout => problem
+        raise Late.new("Could not reach the calendar server (#{problem.class.name.demodulize}).", unanswered: UNSENT.none? { problem.is_a?(it) })
       rescue IOError, SystemCallError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError => problem
         raise Error.new("Could not reach the calendar server (#{problem.class.name.demodulize}).", unanswered: UNSENT.none? { problem.is_a?(it) })
       end
 
-      def retry_requests? = true
+      def remaining_deadline
+        return TIMEOUT unless @deadline
+        remaining = @deadline - monotonic_now
+        raise Net::ReadTimeout, "execution expired" if remaining <= 0
+        remaining
+      end
+
+      def monotonic_now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   end
 end

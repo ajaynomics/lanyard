@@ -1,0 +1,12 @@
+/* Setup's steps (setups/_steps): the count, then a short list; done ones ticked, this one bold. */
+@layer app {
+  .setup__progress { margin-block-end: 1.5rem; }
+  /* Above a code box's panel (setups/code, setups/waiting): as wide as it, and in line with it (handle.css). */
+  .setup__progress:has(+ .handle) { box-sizing: border-box; width: min(56rem, 100% - 2rem); margin: 4vh auto -2vh; }
+  .setup__progress:has(+ .handle:not(:has(.handle__form))) { max-width: 32rem; }
+  .setup__count { margin: 0 0 .5rem; font-size: .875rem; color: var(--muted-foreground); }
+  .setup__steps { display: flex; flex-wrap: wrap; gap: .25rem 1rem; margin: 0; padding: 0; list-style: none; font-size: .875rem; }
+  .setup__steps li { color: var(--muted-foreground); }
+  .setup__steps li[data-done]::before { content: "✓ "; }
+  .setup__steps li[aria-current="step"] { color: inherit; font-weight: 600; }
+}

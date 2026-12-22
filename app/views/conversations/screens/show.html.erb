@@ -1,3 +1,4 @@
+<% turbo_exempts_page_from_cache %>
 <% content_for :title, "Screen of #{@conversation}" %>
 <% content_for :head, stylesheet_link_tag("screen") %>
 <% content_for :back, link_to(@conversation.to_s, @conversation, class: "app-header__back", data: { up: true }) %>

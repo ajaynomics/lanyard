@@ -20,7 +20,9 @@ class PhoneNumberOrder < ApplicationRecord
 
   encrypts_content :number
 
-  enum :state, %w[ ordering ordered failed unknown spare ].index_by(&:itself)
+  # Released: a spare taken out of the pool for good by hand (phone_pool:release), such as a call box's line. Kept,
+  # never handed out (take_spare reads only spares); still billed, so it still counts toward the cap (held).
+  enum :state, %w[ ordering ordered failed unknown spare released ].index_by(&:itself)
 
   # Off until switched on, with a cap above 0 and somewhere for calls to go.
   def self.on?
@@ -61,14 +63,18 @@ class PhoneNumberOrder < ApplicationRecord
     # own may still be the starter's.
     place = nil unless place&.canadian?
     place ||= Place.of(agent&.user)
-    number = Search.new(voipms, place, random).number
-    return Rails.logger.info("#{label(agent)}: no phone number was ordered; no number was found") unless number
+    search = Search.new(voipms, place, random)
+    number = search.number
+    unless number
+      return give_up_before_order(agent, search.last_error, reason: "could not search voip.ms for numbers") if search.last_error
+      return Rails.logger.info("#{label(agent)}: no phone number was ordered; no number was found")
+    end
 
     # Read last, just before buying: what the account holds right now.
     begin
       held = held(voipms)
     rescue DurableAssistants::Voipms::Error => error
-      return Rails.logger.warn("#{label(agent)}: no phone number was ordered; could not read the voip.ms account's numbers (#{error.message})")
+      return give_up_before_order(agent, error, reason: "could not read the voip.ms account's numbers")
     end
     if held >= (cap = setting(:order_cap).to_i)
       return Rails.logger.info("#{label(agent)}: no phone number was ordered; the cap of #{cap} numbers held is reached (#{held})")
@@ -88,6 +94,20 @@ class PhoneNumberOrder < ApplicationRecord
 
   def self.label(agent) = agent ? "Agent #{agent.id}" : "The phone pool"
 
+  def self.give_up_before_order(agent, error, reason:)
+    Rails.logger.error("#{label(agent)}: no phone number was ordered; #{reason} (#{error.message})")
+    Rails.error.report(error, handled: true, severity: :error, context: { agent: agent&.id })
+    notify_no_number(agent)
+  end
+
+  def self.notify_no_number(agent)
+    agent&.workspace&.members&.each do |member|
+      Push.deliver member, kind: "error", agent: agent, title: "#{agent.name} has no phone number yet",
+        body: "We couldn't finish getting #{agent.name} a phone number. We're looking into it.",
+        url: Rails.application.routes.url_helpers.root_path, tag: "phone-number-#{agent.id}"
+    end
+  end
+
   SPARE_PLACE = Place.new(country: "CA")
 
   # One spare kept (PhoneNumberOrderJob): one bought if there is none. A
@@ -106,18 +126,44 @@ class PhoneNumberOrder < ApplicationRecord
   # number, or nil with none left. One update takes it, matching only a spare
   # still unassigned, so two sign-ups never share one; nil too for an agent
   # whose own order is under way, which the unique index refuses. A savepoint
-  # keeps the caller's transaction. One in the province of the person's street
-  # address (Place.from_address) comes first, else the oldest.
+  # keeps the caller's transaction. One with the area code of the person's
+  # cell comes first, then one in its province (Place.from_mobile), else the oldest.
   def self.take_spare(agent)
-    local = Place::AREA_CODES.fetch(Place.from_address(agent.user&.address)&.region, [])
-    spare.order(:id).partition { it.number.first(3).in?(local) }.flatten.map(&:id).each do |id| # tenancy-ok: the install's spares
-      taken = transaction(requires_new: true) { spare.where(id:).update_all(agent_id: agent.id, state: "ordered", updated_at: Time.current) } # tenancy-ok: the install's spares
-      return find(id).number if taken == 1
+    cell = Place.from_mobile(ApprovalPhone.where(user_id: agent.user_id).pick(:number)) # tenancy-ok: the agent's own person's cell
+    province = Place::AREA_CODES.fetch(cell&.region, [])
+    nearness = ->(number) { if number.first(3) == cell&.area_code then 0 elsif province.include?(number.first(3)) then 1 else 2 end }
+    spare.order(:id).pluck(:id, :number).group_by { nearness.(it.last) }.sort.flat_map { it.last.map(&:first) }.each do |id| # tenancy-ok: the install's spares
+      taken = transaction(requires_new: true) do
+        spare.where(id:).update_all(agent_id: agent.id, state: "ordered", updated_at: Time.current) == 1 && find(id).tap { it.hand_stops_to(agent) } # tenancy-ok: the install's spares
+      end
+      return taken.number if taken
     end
     nil
   rescue ActiveRecord::RecordNotUnique
     Rails.logger.info("Agent #{agent.id}: takes no spare; it has a number ordered already")
     nil
+  end
+
+  # A spare an admin gave an agent by hand (Agent#take_number_by_hand) is
+  # spare no more, so take_spare never gives it out again; still held, it
+  # still counts against the cap. Its STOP list goes to the agent.
+  def self.taken_by_hand(number, agent)
+    transaction { spare_with(number)&.tap { it.update!(state: "ordered") }&.hand_stops_to(agent) }
+  end
+
+  # The spare with `number`. Numbers are sealed, so they are read, not queried.
+  def self.spare_with(number) = spare.find { it.number == number } # tenancy-ok: the install's spares
+
+  # Who texted STOP to this number while it was a spare, or before, while an
+  # agent who has gone had it (Agent#texts_stopped?). The agent who takes it
+  # next takes the list (hand_stops_to), so only one record ever holds it.
+  def texts_stopped?(recipient) = texts_stopped.include?(recipient)
+  def stop_texts(recipient) = with_lock { !texts_stopped?(recipient) && update!(texts_stopped: texts_stopped + [ recipient ]) }
+  def start_texts(recipient) = with_lock { texts_stopped?(recipient) && update!(texts_stopped: texts_stopped - [ recipient ]) }
+
+  def hand_stops_to(agent)
+    agent.update!(texts_stopped: agent.texts_stopped | texts_stopped)
+    update!(texts_stopped: [])
   end
 
   # Why `number`, named to adopt as a spare (phone_pool:adopt), can't be:
@@ -130,8 +176,29 @@ class PhoneNumberOrder < ApplicationRecord
     end
   end
 
-  # Numbers ordering holds: any order that didn't fail, an unknown one
-  # included, whose number the account still has, or that was made within
+  # Why `number`, named to release (phone_pool:release), can't be: an agent's,
+  # as an order's or as its own number, or no spare here. nil when it can.
+  def self.unreleasable(number)
+    if Agent.exists?(phone_number: number) || all.any? { it.agent_id && it.number == number } then "an agent's number" # tenancy-ok: a number belongs to one agent install-wide; the install's orders
+    elsif !spare_with(number) then "not a spare here"
+    end
+  end
+
+  # Takes the spares with `numbers` out of the pool for good, each row kept with
+  # `detail` (who, when, why), all in one transaction: one no longer spare by
+  # then undoes the rest, loudly.
+  def self.release(numbers, detail:)
+    transaction do
+      numbers.each do |number|
+        id = spare_with(number)&.id
+        next if id && spare.where(id:).update_all(state: "released", detail:, updated_at: Time.current) == 1 # tenancy-ok: the install's spares
+        raise ArgumentError, "#{number} is no longer a spare; nothing was released"
+      end
+    end
+  end
+
+  # Numbers ordering holds: any order that didn't fail, an unknown or released
+  # one included, whose number the account still has, or that was made within
   # LISTED_WITHIN, as the account may not list it yet. The cap holds money.
   LISTED_WITHIN = 1.day
 
@@ -161,7 +228,7 @@ class PhoneNumberOrder < ApplicationRecord
       return Rails.logger.warn("#{label}: no phone number was ordered (#{error.message}); " \
         "#{failed? ? "voip.ms refused it" : "check the voip.ms account, which may have it; it is settled from there in #{SETTLE_WAIT.inspect}"}")
     end
-    finish(voipms)
+    finish(voipms, schedule_settle: true)
   end
 
   # A buy that timed out may still have bought the number. Settled a minute
@@ -179,32 +246,32 @@ class PhoneNumberOrder < ApplicationRecord
     finish(voipms)
   end
 
-  # Never settled: failed, and the person and an admin are told.
+  # Never settled: failed unless already held without SMS (stays unknown so held() counts it), and the person and an admin are told.
   def give_up(error)
     return unless unknown?
 
-    update!(state: "failed", detail: error.message)
+    update!(state: error.is_a?(NotSettled) ? "failed" : "unknown", detail: error.message)
     Rails.logger.error("#{label}: its phone number order was never settled (#{error.message})")
     Rails.error.report NotSettled.new("A phone number order was never settled"), handled: true, severity: :error,
       context: { phone_number_order: id, agent: agent_id }
-    agent&.workspace&.members&.each do |member|
-      Push.deliver member, kind: "error", agent: agent, title: "#{agent.name} has no phone number yet",
-        body: "We couldn't finish getting #{agent.name} a phone number. We're looking into it.",
-        url: Rails.application.routes.url_helpers.root_path, tag: "phone-number-#{agent.id}"
-    end
+    self.class.notify_no_number(agent)
   end
 
   private
     def label = self.class.label(agent)
 
-    def finish(voipms)
-      update!(state: agent ? "ordered" : "spare")
-
+    def finish(voipms, schedule_settle: false)
       begin
         voipms.enable_sms(number, callback: self.class.sms_callback)
       rescue DurableAssistants::Voipms::Error => error
-        Rails.logger.warn("#{label}: its ordered number's texts are not on (#{error.message})")
+        update!(state: "unknown", detail: error.message)
+        Rails.logger.error("#{label}: its ordered number's texts are not on (#{error.message})")
+        Rails.error.report(error, handled: true, severity: :error, context: { phone_number_order: id, agent: agent_id })
+        PhoneNumberOrderSettleJob.set(wait: SETTLE_WAIT).perform_later(self) if schedule_settle && agent
+        raise
       end
+
+      update!(state: agent ? "ordered" : "spare", detail: nil)
       Rails.logger.warn("#{label}: its ordered number went to another agent") unless agent.nil? || agent.take_ordered_number(number)
     end
 end

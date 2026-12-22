@@ -40,27 +40,29 @@ function exportedMessage(message) {
 // entries: the store's entry records, oldest first, an iterable or an async
 // one. Yields the file's lines as objects, so a long history streams. The
 // header's time is the first message's, so entries are held only until one
-// with a time arrives, normally the first.
-export async function* sessionFile(entries, { id, title, instructions, model, now = Date.now() }) {
+// with a time arrives, normally the first. `state` carries where the file got
+// to (the header's time, the last line, which line each entry became), so a
+// later call with only the entries after it goes on the same file.
+export async function* sessionFile(entries, { id, title, instructions, model, now = Date.now() }, state = {}) {
   const held = [];
-  let first;
   const iterator = entries[Symbol.asyncIterator]?.() ?? entries[Symbol.iterator]();
-  while (first === undefined) {
-    const { value: entry, done } = await iterator.next();
-    if (done) break;
-    held.push(entry);
-    first = (entry.model ?? []).find(message => Number.isFinite(message.timestamp))?.timestamp;
+  const line = (fields, ms = state.first) => { const made = { ...fields, parentId: state.parentId, timestamp: iso(ms) }; state.parentId = fields.id; return made; };
+  if (!state.placed) {
+    let first;
+    while (first === undefined) {
+      const { value: entry, done } = await iterator.next();
+      if (done) break;
+      held.push(entry);
+      first = (entry.model ?? []).find(message => Number.isFinite(message.timestamp))?.timestamp;
+    }
+    // Which line each entry became, to find a summary's first kept entry.
+    Object.assign(state, { first: first ?? now, parentId: null, placed: [], tokens: 0 });
+    yield { type: 'session', version: SESSION_VERSION, id, timestamp: iso(state.first), cwd: SESSION_CWD };
+    if (title) yield line({ type: 'session_info', id: 's0000001', name: title });
+    if (instructions) yield line({ type: 'message', id: 's0000002', message: { role: 'system', content: instructions, timestamp: state.first } });
+    if (model) yield line({ type: 'model_change', id: 's0000003', provider: model.provider, modelId: model.modelId });
   }
-  first ??= now;
-  yield { type: 'session', version: SESSION_VERSION, id, timestamp: iso(first), cwd: SESSION_CWD };
-  let parentId = null;
-  const line = (fields, ms = first) => { const made = { ...fields, parentId, timestamp: iso(ms) }; parentId = fields.id; return made; };
-  if (title) yield line({ type: 'session_info', id: 's0000001', name: title });
-  if (instructions) yield line({ type: 'message', id: 's0000002', message: { role: 'system', content: instructions, timestamp: first } });
-  if (model) yield line({ type: 'model_change', id: 's0000003', provider: model.provider, modelId: model.modelId });
-  // Which line each entry became, to find a summary's first kept entry.
-  const placed = [];
-  let tokens = 0;
+  const { first, placed } = state;
   const rest = { [Symbol.asyncIterator]: () => iterator };
   for (const source of [held, rest]) for await (const entry of source) {
     const messages = entry.model ?? [];
@@ -69,7 +71,7 @@ export async function* sessionFile(entries, { id, title, instructions, model, no
       const kept = placed.find(row => row.entryId >= entry.head)?.lineId ?? lineId(entry, 0);
       // pi drops system messages before a summary from the model's context, so
       // the summary carries the instructions forward as its checkpoint.
-      yield line({ type: 'compaction', id: lineId(entry, 0), summary: SUMMARY.exec(text)?.[1] ?? text, firstKeptEntryId: kept, tokensBefore: tokens,
+      yield line({ type: 'compaction', id: lineId(entry, 0), summary: SUMMARY.exec(text)?.[1] ?? text, firstKeptEntryId: kept, tokensBefore: state.tokens,
         ...(instructions ? { systemMessage: { role: 'system', content: instructions, timestamp: first } } : {}) }, messages[0]?.timestamp ?? first);
       placed.push({ entryId: entry.id, lineId: lineId(entry, 0) });
       continue;
@@ -79,7 +81,7 @@ export async function* sessionFile(entries, { id, title, instructions, model, no
     for (const [index, message] of messages.entries()) {
       yield line({ type: 'message', id: lineId(entry, index), message: exportedMessage(message) }, message.timestamp ?? first);
       if (index === 0) placed.push({ entryId: entry.id, lineId: lineId(entry, 0) });
-      if (message.role === 'assistant' && message.usage?.totalTokens) tokens = message.usage.totalTokens;
+      if (message.role === 'assistant' && message.usage?.totalTokens) state.tokens = message.usage.totalTokens;
     }
   }
 }

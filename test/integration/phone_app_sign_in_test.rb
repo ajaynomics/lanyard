@@ -24,6 +24,17 @@ class PhoneAppSignInTest < ActionDispatch::IntegrationTest
     Rails.cache = @cache
   end
 
+  # The app has no sign-up of its own: someone new who signs in there meets the card in its web view, as in a browser.
+  test "someone new who signs in through the app lands on the sign-up card" do
+    with_setting(:app, :sign_up_card, true) do
+      app = open_session
+      code = sign_in_in_the_sheet
+      app.post native_sign_in_path, params: { code: code, code_verifier: VERIFIER }, headers: { "User-Agent" => APP_UA }
+      app.get root_path, headers: { "User-Agent" => APP_UA }
+      app.assert_redirected_to edit_sign_up_path
+    end
+  end
+
   test "the sheet signs in at the provider and hands the app a code, and the app's web view gets the session" do
     app = open_session
     app.get root_path
@@ -61,6 +72,44 @@ class PhoneAppSignInTest < ActionDispatch::IntegrationTest
     app.delete sign_out_path
     app.get root_path
     app.assert_redirected_to sign_in_path
+  end
+
+  # The provider's session is the sheet's, kept in Safari's cookies, which the app's web view cannot reach. Its sign-out
+  # is a Turbo submit that cannot follow a redirect to another site, and only a submit that succeeds tells the app to
+  # forget its cookies and start its tabs afresh (native/session_controller). So the app is told, not sent to the provider.
+  test "signing out in the app's web view after the sheet's sign-in starts the app afresh, not at the provider" do
+    app = open_session
+    app.post native_sign_in_path, params: { code: sign_in_in_the_sheet, code_verifier: VERIFIER }
+    app.assert_redirected_to root_path
+
+    app.delete sign_out_path(phone: "forget"), headers: { "User-Agent" => APP_UA }
+    app.assert_redirected_to app.turbo_resume_historical_location_url
+    app.get root_path, headers: { "User-Agent" => APP_UA }
+    app.assert_response :unauthorized
+  end
+
+  # So the app ends the provider's session where it is kept: once signed out here, it opens the sheet at
+  # /native_sign_out/new (ios/Phone/NativeSignIn.swift, signOut). The sheet holds no ID token, so it names
+  # this app's client, and the provider sends it back here, which hands it back to the app.
+  test "the sheet the app opens once signed out ends the provider's session and comes back to the app" do
+    get new_native_sign_out_path
+    assert_equal "no-referrer", response.headers["Referrer-Policy"]
+    issuer = Rails.application.config.x.oidc.issuer
+    assert response.location.start_with?("#{issuer}/oauth/logout?"), "on to the provider's logout, not #{response.location}"
+    asked = Rack::Utils.parse_query(URI(response.location).query)
+    assert_equal Rails.application.config.x.oidc.client_id, asked["client_id"]
+    assert_equal native_sign_out_url, asked["post_logout_redirect_uri"]
+    assert_nil asked["id_token_hint"], "the sheet holds no ID token, and needs none"
+
+    get native_sign_out_path
+    assert_equal "no-referrer", response.headers["Referrer-Policy"]
+    assert_equal "#{NativeSignIn.scheme}://signed-out", response.location
+  end
+
+  test "when the provider can't be reached, the sheet comes straight back to the app" do
+    stub_request(:get, %r{/\.well-known/openid-configuration\z}).to_timeout
+    get new_native_sign_out_path
+    assert_equal "#{NativeSignIn.scheme}://signed-out", response.location
   end
 
   test "the app's session ends at its sign-out: the cookies from before sign it in no more" do

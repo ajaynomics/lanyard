@@ -97,7 +97,15 @@ class Agent::VoiceCall::Report < ApplicationRecord
     if recover
       with_lock { update!(settled_at: Time.current) unless settled_at || (claimed_at && claimed_at > WINDOW.ago) }
     elsif claim
-      settle(summarize)
+      begin
+        settle(summarize)
+      rescue DurableAssistants::PiDurable::Client::Error
+        # Clearing claimed_at lets VoiceCallReportJob's retry_on retry summarize.
+        # Each retry schedules another recovery job; duplicates are harmless because
+        # the first to publish sets posted_at and later ones return early.
+        with_lock { update!(claimed_at: nil) if claimed_at && !settled_at }
+        raise
+      end
     end
     return if posted_at || !settled_at
     return unless (conversation = own_conversation)
@@ -109,7 +117,7 @@ class Agent::VoiceCall::Report < ApplicationRecord
     else
       UNAVAILABLE
     end
-    notice = Conversation.received(Conversation.masked(result), from: Agent::VoiceCall::FROM, via: Agent::VoiceCall::VIA, answer: nil, sent_at: captured_at)
+    notice = Conversation.received(result, from: Agent::VoiceCall::FROM, via: Agent::VoiceCall::VIA, answer: nil, sent_at: captured_at)
     client.post_phone_report(conversation.access, conversation.durable_id, request_id:, content: notice)
     update!(posted_at: Time.current)
     conversation.pull
@@ -140,7 +148,7 @@ class Agent::VoiceCall::Report < ApplicationRecord
     def summarize
       conversation = own_conversation
       return unless conversation && may_summarize?(conversation)
-      words = Conversation.masked(transcript)
+      words = transcript
       return unless words.present? && words.bytesize <= LIMIT
 
       conversation.admit!
@@ -151,7 +159,9 @@ class Agent::VoiceCall::Report < ApplicationRecord
       return unless result.is_a?(String)
       cleaned = result.gsub(/[[:cntrl:]]/, " ").squish
       cleaned.truncate(SUMMARY_LIMIT).presence unless cleaned == words.squish
-    rescue DurableAssistants::PiDurable::Client::Error, Conversation::Mismatch, ActiveRecord::Encryption::Errors::Decryption
+    rescue Conversation::Mismatch, ActiveRecord::Encryption::Errors::Decryption => error
+      Rails.logger.warn("Voice call report #{id} not summarized: #{error.class.name}")
+      Rails.error.report(error, handled: true, context: { voice_call_report_id: id })
       nil
     end
 

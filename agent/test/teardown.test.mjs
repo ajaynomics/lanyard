@@ -17,6 +17,7 @@ import { CHROMIUM, pause } from './real-browser.mjs';
 
 const AGENT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const HARNESS = pathToFileURL(join(AGENT, 'test', 'real-browser.mjs')).href;
+const WAIT_FOR = pathToFileURL(join(AGENT, 'test', 'wait-for.mjs')).href;
 const { scripts } = JSON.parse(readFileSync(join(AGENT, 'package.json'), 'utf8'));
 
 // What `npm test` runs, for one file instead of the suite.
@@ -26,8 +27,10 @@ const npmTest = (file, flags = []) => {
   return [...args, ...flags, file];
 };
 
+const PROC_GONE = new Set(['ENOENT', 'ESRCH', 'EACCES']);
 const running = folder => readdirSync('/proc').filter(pid => /^\d+$/.test(pid)).filter(pid => {
-  try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(folder); } catch { return false; }
+  try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(folder); }
+  catch (error) { if (PROC_GONE.has(error.code)) return false; throw error; }
 });
 
 async function run(t, body, flags) {
@@ -36,7 +39,15 @@ async function run(t, body, flags) {
   const folder = await mkdtemp(join(tmpdir(), 'td-'));
   t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const file = join(folder, 'deliberately-failing.test.mjs');
-  await writeFile(file, `import test from 'node:test';\nimport { screen, pause } from '${HARNESS}';\n${body}\n`);
+  await writeFile(file, [
+    `import test from 'node:test';`,
+    `import { readdirSync, readFileSync } from 'node:fs';`,
+    `import { screen } from '${HARNESS}';`,
+    `import { waitFor } from '${WAIT_FOR}';`,
+    `const PROC_GONE = new Set(${JSON.stringify([...PROC_GONE])});`,
+    `const running = ${running};`,
+    body,
+  ].join('\n') + '\n');
   const started = performance.now();
   const deadline = started + 45_000;
   const child = spawn(process.execPath, npmTest(file, flags), { cwd: AGENT, stdio: ['ignore', 'pipe', 'pipe'],
@@ -45,7 +56,7 @@ async function run(t, body, flags) {
   child.stdout.on('data', chunk => { said += chunk; });
   child.stderr.on('data', chunk => { said += chunk; });
   const bound = setTimeout(() => child.kill('SIGKILL'), deadline - performance.now());
-  t.after(() => { clearTimeout(bound); for (const pid of running(folder)) try { process.kill(Number(pid), 'SIGKILL'); } catch {} });
+  t.after(() => { clearTimeout(bound); for (const pid of running(folder)) try { process.kill(Number(pid), 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; } });
   const code = await new Promise(resolve => child.on('close', code => resolve(code)));
   clearTimeout(bound);
   const seconds = (performance.now() - started) / 1000;
@@ -61,15 +72,16 @@ async function run(t, body, flags) {
     try {
       const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
       return cmdline.includes(folder) ? `${pid}: ${cmdline.replaceAll('\0', ' ').trim()}` : pid;
-    } catch { return pid; }
+    } catch (error) { if (PROC_GONE.has(error.code)) return pid; throw error; }
   }), said };
 }
 
 test('a real-browser test that throws, with a second browser a guest started, leaves no Chromium and fails the run promptly', async t => {
   const { code, seconds, left, said } = await run(t, `test('throws after starting the screen and a guest browser', async t => {
   const browser = await screen(t);
-  browser.api.env.exec(['chromium', '--headless=new', '--no-sandbox', '--user-data-dir=' + browser.home + '/guest-profile', 'about:blank'], {});
-  await pause(1500);
+  const guestProfile = browser.home + '/guest-profile';
+  browser.api.env.exec(['chromium', '--headless=new', '--no-sandbox', '--user-data-dir=' + guestProfile, 'about:blank'], {});
+  await waitFor(() => running(guestProfile).length > 0, 5000, 'guest Chromium did not start for ' + guestProfile, 50);
   throw new Error('deliberately failing');
 });`);
   assert.ok(seconds < 30, `the run ended within 30 s, not ${seconds} s:\n${said}`);

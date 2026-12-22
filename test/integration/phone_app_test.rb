@@ -24,6 +24,47 @@ class PhoneAppTest < ActionDispatch::IntegrationTest
   end
   teardown { remove_sidecar_settings }
 
+  # Where the site's pages are on, a signed-out browser sees its home page at "/"; the app there got that page
+  # too (200), so no sign-in sheet opened. The app's first tab asks for its list, which needs a sign-in.
+  test "signed out, with marketing pages on, an app request to / gets 401 and no session cookie" do
+    delete sign_out_path
+    assert_equal 0, Session.count
+
+    with_setting(:app, :marketing_pages, true) do
+      get "/", headers: APP
+      assert_response :unauthorized
+      assert_empty response.body
+      assert cookies[:session_id].blank?
+      assert_not_includes Array(response.headers["Set-Cookie"]).join, "session_id="
+      assert_equal 0, Session.count
+    end
+  end
+
+  test "signed in, with marketing pages on, an app request to / gets the list" do
+    with_setting(:app, :marketing_pages, true) { get "/", headers: APP }
+    assert_response :success
+    assert_select "html[data-native-app]"
+    assert_select "h1", text: "Agents"
+  end
+
+  test "signed out, a forged app User-Agent at / with marketing pages on gets 401 and nothing more" do
+    delete sign_out_path
+    assert_equal 0, Session.count
+
+    with_setting(:app, :marketing_pages, true) do
+      [
+        { "User-Agent" => "Mozilla/5.0 Hotwire Native" },
+        { "User-Agent" => "Turbo Native Android", "X-Forwarded-User" => "alice@example.com", "Cookie" => "session_id=forged-token" }
+      ].each do |headers|
+        get "/", headers: headers
+        assert_response :unauthorized
+        assert_empty response.body
+        assert cookies[:session_id].blank?
+        assert_equal 0, Session.count
+      end
+    end
+  end
+
   test "in the app a page has no header, back link or sign-out of the web's, and its title is its own name alone" do
     get settings_account_path, headers: APP
     assert_response :success
@@ -176,8 +217,10 @@ class PhoneAppTest < ActionDispatch::IntegrationTest
   # Review, 2026-11-16: two cards from one agent read the same, "Allow forget note?". Each row now says which call,
   # by its first detail, as the Watch's list does (Invocation::Card).
   test "two cards with one title are told apart in Needs you by what each would do" do
-    waiting("forget_note", { "key" => "trip" })
-    waiting("forget_note", { "key" => "boat" }, call_id: "toolu_2")
+    @agent.memory_lines.remember("trip", "Pack charger")
+    @agent.memory_lines.remember("boat", "Check fuel")
+    waiting("forget_note", { "key" => "trip" }).tap(&:fetch_preview)
+    waiting("forget_note", { "key" => "boat" }, call_id: "toolu_2").tap(&:fetch_preview)
 
     get approvals_path, headers: APP
     assert_select "#approvals .conversation-row__preview", text: "Allow forget note? · trip"
@@ -268,7 +311,7 @@ class PhoneAppTest < ActionDispatch::IntegrationTest
   test "a browser's Sign out leaves the Watch alone, as before" do
     watch = @user.watches.create!(name: "Robin's Watch")
     delete sign_out_path
-    assert_redirected_to sign_in_path
+    assert_redirected_to %r{\A#{Regexp.escape(Rails.application.config.x.oidc.issuer)}/oauth/logout\?}, "on to the provider, to end its session too"
     assert_nil watch.reload.revoked_at
   end
 

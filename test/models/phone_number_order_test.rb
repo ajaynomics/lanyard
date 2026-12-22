@@ -1,4 +1,5 @@
 require "test_helper"
+require_relative "../test_helpers/push_test_helper"
 require_relative "../test_helpers/voipms_test_helper"
 
 # A new self-serve agent whose pool has no number left gets one ordered: near
@@ -7,6 +8,7 @@ require_relative "../test_helpers/voipms_test_helper"
 # reaches the network.
 class PhoneNumberOrderTest < ActiveSupport::TestCase
   include ActiveJob::TestHelper
+  include PushTestHelper
   include VoipmsTestHelper
 
   # voip.ms as the order sees it: the answers it gives, and what it was asked.
@@ -73,7 +75,7 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
     @workspace = @owner.personal_workspace
     @workspace.update!(self_serve: true)
     # Signed up with a mobile given (Agent#ready_for_number?), as each self-serve person here is.
-    ApprovalPhone.hold(@owner, "6045550199", agent: User.create!(oidc_sub: "holder", email: "holder@example.com").start_agent("Holder"))
+    ApprovalPhone.hold(@owner, "6045550199", agent: User.create!(oidc_sub: "holder", email: "holder@example.com").start_agent("Holder"), text_consent: true)
     @voipms = FakeVoipms.new
   end
 
@@ -127,7 +129,7 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
     install_voipms_settings
     texts = stub_voipms
     agent = unnumbered_agent
-    ApprovalPhone.hold(@owner, "6045550199", agent: agent)
+    ApprovalPhone.hold(@owner, "6045550199", agent: agent, text_consent: true)
     @voipms.rate_centers[[ "CA", "ON" ]] = [ "Toronto" ]
     @voipms.numbers[[ "CA", "ON", "Toronto" ]] = [ number("4165550100") ]
 
@@ -212,54 +214,6 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
     assert_nil PhoneNumberOrder::Place.from_time_zone(nil)
   end
 
-  test "a street address's postal code names its province's zone by its first letter, whatever its case or spacing" do
-    {
-      "100 Granville St, Vancouver V6C 1T2" => "America/Vancouver", "8 Ave SW, Calgary t2p1j9" => "America/Edmonton",
-      "Regina S4P 3Y2" => "America/Regina", "Winnipeg R3C 4T3" => "America/Winnipeg", "Toronto M5V 3L9" => "America/Toronto",
-      "Ottawa K1A 0B1" => "America/Toronto", "Thunder Bay P7B 6E2" => "America/Toronto", "Montreal H2Y 1C6" => "America/Montreal",
-      "Moncton E1C 4M3" => "America/Moncton", "Halifax B3H 1A1" => "America/Halifax", "Charlottetown C1A 1A1" => "America/Halifax",
-      "St. John's A1C 5M2" => "America/St_Johns", "Whitehorse Y1A 1A1" => "America/Whitehorse",
-      "Yellowknife X1A 2L9" => "America/Edmonton", "Iqaluit X0A 0H0" => "America/Iqaluit"
-    }.each do |address, zone|
-      assert_equal zone, PhoneNumberOrder::Place.address_time_zone(address), address
-    end
-  end
-
-  test "a street address with no postal code is placed by its province in capitals; none, or a US one, places nothing" do
-    assert_equal "America/Edmonton", PhoneNumberOrder::Place.address_time_zone("8 Ave SW, Calgary, AB")
-    assert_equal "America/Toronto", PhoneNumberOrder::Place.address_time_zone("12 Main St, Toronto ON")
-    assert_equal "BC", PhoneNumberOrder::Place.from_address("100 Granville St, Vancouver BC").region
-    [ "12 Main Street", "turn left on the lane", "1 Market St, San Francisco CA 94105", nil ].each do |address|
-      assert_nil PhoneNumberOrder::Place.address_time_zone(address), address.inspect
-      assert_nil PhoneNumberOrder::Place.from_address(address), address.inspect
-    end
-  end
-
-  # Written out, in any case or accent, abbreviated in lower case, or PEI: read after the street (the first comma), the
-  # last one, so a street named for a province doesn't place her. A US address with a ZIP code places nothing.
-  test "a street address's province written out, accented, in lower case or as PEI names its zone" do
-    {
-      "1 King St W, Toronto, Ontario" => "America/Toronto", "1 rue Sainte-Catherine, Montréal, Québec" => "America/Montreal",
-      "1 Rue Main, Gatineau, QUEBEC" => "America/Montreal", "1 Main St, Montreal, quebec" => "America/Montreal",
-      "100 Granville St, Vancouver, British Columbia" => "America/Vancouver", "1 Main St, Halifax, Nova Scotia" => "America/Halifax",
-      "1 Water St, St. John's, Newfoundland and Labrador" => "America/St_Johns",
-      "1 Queen St, Charlottetown, Prince Edward Island" => "America/Halifax", "1 Queen St, Charlottetown, PEI" => "America/Halifax",
-      "1 Main St, Moncton, New Brunswick" => "America/Moncton", "1 Main St, Winnipeg, Manitoba" => "America/Winnipeg",
-      "1 Main St, Regina, Saskatchewan" => "America/Regina", "8 Ave SW, Calgary, Alberta" => "America/Edmonton",
-      "1 Main St, Whitehorse, Yukon" => "America/Whitehorse", "1 Main St, Yellowknife, Northwest Territories" => "America/Edmonton",
-      "1 Main St, Iqaluit, Nunavut" => "America/Iqaluit", "1 Main St, Iqaluit, NU" => "America/Iqaluit",
-      "1 Main St, Toronto, on" => "America/Toronto", "1 Main St, Vancouver, bc" => "America/Vancouver",
-      "12 Ontario St, Vancouver, BC" => "America/Vancouver", "12 Ontario St, Halifax, Nova Scotia" => "America/Halifax",
-      "5 Alberta Ave, Toronto, ON" => "America/Toronto"
-    }.each do |address, zone|
-      assert_equal zone, PhoneNumberOrder::Place.address_time_zone(address), address
-    end
-    assert_equal "BC", PhoneNumberOrder::Place.from_address("100 Granville St, Vancouver, British Columbia").region
-    [ "12 Ontario St", "12 Ontario St, Springfield", "1 Main St, Ontario, CA 91761", "Toronto Ontario" ].each do |address|
-      assert_nil PhoneNumberOrder::Place.address_time_zone(address), address.inspect
-    end
-  end
-
   # A zone keeping its region's clock all year, daylight saving included, is said by the region, Saskatchewan's too; one
   # that doesn't (Yukon, Creston, Phoenix, Atikokan) by its city, as the region's name would be wrong half the year.
   test "a zone is said in words: its region's name, or else its city's" do
@@ -283,14 +237,23 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
     end
   end
 
-  test "a spare in the province of the person's street address is given first, though an older one is elsewhere" do
+  # The person's cell is a 604 (setup).
+  test "a spare in the province of the person's cell is given first, though an older one is elsewhere" do
     PhoneNumberOrder.create!(number: "4165550100", state: "spare")
-    PhoneNumberOrder.create!(number: "6045550101", state: "spare")
-    @owner.update!(address: "100 Granville St, Vancouver BC V6C 1T2")
+    PhoneNumberOrder.create!(number: "7785550101", state: "spare")
 
     here { ordering_on { assert unnumbered_agent.take_spare_number } }
 
-    assert_equal "6045550101", @owner.made_agents.find_by!(name: "Scout").phone_number
+    assert_equal "7785550101", @owner.made_agents.find_by!(name: "Scout").phone_number
+  end
+
+  test "a spare with the cell's own area code is given before an older one elsewhere in its province" do
+    PhoneNumberOrder.create!(number: "7785550101", state: "spare")
+    PhoneNumberOrder.create!(number: "6045550102", state: "spare")
+
+    here { ordering_on { assert unnumbered_agent.take_spare_number } }
+
+    assert_equal "6045550102", @owner.made_agents.find_by!(name: "Scout").phone_number
   end
 
   # Deleting an agent gives its number back to the pool, and the person's mobile, confirmed through it, is asked for
@@ -318,10 +281,9 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
     assert_equal "6045550101", @owner.made_agents.find_by!(name: "Wren").phone_number
   end
 
-  test "with no spare in the address's province, the oldest spare is given, as before" do
+  test "with no spare in the cell's province, the oldest spare is given, as before" do
     PhoneNumberOrder.create!(number: "4165550100", state: "spare")
     PhoneNumberOrder.create!(number: "6475550101", state: "spare")
-    @owner.update!(address: "100 Granville St, Vancouver BC V6C 1T2")
 
     here { ordering_on { assert unnumbered_agent.take_spare_number } }
 
@@ -464,14 +426,22 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
     assert_match(/no phone number was ordered.*non_sufficient_funds/, log)
   end
 
-  test "a number bought whose texts could not be turned on is still the agent's, and that is logged" do
+  test "a number bought whose texts could not be turned on stays unknown, is not assigned, reports to Rails.error, and raises" do
     agent = unnumbered_agent
     @voipms.searches[[ "CA", "647" ]] = [ number("4165550100") ]
     @voipms.refuse_sms = true
 
-    log = capture_log { ordering_on { order(agent, PhoneNumberOrder::Place.new(country: "CA", region: "ON", city: nil)) } }
+    log = capture_log do
+      ordering_on do
+        assert_error_reported(DurableAssistants::Voipms::Error) do
+          assert_raises(DurableAssistants::Voipms::Error) { order(agent, ontario) }
+        end
+      end
+    end
 
-    assert_equal "4165550100", agent.reload.phone_number
+    assert_nil agent.reload.phone_number
+    order_record = PhoneNumberOrder.find_by!(agent: agent) # tenancy-ok: verifies order state after failed enable_sms
+    assert_predicate order_record, :unknown?
     assert_match(/texts are not on/, log)
   end
 
@@ -551,6 +521,36 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
     assert_empty @voipms.ordered
     assert_nil agent.reload.phone_number
     assert_match(/could not read the voip.ms account's numbers/, log)
+  end
+
+  test "when reading the account's numbers fails, Rails.error is reported and the owner is told" do
+    agent = unnumbered_agent
+    @voipms.searches[[ "CA", "647" ]] = [ number("4165550100") ]
+    @voipms.held_fails = true
+
+    with_push_for_owner do
+      ordering_on do
+        assert_error_reported(DurableAssistants::Voipms::Error) { order(agent, ontario) }
+      end
+    end
+
+    assert_nil agent.reload.phone_number
+    assert_owner_push_notice(agent)
+  end
+
+  test "when every search call fails with voip.ms errors, Rails.error is reported and the owner is told" do
+    agent = unnumbered_agent
+    PhoneNumberOrder::Place::SEARCHED.values.flatten.each { @voipms.refused << [ "CA", it ] }
+
+    with_push_for_owner do
+      ordering_on do
+        assert_error_reported(DurableAssistants::Voipms::Error) { order(agent, toronto) }
+      end
+    end
+
+    assert_empty @voipms.ordered
+    assert_nil agent.reload.phone_number
+    assert_owner_push_notice(agent)
   end
 
   test "an agent is ordered at most one number, however often the job runs" do
@@ -674,6 +674,30 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
     log = capture_log { here { ordering_on(cap: 1) { refill } } }
     assert_empty @voipms.ordered
     assert_match(/cap of 1/, log)
+  end
+
+  # phone_pool:release: a number taken out of the pool for good, such as a call box's
+  # line, is kept as a row and never handed out. Still billed, it still counts toward the cap: a
+  # refill never buys past it.
+  test "a released number is never given out, and its row is kept" do
+    released = PhoneNumberOrder.create!(number: "4165550100", state: "released")
+
+    assert_nil PhoneNumberOrder.take_spare(unnumbered_agent)
+    assert_equal "released", released.reload.state, "kept, not deleted"
+    assert_nil released.agent_id
+  end
+
+  test "a released number still counts toward the cap, as it is still billed: at the cap the refill buys none, though no spare is left" do
+    PhoneNumberOrder.create!(number: "4165550100", state: "released")
+    @voipms.held << "4165550100"
+    everywhere(number("4165550101"))
+
+    assert_equal 1, PhoneNumberOrder.held(@voipms)
+    log = capture_log { here { ordering_on(cap: 1) { refill } } }
+
+    assert_empty @voipms.ordered
+    assert_match(/cap of 1/, log)
+    assert_equal [ [ "4165550100", "released" ] ], PhoneNumberOrder.order(:id).map { [ it.number, it.state ] }
   end
 
   test "the refill adopts no number it didn't order, even one on the account whose texts call back here: it buys a spare" do
@@ -811,5 +835,19 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
       output.string
     ensure
       Rails.logger = previous
+    end
+
+    def with_push_for_owner
+      install_push_settings
+      subscribe(@owner)
+      yield
+    ensure
+      remove_push_settings
+    end
+
+    def assert_owner_push_notice(agent)
+      deliveries = enqueued_jobs.select { it["job_class"] == "Push::DeliveryJob" }
+      assert_equal [ @owner ], deliveries.map { ActiveJob::Arguments.deserialize(it["arguments"]).first }
+      assert_equal "#{agent.name} has no phone number yet", deliveries.sole["arguments"].last["title"]
     end
 end

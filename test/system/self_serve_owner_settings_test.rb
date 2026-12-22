@@ -21,6 +21,7 @@ class SelfServeOwnerSettingsSystemTest < ApplicationSystemTestCase
     @agent.update!(phone_number: "6475550123")
     @workspace = @agent.workspace
     @workspace.update!(self_serve: true)
+    @agent.user.update!(username: "owner")
     @conversation = create_conversation(@agent)
   end
 
@@ -65,15 +66,14 @@ class SelfServeOwnerSettingsSystemTest < ApplicationSystemTestCase
   test "a self-serve owner's You and Notifications pages say her assistant's name and Your cell once, at 390" do
     @agent.update!(name: "Jane")
     user = @agent.user
-    user.update!(address: "1 Yonge St, Toronto ON M5E 1W7")
-    user.take_address_time_zone
     ApprovalPhone.create!(user: user, agent: @agent, number: "6045550199", confirmed_at: Time.current)
     page.current_window.resize_to(390, 844)
 
     visit settings_account_path
     assert_selector "#user_name_help", exact_text: "The name Jane uses for you. Your email comes from your #{DurableAssistants::Oidc.label} account; change it there."
+    assert_no_selector "#user_address_help"
     assert_selector "#approval_phone .ui-group__help",
-      exact_text: "This is where Jane texts you. Text her back any time. Before she sends or shares anything for you, she asks first, unless you’ve told her to always go ahead."
+      exact_text: "Text Jane from this number any time. She checks with you before she sends or shares anything you didn’t ask for, unless you told her “Always” for that person. Payments always need your yes. Sign-ins need it too, unless you chose “Always allow” for that site."
     assert_selector "#approval_phone .ui-row__label", exact_text: "Your cell"
     assert_equal 1, find("#approval_phone").text.scan(/your cell/i).size, "Your cell once"
 

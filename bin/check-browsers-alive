@@ -1,0 +1,60 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Fail if any browser or driver process descended from the given CI root PID
+# is still alive. Scoped to the CI run's process tree (with bin/ci acting as a
+# Linux child subreaper) so unrelated browsers on a shared host never false-fail.
+
+BROWSER_COMM = /\Achrom(e|edriver|ium)/
+
+root_pid = begin
+  Integer(ARGV.fetch(0, Process.ppid.to_s), 10)
+rescue ArgumentError, TypeError
+  abort "Usage: #{$PROGRAM_NAME} [ROOT_PID] [PROC_ROOT]"
+end
+abort "Invalid root PID: #{root_pid}" unless root_pid.positive?
+abort "Usage: #{$PROGRAM_NAME} [ROOT_PID] [PROC_ROOT]" if ARGV.size > 2
+
+proc_root = ARGV.fetch(1, "/proc")
+status_path = File.join(proc_root, "self", "status")
+abort "#{status_path} is missing or unreadable; cannot check for surviving browsers" unless File.readable?(status_path)
+
+ppids = {}
+browsers = []
+
+Dir[File.join(proc_root, "[0-9]*", "status")].each do |path|
+  status = File.read(path)
+  pid = File.basename(File.dirname(path)).to_i
+  ppid = status[/^PPid:\s*(\d+)$/, 1]&.to_i
+  next unless ppid
+
+  ppids[pid] = ppid
+
+  name = status[/^Name:\s*(.+)$/, 1]&.strip
+  state = status[/^State:\s*(\S)/, 1]
+  next if state == "Z"
+  next unless name&.match?(BROWSER_COMM)
+
+  browsers << pid
+rescue Errno::ENOENT, Errno::ESRCH
+  next
+end
+
+descendant_of_root = lambda do |pid|
+  cur = ppids[pid]
+  seen = { pid => true }
+  while cur && cur.positive? && !seen[cur]
+    return true if cur == root_pid
+    seen[cur] = true
+    cur = ppids[cur]
+  end
+  false
+end
+
+pids = browsers.select(&descendant_of_root).sort
+
+puts "chrome or chromedriver processes alive: #{pids.size}"
+if pids.any?
+  system("ps", "-o", "pid,etime,comm", "-p", pids.join(","))
+  exit 1
+end

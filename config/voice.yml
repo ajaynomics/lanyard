@@ -14,6 +14,16 @@ shared:
   # file holding its bearer (read at each call, never the token itself).
   call_trigger_url: <%= Rails.app.creds.option(:voice, :call_trigger_url).to_json %>
   call_trigger_token_file: <%= Rails.app.creds.option(:voice, :call_trigger_token_file).to_json %>
+  # What an outbound call costs the install, counted at cost toward a self-serve
+  # workspace's monthly ceiling (OutboundCall#cost_cents, Workspace#over_monthly_ceiling?):
+  # USD a minute by the dialled number's country, billed in steps of
+  # outbound_billing_seconds. There is no default: a self-serve call to a
+  # country not listed is refused (Tool::PlaceCall::NoRate). Read from
+  # voip.ms's own call records (December 2026; the 6 s step inferred from totals).
+  outbound_rates:
+    CA: 0.009
+    US: 0.010
+  outbound_billing_seconds: 6
   # The line the install called from before each workspace had its own: read
   # once, by migration 20261204190000, which gives it to the voice agent's
   # workspace. place_call never reads it.

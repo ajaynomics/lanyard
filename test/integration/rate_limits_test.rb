@@ -181,4 +181,22 @@ class RateLimitsTest < ActionDispatch::IntegrationTest
       assert_response :not_found, "another address has its own count"
     end
   end
+
+  test "Telnyx's text callback: 600 a minute per address" do
+    600.times { post "/telnyx/texts", params: "{}" }
+    assert_response :unauthorized
+    post "/telnyx/texts", params: "{}"
+    assert_response :too_many_requests
+    post "/telnyx/texts", params: "{}", headers: { "REMOTE_ADDR" => "198.51.100.2" }
+    assert_response :unauthorized, "another address has its own count"
+  end
+
+  test "native sign-out: 10 every 3 minutes per address" do
+    10.times { get new_native_sign_out_path }
+    assert_response :redirect
+    get native_sign_out_path
+    assert_response :too_many_requests
+    get native_sign_out_path, headers: { "REMOTE_ADDR" => "198.51.100.2" }
+    assert_response :redirect, "another address has its own count"
+  end
 end

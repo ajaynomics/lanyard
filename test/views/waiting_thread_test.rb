@@ -11,7 +11,7 @@ class WaitingThreadTest < ActionView::TestCase
   setup do
     @agent = create_user.agents.sole
     @conversation = create_conversation(@agent)
-    @agent.notes.remember("old", "x")
+    @agent.memory_lines.remember("old", "x")
     payload = invocation_payload(@conversation, tool: "forget_note", arguments: { "key" => "old" })
     Invocation.receive(@conversation, task_id: 7, call_id: "toolu_1", tool: "forget_note", arguments: { "key" => "old" }, digest: payload[:digest])
     @card = @conversation.invocations.sole

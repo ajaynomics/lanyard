@@ -1,9 +1,15 @@
 require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
+require_relative "../test_helpers/email_test_helper"
+require_relative "../test_helpers/push_test_helper"
+require_relative "../test_helpers/voipms_test_helper"
 
 class SetupToolsApprovalTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
   include ActiveJob::TestHelper
+  include EmailTestHelper
+  include PushTestHelper
+  include VoipmsTestHelper
 
   TOOLS = %w[ make_workspace make_agent move_agent invite_to_workspace ].freeze
 
@@ -18,13 +24,22 @@ class SetupToolsApprovalTest < ActionDispatch::IntegrationTest
     @request_id = SecureRandom.uuid
   end
 
-  teardown { remove_sidecar_settings }
+  teardown do
+    remove_sidecar_settings
+    remove_email_settings
+  end
 
   test "the in-app owner tap alone enqueues the batch and records the approver and before and after" do
-    with_setting(:app, :approve_everything, true) do
-      assert_no_enqueued_jobs(only: [ ToolEnableJob, ActionMailer::MailDeliveryJob, InvocationWakeJob ]) do
-        @card = open_card
-        assert_equal @card, open_card
+    install_email_settings
+    ActionMailer::Base.deliveries.clear
+    with_setting(:app, :approvals, "everything") do
+      # Opening it runs nothing and wakes nobody; the owner alone is mailed of it, once (the app's own MailDeliveryJob).
+      assert_no_enqueued_jobs(only: [ ToolEnableJob, InvocationWakeJob ]) do
+        perform_enqueued_jobs(only: MailDeliveryJob) do
+          @card = open_card
+          assert_equal @card, open_card
+        end
+        assert_equal [ [ @owner.email ] ], ActionMailer::Base.deliveries.map(&:to), "the owner alone, once"
         assert_equal [ @card ], @owner.needs_you
         assert_empty @card.always_choices
         assert_not Invocation::Card.new(@card).small?
@@ -63,6 +78,55 @@ class SetupToolsApprovalTest < ActionDispatch::IntegrationTest
     end
     assert_equal @card, open_card
     assert_equal 1, @agent.conversation.invocations.count
+  end
+
+  # Headless first (12 Dec: "owner only, sign-in only"): the card
+  # reaches the one person who can allow it off the app, by a notice with no
+  # buttons and by email linking to it through the sign-in. Never a text, never
+  # an answer from the notice or the mail, and nobody else.
+  test "the owner alone hears of the card: a notice with no buttons, and mail with only the sign-in link" do
+    install_email_settings
+    install_push_settings
+    subscribe(@owner)
+    subscribe(@member, endpoint: "https://fcm.googleapis.com/fcm/send/synthetic-milo")
+    ActionMailer::Base.deliveries.clear
+    card = perform_enqueued_jobs(only: MailDeliveryJob) { open_card }
+
+    notices = enqueued_jobs.select { it["job_class"] == "Push::DeliveryJob" }.map { ActiveJob::Arguments.deserialize(it["arguments"]) }
+    assert_equal [ @owner ], notices.map(&:first), "the owner alone is notified"
+    notice = notices.sole.last
+    assert_equal "Enable setup tools for Planner?", notice[:body]
+    assert_nil notice[:category], "no buttons: a tap opens the card"
+    assert_nil notice[:version]
+
+    assert_empty ActionMailer::Base.deliveries, "a device and no headless rule: the notice alone"
+    @owner.push_subscriptions.delete_all
+    @member.push_subscriptions.delete_all
+    clear_enqueued_jobs
+    perform_enqueued_jobs(only: MailDeliveryJob) { card.conversation.notify_needs_you(card) }
+    assert_equal [ [ @owner.email ] ], ActionMailer::Base.deliveries.map(&:to), "the owner alone is mailed"
+    body = ActionMailer::Base.deliveries.sole.body.decoded
+    assert_includes body, "Answer here: http://example.com/approvals/#{card.id}"
+    assert_no_match %r{approval_links}, body
+    assert_empty ApprovalText.all
+  ensure
+    remove_push_settings
+    remove_email_settings
+  end
+
+  # Turning on setup tools is allowed only signed in, so it is never texted,
+  # whatever its size: not left to Card#small? alone.
+  test "a confirmed-cell owner who chose texts gets no text for the card" do
+    install_voipms_settings
+    @agent.update_columns(phone_number: "6475550123")
+    @owner.update!(when_missed: "text")
+    ApprovalPhone.create!(user: @owner, agent: @agent, number: "6045550199", confirmed_at: Time.current)
+    card = open_card
+
+    assert_not ApprovalText.offered?(card, @owner.reload)
+    assert_empty ApprovalText.where(invocation: card)
+  ensure
+    remove_voipms_settings
   end
 
   test "denial never runs; a member cannot allow or deny the card" do

@@ -11,7 +11,9 @@
   ],
   "URLBlocklist": [
     "chrome://password-manager",
-    "chrome://settings"
+    "chrome://settings",
+    "chrome://extensions",
+    "*/approval_links"
   ],
   "RestoreOnStartup": 5
 }

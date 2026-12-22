@@ -29,7 +29,6 @@ class WorkspacesOverviewTest < ApplicationSystemTestCase
   end
 
   test "from the agents list, every workspace's block; a stuck card opens in its own workspace" do
-    skip "Quarantined: flaky, never-settles class: the page stayed html[aria-busy] past the wait before Overview's click (docs/flaky-tests.md)"
     visit conversations_path
     within("#group_workspace_#{@household.id} .agent-group__title") { assert_text "1 waiting" }
     within(".agent-groups__more") { click_on "Overview" }

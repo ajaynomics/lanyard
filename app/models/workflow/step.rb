@@ -39,6 +39,8 @@ class Workflow::Step < ApplicationRecord
   rescue DurableAssistants::PiDurable::Client::Error => error
     raise unless error.status.to_i.between?(400, 499)
     return wait_for_room if error.status == 429
+    Rails.error.report(RuntimeError.new("Workflow step failed to start (#{error.class.name})"),
+      handled: true, context: { workflow_step_id: id, workflow_run_id: run_id })
     finish(state: "failed", reason: "it couldn't start (#{error.category || error.status})")
     WorkflowRunJob.perform_later(run)
     true

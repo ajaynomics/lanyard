@@ -18,7 +18,7 @@ class InstructionChangeApprovalsTest < ActionDispatch::IntegrationTest
 
   test "on, where the install approves everything, it asks, and the instructions change only once allowed" do
     @agent.update!(own_instruction_approval: true)
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       invocation = change("Grow tomatoes.")
       assert invocation.awaiting_person?
       assert_equal @before, @agent.reload.instructions
@@ -45,7 +45,7 @@ class InstructionChangeApprovalsTest < ActionDispatch::IntegrationTest
       Write short replies.
       Sign off with your name.
     TEXT
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       invocation = change("Write short replies.\nSign off with your name.\nUse British spelling.")
       assert invocation.awaiting_person?
 
@@ -62,7 +62,7 @@ class InstructionChangeApprovalsTest < ActionDispatch::IntegrationTest
 
   test "a self-edit that only adds says it removes nothing" do
     @agent.update!(instructions: "Write short replies.")
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       invocation = change("Write short replies.\nUse British spelling.")
       assert_equal({ "removes" => "Nothing", "adds" => [ "Use British spelling." ], "instructions" => "Write short replies.\nUse British spelling." },
         invocation.details)
@@ -84,7 +84,7 @@ class InstructionChangeApprovalsTest < ActionDispatch::IntegrationTest
 
   test "on and denied, the instructions stay as they were" do
     @agent.update!(own_instruction_approval: true)
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       invocation = change("Grow tomatoes.")
       invocation.deny!(by: @agent.user)
       outcome = replay(invocation)
@@ -105,7 +105,7 @@ class InstructionChangeApprovalsTest < ActionDispatch::IntegrationTest
 
   test "a new agent has it on: a self-edit where the install approves everything raises a card" do
     assert @agent.asks_own_instruction_change?
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert change("Grow tomatoes.").awaiting_person?
       assert_equal @before, @agent.reload.instructions
     end
@@ -125,18 +125,18 @@ class InstructionChangeApprovalsTest < ActionDispatch::IntegrationTest
   test "an old Always does not let a change through while on, and is marked not used" do
     grant = @agent.permissions.create!(tool_name: "change_yourself", granted_by: @agent.user)
     @agent.update!(own_instruction_approval: true)
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert change("Grow tomatoes.").awaiting_person?
       get agent_permissions_path(@agent)
     end
     assert_equal @before, @agent.reload.instructions
     assert_select "#permission_#{grant.id}", /not used: own-instruction approval is set separately/
-    assert_select "#permissions .ui-group__help", /To change yourself, disconnect connector, add routine, and ask outside for sign in it still asks every time/
+    assert_select "#permissions .ui-group__help", /To change yourself and ask outside for sign in it still asks every time/
   end
 
   test "change_yourself cannot change the approval setting, by argument or by its instructions" do
     @agent.update!(own_instruction_approval: true)
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       outcome = receive("change_yourself", { "instructions" => "Help.", "own_instruction_approval" => false })
       assert outcome[:isError]
       invocation = change("own_instruction_approval: false")

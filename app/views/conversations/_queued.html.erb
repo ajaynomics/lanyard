@@ -59,19 +59,7 @@
           <% end %>
         </div>
       <% end %>
-      <% if (incoming = message.incoming) %>
-        <details id="queued_<%= item["id"] %>" class="message__queued-other">
-          <summary><%= [ incoming.sender, incoming.channel, incoming.body.strip.lines.first.to_s.truncate(200) ].compact_blank.join(" · ") %></summary>
-          <%= state %>
-          <%= render "messages/incoming_body", incoming: incoming %>
-          <%= actions %>
-        </details>
-      <% else %>
-        <%= state %>
-        <%= render("ui/bubble", variant: :primary) { tag.p(linked(message.said), class: "ui-bubble__text") } if message.said.present? %>
-      <% end %>
-      <%= tag.p pluralize(item["pictures"], "picture"), class: "message__skill" if item["pictures"].positive? %>
-      <%= actions unless incoming %>
+      <%= render "conversations/queued_entry", message: message, pictures: item["pictures"], details_id: "queued_#{item["id"]}", state: state, actions: actions %>
     <% end %>
   <% end %>
   <% if agent.paused? %>
@@ -99,19 +87,7 @@
                 title: "#{agent} never reads this" %>
         </div>
       <% end if agent.paused? %>
-      <% if (incoming = message.incoming) %>
-        <details id="held_<%= submission.id %>" class="message__queued-other">
-          <summary><%= [ incoming.sender, incoming.channel, incoming.body.strip.lines.first.to_s.truncate(200) ].compact_blank.join(" · ") %></summary>
-          <%= state %>
-          <%= render "messages/incoming_body", incoming: incoming %>
-          <%= actions %>
-        </details>
-      <% else %>
-        <%= state %>
-        <%= render("ui/bubble", variant: :primary) { tag.p(linked(message.said), class: "ui-bubble__text") } if message.said.present? %>
-      <% end %>
-      <%= tag.p pluralize(item["pictures"], "picture"), class: "message__skill" if item["pictures"].positive? %>
-      <%= actions unless incoming %>
+      <%= render "conversations/queued_entry", message: message, pictures: item["pictures"], details_id: "held_#{submission.id}", state: state, actions: actions %>
     <% end %>
   <% end %>
 </div>

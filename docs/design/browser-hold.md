@@ -1,5 +1,10 @@
 # Holding the screen's outgoing sends (#286)
 
+Removed 18 Dec 2026: the proof code (`agent/guest/hold/`, `HeldPosts`, the
+`hold-proof` image target) was never wired for an agent and is gone. This
+record of the design stays; Rails' `Sidecar::HeldPostsController` and its
+card remain until a separate change removes them.
+
 With this on, a form post the screen's browser makes waits on the computer
 until a person answers Allow or Deny. Nothing reaches the site before Allow.
 Deny, no answer, a lost connection or any error all mean the post is never
@@ -52,6 +57,9 @@ Between the computer and Rails:
 |---|---|
 | `HeldPosts` (sidecar) | In an explicit proof session, reads held requests through the authenticated relay and opens each approval. It reads the answer through the private `/agent/held_posts` callback and signs it. Lost answers are not retried. |
 | `Approval` kind `outside_send` (Rails) | Keeps only the redacted preview and the one-use answer. The card has Allow once and Deny, no “always”. “Allowed once” means the sidecar collected approval, not that the site received anything. |
+
+Both are gone: `HeldPosts` with the sidecar's proof code (#1619), then Rails' `Sidecar::HeldPostsController`,
+`/agent/held_posts` and the `outside_send` card, which nothing called any more.
 
 ## Images
 

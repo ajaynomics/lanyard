@@ -12,7 +12,7 @@ class Workspaces::ToolSwitchesController < ApplicationController
       fixed = workspace.fixed_tool_off_source(name)
     when "asks_every"
       raise ActiveRecord::RecordNotFound unless Tool::AsksEverySend::SETTINGS.key?(name)
-      fixed = "this install" if workspace.install_asks_every?(name)
+      fixed = nil
     else
       raise ActiveRecord::RecordNotFound
     end

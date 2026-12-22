@@ -43,7 +43,10 @@ export function wholeResults({ envOf }) {
       const text = textOf(result);
       const bytes = Buffer.byteLength(text), lines = text.split('\n').length;
       if (bytes <= RESULT_MAX_BYTES && lines <= RESULT_MAX_LINES) return undefined;
-      const env = await envOf(api, context, call).catch(() => undefined);
+      const env = await envOf(api, context, call).catch(error => {
+        console.error(`whole-results: env lookup failed for ${call.name}: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
+        return undefined;
+      });
       // A call of a script is a call of its own in the call's folder; either way a replay writes the same file again.
       const callId = call.parent ? `${call.parent.callId}/${call.id}` : call.id;
       const saved = await saveText(env, { taskId: call.parent?.taskId ?? api.taskId, callId },

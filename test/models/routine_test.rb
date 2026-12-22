@@ -22,15 +22,6 @@ class RoutineTest < ActiveSupport::TestCase
 
   teardown { remove_sidecar_settings }
 
-  test "a zone in a card's words: ET or PT for a zone that moves between standard and daylight time, else its own abbreviation" do
-    { "Eastern Time (US & Canada)" => %w[ ET ET ], "Pacific Time (US & Canada)" => %w[ PT PT ], "Sydney" => %w[ AET AET ],
-      "Arizona" => %w[ MST MST ], "Saskatchewan" => %w[ CST CST ], "London" => %w[ GMT BST ], "Paris" => %w[ CET CEST ],
-      "Kolkata" => %w[ IST IST ], "UTC" => %w[ UTC UTC ] }.each do |zone, expected|
-      times = [ 1, 7 ].map { ActiveSupport::TimeZone[zone].local(2026, it, 15, 12) }
-      assert_equal expected, times.map { Routine.zone_in_words(it) }, zone
-    end
-  end
-
   test "a schedule in words or cron, in the agent's own time zone; unreadable or too frequent is refused" do
     travel_to Time.utc(2026, 11, 9, 12) do # a Monday, 4am in Vancouver
       routine = @agent.routines.create!(schedule: "every weekday at 8am", prompt: "Brief me.")
@@ -126,11 +117,88 @@ class RoutineTest < ActiveSupport::TestCase
         @submissions << JSON.parse(request.body)
         { status: 202, body: { id: 1, status: "queued" }.to_json } }
 
-      assert_nothing_raised { RoutineJob.perform_now }
+      assert_error_reported(Conversation::Submission::Refused) { RoutineJob.perform_now }
       assert_empty @submissions, "the changed prompt is not sent under the lost send's id"
       assert_equal due, routine.reload.next_run_at, "it stays due, as for a sidecar that can't be reached"
     end
     assert_requested other_sent, times: 1
+  end
+
+  test "a sustained sidecar outage on a due routine reports once after PollingOutage::FOR while still running healthy routines" do
+    routine = travel_to(Time.utc(2026, 11, 9, 12)) { @agent.routines.create!(schedule: "every day at 8am", prompt: "Brief me.") }
+    other_agent = create_user(name: "Bob").agents.sole
+    create_conversation(other_agent, durable_id: "13")
+    other_routine = travel_to(Time.utc(2026, 11, 9, 12)) { other_agent.routines.create!(schedule: "every day at 8am", prompt: "Ping.") }
+    other_sent = stub_request(:post, "#{SIDECAR}/v1/conversations/13/submissions").to_return(status: 202, body: { id: 1, status: "queued" }.to_json)
+    stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/13/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [], signedIn: [] }.to_json)
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 503, body: { error: "unavailable" }.to_json)
+
+    previous, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    travel_to Time.utc(2026, 11, 10, 18) do
+      assert_no_error_reported { RoutineJob.perform_now }
+      other_routine.update_column(:next_run_at, 1.minute.ago)
+      other_agent.conversation.reload.update!(status: "idle")
+      travel PollingOutage::FOR
+      assert_error_reported(DurableAssistants::PiDurable::Client::Error) { RoutineJob.perform_now }
+      assert_no_error_reported { RoutineJob.perform_now }
+    end
+    assert_requested other_sent, times: 2
+    assert routine.reload.next_run_at.present?
+  ensure
+    Rails.cache = previous if defined?(previous) && previous
+  end
+
+  test "a run its agent's server took, whose next time was never moved on, is not sent again however late it is tried; it moves on" do
+    routine = travel_to(Time.utc(2026, 11, 9, 12)) { @agent.routines.create!(schedule: "every day at 8am", prompt: "Brief me.") }
+    due = Time.utc(2026, 11, 9, 16)
+    travel_to(due) { RoutineJob.perform_now }
+    assert_equal 1, @submissions.size
+    assert @conversation.submissions.find_by!(request_id: "routine:#{routine.id}:#{due.to_i}").accepted_at
+    routine.update_column(:next_run_at, due) # the process ended before #run moved it on
+
+    travel_to(due + 10.minutes) do
+      @conversation.reload.update!(status: "idle")
+      assert_no_error_reported { RoutineJob.perform_now }
+    end
+    assert_equal 1, @submissions.size, "the run already taken is not sent again"
+    assert_equal Time.utc(2026, 11, 10, 16), routine.reload.next_run_at
+  end
+
+  test "a run first tried on time and ridden out, tried again more than a few minutes late, goes once as on time and moves on" do
+    routine = travel_to(Time.utc(2026, 11, 9, 12)) { @agent.routines.create!(schedule: "every day at 8am", prompt: "Brief me.") }
+    due = Time.utc(2026, 11, 9, 16)
+    # A send that goes reads the agent's model catalogue (ModelCatalog), which reports when it can't.
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [], signedIn: [] }.to_json)
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 503, body: { error: "unavailable" }.to_json)
+    travel_to(due + 1.minute) { RoutineJob.perform_now }
+    assert_empty @submissions
+    assert_equal due, routine.reload.next_run_at, "ridden out, it stays due"
+
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
+      @submissions << JSON.parse(request.body)
+      { status: 202, body: { id: 1, status: "queued" }.to_json } }
+    travel_to(due + 10.minutes) do
+      @conversation.reload.update!(status: "idle")
+      assert_no_error_reported { RoutineJob.perform_now }
+    end
+
+    content = @submissions.sole["content"]
+    assert_match(/\A\[Routine from your schedule \(every day at 8am\)\. Received/, content)
+    assert_no_match(/, due /, content)
+    assert_equal Time.utc(2026, 11, 10, 16), routine.reload.next_run_at
+  end
+
+  test "a routine that cannot be sent is reported with its agent" do
+    routine = travel_to(Time.utc(2026, 11, 9, 12)) { @agent.routines.create!(schedule: "every day at 8am", prompt: "Brief me.") }
+    travel_to Time.utc(2026, 11, 10, 18) do
+      stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_timeout
+      RoutineJob.perform_now
+      routine.update!(prompt: "Brief me, shorter.")
+
+      report = assert_error_reported(Conversation::Submission::Refused) { RoutineJob.perform_now }
+      assert_equal({ routine_id: routine.id, agent_id: routine.agent_id }, report.context.slice(:routine_id, :agent_id))
+    end
   end
 
   test "a paused routine does not run; resumed, it runs at its next time" do

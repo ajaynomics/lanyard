@@ -15,7 +15,8 @@ module Agents
         @public_key = client.ssh_key(keyring: @computer.ssh_keyring)["publicKey"]
         @host_key = client.ssh_host(**@endpoint)
         @key_confirmation = key_signer.generate(key_preview(@host_key.fetch("fingerprints"))) unless @host_key["trusted"]
-      rescue DurableAssistants::PiDurable::Client::Error
+      rescue DurableAssistants::PiDurable::Client::Error => error
+        Rails.error.report(RuntimeError.new("SSH host key fetch failed (#{error.class.name})"), handled: true, context: { agent_id: @agent.id, status: error.status })
         @unreachable = true
       end
 
@@ -28,6 +29,7 @@ module Agents
         DurableAssistants::PiDurable::Client.new.trust_ssh_host(**@endpoint, fingerprints: fingerprints)
         redirect_to agent_section_path(@agent, :computer), notice: "Trusted #{@computer.ssh_endpoint_name}.", status: :see_other
       rescue DurableAssistants::PiDurable::Client::Error => error
+        Rails.error.report(RuntimeError.new("SSH host key trust failed (#{error.class.name})"), handled: true, context: { agent_id: @agent.id, status: error.status })
         redirect_to agent_section_path(@agent, :computer), status: :see_other, alert: error.status == 409 ?
           "#{@computer.ssh_endpoint_name}’s key is not the one you saw. Nothing was trusted; check it with whoever runs the machine." :
           "#{@computer.ssh_endpoint_name} could not be reached. Nothing was trusted."

@@ -101,7 +101,8 @@ person is in, each named for someone in several, and opens the one chosen in
 its own. What an agent asks or
 says reaches every member of its workspace, each on their own devices with
 their own badge, once each, and nobody outside it (`Conversation::Notifiable`):
-a card waiting (by email to a member with no device), a finished reply, an
+a card waiting (by email to a member with no device, and an approval to a
+headless one with a device too), a finished reply, an
 error, and its texts paused for the day. A member's Watch lists the threads
 and cards of all their workspaces and answers them there, as their phone's
 notices come from all of them. Needs you lists the same cards, every one
@@ -217,7 +218,7 @@ its agents' addresses are at it and what they send goes from it, while an
 address's name stays unique across the install (`Workspace::MailDomain`,
 `docs/email.md`, #229). A workspace has its own approval policy
 (`workspaces.approval_policy`, #226), chosen by its owner on its page; none
-means the install's (`APP__APPROVE_EVERYTHING`, `APP__APPROVALS`), and what
+means the install's (`APP__APPROVALS`), and what
 asks even where everything is approved asks in every workspace
 (`docs/permissions.md`). Independently, the workspace owner can turn named tools
 off or require approval for each email, text, iMessage or Concourse send on
@@ -312,8 +313,9 @@ Change:
 - A test: an agent cannot list, fetch or attach from another workspace's
   collection, through the tools or the server-side fetch.
 
-Built: a workspace's own wiki key, and address if it has its own wiki
-(section 2.4), on its page. The wiki connector and the attachment fetch use
+Built (no `Workspace#wiki_api_key` column): a workspace's own wiki key and
+address live on `Workspace::InstallConnector` (encrypted token, set on the
+workspace's page, section 2.4). The wiki connector and the attachment fetch use
 it (`test/integration/wiki_files_test.rb`), and another workspace's agent
 never sends it (`CrossWorkspaceSecretsTest`). Making the Outline group and
 member for a workspace is the install's, in Outline (`docs/office.md`).
@@ -471,14 +473,16 @@ Change:
   as a CLI argument.
 - **Security answers** stay as custom fields on the entry, with the same rules.
 
-Built first: a workspace's own Passbolt user (`Workspace::VaultUser`,
+Built: a workspace's own Passbolt user (`Workspace::VaultUser`,
 migration 20261117010000, its key and passphrase encrypted on the workspace),
 set by its owner on its page. Every use of the vault for an agent takes the
 first whole pair of the agent's own, its workspace's and the install's
 (`DurableAssistants::Passbolt.connection_for`), so a workspace with its own user never
 reads the install's folders, and another workspace's agent never runs as it
-(`CrossWorkspaceSecretsTest`). Grants checked by Rails, folders, uses and
-imports are still to come.
+(`CrossWorkspaceSecretsTest`). New sign-ins save via `passbolt-save` over stdin
+rather than argv, and standing per-agent, per-item, per-HTTPS-origin fill grants
+are checked in Rails (`SavedSignInGrant`, no `SignIn::Grant`/`SignIn::Use`
+tables; `docs/passwords.md`). Folders and bulk imports are still to come.
 
 ## 3. Crossing between workspaces
 
@@ -503,6 +507,10 @@ Two ways, both explicit and visible:
    anything reaches a bridge is a `concourse_send` a person approved, which
    the ledger records (`Invocation`, its approval). Tested in
    `test/models/tool/concourse_test.rb`.
+
+3. **Assigning an agent** (`Agent::Assignable`). Its owner
+   assigns it to one person who has signed in here; both then use a shared
+   workspace of its own, made for it if need be. Self-serve shares only so.
 
 Never: one ordinary agent in two workspaces, a connector, key or sign-in
 reaching across, or a Campfire room or wiki collection shared by two.

@@ -451,7 +451,11 @@ class Tool::CalendarTest < ActiveSupport::TestCase
         arguments: arguments, digest: payload[:digest]).deep_symbolize_keys
     end
 
+    # A delete asks every time: the person allows it, and it runs.
     def run_call(call_id, tool, arguments)
+      receive(call_id, tool, arguments)
+      perform_enqueued_jobs(only: InvocationCallJob)
+      approve_if_waiting(@conversation, call_id)
       receive(call_id, tool, arguments)
       perform_enqueued_jobs(only: InvocationCallJob)
       receive(call_id, tool, arguments)

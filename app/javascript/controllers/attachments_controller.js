@@ -1,4 +1,5 @@
 import { Controller } from "@hotwired/stimulus"
+import { say } from "controllers/composer_controller"
 
 // Files attached to the message being written: picked, pasted or dropped.
 // Pictures go in the picker's own field (images[]), each a thumbnail made ready
@@ -9,12 +10,22 @@ export default class extends Controller {
   static values = { max: Number, bytes: Number, filesMax: Number, fileBytes: Number }
 
   connect() {
-    this.files = []
-    this.others = []
+    this.clear()
   }
 
   disconnect() {
     this.forget(this.files)
+    this.forget(this.pending?.files ?? [])
+    this.files = []
+    this.others = []
+    this.pending = null
+  }
+
+  clear() {
+    this.forget(this.files ?? [])
+    this.files = []
+    this.others = []
+    this.sync()
   }
 
   pick() {
@@ -82,11 +93,11 @@ export default class extends Controller {
         else if (file.size > this.fileBytesValue) problems.add(`${file.name} is over ${limit}: each file must be ${limit} or smaller.`)
         else this.others.push(file)
       }
-      else if (this.files.length >= this.maxValue) problems.add(`Attach up to ${this.maxValue} pictures to one message.`)
+      else if (this.files.length + adding.length >= this.maxValue) problems.add(`Attach up to ${this.maxValue} pictures to one message.`)
       else adding.push(Object.assign(file, { preview: URL.createObjectURL(file), preparing: true }))
     }
     this.files.push(...adding)
-    this.say([ ...problems ].join(" "))
+    say(this.element, [ ...problems ].join(" "))
     this.sync()
     adding.forEach(file => this.prepare(file))
   }
@@ -98,13 +109,16 @@ export default class extends Controller {
       this.swap(file, ready === file ? Object.assign(file, { preparing: false }) : Object.assign(ready, { preview: URL.createObjectURL(ready) }))
     } catch (error) {
       this.swap(file, null)
-      this.say(error.message)
+      say(this.element, error.message)
     }
   }
 
   swap(before, after) {
     const index = this.files.indexOf(before)
-    if (index < 0) return
+    if (index < 0) {
+      if (after && after !== before) this.forget([ after ])
+      return
+    }
     if (after !== before) this.forget([ before ])
     this.files.splice(index, 1, ...(after ? [ after ] : []))
     this.sync()
@@ -114,7 +128,7 @@ export default class extends Controller {
     if (!this.files.some(file => file.preparing)) return
     event.preventDefault()
     event.stopImmediatePropagation()
-    this.say("Preparing your pictures: send again in a moment.")
+    say(this.element, "Preparing your pictures: send again in a moment.")
   }
 
   sync() {
@@ -128,15 +142,7 @@ export default class extends Controller {
   chip(file, index) {
     const element = fileChip(file)
     element.classList.add("composer__file")
-    const remove = document.createElement("button")
-    remove.type = "button"
-    remove.className = "composer__remove"
-    remove.textContent = "×"
-    remove.title = `Remove ${file.name}`
-    remove.setAttribute("aria-label", remove.title)
-    remove.dataset.action = "attachments#removeOther"
-    remove.dataset.attachmentsIndexParam = index
-    element.append(remove)
+    element.append(this.removeButton(`Remove ${file.name}`, "attachments#removeOther", index))
     return element
   }
 
@@ -158,21 +164,16 @@ export default class extends Controller {
     image.src = file.preview
     image.alt = file.name || "Attached picture"
     link.append(image)
-    const remove = document.createElement("button")
-    remove.type = "button"
-    remove.className = "composer__remove"
-    remove.textContent = "×"
-    remove.title = `Remove ${file.name || "picture"}`
-    remove.setAttribute("aria-label", remove.title)
-    remove.dataset.action = "attachments#remove"
-    remove.dataset.attachmentsIndexParam = index
-    figure.append(link, remove)
+    figure.append(link, this.removeButton(`Remove ${file.name || "picture"}`, "attachments#remove", index))
     return figure
   }
 
-  say(text) {
-    const error = this.element.querySelector("#composer_error")
-    if (error) error.textContent = text
+  removeButton(title, action, index) {
+    const button = Object.assign(document.createElement("button"), { type: "button", className: "composer__remove", textContent: "×", title })
+    button.setAttribute("aria-label", title)
+    button.dataset.action = action
+    button.dataset.attachmentsIndexParam = index
+    return button
   }
 
   forget(files) {

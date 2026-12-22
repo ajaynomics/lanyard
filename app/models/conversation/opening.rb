@@ -16,6 +16,10 @@ class Conversation::Opening
 
   def greeting = (setting(:greeting).presence || GREETING).gsub("{{name}}", @agent.to_s)
 
+  # The install's own greeting, which stands alone, for home's card; GREETING points at the things to try, which
+  # only the thread shows. Nil without one.
+  def own_greeting = setting(:greeting).presence&.gsub("{{name}}", @agent.to_s)
+
   def suggestions = setting(:suggestions).presence || default_suggestions
 
   def commands_hint? = setting(:commands_hint) != false
@@ -32,9 +36,11 @@ class Conversation::Opening
   end
 
   # Of Gmail and Calendar, those the workspace has, unless it is this person's own unfinished one,
-  # whose sign-in Connect carries on: anyone else's holds the name.
+  # whose sign-in Connect carries on: anyone else's holds the name. One on a thread never signed in
+  # (Agent::GmailConnect makes hers off until she is) holds nothing: no list shows it, so it is offered.
   def connected
-    @agent.workspace.mcp_servers.where(name: CONNECT.keys.map(&:to_s)).reject { it.resumable_by?(@person) }.map { it.name.to_sym }
+    @agent.workspace.mcp_servers.where(name: CONNECT.keys.map(&:to_s))
+      .reject { it.resumable_by?(@person) || (it.conversation_id && it.signed_out?) }.map { it.name.to_sym }
   end
 
   private

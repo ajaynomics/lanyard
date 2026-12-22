@@ -30,10 +30,10 @@ class InvocationTest < ActiveSupport::TestCase
         result: result, preview: { "digest" => id }, updated_at: 8.days.ago)
     end
     old = call.("old")
-    other_wrapped_calls = [ {}, { "name" => nil }, { "name" => "Forge" } ].each_with_index.map do |arguments, index|
+    other_wrapped_calls = [ {}, { "name" => nil }, { "name" => "Write_document" } ].each_with_index.map do |arguments, index|
       call.("wrapped-#{index}", tool: "use_tool", arguments:)
     end
-    kept = [ call.("running", state: "running"), call.("forge", tool: "forge"), call.("use_tool", tool: "use_tool", arguments: { "name" => "forge" }),
+    kept = [ call.("running", state: "running"), call.("use_tool", tool: "use_tool", arguments: { "name" => "write_document" }),
       call.("write_document", tool: "write_document"), call.("edit_document", tool: "edit_document"),
       call.("location", tool: "request_phone_location"), call.("found", tool: "received_email", result: { "found_files" => [] }),
       call.("send_email", tool: "send_email", result: { "messageId" => "m@agents.example" }),
@@ -66,11 +66,11 @@ class InvocationTest < ActiveSupport::TestCase
 
   test "a replayed call returns the recorded result without running again" do
     first = receive("remember_note", "key" => "plan", "body" => "one")
-    @agent.notes.sole.update!(body: "changed since")
+    @agent.memory_lines.remember("plan", "changed since")
     second = receive("remember_note", "key" => "plan", "body" => "one")
 
     assert_equal first, second
-    assert_equal "changed since", @agent.notes.sole.body
+    assert_equal [ "one", "changed since" ], @agent.memory_lines.order(:id).pluck(:body), "the replay adds no line"
   end
 
   test "arguments that break the schema fail as a result the model can read" do
@@ -78,7 +78,7 @@ class InvocationTest < ActiveSupport::TestCase
 
     assert outcome[:isError]
     assert_match "Invalid arguments", outcome[:result][:error]
-    assert_empty @agent.notes
+    assert_empty @agent.memory_lines
   end
 
   test "a tool the agent does not list is refused" do
@@ -89,14 +89,14 @@ class InvocationTest < ActiveSupport::TestCase
   end
 
   test "an approval waits, then runs once the person allows it" do
-    @agent.notes.remember("old", "x")
+    @agent.memory_lines.remember("old", "x")
     assert_equal "waiting", receive("forget_note", "key" => "old")[:status]
     invocation = @conversation.invocations.sole
     assert invocation.awaiting_person?
 
     assert_enqueued_with(job: InvocationWakeJob, args: [ invocation ]) { invocation.approve!(by: @alice) }
     assert_equal({ status: "done", result: { forgotten: "old" }, isError: false }, receive("forget_note", "key" => "old"))
-    assert_equal 0, @agent.notes.count
+    assert_equal 0, @agent.memory_lines.current.count
     assert_raises(Invocation::Conflict) { invocation.reload.approve!(by: @alice) }
   end
 
@@ -116,7 +116,7 @@ class InvocationTest < ActiveSupport::TestCase
   end
 
   test "a card allowed for the version it showed is held to it, though its tool doesn't preview" do
-    @agent.notes.remember("old", "x")
+    @agent.memory_lines.remember("old", "x")
     receive("forget_note", "key" => "old")
     card = @conversation.invocations.sole
     assert_equal :approval, card.asks
@@ -129,7 +129,7 @@ class InvocationTest < ActiveSupport::TestCase
   end
 
   test "a card that asks for an approval can't be given a sign-in" do
-    @agent.notes.remember("old", "x")
+    @agent.memory_lines.remember("old", "x")
     receive("forget_note", "key" => "old")
     approval = @conversation.invocations.sole
     assert_equal :approval, approval.asks
@@ -138,8 +138,8 @@ class InvocationTest < ActiveSupport::TestCase
   end
 
   test "answering one of two cards leaves the thread waiting on the other, and the bar above the box names it" do
-    @agent.notes.remember("old", "x")
-    @agent.notes.remember("older", "y")
+    @agent.memory_lines.remember("old", "x")
+    @agent.memory_lines.remember("older", "y")
     first, second = %w[ toolu_h1/toolu_a toolu_h2/toolu_b ].map.with_index do |call_id, task|
       payload = invocation_payload(@conversation, tool: "forget_note", arguments: { "key" => %w[ old older ][task] }, task_id: task, call_id: call_id)
       Invocation.receive(@conversation, task_id: task, call_id: call_id, tool: "forget_note", arguments: payload[:arguments], digest: payload[:digest])
@@ -157,14 +157,14 @@ class InvocationTest < ActiveSupport::TestCase
   end
 
   test "a declined call tells the model who declined which call, and has no effect" do
-    @agent.notes.remember("old", "x")
+    @agent.memory_lines.remember("old", "x")
     receive("forget_note", "key" => "old")
     @conversation.invocations.sole.deny!(by: @alice)
 
     outcome = receive("forget_note", "key" => "old")
     assert outcome[:isError]
     assert_equal %(Alice declined forget_note {"key":"old"}.), outcome[:result][:error]
-    assert_equal 1, @agent.notes.count
+    assert_equal 1, @agent.memory_lines.current.count
   end
 
   test "a question's answer becomes its result" do
@@ -176,6 +176,16 @@ class InvocationTest < ActiveSupport::TestCase
 
     assert_equal({ status: "done", result: { selections: %w[ Tuesday ] }, isError: false },
       receive("ask_person", "question" => "Which day?", "options" => %w[ Monday Tuesday ]))
+  end
+
+  # An auth code he pasted into a card reached his agent as [masked]. The sidecar leaves an
+  # ask_person result whole, as every tool's.
+  test "a written answer is the result whole" do
+    receive("ask_person", "question" => "The code?")
+    said = "my bank password is Hunter2!x9, key sk-ant-api03-FakeExample0000MadeUp1111"
+    @conversation.invocations.sole.answer!(selections: [], text: said, by: @alice)
+
+    assert_equal({ selections: [], text: said }, receive("ask_person", "question" => "The code?")[:result])
   end
 
   test "an unanswered wait expires" do
@@ -307,6 +317,38 @@ class InvocationTest < ActiveSupport::TestCase
     missing = Invocation.receive(@conversation, **read_skill_call("other", call_id: "toolu_3")).deep_symbolize_keys
     assert missing[:isError]
     assert_equal "There is no skill called other. The skills are: trip.", missing[:result][:error]
+  end
+
+  test "forge_live? reports a sidecar error while still returning false" do
+    install_sidecar_settings
+    stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/12(\?|\z)}).to_return(status: 503, body: { category: "down" }.to_json)
+
+    report = assert_error_reported(DurableAssistants::PiDurable::Client::Error) do
+      assert_not Invocation.forge_live?(@conversation, task_id: "t1", call_id: "c1", digest: "d1")
+    end
+    assert report.handled?
+  ensure
+    remove_sidecar_settings
+  end
+
+  # The cable database keeps every broadcast whether or not a page listens. A card
+  # tells its thread to fetch it as the viewer, carrying no rendered HTML.
+  test "a card that moves tells its thread to fetch it, and sends none of its HTML" do
+    @agent.memory_lines.remember("dentist", "Dr. Lee")
+    payload = invocation_payload(@conversation, tool: "forget_note", arguments: { "key" => "dentist" }, call_id: "toolu_refetch")
+    streams = capture_turbo_stream_broadcasts(@conversation) do
+      Invocation.receive(@conversation, task_id: payload[:taskId], call_id: "toolu_refetch", tool: "forget_note",
+        arguments: payload[:arguments], digest: payload[:digest])
+    end
+
+    invocation = @conversation.invocations.find_by!(call_id: "toolu_refetch")
+    routes = Rails.application.routes.url_helpers
+    stream = streams.find { it["target"] == invocation.dom_target }
+    assert_equal [ "refetch", invocation.dom_target, routes.conversation_invocation_path(@conversation, invocation) ],
+      [ stream["action"], stream["target"], stream["src"] ]
+    assert_not_includes stream.to_html, "Allow once"
+    assert_not_includes stream.to_html, "dentist"
+    assert_operator stream.to_html.bytesize, :<, 1.kilobyte
   end
 
   private

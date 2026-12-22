@@ -11,11 +11,11 @@ import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
-import { spritesComputers, wakeSprite } from '../computers.mjs';
+import { spritesComputers, wakeSprite, tuneSpritesBridges } from '../computers.mjs';
 import { retainedVisit } from '../browser.mjs';
 import { retainedDesktop } from '../desktop.mjs';
 import { guestBatches } from '../guest-files.mjs';
-import { spritesStandIn } from './sprites-stand-in.mjs';
+import { logOnFailure, spritesStandIn } from './sprites-stand-in.mjs';
 import { privateDir } from './processes.mjs';
 
 const VERSION = '/opt/agent/.guest-version';
@@ -61,10 +61,10 @@ async function retainedScreen(t, name, as) {
   await listen(desk);
   t.after(() => close(desk));
   api = await spritesStandIn(root, { guestFiles: true,
-    guestEnv: { SPRITE_DESK_PORT: String(desk.address().port), PI_DESKTOP_TOKEN: 'd'.repeat(64) },
-    browserEnv: { SPRITE_SPAWN_SCRIPTS: script, SPRITE_CDP_TOKEN: 'c'.repeat(64), SPRITE_CDP_PORT: String(port) } });
-  setEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image, SPRITES_IDLE_MS: '400',
-    SPRITES_CDP_PORT: String(port), SPRITES_SCREEN_WAIT_MS: '15000' });
+    guestEnv: { PI_DESKTOP_TOKEN: 'd'.repeat(64) }, relayArgs: ['--desk-port', String(desk.address().port)],
+    browserEnv: { SPRITE_SPAWN_SCRIPTS: script, SPRITE_CDP_TOKEN: 'c'.repeat(64) }, browserArgs: ['--cdp-port', String(port)] });
+  setEnv(t, { SPRITES_URL: api.url, SPRITES_TOKEN: api.token, SPRITES_IMAGE: api.image });
+  t.after(tuneSpritesBridges({ cdpPort: String(port), screenWaitMs: '15000' }));
   t.after(() => api.close());
 
   await wakeSprite(name);
@@ -74,7 +74,7 @@ async function retainedScreen(t, name, as) {
   if (as === 'old key') files.set(ENVIRONMENT, { content: Buffer.from(`export PORT='8080'\nexport SPRITE_RELAY_SECRET='${'e'.repeat(64)}'\n`), mode: 384, owner: 'root:root' });
   await api.stop(name);
 
-  const computers = spritesComputers({ token: api.token, image: api.image, onLog: () => {} });
+  const computers = spritesComputers({ idleMs: 400, token: api.token, image: api.image, onLog: logOnFailure(t) });
   t.after(() => computers.close());
   const retained = computers.retained(name, { keepImage: false });
   const mark = api.log.length;
@@ -90,10 +90,7 @@ async function retainedScreen(t, name, as) {
 }
 
 for (const [as, restarts] of [['old files', 1], ['old key', 1], ['current', 0]]) {
-  // Quarantined: the old-files case alone, flaky on main (screen_failed at :93). Owner: core, hunting its cause
-  // on fix/sidecar-says-why, which removes this skip.
-  const skip = as === 'old files' && 'quarantined: flaky on main (screen_failed); owner core, fix/sidecar-says-why';
-  test(`a visit whose wake started its retained screen (${as}) waits for the browser, then visits once`, { skip }, async t => {
+  test(`a visit whose wake started its retained screen (${as}) waits for the browser, then visits once`, async t => {
     const screen = await retainedScreen(t, `rs-w1-${as.replace(' ', '-')}`, as);
     const visited = await screen.visit();
     assert.match(visited.output[0].text, /^Visited https:\/\/example\.com\/\nTitle: Example/);

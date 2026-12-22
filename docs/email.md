@@ -25,9 +25,9 @@ Email is the second channel, after Concourse. A channel is two small pieces:
   it and how, as untrusted, never as the person's instructions, and with
   `answer`, how to reply through the same channel. `request_id` is stable for
   the message, so a repeat delivers once. `ConcourseAgent` and `AgentsMailbox`
-  are the two today. Every message is masked on the way in as a tool's
-  result is (`docs/agent.md`, "Secret-shaped values in results"): a password
-  someone mails reaches the thread and the model as `[masked]`.
+  are the two today. A message is not masked on the way in: a code or a
+  password someone mails reaches the thread and the model whole
+  (`docs/agent.md`, "Nothing in a result is masked").
 - **Out:** a tool the agent calls to answer (`concourse_reply`,
   `send_email`), with the approval rules of any tool.
 
@@ -71,9 +71,10 @@ it to `AgentsMailbox`. That finds the agents it names, in To, Cc, or, for a
 blind copy, `Delivered-To` / `X-Original-To`, and delivers the text (an HTML
 message as plain text; its files are saved and listed, below). Mail that names no agent is
 left alone, and the job only reads the box: it marks nothing and deletes
-nothing. Where it got to is kept in the cache; lost, it reads the box again
-and Action Mailbox drops what it already has. Action Mailbox deletes its
-copies 30 days after they are processed.
+nothing. Where it got to is kept in the database (`MailboxPlace`), not the
+cache: Action Mailbox deletes its copies 30 days after they are processed,
+so a box read again from its start would hand older mail to its agents a
+second time (Lanyard, GlitchTip 2544).
 
 An address at another domain forwarded to the catch-all still names only
 itself, so `MAIL__ALIASES` gives it to an agent: each full address and the
@@ -259,8 +260,9 @@ The agent supplies plain text. The email carries that text unchanged and
 an escaped HTML alternative with its paragraphs and line breaks.
 
 The agent is told how to sign its mail: "{agent}, assistant to {owner's
-first name}, {workspace name}", leaving the workspace name out for a
-personal workspace (`Agent#email_signature`). The workspace's owner can turn
+first name}, {workspace name}". A personal workspace has no name, so the
+business named at sign-up stands in, or it is left out
+(`Agent#email_signature`). The workspace's owner can turn
 on **Add "AI assistant" to her email signature** in the agent's Settings,
 which makes it "AI assistant to". The switch starts off. The signature is
 the agent's to write: the app never adds it to the text the agent sent.
@@ -353,7 +355,9 @@ username and password. There is no password field: as for a linked calendar
 - **Its own mail, changed.** `change_own_mail` (looked up too) moves,
   deletes, marks read or unread, and labels messages in those same
   accounts, named as `read_own_mail` gives them: a folder and their uids,
-  or one Message-ID. The mailbox is the agent's own, so nothing asks first.
+  or one Message-ID. The mailbox is the agent's own, so a move, a mark or a
+  label asks nobody; a delete asks the person every time, even where
+  everything is approved, as a Google connector's deletes do.
   It alone opens a folder to write (SELECT). A move is MOVE where the
   server offers it, else a copy, then the originals marked deleted and
   expunged by uid, so nothing else marked deleted goes with them. A
@@ -574,13 +578,17 @@ workspace.mail_domain.destroy   # the install's domain again
   in the install, its read-only ones included: the same incoming server and
   the same user name (its address, or the user name its own saved sign-in
   holds), whatever their case or spaces, is the same box. Then the box is
-  not read, `inbox_error` says so, and the log names only the workspace. The
-  vault alone knows the user name, so this is checked at each read, not on
-  save, and an agent's mail account is not checked against a catch-all when
-  it is saved.
+  not read, `inbox_error` says so, and the log names only the workspace. An
+  agent's mailbox on that server whose saved sign-in can't be read at that
+  moment (missing, emptied, a vault outage) can't show it is another box, so
+  the catch-all isn't read then either, and `inbox_error` says why without
+  naming that agent. The vault alone knows the user name, so this is checked
+  at each read, not on save, and an agent's mail account is not checked
+  against a catch-all when it is saved.
 - **Invitations.** An invitation to the workspace comes from the domain, at
-  the install's sender's name (`durable_assistants@field.example.net` for
-  `APP__MAILER_FROM=durable_assistants@localhost`), through its server, as
+  the install's sender's name (`no-reply@field.example.net` when
+  `APP__MAILER_FROM` defaults to `no-reply@<MAIL__DOMAIN>`, or the local part
+  of `APP__MAILER_FROM` when set), through its server, as
   the notices do: a vault that can't be read is tried again for about an
   hour, never sent the install's way.
 - **One agent per address.** An address's name (`scout`) is unique across the
@@ -667,7 +675,10 @@ whether its Sent folder holds that Message-ID, and nothing else:
   "unknown: don't send it again" at once. The install's shared mailbox is
   never opened to find out.
 - **Refused by the server, or never connected:** nothing was sent, and the
-  call fails, as before.
+  call fails. A permanent 5xx refusal (`Net::SMTPFatalError`, such as 550 for a
+  refused recipient) tells the agent plainly in our own words (naming only the
+  3-digit SMTP code, never echoing raw server text or a forced Bcc) that nothing
+  was sent and to tell its person.
 
 Mail still unknown has a card in the thread, as a text does (docs/phone.md):
 "Still unknown whether this email went. Check the Sent folder for
@@ -706,9 +717,11 @@ alarm mail for it carries its own signed Message-ID
 | `MAIL__SMTP_ADDRESS`, `MAIL__SMTP_PORT` (587), `MAIL__SMTP_USER_NAME`, `MAIL__SMTP_PASSWORD` | Where mail goes out. |
 | `MAIL__IMAP_ADDRESS`, `MAIL__IMAP_PORT` (993), `MAIL__IMAP_USER_NAME`, `MAIL__IMAP_PASSWORD` | The catch-all mailbox. Without it agents send but do not receive. |
 | `MAIL__AUTHSERV_ID` | Comma-separated `Authentication-Results` IDs of trusted receiving servers (RFC 8601). Blank leaves calendar replies as mail; they do not update events. |
-| `MAIL__ATTACHMENT_LIMIT_MB` (10), `MAIL__ATTACHMENTS_LIMIT_MB` (20) | The most one attached file, and all of a message's files, may be. |
 
 The job role runs the fetch; set them on web and job.
+
+An agent may attach up to 10 MB a file and 20 MB a message (`Tool::Attaching::LIMITS`):
+many mail servers refuse a message near 25 MB.
 
 For [calendar replies](calendar.md#answers), use only IDs of receiving servers
 you trust to verify inbound mail. Each delivery path must prepend its own

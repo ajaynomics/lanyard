@@ -6,10 +6,15 @@ struct InboxView: View {
     @EnvironmentObject private var inbox: Inbox
     @EnvironmentObject private var phone: PhoneLink
     @EnvironmentObject private var desk: NoticeDesk
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack(path: $desk.path) {
             List {
+                // A failed refresh leaves the last good list in place, below why.
+                if let problem = inbox.problem, phone.token != nil {
+                    Text("Couldn't refresh. \(problem)").foregroundStyle(.red)
+                }
                 switch inbox.outcome {
                 case .loaded(let listing) where phone.token != nil:
                     Section("Waiting") {
@@ -59,6 +64,13 @@ struct InboxView: View {
         // A notice's button answered a card: the list shows what still waits.
         .onChange(of: desk.answered?.id) { _, answered in
             if answered != nil { Task { await inbox.refresh() } }
+        }
+        // Back on the wrist, or a notice arriving while open: the list may be old.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await inbox.refresh() } }
+        }
+        .onChange(of: desk.arrivals) { _, _ in
+            Task { await inbox.refresh() }
         }
         // A token arriving from the phone loads the list once.
         .onChange(of: phone.token) { old, new in

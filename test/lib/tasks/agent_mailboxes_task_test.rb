@@ -38,7 +38,7 @@ class AgentMailboxesTaskTest < ActiveSupport::TestCase
       end
     end
 
-    out = run_task(CONFIRM: "yes")
+    out = run_task(CONFIRM: "yes", expect_failure: true)
 
     assert_match(/Agent #{@robin.id}: made agent-#{@robin.id}@agents\.example/, out)
     assert @robin.reload.own_mailbox?
@@ -49,14 +49,27 @@ class AgentMailboxesTaskTest < ActiveSupport::TestCase
     assert_not @sam.reload.own_mailbox?
     assert_nil @sam.caldav_password
 
-    assert_match(/Agent #{@robin.id}: has a mailbox already/, run_task(CONFIRM: "yes"))
+    assert_match(/Agent #{@robin.id}: has a mailbox already/, run_task(CONFIRM: "yes", agents: [ @robin, @theo ]))
   end
 
   private
-    def run_task(confirm)
+    def run_task(agents: [ @robin, @theo, @sam ], expect_failure: false, **confirm)
       settings = [ [ :mail, :domain, "agents.example" ], [ :mail, :smtp_address, "smtp.agents.example" ], [ :mxroute, :server, "mail.example.net" ],
-        [ :mxroute, :username, "example" ], [ :mxroute, :api_key, "synthetic-api-key-1" ] ] # gitleaks:allow
-      task = -> { with_env("AGENTS" => [ @robin, @theo, @sam ].map(&:id).join(","), "CONFIRM" => confirm[:CONFIRM]) { capture_io { Rake::Task["agents:create_mailboxes"].execute }.first } }
+        [ :mxroute, :username, "example" ], [ :mxroute, :api_key, "example-test" ] ]
+      task = -> do
+        with_env("AGENTS" => agents.map(&:id).join(","), "CONFIRM" => confirm[:CONFIRM]) do
+          exit_error = nil
+          out, = capture_io do
+            if expect_failure
+              exit_error = assert_raises(SystemExit) { Rake::Task["agents:create_mailboxes"].execute }
+            else
+              Rake::Task["agents:create_mailboxes"].execute
+            end
+          end
+          assert_not exit_error.success? if expect_failure
+          out
+        end
+      end
       settings.reverse.inject(task) { |inner, (service, key, value)| -> { with_setting(service, key, value, &inner) } }.call
     end
 

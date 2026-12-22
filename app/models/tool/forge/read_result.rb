@@ -22,8 +22,7 @@ class Tool::Forge::ReadResult
     when Hash then value.all? { |key, item| clean?(key) && clean?(item) }
     when Array then value.all? { |item| clean?(item) }
     when String
-      value.valid_encoding? && EXTRA_SHAPES.none? { |shape| shape.match?(value) } &&
-        SecretShapes.mask_piece(value).count.zero?
+      value.valid_encoding? && EXTRA_SHAPES.none? { |shape| shape.match?(value) }
     else true
     end
   end

@@ -8,10 +8,11 @@ import { join } from 'node:path';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
 import { createRuntime } from '../runtime.mjs';
 import { App, Definitions, Helpers } from '../state.mjs';
-import { HELPER_INSTRUCTIONS, backgroundStarted, HELPERS_PER_CONVERSATION, HELPERS_PER_SIDECAR, subagentExtension } from '../subagent.mjs';
+import { HELPER_INSTRUCTIONS, backgroundStarted, HELPERS_PER_CONVERSATION, HELPERS_PER_SIDECAR, subagentExtension, mirror } from '../subagent.mjs';
 import { railsStandIn, definition, FIXTURE_TOOLS } from './rails-stand-in.mjs';
 import { scriptedProvider, fauxAssistantMessage as message, fauxToolCall as call } from './scripted-provider.mjs';
 import { privateDir } from './processes.mjs';
+import { waitFor } from './wait-for.mjs';
 
 const scope = { actorId: 'alice', workspaceId: 'one' };
 const toolUse = (name, args, id) => message(call(name, args, { id }), { stopReason: 'toolUse' });
@@ -31,13 +32,14 @@ function routed(scripts) {
   return Array.from({ length: 64 }, () => answer);
 }
 
-async function fixture(t, scripts, { cwd, limits = {}, reports = [], helper, now } = {}) {
+async function fixture(t, scripts, { cwd, limits = {}, reports = [], helper, now, log, logError } = {}) {
   cwd ??= await privateDir('omakase-helpers-');
   const rails = railsStandIn();
   const config = { storePath: join(cwd, 'state.sqlite'), limits: { frameIntervalMs: 20, helperRetryMs: 20, ...limits } };
   const deps = { ...scriptedProvider(routed(scripts)), invoke: rails.invoke,
     authorize: async requested => ({ ...requested, allowed: requested.actorId === 'alice' && requested.workspaceId === 'one', cwd }),
-    helper: helper ?? (async data => { reports.push(structuredClone(data)); return null; }), now };
+    helper: helper ?? (async data => { reports.push(structuredClone(data)); return null; }), now,
+    ...(log ? { log } : {}), ...(logError ? { logError } : {}) };
   const runtime = await createRuntime(config, deps);
   let closed = false;
   const close = async () => { if (!closed) { closed = true; await runtime.close(); } };
@@ -46,11 +48,7 @@ async function fixture(t, scripts, { cwd, limits = {}, reports = [], helper, now
   return { runtime, id, rails, reports, close, config, cwd };
 }
 const wait = async (runtime, sub) => (await runtime.harness.submission(sub.id, ctx)).wait(ctx);
-async function until(fn, ms = 5000) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) { const result = await fn(); if (result) return result; await new Promise(r => setTimeout(r, 10)); }
-  throw new Error('fixture_deadline');
-}
+const until = (fn, ms = 5000, what = 'condition did not hold') => waitFor(fn, ms, what, 10);
 const ended = reports => reports.filter(report => report.state !== 'running');
 
 test('a background helper returns at once, works on while the agent is done, and reports how it ended', async t => {
@@ -95,7 +93,7 @@ test('a background helper returns at once, works on while the agent is done, and
     [`${f.id} toolu_h/toolu_n`, `${f.id} toolu_h/toolu_a`]);
   // Its requests counted against its own bound, not the agent's run.
   assert.equal((await f.runtime.harness.snapshot(App, f.id, ctx)).bounds.requests, 2);
-  await new Promise(r => setTimeout(r, 100));
+  await until(async () => !(await f.runtime.harness.inspect(ctx)).tasks.some(task => task.record.kind === 'omakase.helper'));
   assert.equal(ended(f.reports).length, 1);
   // It forgets the call that started it once it has ended.
   assert.deepEqual((await f.runtime.harness.snapshot(Helpers, ctx)).byCall, {});
@@ -128,7 +126,7 @@ test('the agent\'s Stop leaves a helper running; Cancel ends it and says what it
   assert.deepEqual(await f.runtime.helper(f.id, { ...scope, callId: 'toolu_h' }), { status: 'terminal' });
   await assert.rejects(f.runtime.helper(f.id, { ...scope, callId: 'toolu_x' }), { status: 404 });
   await assert.rejects(f.runtime.cancelHelper(f.id, { actorId: 'mallory', workspaceId: 'one', callId: 'toolu_h' }));
-  await new Promise(r => setTimeout(r, 100));
+  await until(async () => (await f.runtime.harness.inspect(ctx)).tasks.length === 0);
   assert.deepEqual(ended(f.reports), []);
   assert.deepEqual((await f.runtime.harness.snapshot(Helpers, ctx)).byCall, {});
 });
@@ -180,7 +178,7 @@ test('a helper whose report Rails could not take tells it again, once, and after
   await until(async () => ended(reports).length === 1);
   assert.equal(refusals, 2);
   assert.equal(ended(reports)[0].answer, 'Job C is done.');
-  await new Promise(r => setTimeout(r, 150));
+  await until(async () => !(await second.runtime.harness.inspect(ctx)).tasks.some(task => task.record.kind === 'omakase.helper'));
   assert.equal(ended(reports).length, 1);
 });
 
@@ -225,9 +223,10 @@ test('a rerun of the call that started a helper finds it rather than starting an
 });
 
 test('a background helper records its start before making a model request, even if Rails is briefly unavailable', async t => {
-  const events = [];
+  const events = [], errors = [];
   const f = await fixture(t, { parent: [background('Job R: look it up.', 'toolu_h'), message('On it.')],
     'Job R': [() => { events.push('worked'); return message('Found it.'); }] }, {
+    logError: (line, { category } = {}) => { errors.push(category); },
     helper: async data => {
       if (data.state === 'running' && !events.length) {
         events.push('start refused');
@@ -240,6 +239,7 @@ test('a background helper records its start before making a model request, even 
   await wait(f.runtime, await f.runtime.submit(f.id, { ...scope, requestId: 'go', content: 'start it', definition: definition() }));
   await until(() => events.includes('done'));
   assert.deepEqual(events, ['start refused', 'start recorded', 'worked', 'done']);
+  assert.deepEqual(errors, [], 'a start retried in time is never said to have run out of tries');
 });
 
 test('a helper whose ending Rails never takes stops trying in the end', async t => {
@@ -262,11 +262,25 @@ test('a helper whose ending Rails never takes stops trying in the end', async t 
 // A helper Rails never recorded starting never works. It must not end as done
 // with nothing to say: it fails, says why, and keeps telling Rails so the
 // agent learns to try again.
-test('a helper whose start Rails refuses for longer than it tries ends failed, with its reason, and never works', async t => {
+test('a helper whose start Rails refuses for longer than it tries logs like final exhaustion before notRecorded, and never works', async t => {
+  const events = [];
+  const reported = [];
   const tried = [];
   let worked = false;
   const f = await fixture(t, { parent: [background('Job N.', 'toolu_h'), message('On it.')], 'Job N': [() => { worked = true; return message('Job N is done.'); }] },
-    { limits: { helperReportForMs: 100 }, helper: async data => { tried.push(data.state === 'failed' ? `failed:${data.reason}` : data.state); throw new Error('rails_callback_failed'); } });
+    {
+      limits: { helperReportForMs: 100 },
+      logError: (line, opts) => {
+        reported.push({ line: String(line), category: opts?.category });
+        events.push(`logError:${opts?.category}:${line}`);
+      },
+      helper: async data => {
+        const tag = data.state === 'failed' ? `failed:${data.reason}` : data.state;
+        tried.push(tag);
+        events.push(`helper:${tag}`);
+        throw Object.assign(new TypeError('start_secret_canary'), { status: 503 });
+      }
+    });
   await wait(f.runtime, await f.runtime.submit(f.id, { ...scope, requestId: 'go', content: 'start it', definition: definition() }));
   const helpers = async () => (await f.runtime.harness.commit(tx => tx.scanTasks({ kind: 'omakase.helper' }, 10), ctx)).items;
   const outcome = await until(async () => (await helpers())[0]?.state?.outcome);
@@ -274,6 +288,89 @@ test('a helper whose start Rails refuses for longer than it tries ends failed, w
   assert.equal(outcome.status, 'failed', JSON.stringify(outcome));
   assert.equal(outcome.error.detail.reason, 'not_recorded');
   assert.ok(tried.includes('running') && tried.at(-1) === 'failed:not_recorded', tried.join(' '));
+  const startLogIdx = events.findIndex(e => e.startsWith('logError:helper_report_exhausted:') && e.includes('start report exhausted retries'));
+  const notRecordedIdx = events.indexOf('helper:failed:not_recorded');
+  assert.ok(startLogIdx >= 0, JSON.stringify(reported));
+  assert.ok(notRecordedIdx > startLogIdx, `expected start logError before notRecorded: ${JSON.stringify(events)}`);
+  const startError = reported.find(r => r.category === 'helper_report_exhausted' && r.line.includes('start report exhausted retries'));
+  assert.ok(startError.line.includes('toolu_h') && startError.line.includes(`conversation ${f.id}`), startError.line);
+  assert.ok(startError.line.includes('TypeError: '), startError.line);
+});
+
+test('helper final report exhaustion, progress, and mirror catches report through logError', async t => {
+  const reported = [];
+  let clock = Date.now(), runningCalls = 0, finalTries = 0;
+  const f = await fixture(t, {
+    parent: [background('Job L: ask then finish.', 'toolu_h'), message('On it.')],
+    'Job L': [toolUse('ask', { question: 'Ready?' }, 'toolu_c'), message('Done L.')]
+  }, {
+    limits: { helperReportForMs: 60000 },
+    now: () => clock,
+    logError: (line, opts) => reported.push({ line: String(line), category: opts?.category }),
+    helper: async data => {
+      if (data.state === 'running') {
+        runningCalls++;
+        if (runningCalls > 1) throw Object.assign(new TypeError('progress_secret_canary'), { code: 'ECONNRESET' });
+        return;
+      }
+      finalTries++;
+      if (finalTries === 2) clock += 60000;
+      throw new Error('final_report_boom');
+    }
+  });
+  await wait(f.runtime, await f.runtime.submit(f.id, { ...scope, requestId: 'go', content: 'start it', definition: definition() }));
+  const key = await until(() => f.rails.keys()[0]);
+  await until(() => reported.some(r => r.category === 'helper_mirror_failed' && r.line.includes('TypeError: ')));
+  f.rails.decide(key, { selections: ['Yes'] });
+  await f.runtime.wake(f.id, { ...scope, key });
+  const live = async () => (await f.runtime.harness.inspect(ctx)).tasks.some(task => task.record.kind === 'omakase.helper');
+  await until(async () => finalTries >= 2 && !(await live()));
+  const exhausted = reported.filter(r => r.category === 'helper_report_exhausted');
+  assert.equal(exhausted.length, 1, JSON.stringify(reported));
+  assert.match(exhausted[0].line, /final_report_boom/);
+  const progressErrors = reported.filter(r => r.category === 'helper_mirror_failed');
+  assert.ok(progressErrors.some(r => r.line.includes('toolu_h') && r.line.includes(`conversation ${f.id}`) && r.line.includes('TypeError: ')), JSON.stringify(progressErrors));
+
+  // Direct coverage of all four mirror() catch paths: publish (:479), beat write (:485),
+  // watch write (:490), and final readEntries on stop (:495).
+  const mirrorReported = [];
+  let onWatch;
+  const observer = {
+    watchDoc: async () => ({
+      value: { generation: 1, tools: [{ callId: 'c1', name: 'note', status: 'running', output: 'hi' }] },
+      start: cb => { onWatch = cb; },
+      stop: async () => {}
+    })
+  };
+  let pagesError = null;
+  const pages = async () => {
+    if (pagesError) throw pagesError;
+    return [];
+  };
+  const reportMirror = (line, opts) => mirrorReported.push({ line: String(line), category: opts?.category });
+  const stopPublish = await mirror(pages, observer, ctx, 7, slot => ({ output: slot.output ?? '' }),
+    async () => { throw Object.assign(new TypeError('publish_secret_canary'), { status: 502 }); }, 5, undefined, reportMirror);
+  onWatch({ kind: 'value', value: { generation: 1, tools: [{ callId: 'c1', name: 'note', status: 'running', output: 'hi' }] } });
+  await until(() => mirrorReported.some(r => r.category === 'helper_mirror_failed' && r.line.includes('publish failed') && r.line.includes('child 7') && r.line.includes('TypeError: ')));
+  pagesError = Object.assign(new RangeError('final_read_secret_canary'), { code: 'ENOENT' });
+  await stopPublish();
+  await until(() => mirrorReported.some(r => r.category === 'helper_mirror_failed' && r.line.includes('final read failed') && r.line.includes('child 7') && r.line.includes('RangeError: ')));
+
+  pagesError = Object.assign(new SyntaxError('watch_write_secret_canary'), { status: 500 });
+  const stopWatch = await mirror(pages, observer, ctx, 8, slot => ({ output: slot.output ?? '' }),
+    async () => {}, 5, undefined, reportMirror);
+  onWatch({ kind: 'value', value: { generation: 1, tools: [{ callId: 'c2', name: 'note', status: 'running', output: 'hi' }] } });
+  await until(() => mirrorReported.some(r => r.category === 'helper_mirror_failed' && r.line.includes('watch write failed') && r.line.includes('child 8') && r.line.includes('SyntaxError: ')));
+  pagesError = null;
+  await stopWatch();
+
+  pagesError = Object.assign(new TypeError('beat_write_secret_canary'), { code: 'EIO' });
+  const stopBeat = await mirror(pages, observer, ctx, 9, slot => ({ output: slot.output ?? '' }),
+    async () => {}, 5, 10, reportMirror);
+  await until(() => mirrorReported.some(r => r.category === 'helper_mirror_failed' && r.line.includes('beat write failed') && r.line.includes('child 9') && r.line.includes('TypeError: ')));
+  pagesError = null;
+  await stopBeat();
+
 });
 
 test('a person\'s message reaches a working helper at its next step; one that ended takes none', async t => {
@@ -305,16 +402,18 @@ test('a person\'s message reaches a working helper at its next step; one that en
 });
 
 test('a message that arrives as the helper writes its answer is still read, and the answer after it is the one reported', async t => {
-  let release; const gate = new Promise(resolve => { release = resolve; });
+  let entered, release;
+  const inModel = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
   const f = await fixture(t, {
     parent: [background('Job U: book.', 'toolu_h'), message('On it.')],
-    'Job U': [async () => { await gate; return message('Booked Paris.'); }, message('Booked Rome instead.')]
+    'Job U': [async () => { entered(); await gate; return message('Booked Paris.'); }, message('Booked Rome instead.')]
   });
   await wait(f.runtime, await f.runtime.submit(f.id, { ...scope, requestId: 'go', content: 'start it', definition: definition() }));
   await until(async () => f.reports.length > 0);
   const live = async () => (await f.runtime.harness.inspect(ctx)).tasks.some(task => task.record.kind === 'omakase.helper');
   await until(live);
-  await new Promise(r => setTimeout(r, 50));
+  await inModel;
   assert.deepEqual(await f.runtime.messageHelper(f.id, { ...scope, callId: 'toolu_h', requestId: 'm1', text: 'Rome, not Paris.' }), { delivered: true });
   release();
   await until(async () => ended(f.reports).length === 1);
@@ -368,7 +467,7 @@ test('Rails starts a helper for a workflow step, once for its call, and it repor
   assert.deepEqual(f.rails.calls.map(c => c.callId), ['workflow-1-1/toolu_n']);
   // Asked again once it has ended, it still starts nothing.
   assert.deepEqual(await f.runtime.startHelper(f.id, { ...scope, callId: 'workflow-1-1', task: 'Step one: find hotels.' }), { started: false });
-  await new Promise(r => setTimeout(r, 100));
+  await until(async () => !(await f.runtime.harness.inspect(ctx)).tasks.some(task => task.record.kind === 'omakase.helper'));
   assert.equal(ended(f.reports).length, 1);
 
   await assert.rejects(f.runtime.startHelper(f.id, { ...scope, callId: 'toolu_s/c1', task: 'x' }), { status: 422, category: 'invalid_call' });
@@ -412,7 +511,7 @@ test('a workflow step\'s helper goes on after a sidecar restart and reports once
   await second.runtime.wake(first.id, { ...scope, key });
   await until(async () => ended(reports).length === 1);
   assert.deepEqual([ended(reports)[0].callId, ended(reports)[0].answer], ['workflow-9-1', 'Step R is done.']);
-  await new Promise(r => setTimeout(r, 150));
+  await until(async () => !(await second.runtime.harness.inspect(ctx)).tasks.some(task => task.record.kind === 'omakase.helper'));
   assert.equal(ended(reports).length, 1);
 });
 

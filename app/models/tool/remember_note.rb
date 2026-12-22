@@ -5,7 +5,7 @@ class Tool::RememberNote < Tool
   argument :body, :string, description: "The note itself, all of it: this replaces what the note held.", min_length: 1, max_length: 16_384
 
   def call(key:, body:)
-    note = agent.notes.remember(key, body)
+    note = agent.memory_lines.remember(key, body)
     { key: note.key, body: note.body }
   end
 end

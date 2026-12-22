@@ -1,18 +1,20 @@
 <% content_for :title, "#{@phone.agent.name} just texted you a code." %>
 <% content_for :head, stylesheet_link_tag("handle") %>
 <%# Signed up, her number here: the code she texted from it, typed back (ApprovalPhone#confirm). -%>
+<%# locals: (home:, skippable: false) -%>
+<%= render "setups/steps", steps: @steps, step: @step %>
 <section class="handle">
   <div class="handle__intro">
     <p>FORM NH-1 · CONFIRM YOUR CELL</p>
     <h1><%= @phone.agent.name %> just texted you a code.</h1>
-    <p>It went to <%= @phone.label %>. Type it below.</p>
+    <p id="setup_code_hint">It went to <%= @phone.label %>. Type it below.</p>
   </div>
   <%= form_with model: @phone, url: settings_approval_phone_path, method: :patch, class: "handle__form" do |form| %>
     <%= hidden_field_tag :setup, 1, id: nil %>
     <%= form.label :code, "Code", class: "handle__label" %>
     <div class="handle__field">
       <%= form.text_field :code, value: nil, required: true, inputmode: "numeric", autocomplete: "one-time-code", autofocus: true,
-            maxlength: 6, aria: { invalid: @code_error.present?, describedby: ("approval_phone_code_error" if @code_error) } %>
+            maxlength: 6, aria: { invalid: @code_error.present?, describedby: [ "setup_code_hint", ("approval_phone_code_error" if @code_error) ].compact.join(" ") } %>
     </div>
     <% if @code_error %>
       <p class="field__error" id="approval_phone_code_error" role="alert"><%= @code_error %></p>
@@ -25,11 +27,19 @@
     <%# The approved words. The code to text is the screen's own (code_to_text), never the one we texted. -%>
     <% name, number = @phone.agent.name.presence, @phone.agent.phone_label %>
     <p>Didn’t get our text? From your mobile, text <strong><%= @phone.code_to_text %></strong> to <%= name ? "#{name} at #{number}" : number %>.</p>
-    <p><small>This is a different code from ours. Once it arrives, this screen moves on by itself.</small></p>
+    <p><small>Send it as it is. Once it arrives, this screen moves on by itself and there’s nothing to type.</small></p>
     <% if @code_sent %>
       <p role="status">Sent. Check your texts.</p>
+    <% elsif @phone.code_send_failed_at %>
+      <%# The words of 6dea6839; this screen offers the code to text above, so that, not support, is the way round. -%>
+      <p role="alert">We couldn’t text your code. Send a new one below. Or text the code on this screen to <%= name || number %>.</p>
     <% end %>
     <%= button_to "Didn’t get it? Send a new code", settings_approval_phone_path, params: { approval_phone: { number: @phone.number }, setup: 1 },
           class: "button", data: { variant: "link" }, form_class: "inline" %>
+    <%# Headed, she can leave this for later; headless, her agent's words go to this cell, so it stays. -%>
+    <% if skippable %>
+      <p><%= link_to "Skip for now", home, class: "button", data: { variant: "ghost" } %></p>
+      <p><small>Texts from <%= @phone.agent.name %> start once your cell is confirmed.</small></p>
+    <% end %>
   </div>
 </section>

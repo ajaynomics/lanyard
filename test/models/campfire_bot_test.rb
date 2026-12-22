@@ -396,7 +396,88 @@ class CampfireBotTest < ActionDispatch::IntegrationTest
     remove_push_settings
   end
 
+  test "member_of? reports Campfire admin errors to Rails.error and still returns nil" do
+    stub_request(:get, "#{CAMPFIRE}/session/new").to_return(status: 500)
+
+    report = assert_error_reported(DurableAssistants::Campfire::Error) do
+      assert_nil with_campfire_admin { @bot.member_of?(3) }
+    end
+    assert report.handled
+    assert_equal @agent.id, report.context[:agent_id]
+    assert_equal @bot.id, report.context[:campfire_bot_id]
+  end
+
+  test "confirm_if_possible reports Campfire admin errors to Rails.error while leaving confirmed_at nil" do
+    stub_request(:get, "#{CAMPFIRE}/session/new").to_return(status: 500)
+
+    report = assert_error_reported(DurableAssistants::Campfire::Error) do
+      with_campfire_admin { @bot.confirm_if_possible }
+    end
+    assert report.handled
+    assert_equal @agent.id, report.context[:agent_id]
+    assert_equal @bot.id, report.context[:campfire_bot_id]
+    assert_nil @bot.reload.confirmed_at
+  end
+
+  test "receive ignores unparseable timestamps but lets unexpected Time.iso8601 errors raise" do
+    payload = webhook_payload.deep_stringify_keys.deep_merge("message" => { "created_at" => "not-a-time" })
+    with_campfire { @bot.receive(payload) }
+    assert_equal 1, @submissions.size
+
+    orig = Time.method(:iso8601)
+    Time.define_singleton_method(:iso8601) { |*| raise RuntimeError, "clock bug" }
+    error = assert_raises(RuntimeError) do
+      with_campfire { @bot.receive(webhook_payload.deep_stringify_keys.deep_merge("message" => { "id" => 42, "created_at" => "2026-12-12T10:00:00Z" })) }
+    end
+    assert_equal "clock bug", error.message
+  ensure
+    Time.define_singleton_method(:iso8601, orig) if orig
+  end
+
+  test "history refuses invalid JSON and reports JSON::ParserError, while letting unexpected JSON.parse errors raise" do
+    stub_request(:get, "#{CAMPFIRE}/rooms/3/4-abc123/messages").to_return(body: "not-json")
+    report = assert_error_reported(JSON::ParserError) do
+      assert_raises(Tool::Refusal) { with_campfire { @bot.history(3) } }
+    end
+    assert report.handled
+    assert_equal({ campfire_bot_id: @bot.id }, report.context.except(:rails, :job))
+
+    stub_request(:get, "#{CAMPFIRE}/rooms/3/4-abc123/messages").to_return(**room_messages)
+    orig = JSON.method(:parse)
+    JSON.define_singleton_method(:parse) { |*| raise RuntimeError, "parser bug" }
+    error = assert_raises(RuntimeError) { with_campfire { @bot.history(3) } }
+    assert_equal "parser bug", error.message
+  ensure
+    JSON.define_singleton_method(:parse, orig) if orig
+  end
+
+  test "posted_id lookup ignores unparseable timestamps but lets unexpected Time.iso8601 errors raise" do
+    @bot.hear(3, "Trips")
+    stub_request(:post, "#{CAMPFIRE}/rooms/3/4-abc123/messages").to_raise(Net::ReadTimeout)
+    stub_request(:get, "#{CAMPFIRE}/rooms/3/4-abc123/messages").to_return(**room_messages(
+      room_message(55, "On it.", at: Time.current).merge(created_at: "not-a-time")))
+
+    assert_raises(CampfireBot::Unconfirmed) { with_campfire { @bot.say(3, "On it.") } }
+
+    stub_request(:get, "#{CAMPFIRE}/rooms/3/4-abc123/messages").to_return(**room_messages(
+      room_message(56, "On it.", at: Time.current)))
+    orig = Time.method(:iso8601)
+    Time.define_singleton_method(:iso8601) { |*| raise RuntimeError, "clock bug" }
+    error = assert_raises(RuntimeError) { with_campfire { @bot.say(3, "On it.") } }
+    assert_equal "clock bug", error.message
+  ensure
+    Time.define_singleton_method(:iso8601, orig) if orig
+  end
+
   private
+    def with_campfire_admin(&)
+      with_campfire do
+        with_setting(:campfire, :admin_email, "admin@example.test") do
+          with_setting(:campfire, :admin_password, "correct-horse", &)
+        end
+      end
+    end
+
     # Trips, a shared workspace Alice owns, with Bob a member.
     def shared_workspace
       @bob = create_user(name: "Bob")
@@ -438,5 +519,116 @@ class CampfireBotTest < ActionDispatch::IntegrationTest
       payload = invocation_payload(conversation, tool: tool, arguments: arguments, call_id: call_id)
       Invocation.receive(conversation, task_id: payload[:taskId], call_id: call_id, tool: tool,
         arguments: arguments, digest: payload[:digest]).deep_symbolize_keys
+    end
+end
+
+class CampfireBotDestroyLockingTest < ActiveSupport::TestCase
+  include AgentTestHelper
+
+  self.use_transactional_tests = false
+
+  CAMPFIRE = "http://example-campfire.example.test".freeze
+  BOT_2 = "2-SynthBotKey1".freeze
+  RECORDED = Rails.root.join("test/lib/campfire_v1_5_8")
+
+  setup do
+    @probe = create_user(name: "Campfire Probe", email: "campfire-probe@example.test")
+    @alice = create_user(name: "Campfire Alice", email: "campfire-alice@example.test")
+    @agent = @alice.agents.sole
+  end
+
+  teardown do
+    if @agent && (reloaded = Agent.find_by(id: @agent.id)) # tenancy-ok: test cleanup for non-transactional test
+      reloaded.destroy!
+    end
+    @destination&.destroy!
+    User.find_by(id: @alice.id)&.destroy! if @alice # tenancy-ok: test cleanup for non-transactional test
+    User.find_by(id: @probe.id)&.destroy! if @probe # tenancy-ok: test cleanup for non-transactional test
+  end
+
+  test "destroying a Campfire bot directly runs Campfire's check outside any database lock" do
+    bot = @agent.create_campfire_bot!(bot_key: BOT_2)
+    probes = stub_campfire_bots_with_probe
+
+    with_admin { bot.destroy! }
+
+    assert_equal [ { open_tx: false, sqlite_busy: nil } ], probes
+    assert_not CampfireBot.exists?(bot.id) # tenancy-ok: proves bot was deleted after check
+  end
+
+  test "destroying an agent runs Campfire's check outside any database lock" do
+    create_conversation(@agent, durable_id: "12")
+    bot = @agent.create_campfire_bot!(bot_key: BOT_2)
+    probes = stub_campfire_bots_with_probe
+
+    with_admin { @agent.destroy! }
+
+    assert_equal [ { open_tx: false, sqlite_busy: nil } ], probes
+    assert_not Agent.exists?(@agent.id) # tenancy-ok: proves agent was deleted after check
+    assert_not CampfireBot.exists?(bot.id) # tenancy-ok: proves bot cascaded after check
+  end
+
+  test "moving an agent off Campfire runs Campfire's check outside any database lock" do
+    bot = @agent.create_campfire_bot!(bot_key: BOT_2)
+    @destination = Workspace.create!(name: "Elsewhere", campfire_url: "https://chat.example.test")
+    @destination.memberships.create!(user: @alice, role: "owner")
+    probes = stub_campfire_bots_with_probe
+
+    with_admin { assert @agent.move_to(@destination, by: @alice) }
+
+    assert_equal [ { open_tx: false, sqlite_busy: nil } ], probes
+    assert_nil @agent.reload.campfire_bot
+    assert_not CampfireBot.exists?(bot.id) # tenancy-ok: proves bot was removed on move
+  end
+
+  test "a Campfire check failure stops the destroy before deleting anything" do
+    bot = @agent.create_campfire_bot!(bot_key: BOT_2)
+    stub_request(:get, "#{CAMPFIRE}/session/new").to_return(body: RECORDED.join("session-new.html").read, headers: { "Content-Type" => "text/html" })
+    stub_request(:post, "#{CAMPFIRE}/session").to_return(status: 302, headers: { "Location" => "#{CAMPFIRE}/", "Set-Cookie" => "session_token=signed%3D%3D--abc; path=/; httponly; samesite=lax" })
+    stub_request(:get, "#{CAMPFIRE}/account/bots").to_raise(RuntimeError.new("unexpected Campfire failure"))
+
+    assert_raises(RuntimeError) { with_admin { @agent.destroy! } }
+    assert Agent.exists?(@agent.id) # tenancy-ok: agent remains after pre-destroy check abort
+    assert CampfireBot.exists?(bot.id) # tenancy-ok: bot remains after pre-destroy check abort
+  end
+
+  private
+    def with_admin(&)
+      with_setting(:campfire, :url, CAMPFIRE) do
+        with_setting(:campfire, :admin_email, "admin@example.test") do
+          with_setting(:campfire, :admin_password, "correct-horse", &)
+        end
+      end
+    end
+
+    def stub_campfire_bots_with_probe
+      probes = []
+      html = { headers: { "Content-Type" => "text/html" } }
+      stub_request(:get, "#{CAMPFIRE}/session/new").to_return(body: RECORDED.join("session-new.html").read, **html)
+      stub_request(:post, "#{CAMPFIRE}/session").to_return(status: 302, headers: { "Location" => "#{CAMPFIRE}/", "Set-Cookie" => "session_token=signed%3D%3D--abc; path=/; httponly; samesite=lax" })
+      stub_request(:get, "#{CAMPFIRE}/account/bots").to_return do
+        probes << probe_lock
+        { body: RECORDED.join("bots-index.html").read, **html }
+      end
+      stub_request(:get, "#{CAMPFIRE}/account/bots/2/edit").to_return(body: RECORDED.join("bots-edit.html").read, **html)
+      stub_request(:post, "#{CAMPFIRE}/account/bots/2").to_return(status: 302, headers: { "Location" => "#{CAMPFIRE}/account/bots" })
+      probes
+    end
+
+    def probe_lock
+      open_tx = ActiveRecord::Base.connection.transaction_open?
+      sqlite_busy = nil
+      if ActiveRecord::Base.connection_db_config.adapter == "sqlite3"
+        db = SQLite3::Database.new(ActiveRecord::Base.connection_db_config.database)
+        db.busy_timeout = 0
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE users SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", [ @probe.id ])
+        db.execute("COMMIT")
+      end
+      { open_tx: open_tx, sqlite_busy: sqlite_busy }
+    rescue SQLite3::BusyException => error
+      { open_tx: open_tx, sqlite_busy: error.message }
+    ensure
+      db&.close
     end
 end

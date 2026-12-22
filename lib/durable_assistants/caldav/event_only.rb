@@ -4,6 +4,10 @@ module DurableAssistants
       PATH = %r{\A/(?:[A-Za-z0-9][A-Za-z0-9_.@-]*/)+\z}
       ETAG = /\A"[\x21\x23-\x7e]*"\z/
 
+      def self.invite_refusal(list)
+        "Couldn’t send that invite on #{list}: that calendar only takes events without guests."
+      end
+
       def self.collection_uri(value)
         uri = URI(value.to_s)
         return unless uri.is_a?(URI::HTTPS) && uri.host.present? && uri.host == uri.host.downcase
@@ -13,9 +17,10 @@ module DurableAssistants
         nil
       end
 
-      def initialize(agent, collection:, entry:)
+      def initialize(agent, collection:, entry:, full_access: false)
         uri = self.class.collection_uri(collection)
         raise Error, "Name the full HTTPS address of one calendar collection." unless uri
+        @full_access = full_access == true
         super(agent, collection: uri, entry:)
       end
 
@@ -41,7 +46,7 @@ module DurableAssistants
 
       def put(list, id, calendar, etag: nil)
         body = calendar.to_ical
-        Item.new(body).writable!
+        Item.new(body, full_access: @full_access).writable!(list: list)
         check_version!(list, id, etag) unless etag.nil?
         headers = { "Content-Type" => "text/calendar; charset=utf-8", (etag ? "If-Match" : "If-None-Match") => etag || "*" }
         ensure!(request(Net::HTTP::Put, path(list, id), body, headers), "save #{id}")
@@ -63,8 +68,9 @@ module DurableAssistants
             stat.at_xpath("d:status", namespaces)&.text.to_s.match?(%r{\AHTTP/\d(?:\.\d)? 200(?: |\z)})
           end
           data = props.flat_map { |stat| stat.xpath("d:prop/c:calendar-data", namespaces) }
-          [ id, "", Item.new(data.first.text).calendar ] if data.one?
-        rescue Error
+          [ id, "", Item.new(data.first.text, full_access: @full_access).calendar ] if data.one?
+        rescue Error => error
+          Rails.error.report(error, handled: true)
           nil
         end
 
@@ -75,7 +81,8 @@ module DurableAssistants
           return unless uri.path&.start_with?(@base.path)
           name = uri.path.delete_prefix(@base.path)
           name.delete_suffix(".ics") if name.match?(ITEM)
-        rescue URI::Error
+        rescue URI::Error => error
+          Rails.error.report(error.class.new("CalDAV event href is not a valid URI"), handled: true)
           nil
         end
 
@@ -93,13 +100,15 @@ module DurableAssistants
         def read_item(list, id)
           validator = ""
           response = request(Net::HTTP::Get, path(list, id)) do |wire, password|
+            # Gone, as from the agent's own server (Caldav#item): its own class, so no caller reads a status.
+            raise NotFound.new("No item #{id} in #{list}.", status: 404) if wire.is_a?(Net::HTTPNotFound)
             ensure!(wire, "read #{id}")
             tags = wire.get_fields("etag")
             validator = tags.first if tags&.one? && tags.first.match?(ETAG) && !tags.first.include?(password)
-            item = Item.new(wire.body)
+            item = Item.new(wire.body, full_access: @full_access)
             yield item, validator if block_given?
           end
-          [ validator, Item.new(response.body).calendar ]
+          [ validator, Item.new(response.body, full_access: @full_access).calendar ]
         end
 
         def path(name, id = nil)
@@ -116,8 +125,6 @@ module DurableAssistants
           end
           super
         end
-
-        def retry_requests? = false
 
         def stale
           raise Error.new("The calendar server did not confirm that version. Read it again, then retry.", status: 412)

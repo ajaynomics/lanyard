@@ -43,7 +43,7 @@ class Tool::TelegramPinTest < ActiveSupport::TestCase
       perform_enqueued_jobs(only: InvocationCallJob)
     end
 
-    assert_equal [ [ "pinChatMessage", { "chat_id" => GROUP, "message_id" => 77 } ] ], calls
+    assert_equal [ [ "getMe", {} ], [ "pinChatMessage", { "chat_id" => GROUP, "message_id" => 77 } ] ], calls
     assert invocation.reload.succeeded?, invocation.error
     assert_equal({ "pinned" => true, "chat" => GROUP, "messageId" => 77 }, invocation.result)
   end
@@ -61,7 +61,7 @@ class Tool::TelegramPinTest < ActiveSupport::TestCase
     @agent.permissions.create!(tool_name: "telegram_send", granted_by: @alice)
     @agent.permissions.create!(tool_name: "telegram_pin", granted_by: @alice)
     asked = calls.to_h do |tool, arguments|
-      with_setting(:app, :approve_everything, true) { receive(tool, arguments, call_id: "#{tool}-1") }
+      with_setting(:app, :approvals, "everything") { receive(tool, arguments, call_id: "#{tool}-1") }
       invocation = @conversation.invocations.find_by!(call_id: "#{tool}-1")
       [ tool, [ invocation.awaiting_person?, invocation.always_choices, invocation.always_label, invocation.approval_note.present? ] ]
     end
@@ -93,8 +93,10 @@ class Tool::TelegramPinTest < ActiveSupport::TestCase
         next original.call(host, *rest, **options, &block) unless host == DurableAssistants::Telegram::HOST
         telegram = Object.new
         telegram.define_singleton_method(:request) do |post|
-          calls << [ post.path.split("/").last, JSON.parse(post.body) ]
-          Net::HTTPOK.new("1.1", "200", "OK").tap { |ok| ok.define_singleton_method(:body) { { ok: true, result: true }.to_json } }
+          method = post.path.split("/").last
+          calls << [ method, JSON.parse(post.body) ]
+          result = method == "getMe" ? { id: 123456789, is_bot: true, first_name: "Desk", username: "desk_example_bot" } : true
+          Net::HTTPOK.new("1.1", "200", "OK").tap { |ok| ok.define_singleton_method(:body) { { ok: true, result: result }.to_json } }
         end
         block.call(telegram)
       end

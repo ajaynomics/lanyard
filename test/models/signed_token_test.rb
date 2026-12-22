@@ -13,6 +13,7 @@ class SignedTokenTest < ActiveSupport::TestCase
   end
 
   test "read lapsed, a token still says its id and when it lapsed; changed, nothing" do
+    freeze_time
     token = SignedToken.generate("connect_google", 7, expires_in: 1.hour)
     lapses = 1.hour.from_now.to_i
     travel 2.hours

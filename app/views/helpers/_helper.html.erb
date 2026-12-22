@@ -38,6 +38,9 @@
       <%= render "helpers/cancel", helper: helper if helper.persisted? %>
     </div>
   <% end %>
+  <% if helper.persisted? && !helper.conversation.agent.workspace.self_serve? %>
+    <p class="helper__note"><%= link_to "Open thread", conversation_helper_path(helper.conversation, helper) %></p>
+  <% end %>
   <% if Array(helper.messages).any? %>
     <div class="helper__messages">
       <% helper.messages.each do |message| %>

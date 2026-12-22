@@ -10,13 +10,13 @@ class ModelCatalog
   # "Lending a subscription"); an install has it or openai-codex, never both.
   PROVIDERS = { "anthropic" => "Claude subscription", "anthropic-api" => "Anthropic API key",
                 "openai" => "OpenAI API", "openai-codex" => "ChatGPT subscription",
-                "openai-chatgpt" => "ChatGPT subscription",
-                "gateway" => "AI gateway" }.freeze
+                "openai-chatgpt" => "ChatGPT subscription", "google-ai-ultra" => "Google AI Ultra plan",
+                "gateway" => "AI gateway", Credential::OWN_GATEWAY_PROVIDER => "Gateway" }.freeze
 
   # Who pays, as a settings row says it under the model's name.
   SOURCES = { "anthropic" => "Subscription", "anthropic-api" => "API key", "openai" => "API key",
-              "openai-codex" => "Subscription", "openai-chatgpt" => "Subscription",
-              "gateway" => "AI gateway" }.freeze
+              "openai-codex" => "Subscription", "openai-chatgpt" => "Subscription", "google-ai-ultra" => "Subscription",
+              "gateway" => "AI gateway", Credential::OWN_GATEWAY_PROVIDER => "Gateway" }.freeze
 
   Choice = Data.define(:id, :name, :thinking_levels) do
     def source = SOURCES[id.split("/").first]
@@ -47,11 +47,19 @@ class ModelCatalog
   def self.compact_at(id) = new.compact_at(id)
   def self.context_window(id) = new.context_window(id)
 
-  # Subscriptions whose models are offered only once someone has signed in:
-  # until then, choosing one would only stop the next run as "not signed in".
-  # Claude's models are offered either way, since a new install's default
-  # model is one of them.
-  SIGNED_IN_FIRST = %w[ openai-codex openai-chatgpt ].freeze
+  # Providers whose models are offered only when the install, workspace, agent
+  # or owner has an active setup for them (subscription, API key or gateway).
+  SIGNED_IN_FIRST = %w[ anthropic anthropic-api openai openai-codex openai-chatgpt google-ai-ultra ].freeze
+
+  # Which route provider each non-gateway owned Credential backs in the picker.
+  # Workspace gateway models are surfaced directly as own-gateway/<id> via
+  # Agent.own_gateway_models_for -> Credential#gateway_model_ids.
+  CREDENTIAL_PROVIDERS = {
+    "claude_sub" => "anthropic",
+    "anthropic_key" => "anthropic-api",
+    "chatgpt_sub" => "openai-codex",
+    "openai_key" => "openai"
+  }.freeze
 
   # Allowed models the sidecar can run now, and the agent's current model even
   # when it can't, or is no longer allowed, so its settings still show what it
@@ -64,10 +72,10 @@ class ModelCatalog
   end
 
   def choices(including: nil)
-    limits = ModelLimits.for(@workspace, @agent)
-    (Agent.models_for(@workspace, @agent) | [ including ].compact_blank).filter_map do |id|
-      model = catalogue&.dig(id)
-      next unless id == including || ((catalogue.nil? || model) && signed_in_for?(id))
+    (Agent.models_for(@workspace, @agent, limits: limits) | [ including ].compact_blank).filter_map do |id|
+      own_gateway = id.start_with?("#{Credential::OWN_GATEWAY_PROVIDER}/")
+      model = catalogue&.dig(id) || (catalogue_for_own_gateway(id) if own_gateway)
+      next unless id == including || own_gateway || ((catalogue.nil? || model) && setup_for?(id))
       levels = (Array(model&.dig("thinkingLevels")) & Agent::THINKING_LEVELS).presence || Agent::THINKING_LEVELS
       Choice.new(id: id, name: model&.dig("name").presence || self.class.plain_name(id), thinking_levels: limits.levels(id, levels).presence || levels.first(1))
     end
@@ -111,10 +119,10 @@ class ModelCatalog
   def for_helper(agent, model:, thinking:)
     return [ nil, nil ] if model.nil? && thinking.nil?
     choice = model.nil? ? (choices.find { it.id == agent.model } || self.class.choice_for(agent.model)) : offered_named(model)
-    limits = agent.model_limits_in_force
+    agent_limits = @agent == agent && @workspace == agent.workspace ? limits : agent.model_limits_in_force
     if thinking
-      thinking = limits.clamp(choice.id, thinking)
-    elsif (capped = limits.clamp(choice.id, agent.thinking_level)) != agent.thinking_level
+      thinking = agent_limits.clamp(choice.id, thinking)
+    elsif (capped = agent_limits.clamp(choice.id, agent.thinking_level)) != agent.thinking_level
       # The agent's own level, which its helper would run at, is above this model's limit.
       thinking = capped
     end
@@ -147,6 +155,8 @@ class ModelCatalog
   end
 
   private
+    def limits = @limits ||= ModelLimits.for(@workspace, @agent)
+
     def offered_named(model)
       words = model.to_s.strip.downcase
       found = choices.select { it.id == words || it.option_label.downcase == words }.presence || choices.select { it.name.downcase == words }
@@ -154,23 +164,38 @@ class ModelCatalog
       found.first || raise(Unoffered, "There is no model “#{model}” for a helper here. Choose one of: #{choices.map(&:option_label).join(", ")}.")
     end
 
-    def signed_in_for?(id)
+    def setup_for?(id)
       provider = id.split("/").first
-      SIGNED_IN_FIRST.exclude?(provider) || answer&.dig("signed_in")&.include?(provider)
+      SIGNED_IN_FIRST.exclude?(provider) ||
+        answer&.dig("signed_in")&.include?(provider) ||
+        limits.owned_credentials.any? { CREDENTIAL_PROVIDERS[it.kind] == provider }
     end
 
     def catalogue = answer&.dig("models")
 
-    # The sidecar's answer: its models by route, and the subscriptions signed in now.
+    def catalogue_for_own_gateway(id)
+      raw = id.delete_prefix("#{Credential::OWN_GATEWAY_PROVIDER}/")
+      served = Credential::GATEWAY_MODELS[raw] || raw.split("/").last
+      catalogue&.dig("anthropic/#{served}")
+    end
+
+    # The sidecar's answer: its models by route, and the subscriptions signed in now. A deploy's swap leaves no
+    # sidecar for a moment: that rides out, and one still gone five minutes on is reported (PollingOutage).
     def answer
       return @answer if defined?(@answer)
       client = DurableAssistants::PiDurable::Client.new
-      @answer = Rails.cache.fetch(self.class.cache_key(client), expires_in: 10.minutes) do
-        found = client.models
-        { "models" => Array(found["models"]).select { it.is_a?(Hash) && it["id"].is_a?(String) }.index_by { it["id"] },
-          "signed_in" => Array(found["signedIn"]).grep(String) }
+      outage = PollingOutage.new("model_catalog")
+      @answer = nil
+      outage.ride_out([ DurableAssistants::PiDurable::Client::Unavailable ]) do
+        @answer = Rails.cache.fetch(self.class.cache_key(client), expires_in: 10.minutes) do
+          found = client.models
+          { "models" => Array(found["models"]).select { it.is_a?(Hash) && it["id"].is_a?(String) }.index_by { it["id"] },
+            "signed_in" => Array(found["signedIn"]).grep(String) }
+        end
       end
-    rescue DurableAssistants::PiDurable::Client::Error
+      @answer
+    rescue DurableAssistants::PiDurable::Client::Error => error
+      outage.report(error, log: "Model catalogue could not be read: #{error.class.name}")
       @answer = nil
     end
 end

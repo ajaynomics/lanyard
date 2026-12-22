@@ -7,6 +7,8 @@
 const textResult = text => ({ output: [{ type: 'text', text }] });
 const refused = text => ({ ...textResult(text), isError: true });
 const megabytes = bytes => `${Math.round(bytes / 1024 / 1024 * 10) / 10} MB`;
+const logError = line => console.error(line);
+const errorSummary = error => `${error?.name ?? 'Error'}: ${error?.message ?? error}`;
 
 // A computer of this app's: a Sprite or an SSH host. Never the sidecar's own
 // disk, which holds every conversation and its tokens.
@@ -43,7 +45,8 @@ export async function uploadFiles(upload, call, files, api, context) {
     try {
       await upload({ actorId: call.actorId, workspaceId: call.workspaceId, conversationId: call.conversationId,
         taskId: call.taskId, callId: call.callId, tool: call.tool, path, bytes: Buffer.from(bytes).toString('base64') }, context.abortSignal);
-    } catch {
+    } catch (error) {
+      logError(`attachments: upload failed for ${call.tool}: ${errorSummary(error)}`);
       return refused(`${path} could not be handed over, so nothing was sent. Try again.`);
     }
   }

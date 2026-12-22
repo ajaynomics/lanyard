@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
@@ -9,7 +9,7 @@ import { createRegistry, defineExtension, defineTool, Harness } from '@earendil-
 import { MemoryStorage } from '@earendil-works/pi-durable/storage/memory';
 import { obj } from '@earendil-works/pi-schema';
 import { createRuntime, stalledRun, TOOL_EXECUTION } from '../runtime.mjs';
-import { apply, PATCHES } from '../patches.mjs';
+import { apply, codexVoiceGuardInstalled, PATCHES } from '../patches.mjs';
 import { desktop } from '../desktop.mjs';
 import { visitWebsite } from '../browser.mjs';
 import { scriptedProvider, fauxAssistantMessage as message, fauxToolCall as call } from './scripted-provider.mjs';
@@ -67,7 +67,7 @@ async function run({ seed, calls, tool = 't' }) {
     clearTimeout(timeout);
     return { settled, order, ids, most };
   } finally {
-    await harness.close(ctx).catch(() => {});
+    await harness.close(ctx);
   }
 }
 
@@ -83,6 +83,22 @@ test('the pi-durable patch is applied to the installed package, and fails the in
     writeFileSync(join(dir, 'copy.js'), 'export {};');
     assert.equal(apply(copy, dir), 'missing', 'an upgrade that moved the code stops the build');
   }
+});
+
+test('codexVoiceGuardInstalled logs why the check failed instead of failing silently', async () => {
+  const dir = await privateDir('omakase-patches-codex-');
+  const missingErrors = [];
+  assert.equal(codexVoiceGuardInstalled(dir, line => missingErrors.push(String(line))), false);
+  assert.equal(missingErrors.length, 1);
+  assert.match(missingErrors[0], /codex voice guard check failed:.*ENOENT/);
+
+  const targetDir = join(dir, 'node_modules', '@earendil-works', 'pi-ai', 'dist', 'api');
+  mkdirSync(targetDir, { recursive: true });
+  writeFileSync(join(targetDir, 'openai-codex-responses.js'), 'export {};');
+  const changedErrors = [];
+  assert.equal(codexVoiceGuardInstalled(dir, line => changedErrors.push(String(line))), false);
+  assert.equal(changedErrors.length, 1);
+  assert.match(changedErrors[0], /Codex voice send has changed/);
 });
 
 test('400 shuffled rounds of parallel tool calls all end, with results in the order the model made the calls (pi#11892)', async () => {
@@ -142,7 +158,7 @@ async function helperRun(seed) {
     clearTimeout(timeout);
     return settled;
   } finally {
-    await harness.close(ctx).catch(() => {});
+    await harness.close(ctx);
   }
 }
 
@@ -164,11 +180,17 @@ test('a tool that declares sequential runs its round one call at a time; the scr
 
 test('the sidecar runs a round of tool calls at once, and the turn ends', async t => {
   const cwd = await privateDir('omakase-tool-calls-');
-  let running = 0, most = 0;
+  let running = 0, most = 0, release;
+  const allThree = new Promise(resolve => { release = resolve; });
   const slow = defineExtension({ name: 'fixture.slow', tools: [defineTool({ name: 'fx_slow', description: 'Slow', parameters: obj({}),
-    replay: 'safe', execute: async () => {
+    replay: 'safe', execute: async (_args, _meta, ctx) => {
       most = Math.max(most, ++running);
-      await new Promise(resolve => setTimeout(resolve, 20));
+      if (running === 3) release();
+      await new Promise((resolve, reject) => {
+        const onAbort = () => reject(ctx?.abortSignal?.reason ?? new Error('aborted'));
+        ctx?.abortSignal?.addEventListener('abort', onAbort, { once: true });
+        allThree.then(() => { ctx?.abortSignal?.removeEventListener('abort', onAbort); resolve(); });
+      });
       running--;
       return { output: [{ type: 'text', text: 'ok' }] };
     } })] });

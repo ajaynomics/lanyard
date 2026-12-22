@@ -3,8 +3,11 @@
 <%# locals: (status:) -%>
 <% conversation = status.conversation %>
 <p id="<%= dom_id(conversation, :status_summary) %>" class="status-line__summary">
-  <span><%= status.short_model_name %> · <%= effort_words(status.effort) %></span>
-  <% if (billing = billing_words(status)) %><span><%= billing %></span><% end %>
+  <%# A self-serve owner isn't told the model, effort or plan here; Details still says them. -%>
+  <% unless status.agent.workspace.self_serve? %>
+    <span><%= status.short_model_name %> · <%= effort_words(status.effort) %></span>
+    <% if (billing = billing_words(status)) %><span><%= billing %></span><% end %>
+  <% end %>
   <% if (room = status.room_used) %>
     <span class="status-line__room" role="img" aria-label="Context <%= percent(room) %> full" title="Context <%= percent(room) %> full"
           <%= "data-nearly-full" if status.nearly_full? %>><span style="width: <%= (room * 100).round %>%"></span></span>

@@ -29,7 +29,7 @@ class Tool::ChangeYourselfTest < ActiveSupport::TestCase
 
   # It is looked up, so the model calls it by name once tool_search finds it.
   test "looked up, the workspace scope still decides who may allow it" do
-    assert_not @conversation.declares?("change_yourself")
+    assert_not_includes @conversation.tools.map(&:tool_name), "change_yourself"
     assert_equal "waiting", receive("change_yourself", { "instructions" => "Share the shed.", "scope" => "workspace" }, call_id: "c1")[:status]
     invocation = @conversation.invocations.sole
 

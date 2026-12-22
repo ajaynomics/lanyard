@@ -88,6 +88,9 @@ enum Transport: Sendable, Equatable {
     case notSent(reason: String)
     /// It may have reached Rails, but its answer was lost.
     case unconfirmed(reason: String)
+    /// The Watch stopped waiting for a read (its screen went away, or a newer
+    /// load replaced it): nothing to show, and nothing changed.
+    case cancelled
 }
 
 // A new decoder each time: a shared one would be shared mutable state.
@@ -120,7 +123,7 @@ struct Card: Codable, Sendable, Hashable, Identifiable {
     let conversationId: Int
     let agent: String
     let title: String
-    let recipients: [String]
+    @Words var recipients: [String]
     let fields: [CardField]
     let note: String?
     let state: String
@@ -129,7 +132,50 @@ struct Card: Codable, Sendable, Hashable, Identifiable {
     let expiresAt: String?
     /// Small enough to allow on the Watch; a larger card is answered on the phone.
     let small: Bool
+    /// Whether this person may allow it from the Watch, and decline it: a card
+    /// only the workspace's owner may allow is offered to a member to decline
+    /// alone. Absent from an older Rails: as `small` says, and declinable.
+    let approvable: Bool?
+    let declinable: Bool?
     let error: String?
+
+    var mayAllow: Bool { approvable ?? small }
+    var mayDecline: Bool { declinable ?? true }
+}
+
+/// A list of words decoded leniently: a stray null or number is skipped, so
+/// one odd card can't lose the whole list (Rails sends strings, Invocation::Card).
+@propertyWrapper
+struct Words: Codable, Sendable, Hashable {
+    var wrappedValue: [String]
+
+    init(wrappedValue: [String]) {
+        self.wrappedValue = wrappedValue
+    }
+
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var words: [String] = []
+        while !container.isAtEnd {
+            if try container.decodeNil() { continue }
+            if let word = try? container.decode(String.self) {
+                words.append(word)
+            } else {
+                _ = try container.decode(Skipped.self)
+            }
+        }
+        wrappedValue = words
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(wrappedValue)
+    }
+
+    /// Any one JSON value, read past.
+    private struct Skipped: Decodable {
+        init(from decoder: Decoder) throws {}
+    }
 }
 
 struct Listing: Codable, Sendable, Equatable {
@@ -175,6 +221,8 @@ enum ListOutcome: Equatable, Sendable {
     case loaded(Listing)
     case signedOut
     case failed(String)
+    /// The Watch stopped waiting: whatever was shown before still stands.
+    case cancelled
 
     init(_ transport: Transport) {
         switch transport {
@@ -184,6 +232,7 @@ enum ListOutcome: Equatable, Sendable {
         case .answered(401, _): self = .signedOut
         case .answered(let status, _): self = .failed("The server answered \(status).")
         case .notSent(let reason), .unconfirmed(let reason): self = .failed(reason)
+        case .cancelled: self = .cancelled
         }
     }
 }
@@ -194,6 +243,8 @@ enum ThreadOutcome: Equatable, Sendable {
     /// Not found: not the person's, or gone.
     case gone
     case failed(String)
+    /// The Watch stopped waiting: whatever was shown before still stands.
+    case cancelled
 
     init(_ transport: Transport) {
         switch transport {
@@ -204,6 +255,7 @@ enum ThreadOutcome: Equatable, Sendable {
         case .answered(404, _): self = .gone
         case .answered(let status, _): self = .failed("The server answered \(status).")
         case .notSent(let reason), .unconfirmed(let reason): self = .failed(reason)
+        case .cancelled: self = .cancelled
         }
     }
 }
@@ -215,6 +267,8 @@ enum Refusal: String, Sendable {
     case phoneOnly = "phone_only"
     /// Someone answered it first, or it ran out of time.
     case answeredOrExpired = "answered_or_expired"
+    /// Only the workspace's owner may answer it.
+    case notTheApprover = "not_the_approver"
 }
 
 enum DecisionOutcome: Equatable, Sendable {
@@ -236,7 +290,7 @@ enum DecisionOutcome: Equatable, Sendable {
             } else {
                 self = .unconfirmed("The answer did not confirm the decision.")
             }
-        case .answered(409, let body):
+        case .answered(let status, let body) where status == 409 || status == 403:
             if let card = try? WatchCoding.rails.decode(Card.self, from: body), let refusal = card.error.flatMap(Refusal.init(rawValue:)) {
                 self = .refused(refusal, card)
             } else {
@@ -247,6 +301,8 @@ enum DecisionOutcome: Equatable, Sendable {
         case .answered(let status, _): self = .failed("The server answered \(status).")
         case .notSent(let reason): self = .failed(reason)
         case .unconfirmed(let reason): self = .unconfirmed(reason)
+        // Only a read is ever cancelled (RailsClient); were a change, it may have arrived.
+        case .cancelled: self = .unconfirmed("The answer was lost on the way.")
         }
     }
 }
@@ -280,6 +336,7 @@ enum SendOutcome: Equatable, Sendable {
         case .answered(let status, _): self = .failed("The server answered \(status).")
         case .notSent(let reason): self = .failed(reason)
         case .unconfirmed(let reason): self = .unconfirmed(reason)
+        case .cancelled: self = .unconfirmed("The answer was lost on the way.")
         }
     }
 }
@@ -329,6 +386,72 @@ extension Listing {
     func hasNewCards(since earlier: Listing?) -> Bool {
         guard let earlier else { return false }
         return !Set(approvals.map(\.id)).subtracting(earlier.approvals.map(\.id)).isEmpty
+    }
+}
+
+/// A load's outcome, as a screen that keeps its last good answer needs it.
+protocol LoadOutcome: Equatable, Sendable {
+    /// Something to show: a list or a thread.
+    var hasContent: Bool { get }
+    /// Why the load failed, to say above what is shown.
+    var failure: String? { get }
+    var isCancelled: Bool { get }
+}
+
+extension ListOutcome: LoadOutcome {
+    var hasContent: Bool { listing != nil }
+    var failure: String? { if case .failed(let reason) = self { return reason }; return nil }
+    var isCancelled: Bool { self == .cancelled }
+}
+
+extension ThreadOutcome: LoadOutcome {
+    var hasContent: Bool { if case .loaded = self { return true }; return false }
+    var failure: String? { if case .failed(let reason) = self { return reason }; return nil }
+    var isCancelled: Bool { self == .cancelled }
+}
+
+/// What a screen shows: its last good answer, kept through a failed load with
+/// the failure said above it, and through a cancelled one with nothing said.
+/// A failure no longer empties a good list, nor makes every card new again.
+struct Shown<Outcome: LoadOutcome>: Equatable, Sendable {
+    private(set) var outcome: Outcome?
+    private(set) var problem: String?
+
+    mutating func take(_ next: Outcome) {
+        if next.isCancelled { return }
+        if let failure = next.failure, outcome?.hasContent == true {
+            problem = failure
+            return
+        }
+        outcome = next
+        problem = nil
+    }
+}
+
+/// One load at a time, and none lost: a load asked for while one runs is
+/// not dropped, but runs once more when that one ends.
+struct SerialLoads: Sendable, Equatable {
+    private(set) var running = false
+    private var again = false
+
+    /// Whether to start a load now. If one is running, it runs once more after.
+    mutating func ask() -> Bool {
+        if running {
+            again = true
+            return false
+        }
+        running = true
+        return true
+    }
+
+    /// Whether to load once more, because someone asked while this one ran.
+    mutating func finished() -> Bool {
+        if again {
+            again = false
+            return true
+        }
+        running = false
+        return false
     }
 }
 

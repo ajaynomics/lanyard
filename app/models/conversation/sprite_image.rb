@@ -1,7 +1,7 @@
 # The image the conversation's own Sprite runs, as the Sprites platform
 # recorded it when it made that Sprite. The agent's computer is a template and
 # each conversation's Sprite is made from whatever image the install ran then,
-# so this, not Computer#image, is what the Sprite has (Computer#older_image?).
+# so this, not Computer#image, is what the Sprite has (`Computer::SpriteRefresh`).
 # The sidecar says it whenever it makes or starts the Sprite, so a remade one
 # says its new image on its first start. The backfill
 # (`bin/rails computers:images`) covers the rest: a Sprite not started since,
@@ -25,7 +25,7 @@ module Conversation::SpriteImage
   # which wakes nothing. One with no Sprite there keeps what it had.
   # Says whether it learned one; raises when the sidecar can't say.
   def look_up_sprite_image
-    image = client.computer(access, durable_id, computer: agent.computer.name)["image"]
+    image = client.computer(access, durable_id, **agent.computer.sidecar_target)["image"]
     return false unless image.is_a?(String) && image.match?(NAME)
 
     record_sprite_image(image)

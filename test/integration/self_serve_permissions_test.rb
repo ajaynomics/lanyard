@@ -56,23 +56,27 @@ class SelfServePermissionsTest < ActionDispatch::IntegrationTest
     assert_select "#sending_approvals, #approval_changes, #instruction_change_permissions", count: 0
   end
 
-  test "with none, it says how one is made" do
+  # An empty list said "Payments always ask. Sign-ins ask too" twice; the page note says it once.
+  test "with none, it says how one is made, and says once that payments and sign-ins ask" do
     get agent_permissions_path(@agent)
     assert_select "#permissions li", count: 0
-    assert_select "#permissions p", text: "Nothing here yet. When Jane asks before doing something, answer “Always”, and she won’t ask before doing " \
-      "that kind of thing again. “Always with” on an email or a text covers only the people it names, each on their own. Each shows up here."
+    assert_select "#permissions p", text: "Nothing here yet. When Jane asks before doing something, choose “Always, for Jane” and she won’t ask before doing " \
+      "that kind of thing again. “Always, with …” on an email or a text covers only the people it names, each on their own. Each shows up here."
+    assert_equal 1, response.body.scan("Payments always ask. Sign-ins ask too").size
   end
 
   test "Always on a card, then Ask me first here: her next send asks again" do
+    # She writes from her address, which a self-serve agent has under her username (Agent#email_address).
+    @agent.user.update!(username: "owner")
     first = send_email("robin@example.com", call_id: "c1")
     post conversation_invocation_approval_path(@conversation, first), params: { decision: "approve", always: "recipient" }
     assert first.reload.approved?
     assert_not send_email("robin@example.com", call_id: "c2").awaiting_person?, "Always lets the next one go"
 
-    get agent_permissions_path(@agent)
+    get agent_section_path(@agent, :permissions)
     assert_select "#permissions li", text: /Email robin@example.com/
     delete agent_permission_path(@agent, @agent.permissions.sole)
-    assert_redirected_to agent_permissions_path(@agent)
+    assert_redirected_to agent_section_path(@agent, :permissions)
     assert_equal "Done. Jane will ask you first next time.", flash[:notice]
     assert_empty @agent.permissions.reload
 
@@ -80,12 +84,13 @@ class SelfServePermissionsTest < ActionDispatch::IntegrationTest
   end
 
   test "her card's Always for every one says Always, not our word for her" do
+    @agent.user.update!(username: "owner")
     invocation = send_email("hotel@acme.example", call_id: "c1")
     stub_request(:get, %r{#{SIDECAR}/v1/conversations/12}).to_return(body: { status: "waiting", entries: [], more: false }.to_json)
     @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "assistant", content: "",
       tool_calls: [ { "id" => invocation.call_id, "name" => "send_email" } ])
 
-    [ conversation_path(@conversation), approval_path(invocation) ].each do |path|
+    [ conversation_page_path(@conversation), approval_path(invocation) ].each do |path|
       get path
       assert_equal [ "Yes, this once", "Always, for Jane", "Always, with hotel@acme.example", "No" ],
         css_select(".approval .ui-card__actions button").map { it.text.strip }, path
@@ -98,12 +103,14 @@ class SelfServePermissionsTest < ActionDispatch::IntegrationTest
   test "her card's Always with names the people as her list does: a number as (416) 555-0199, each address of an email" do
     install_voipms_settings
     @agent.update_column(:phone_number, "6475550123") # her number from the pool, as self-serve gives one
+    member_contact!(@agent.workspace, "4165550199")
     text = @conversation.invocations.create!(task_id: "7", call_id: "t1", tool_name: "send_text", arguments: { "to" => "4165550199", "body" => "On my way." },
       digest: "t1", state: "awaiting_person", expires_at: 1.hour.from_now)
     get approval_path(text)
     assert_select ".approval .ui-card__actions button", text: "Always, with (416) 555-0199"
     assert_select ".approval .ui-card__actions button", text: /4165550199/, count: 0
 
+    @agent.user.update!(username: "owner")
     email = send_email("robin@example.com", call_id: "e1", cc: "casey@example.com")
     get approval_path(email)
     assert_select ".approval .ui-card__actions button", text: "Always, with robin@example.com and casey@example.com"
@@ -179,7 +186,7 @@ class SelfServePermissionsTest < ActionDispatch::IntegrationTest
 
   # The page note: what she never asks about, with or without an Always. For one person, theirs alone.
   test "her list says she never asks before texting her confirmed cell or replying to her alone, when she is the only one" do
-    note = "She never asks before texting your confirmed cell, or before replying to an email you sent her when the reply goes only to you."
+    note = "She doesn’t ask before texting your confirmed cell, replying to an email you sent her when it goes only to you, or emailing you alone when you asked her to. Payments always ask. Sign-ins ask too, unless you chose “Always allow” for that site."
     assert_equal 1, @agent.workspace.memberships.count
     get agent_permissions_path(@agent)
     assert_select "#permissions .ui-group__help", text: note
@@ -189,13 +196,28 @@ class SelfServePermissionsTest < ActionDispatch::IntegrationTest
   end
 
   test "her list says she never asks before texting a confirmed cell in her office or replying to one of them alone" do
-    note = "She never asks before texting a confirmed cell in your office, or before replying to an email someone in your " \
-      "office sent her when the reply goes only to them."
+    note = "She doesn’t ask before texting a confirmed cell in your office, replying to an email someone in your " \
+      "office sent her when it goes only to them, or emailing you alone when you asked her to. Payments always ask. Sign-ins ask too, unless you chose “Always allow” for that site."
     @agent.workspace.memberships.create!(user: create_user(name: "Sam Rivera", email: "sam@example.com"), role: "member")
     get agent_permissions_path(@agent)
     assert_select "#permissions .ui-group__help", text: note
     @agent.permissions.create!(tool_name: "send_text", granted_by: @agent.user)
     get agent_permissions_path(@agent)
+    assert_select "#permissions .ui-group__help", text: note
+  end
+
+  test "her list omits the owner-only emailing clause when another office member views it" do
+    sam = create_user(name: "Sam Rivera", email: "sam@example.com")
+    @agent.workspace.memberships.create!(user: sam, role: "member")
+    note = "She doesn’t ask before texting a confirmed cell in your office, or replying to an email someone in your " \
+      "office sent her when it goes only to them. Payments always ask. Sign-ins ask too, unless someone chose “Always allow” for that site."
+
+    with_setting(:access, :emails, [ sam.email ]) do
+      sign_in_via_ajent(subject: sam.oidc_sub, email: sam.email, name: sam.name)
+      get agent_permissions_path(@agent)
+    end
+
+    assert_response :success
     assert_select "#permissions .ui-group__help", text: note
   end
 

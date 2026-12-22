@@ -22,14 +22,14 @@ class Agent::GmailInbox < ApplicationRecord
       agent.workspace.memberships.owner.exists?(user_id: person.id)
   end
 
-  def self.supports?(connector) = connector&.google == :gmail && !connector.unavailable_in_self_serve? && !connector.gmail_grant? && !connector.authorized_by_header?
+  def self.supports?(connector) = connector&.google == :gmail && !connector.held? && !connector.unavailable_in_self_serve? && !connector.gmail_grant? && !connector.authorized_by_header?
 
   def self.connectors_for(workspace) = workspace.mcp_servers.select { supports?(it) }
 
   def activate(connector:, by:, verified_email:, mailbox:)
     workspace = agent.workspace
     return false unless activation_owner?(workspace, by, verified_email)
-    connector = workspace.mcp_servers.find(connector.id)
+    connector = workspace.mcp_servers.not_held.find(connector.id)
     return false unless self.class.supports?(connector)
 
     mailbox = self.class.normalize_value_for(:mailbox, mailbox)
@@ -56,11 +56,13 @@ class Agent::GmailInbox < ApplicationRecord
 
       update(mcp_server: connector, enabled_by: by, mailbox: mailbox, history_id: profile.history_id, enabled: true, paused_reason: nil)
     end
-  rescue McpServer::SignInNeeded
+  rescue McpServer::SignInNeeded => problem
+    Rails.error.report(RuntimeError.new("Gmail inbox activation requires sign-in (#{problem.class.name})"), handled: true, severity: :warning, context: { agent_id: agent_id, gmail_inbox_id: id, mcp_server_id: connector&.id }.compact)
     reload if persisted?
     errors.add(:base, "Sign in to this Gmail connector before turning on its inbox.")
     false
-  rescue DurableAssistants::Google::Error
+  rescue DurableAssistants::Google::Error => problem
+    Rails.error.report(RuntimeError.new("Gmail inbox verification failed (#{problem.class.name})"), handled: true, severity: :error, context: { agent_id: agent_id, gmail_inbox_id: id, mcp_server_id: connector&.id }.compact)
     errors.add(:base, "Could not verify this Gmail connector. Try again.")
     false
   end
@@ -84,10 +86,15 @@ class Agent::GmailInbox < ApplicationRecord
   end
 
   def fetch
-    Agent::GmailInbox::Source.new(self, agent: agent, connector: connector).fetch if enabled?
+    Agent::GmailInbox::Source.new(self, agent: agent, connector: connector || held_connector).fetch if enabled?
   end
 
   private
+    # Not one it can read, but held: the poll pauses saying why (Source).
+    def held_connector
+      agent.workspace.mcp_servers.find_by(id: mcp_server_id)&.then { it if it.held? }
+    end
+
     def activation_owner?(workspace, person, verified_email)
       self.class.uncached do
         current_agent = workspace.agents.find_by(id: agent_id)

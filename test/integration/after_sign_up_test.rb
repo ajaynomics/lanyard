@@ -20,8 +20,8 @@ class AfterSignUpTest < ActionDispatch::IntegrationTest
     assert_select "li#card_agent_#{starter.id}" do
       assert_select ".agent-card__name", starter.name
     end
-    assert_select "h1", "Check your phone and your email."
-    assert_select "p", "#{starter.name} just sent you a text and an email. Reply to both so we know you’re set up."
+    assert_select "h1", "Check your email."
+    assert_select "p", "#{starter.name} just sent you an email. Reply to it and tell her what to take off your plate first."
     assert_select "p", "Nothing yet? Check your spam folder."
     assert_select "form[action=?]", connectors_path(workspace_id: starter.workspace_id), count: 0
   end
@@ -45,6 +45,15 @@ class AfterSignUpTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "with no cell kept, it says she texts only US and Canadian cells and works by email until one is added" do
+    sign_in_via_ajent
+    assert_nil person.approval_phone
+    get "/setup"
+
+    assert_select "p", "She can text only US and Canadian cells. Until you add one, she works with you by email."
+    assert_no_match(/start with \+1/, response.body)
+  end
+
   test "Open on her card goes to her card on home, not her thread" do
     sign_in_via_ajent
     get "/setup"
@@ -64,7 +73,7 @@ class AfterSignUpTest < ActionDispatch::IntegrationTest
         starter.update_column(:phone_number, "5550100162")
         get "/setup"
         assert_select "p", "To reach Jane, text (555) 010-0162 from your cell or email jane@agents.example.com from marco@example.com."
-        assert_operator response.body.index("Reply to both"), :<, response.body.index("To reach Jane")
+        assert_operator response.body.index("Reply to it and tell her"), :<, response.body.index("To reach Jane")
       end
     end
   end
@@ -72,7 +81,7 @@ class AfterSignUpTest < ActionDispatch::IntegrationTest
   # Screens use curly quotes (’ “ ”); her texts, shown as they look on the phone, keep the straight ' a text sends.
   test "no straight quote in its words, but her texts as sent" do
     sign_in_via_ajent
-    ApprovalPhone.create!(user: person, agent: starter, number: "6045550111", confirmed_at: Time.current)
+    ApprovalPhone.create!(user: person, agent: starter, number: "6045550111", confirmed_at: Time.current, texts_agreed_at: Time.current)
     get "/setup"
 
     body = Nokogiri::HTML5(response.body).at("body")

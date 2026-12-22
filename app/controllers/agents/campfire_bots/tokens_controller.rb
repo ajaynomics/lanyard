@@ -13,6 +13,7 @@ module Agents
           redirect_to agent_section_path(agent, :channels), notice: "New webhook address. Give it to Campfire; the old one no longer works."
         end
       rescue DurableAssistants::Campfire::Error => error
+        Rails.error.report(RuntimeError.new("Campfire webhook renewal failed (#{error.class.name})"), handled: true, context: { agent_id: agent.id })
         redirect_to agent_section_path(agent, :channels), alert: "New webhook address, but Campfire wasn’t told: #{error.message}"
       end
     end

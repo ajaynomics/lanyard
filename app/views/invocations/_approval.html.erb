@@ -1,0 +1,86 @@
+<%# An approval card waiting on the person (invocations/_invocation). -%>
+<%# locals: (invocation:, name:, sheet: false) -%>
+<% instruction_details = invocation.details if invocation.instruction_change? %>
+<% can_allow = instruction_details ? instruction_details.present? : invocation.approvable? %>
+<%= render "ui/card", title: invocation.approval_title || invocation.allow_title, class: "approval" do %>
+  <% if (texter = invocation.outside_texter) %>
+    <p class="approval__from">This follows a text from <%= texter %>, not from you.</p>
+  <% end %>
+  <% if (helper = invocation.helper) %>
+    <p class="approval__from">From a helper working on: <%= helper.task.squish.truncate(120) %></p>
+  <% end %>
+  <% if (can_allow || !invocation.instruction_change?) && (note = invocation.note_to_approver) %>
+    <%# Set apart from what is approved, and labelled as the agent's, so it is never read as part of it. -%>
+    <%= tag.aside class: "approval__note", aria: { label: "Note from #{invocation.agent}" } do %>
+      <p class="approval__from">Note from <%= invocation.agent %></p>
+      <%= simple_format h(note), {}, sanitize: false %>
+    <% end %>
+  <% end %>
+  <% if can_allow %>
+    <% if invocation.preview&.dig("changed") %><p role="alert">The draft changed after you allowed it. This is what would go now.</p><% end %>
+    <% if invocation.delete_preview? %>
+      <%= render "invocations/delete_preview", invocation: invocation %>
+    <% else %>
+      <%= render "ui/fields", values: card_fields(invocation, instruction_details || invocation.details) %>
+    <% end %>
+  <% elsif invocation.instruction_change? %>
+    <p class="muted" role="status"><%= Tool::ChangeYourself::Proposal::STALE %></p>
+  <% elsif invocation.tool_enable? %>
+    <p class="muted" role="status"><%= Approval::ToolEnable::STALE %></p>
+  <% else %>
+    <p class="muted" role="status"><%= invocation.preview&.dig("error").then { it ? "Couldn’t fetch the draft, so it can’t be allowed: #{it}" : "Fetching the draft…" } %></p>
+  <% end %>
+  <% if (note = invocation.approval_note) %>
+    <p class="muted"><%= note %></p>
+  <% end %>
+  <%# A self-serve owner's card says what it does in its title and fields, with no heading of ours. -%>
+  <% if !invocation.agent.workspace.self_serve? && (description = invocation.what_it_does) %>
+    <details class="ui-card__more"><summary>What it does</summary><p class="muted"><%= description %></p></details>
+  <% end %>
+  <%# As pi asks: once, always (Permission, listed on the agent's page), or not. -%>
+  <% path = conversation_invocation_approval_path(invocation.conversation, invocation) %>
+  <% choices = invocation.always_choices %>
+  <% from = ({ from: "approvals" } if sheet) %>
+  <% allowed = { controller: "bridge--haptic", action: "submit->bridge--haptic#vibrate", bridge_feedback: "success" } %>
+  <%= tag.div class: "ui-card__actions", data: ({ controller: "native--approval", action: "turbo:submit-end->native--approval#failed" } if sheet) do %>
+    <% if can_allow %>
+      <% version = ({ version: invocation.approval_version } if invocation.exact_preview_approval?) %>
+      <% if invocation.first_text_consent_needed? %>
+        <%= form_with url: path, method: :post, class: "approval__consent", data: allowed do %>
+          <%= hidden_field_tag :decision, "approve" %>
+          <%= hidden_field_tag :from, "approvals" if sheet %>
+          <%= hidden_field_tag :version, version[:version] if version %>
+          <label class="field__check" for="verbal_consent_<%= invocation.id %>">
+            <%= check_box_tag :verbal_consent, "1", false, id: "verbal_consent_#{invocation.id}" %>
+            <span>They verbally agreed to receive texts from <%= invocation.agent.name %></span>
+          </label>
+          <%= button_tag invocation.workspace.self_serve? ? "Yes, this once" : "Allow once", type: "submit", class: "button", data: { native__approval_target: "allow" } %>
+        <% end %>
+      <% else %>
+        <%= button_to invocation.workspace.self_serve? ? "Yes, this once" : "Allow once", path, params: { decision: "approve", **from.to_h, **version.to_h }, class: "button", form_class: "inline",
+              form: { data: allowed }, data: { native__approval_target: "allow" } %>
+      <% end %>
+    <% end %>
+    <% if choices.include?("agent") %>
+      <%# A self-serve owner's names her assistant, as an install's Terms may quote it (LegalText). -%>
+      <%= button_to invocation.workspace.self_serve? ? "Always, for #{invocation.agent.name}" : "Always for this agent", path, params: { decision: "approve", always: "agent", **from.to_h }, class: "button", form_class: "inline",
+            form: { data: allowed }, data: { variant: "outline" }, title: "Allow every #{name} from now on, without asking" %>
+    <% end %>
+    <% if choices.include?("recipient") %>
+      <%# A self-serve owner's names each person as her list does (Workspace::Contact.label): a number as (416) 555-0199. -%>
+      <% always_with = invocation.workspace.self_serve? ? "Always, with #{invocation.recipients.map { Workspace::Contact.label(it) }.to_sentence}" : invocation.always_label %>
+      <%= button_to always_with, path, params: { decision: "approve", always: "recipient", **from.to_h },
+            class: "button", form_class: "inline", form: { data: allowed }, data: { variant: "outline" }, title: "Allow #{name} to these from now on, without asking" %>
+    <% end %>
+    <% if invocation.saved_sign_in.offer? %>
+      <% if Current.user %>
+        <%= render "invocations/saved_sign_in_choice", invocation: invocation, from: from %>
+      <% else %>
+        <%= turbo_frame_tag dom_id(invocation, :saved_sign_in_choice), src: path %>
+      <% end %>
+    <% end %>
+    <%= button_to invocation.workspace.self_serve? ? "No" : "Deny", path, params: { decision: "deny", **from.to_h }, class: "button", form_class: "inline",
+          form: { data: allowed.merge(bridge_feedback: "warning") }, data: { variant: "outline", native__approval_target: "deny" } %>
+    <%= tag.p role: "alert", hidden: true, data: { native__approval_target: "failure" } if sheet %>
+  <% end %>
+<% end %>

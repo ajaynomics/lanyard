@@ -254,3 +254,71 @@ test('only approved fields are typed, masked and never submitted in the frame', 
     assert.equal(moved.fields.some(field => field.typed), false);
   }
 });
+
+test('card helper, card redeem and pay.mjs failures log safely without leaking card fields, proof or origin', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+  const badJsonApi = { env: { id: 'sprites:f1', async onScreen(_argv, options) {
+    options.onOutput(`not-json-${NUMBER}-${CVC}`, {}, { stream: 'stdout' });
+    return { ok: true, value: { exitCode: 0 } };
+  } } };
+  const checkFailed = await fillCard(async () => CARD, CALL, RESULT, badJsonApi, {});
+  assert.equal(checkFailed.isError, true);
+  assert.ok(errors.some(line => /card: pay helper --checkout-check failed \(SyntaxError\)/.test(line)), errors.join('\n'));
+
+  const screen = await fakeChromium(t);
+  errors.length = 0;
+  const redeemFailed = await fillCard(async () => {
+    throw Object.assign(new Error(`redeem error ${NUMBER} ${CVC} ${ORIGIN}`), { status: 503 });
+  }, CALL, RESULT, screen.api, {});
+  assert.equal(redeemFailed.isError, true);
+  assert.ok(errors.some(line => /card: redeem failed \(Error HTTP 503\)/.test(line)), errors.join('\n'));
+  assert.equal(errors.some(line => secretIn(line) || line.includes(ORIGIN)), false, errors.join('\n'));
+
+  const deadServer = createServer((_request, response) => response.writeHead(500).end('nope'));
+  await new Promise(resolve => deadServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => deadServer.close(resolve)));
+  const runPay = (mode, vars, port) => new Promise(resolve => {
+    execFile(process.execPath, [PAY, mode], {
+      env: { PATH: '/usr/bin:/bin', HOME: screen.home, AGENT_CDP: `http://127.0.0.1:${port}`, ...vars }
+    }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr }));
+  });
+  const { readFile } = await import('node:fs/promises');
+  const proof = await readFile(join(screen.home, '.visit-payment-tab'), 'utf8');
+  const disc = await runPay('--checkout-check', { AGENT_PAYMENT_ORIGIN: ORIGIN }, deadServer.address().port);
+  assert.match(disc.stderr, /pay: DevTools discovery failed \(Error\)/);
+  assert.equal(secretIn(disc.stderr) || disc.stderr.includes(ORIGIN) || disc.stderr.includes(proof), false, disc.stderr);
+
+  const wsDrop = createServer((request, response) => {
+    if (request.url === '/json/list') return void response.end(JSON.stringify([{ id: TAB, type: 'page', url: CHECKOUT, webSocketDebuggerUrl: `ws://127.0.0.1:${wsDrop.address().port}/devtools/page/${TAB}` }]));
+    if (request.url === '/json/version') return void response.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${wsDrop.address().port}${BROWSER}` }));
+    response.writeHead(404).end();
+  });
+  const ws = new WebSocketServer({ server: wsDrop });
+  ws.on('connection', socket => socket.on('message', raw => {
+    const { id } = JSON.parse(raw);
+    socket.send(JSON.stringify({ id, error: { message: `cdp_denied ${NUMBER}` } }));
+  }));
+  await new Promise(resolve => wsDrop.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { ws.close(); wsDrop.close(resolve); wsDrop.closeAllConnections?.(); }));
+  const fillFail = await runPay('--checkout-fill', { AGENT_PAYMENT_FILL: JSON.stringify({ origin: ORIGIN, proof, card: CARD }) }, wsDrop.address().port);
+  assert.match(fillFail.stderr, /pay: checkout fill failed \(Error\)/);
+  assert.equal(secretIn(fillFail.stderr) || fillFail.stderr.includes(ORIGIN) || fillFail.stderr.includes(proof), false, fillFail.stderr);
+});
+
+test('pay --checkout-fill refuses malformed AGENT_PAYMENT_FILL without logging payload text', async () => {
+  const home = await privateDir('omakase-pay-malformed-');
+  const sentinel = '0000-card-token';
+  for (const [payload, leakedPrefix] of [[`x${sentinel}`, sentinel], [`x${NUMBER}`, NUMBER.slice(0, 9)]]) {
+    const result = await new Promise(resolve => {
+      execFile(process.execPath, [PAY, '--checkout-fill'], {
+        env: { PATH: '/usr/bin:/bin', HOME: home, AGENT_CDP: 'http://127.0.0.1:1', AGENT_PAYMENT_FILL: payload }
+      }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr }));
+    });
+    assert.equal(result.code, 0);
+    assert.deepEqual(JSON.parse(result.stdout), { ok: false, error: 'The checkout tab, page, or HTTPS origin could not be verified.' });
+    assert.match(result.stderr, /^pay: invalid payment payload \(SyntaxError\)\n$/);
+    assert.equal(result.stderr.includes(leakedPrefix), false, result.stderr);
+    assert.equal(secretIn(result.stderr), false, result.stderr);
+  }
+});

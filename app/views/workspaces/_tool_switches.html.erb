@@ -1,6 +1,6 @@
 <%# locals: (workspace:) -%>
 <%= javascript_import_module_tag "settings" %>
-<%# A self-serve workspace has no iMessage, Concourse or the rest of Tool::Catalog::SELF_SERVE_OFF: no switch for them. -%>
+<%# A self-serve workspace has no iMessage or the rest of Tool::Catalog::SELF_SERVE_OFF, and Concourse's tools only from the install: no switch for them. -%>
 <% unavailable = workspace.self_serve? ? Tool::Catalog::SELF_SERVE_OFF : [] %>
 <section class="ui-group" id="tool_switches" aria-labelledby="tool_switches_title">
   <h2 class="ui-group__title" id="tool_switches_title">Tool switches</h2>
@@ -11,10 +11,9 @@
   <% end %>
   <ul class="ui-group__rows">
     <% Tool::AsksEverySend::SETTINGS.except(*unavailable).each do |name, (_, label)| %>
-      <% locked = workspace.install_asks_every?(name) %>
       <%= render "settings/switch_row", id: "workspace_asks_every_#{name}",
             url: workspace_tool_switches_path(workspace, tool: name, setting: "asks_every"), label: label,
-            on: workspace.asks_every?(name), disabled: locked, note: ("Set for this install" if locked) %>
+            on: workspace.asks_every?(name) %>
     <% end %>
   </ul>
   <%# Not for a self-serve owner (Workspaces::ToolSwitchesController). -%>

@@ -3,8 +3,8 @@
 /* The list of agents (conversations/index), loaded with it alone: a thread
    never shows it, so its first load doesn't carry it. */
 @layer app {
-  /* Needs you, to a self-serve owner: her bar on the office's paper, and her assistant's face at an avatar's size. */
-  :root:has(.approvals--self-serve) .app-header { background: #faf6ee; }
+  /* Needs you, to a self-serve owner: her bar on the office's ground, and her assistant's face at an avatar's size. */
+  :root:has(.approvals--self-serve) .app-header { background: var(--background); }
   .conversation-row .agent-face { flex: none; width: 2rem; height: 2rem; border-radius: 999px; }
   .page__header.agents-header {
     display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0.375rem;
@@ -33,11 +33,6 @@
   .page .conversation-row {
     display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.125rem 1rem;
     padding: 0.75rem 1rem; border-bottom: 1px solid var(--border);
-  }
-  .page .conversation-row__actions { position: relative; z-index: 1; grid-column: 2; grid-row: 1 / span 2; }
-  .page .conversation-row__meta {
-    grid-column: 1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.125rem 0.75rem;
-    font-size: 0.8125rem; color: var(--muted-foreground);
   }
 
   /* A group per workspace (layout.css): its heading over its own box of rows, and under them all, Overview and New
@@ -102,11 +97,18 @@
     .tree--chart .tree-children > .tree-branch { flex: 1 1 13rem; padding: 0.5rem 0.375rem 0; border-block-start: 1px solid var(--tree-rail); }
   }
 
+  @media (max-width: 959px) {
+    .agents-header .page__settings { display: inline-flex; }
+  }
+
   @media (max-width: 599px) {
-    .page:has(> .agent-groups) {
+    .page:has(.agents-header) {
       gap: 0.5rem; padding-top: max(0.375rem, env(safe-area-inset-top)); padding-bottom: calc(1rem + env(safe-area-inset-bottom));
     }
-    .agents-header .page__settings { display: inline-flex; }
+    .page__header.agents-header {
+      margin-inline: calc(-1 * max(1rem, env(safe-area-inset-left))) calc(-1 * max(1rem, env(safe-area-inset-right)));
+      padding: max(0.375rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) 0.375rem max(1rem, env(safe-area-inset-left));
+    }
     /* A phone draws Chart as the indented List, so it offers Cards and List, and a remembered Chart reads as List. */
     .agent-lenses [data-lens="chart"] { display: none; }
     .agent-lenses:has([data-lens="chart"][aria-current]) [data-lens="list"] { color: var(--foreground); background: var(--accent); font-weight: 600; }
@@ -115,18 +117,17 @@
     .page .conversation-row:active { background: var(--accent); }
     .page .conversation-row::before { content: ""; position: absolute; inset: auto 0 0 4.25rem; border-bottom: 0.5px solid var(--border); }
     .page .conversation-row:last-child::before { content: none; }
-    .page .conversation-row__actions { display: none; }
   }
 }
 
 /* After signing up (setups/show): her first two texts, as bubbles from her. */
 @layer app {
   .setup__texts { display: grid; gap: .4rem; justify-items: start; margin-block: 1rem; }
-  .setup__bubble { max-inline-size: 22rem; margin: 0; padding: .6rem .9rem; border-radius: 1.1rem 1.1rem 1.1rem .3rem; background: #e9e9eb; color: #111; }
+  .setup__bubble { max-inline-size: 22rem; margin: 0; padding: .6rem .9rem; border-radius: 1.1rem 1.1rem 1.1rem .3rem; background: var(--bubble); color: var(--bubble-foreground); }
 }
 
-/* The phone's list has no bar (above), so nothing is kept clear for one. Unlayered, as the token is. */
-@media (max-width: 599px) {
+/* Below the sidebar's width the list has one bar of its own, so nothing is kept clear for .app-header. Unlayered, as the token is. */
+@media (max-width: 959px) {
   :root:has(.conversation-filters) { --header-height: 0px; }
   :root:has(.conversation-filters) .app-header { display: none; }
 }

@@ -1,10 +1,7 @@
 class User < ApplicationRecord
   encrypts_content :name
-  # The street address given signing up (SignUp) is private: sealed on every write. Nothing looks a person up by it,
-  # so it is not deterministic. No row held one before it was sealed, so plaintext is refused.
-  encrypts :address, support_unencrypted_data: false
-  normalizes :address, with: -> { it.squish.presence }
-  validates :address, length: { maximum: SignUp::ADDRESS_LIMIT }
+  # No street address is asked for or kept: the column goes once this is deployed, its rows untouched.
+  self.ignored_columns += %w[ address ]
 
   include User::Wallet
 
@@ -54,6 +51,14 @@ class User < ApplicationRecord
   # The agents they made (agents.user_id), which go with them. Never a lookup:
   # what a person reaches is their workspaces' agents.
   has_many :made_agents, class_name: "Agent", inverse_of: :user, dependent: :destroy
+  # Nullable actor columns on Workspace::AgentSetup: keep the setup record when that person is removed.
+  has_many :revoked_agent_setups, class_name: "Workspace::AgentSetup", foreign_key: :revoked_by_id, inverse_of: :revoked_by, dependent: :nullify
+  has_many :undone_agent_setups, class_name: "Workspace::AgentSetup", foreign_key: :undone_by_id, inverse_of: :undone_by, dependent: :nullify
+
+  # If I miss something (Settings, Notifications): after a notice goes unseen, a card stays in the app, or goes on by
+  # text (ApprovalText.offered?) or by email (Push::Audience#mails?). Ticking the box agreeing to texts picks text
+  # (ApprovalPhone#text_cards_on); texts still need that agreement (ApprovalPhone#textable?).
+  enum :when_missed, { app: "app", text: "text", email: "email" }, prefix: true, validate: true
 
   NAME_LIMIT = 100
 
@@ -68,7 +73,11 @@ class User < ApplicationRecord
 
   # The name a person goes by, claimed on the way in from sign-in (Authentication#start_session_for) and changed
   # in Settings. None until then. Normalized to lowercase, so the unique index ignores case; it decides a race.
-  RESERVED_USERNAMES = %w[ admin root api www mail support help settings ajent lanyard c ]
+  # Names no route takes that still name the app or a page people expect; every name a route takes is kept too
+  # (#username_clear_of_routes), admin and settings among them.
+  RESERVED_USERNAMES = %w[ root api www mail support help ajent lanyard c ]
+  # A route's first path segment, as /admin(.:format) or /settings/account says it.
+  TOP_LEVEL_ROUTE = %r{\A/([a-z0-9-]+)(?=/|\(|\z)}
 
   normalizes :username, with: -> { it.strip.downcase }
   validates :username, allow_nil: true, format: { with: /\A[a-z0-9](?:[a-z0-9-]{0,28}[a-z0-9])?\z/,
@@ -81,9 +90,6 @@ class User < ApplicationRecord
   before_update :leave_username, if: -> { will_save_change_to_username? && username_in_database }
 
   def known_as?(handle) = handle.present? && (username == handle || former_usernames.include?(handle))
-  # On an install with a private word list, anyone claiming a username is held to the stricter check:
-  # five characters at least, no spelling of a page the app has, and none the list holds (TenantUsername).
-  validate :username_held_to_word_list, if: -> { username && will_save_change_to_username? && TenantUsername.dictionary }
 
   # The one path that creates people, and so the one place a new person is
   # given the starter agent. `sub` is the subject the identity provider verified.
@@ -123,16 +129,21 @@ class User < ApplicationRecord
     find_by(oidc_sub: "owner:#{email.to_s.downcase}")&.tap { it.update!(oidc_sub: sub) } # tenancy-ok: the row held for the owner's first sign-in
   end
 
-  # Someone open sign-up alone lets in starts in a self-serve workspace of
-  # their own, made here before the starter goes into it.
+  # Someone open sign-up or a waitlist lets in starts in a self-serve
+  # workspace of their own (Admission.self_serve?), made here before the
+  # starter goes into it.
   def self.create_signed_in(sub, email)
     create!(oidc_sub: sub).tap do |user|
-      if Admission.only_by_open_sign_up?(email)
+      if Admission.self_serve?(email)
         user.memberships.create!(workspace: Workspace.new(personal: true, self_serve: true), role: "owner")
       end
     end
   end
   private_class_method :create_signed_in
+
+  # The provider's subject, the one Concourse knows; nil while a row is held
+  # under a placeholder (self.owner, claim_access_user), which holds an email.
+  def concourse_sub = (oidc_sub unless oidc_sub.start_with?("owner:", "cloudflare-access:"))
 
   # Cloudflare Access keyed people "cloudflare-access:<verified email>". Their
   # first sign-in under another subject (the provider's) takes that row over, so the
@@ -153,7 +164,7 @@ class User < ApplicationRecord
   # used last, which they know works for them (their subscription, say); the
   # starter's model only for their first, or when that model is gone.
   # Another agent's instructions (`instructions`) take the starter's place.
-  def start_agent(name = nil, purpose: nil, instructions: nil, email_name: nil, title: nil, workspace: personal_workspace)
+  def start_agent(name = nil, purpose: nil, instructions: nil, email_name: nil, title: nil, workspace: personal_workspace, defer_setup_jobs: false)
     starter = Agent.starter(DurableAssistants.config(:app, :starter_agent))
     # Not one the new agent's limits rule out, say Fable once the install turns it off (ModelLimits).
     if (last = model_source) && ModelLimits.for(workspace).offers?(last.model)
@@ -162,11 +173,12 @@ class User < ApplicationRecord
     # Only the starter leaves the name out; a blank one the person typed is refused.
     name ||= starter[:name]
     # The starter's instructions say {{name}} where the agent's own name goes, so a new agent is not told it is the starter.
-    # A self-serve person has one assistant and no New agent, so hers isn't told to suggest one.
+    # A person who may have only one agent here (Workspace#agent_limit_for) isn't told to suggest a new one.
     instructions ||= starter[:instructions].gsub("{{name}}", name.to_s)
-      .then { workspace.self_serve? ? Agent.without_new_agent_advice(it) : it }
+      .then { workspace.agent_limit_for(self) == 1 ? Agent.without_new_agent_advice(it) : it }
     instructions = "#{instructions}\n\n## Your purpose\n\n#{purpose.strip}" if purpose.present?
-    workspace.agents.create!(starter.merge(user: self, name: name, instructions: instructions, email_name: email_name, title: title))
+    workspace.agents.create!(starter.merge(user: self, name: name, instructions: instructions, email_name: email_name, title: title,
+      defer_setup_jobs: defer_setup_jobs))
   end
 
   # "New agent from here": a whole new agent (its own name, address, computer
@@ -174,20 +186,30 @@ class User < ApplicationRecord
   # reply. It takes that agent's instructions, skills and notes, and its
   # thread starts as a copy of the other's up to the reply. Its tools,
   # connectors and model are a new agent's: the person set those for the
-  # other agent's work. Made whole or not at all: a sidecar that cannot fork
-  # leaves no agent behind, and the error goes on to the caller.
+  # other agent's work. Made whole or not at all: the sidecar fork runs after
+  # the commit so SQLite never locks on HTTP; a failure destroys the agent
+  # and raises loudly to the caller. A crash between the commit and the fork
+  # leaves a half-made agent without a durable thread until removed.
   def start_agent_from(message, name:, request_id:, purpose: nil, email_name: nil, title: nil)
     source = message.conversation.agent
     workspace = source.workspace
-    transaction do
-      # The other agent's instructions name it; the new one is told its own name instead.
-      instructions = name.present? ? source.instructions.gsub(source.name, name) : source.instructions
-      start_agent(name, purpose: purpose, instructions: instructions, email_name: email_name, title: title, workspace: workspace).tap do |agent|
-        source.skills.each { it.copy_to(agent).save! }
-        agent.notes.create!(source.notes.map { it.slice(:key, :body) })
-        message.conversation.fork_into(agent.conversation, at: message, request_id: request_id)
+    # The other agent's instructions name it; the new one is told its own name instead.
+    instructions = name.present? ? source.instructions.gsub(source.name, name) : source.instructions
+    agent = transaction do
+      start_agent(name, purpose: purpose, instructions: instructions, email_name: email_name, title: title, workspace: workspace,
+        defer_setup_jobs: true).tap do |created|
+        source.skills.each { it.copy_to(created).save! }
+        source.memory_lines.current.order(:id).each { created.memory_lines.remember(it.key, it.body) }
       end
     end
+    begin
+      message.conversation.fork_into(agent.conversation, at: message, request_id: request_id)
+    rescue
+      agent.destroy!
+      raise
+    end
+    agent.enqueue_setup_jobs
+    agent
   end
 
   # Everyone the install itself lets in starts with their own starter, the
@@ -204,14 +226,6 @@ class User < ApplicationRecord
   # The agent start_starter made them: their first.
   def starter = made_agents.order(:id).first
 
-  # Their street address's zone (PhoneNumberOrder::Place.address_time_zone), taken as take_time_zone takes the
-  # browser's; it comes before the browser's and the cell's. The zone, or nil where the address names none and
-  # nothing changes.
-  def take_address_time_zone
-    zone = PhoneNumberOrder::Place.address_time_zone(address)
-    zone if zone && take_time_zone(zone)
-  end
-
   # The agents they made (at first, their starter) go by the zone their
   # browser reported (BrowserTimeZone), not the starter's, so "not before
   # 10" means 10 where they are. One it cannot name changes nothing.
@@ -224,9 +238,10 @@ class User < ApplicationRecord
   end
 
   # Let in only by an invitation to a shared workspace: not signed up while the
-  # install was open, not on its list, and not its one owner (Admission.invited?).
+  # install was open, not on its list or let in from its waitlist, and not its
+  # one owner (Admission.invited?).
   def only_invited?
-    !workspaces.exists?(personal: true, self_serve: true) && !Admission.listed?(email) && Admission.invited?(email)
+    !workspaces.exists?(personal: true, self_serve: true) && !Admission.listed?(email) && !Admission.let_in?(email) && Admission.invited?(email)
   end
 
   # Their own workspace, which they own. A person the migrations did not see
@@ -261,9 +276,41 @@ class User < ApplicationRecord
   # Every card waiting on this person, in each of their workspaces, since a
   # notice from any of them reaches their phone and Watch. Needs you lists
   # them and the badge counts them, so the two never disagree.
-  def needs_you = invocations.includes(conversation: { agent: :workspace }).waiting_on_person
+  def needs_you
+    return waiting_cards unless equal?(Current.user)
 
-  def needs_you_count = needs_you.size
+    Current.needs_you ||= waiting_cards
+  end
+
+  def needs_you_count
+    # Whether she turned any agent off rides in the same one query. A card of such an agent may be
+    # another's alone (Invocation#muted_for?), so then it counts what Needs you lists.
+    total, asked, muting = invocations.open_for_person
+      .pick(Arel.sql("COUNT(*)"), Arel.sql("COUNT(invocations.asked)"), muting_preferences.arel.exists)
+    return needs_you.size if ActiveModel::Type::Boolean.new.cast(muting)
+    return total if total == asked
+
+    asked + invocations.open_for_person.where(asked: nil).includes(:approval, conversation: :agent).count(&:asks)
+  end
+
+  # Waiting counts for every person in an already-scoped `users` relation in one
+  # grouped query, so a shared workspace's badge broadcast stays flat as members grow.
+  def self.needs_you_counts(users)
+    counts = users.joins(:invocations).merge(Invocation.open_for_person)
+      .group("users.id")
+      .pluck("users.id", Arel.sql("COUNT(*)"), Arel.sql("COUNT(invocations.asked)"))
+      .to_h { |id, total, asked| [ id, [ total, asked ] ] }
+    muting = users.joins(memberships: :notification_preferences).where(agent_notification_preferences: { enabled: false }).distinct.pluck(:id)
+
+    users.index_with do |user|
+      total, asked = counts[user.id]
+      if total.nil? then 0
+      elsif muting.include?(user.id) then user.needs_you_count
+      elsif total == asked then total
+      else user.needs_you_count
+      end
+    end
+  end
 
   # The same cards by the workspace each waits in, for what shows every
   # workspace apart (the agents list, Workspaces › Overview), so a group's
@@ -292,8 +339,8 @@ class User < ApplicationRecord
   def named? = name.present? && !name.include?("@")
 
   # An agent of theirs that texts from its own number on the install's account, to text their approvals from (ApprovalText.offered?).
-  def texting_agent
-    Agent.where(workspace_id: memberships.select(:workspace_id)).where.not(phone_number: nil).order(:id).find { it.texts? && it.voipms_account.nil? } # tenancy-ok: their own workspaces
+  def texting_agent(among = workspaces)
+    Agent.where(workspace: among).where.not(phone_number: nil).order(:id).find { it.texts? && it.voipms_account.nil? } # tenancy-ok: their own workspaces
   end
 
   # What the username form offers, the first filled in and three to tap: free usernames from their name, then their email's local part.
@@ -309,18 +356,22 @@ class User < ApplicationRecord
   def goes_by?(shown) = named? && shown.to_s.squish.casecmp?(name.squish)
 
   private
+    def waiting_cards
+      cards = invocations.includes(conversation: { agent: :workspace }).waiting_on_person
+      muting? ? cards.reject { it.muted_for?(self) } : cards
+    end
+
+    # Whether she turned any agent off (Agent::NotificationPreference), so some card may not be hers to hear of.
+    def muting? = muting_preferences.exists?
+
+    def muting_preferences = memberships.joins(:notification_preferences).where(agent_notification_preferences: { enabled: false })
+
     def leave_username
       self.former_usernames = (former_usernames | [ username_in_database ]) - [ username ]
     end
 
-    def username_held_to_word_list
-      return if errors.include?(:username)
-      refusal = TenantUsername.new(username, dictionary: TenantUsername.dictionary).refusal
-      errors.add(:username, :exclusion, message: refusal) if refusal
-    end
-
     def username_clear_of_routes
-      if username && Rails.application.routes.routes.any? { it.path.spec.to_s[TenantUsername::TOP_LEVEL, 1] == username }
+      if username && Rails.application.routes.routes.any? { it.path.spec.to_s[TOP_LEVEL_ROUTE, 1] == username }
         errors.add(:username, :exclusion, message: "is kept for #{DurableAssistants.config(:app, :name)}")
       end
     end

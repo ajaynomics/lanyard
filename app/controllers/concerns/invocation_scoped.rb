@@ -7,7 +7,10 @@ module InvocationScoped
     before_action :set_invocation
     rescue_from Invocation::Conflict do
       if request.format.json?
-        render json: Invocation::Card.new(@invocation.reload).as_json.merge(error: "answered_or_expired"), status: :conflict
+        render json: Invocation::Card.new(@invocation.reload, person: Current.user).as_json.merge(error: "answered_or_expired"), status: :conflict
+      elsif params[:from] == "approvals"
+        flash[:alert] = "That request has already been answered or has expired."
+        refresh_or_redirect_to approvals_path, status: :see_other
       else
         redirect_to conversation_page_path(@conversation), alert: "That request has already been answered or has expired.", status: :see_other
       end

@@ -30,6 +30,31 @@ class ConversationTest < ActiveSupport::TestCase
     assert_equal [ { "id" => "call_1", "name" => "current_time" } ], @conversation.messages.find_by!(role: "assistant").tool_calls
   end
 
+  # More pages promised under a cursor that doesn't move would be asked for
+  # forever. The second ask for the same page raises in the stub, so a loop fails here rather than hangs.
+  test "sync stops with StuckCursor when more is promised and the cursor doesn't move past the last one" do
+    stub_request(:get, @entries).with(query: @scope.merge(limit: "200"))
+      .to_return(body: page([ entry(1, "user", "Hello") ], cursor: 1, more: true).to_json)
+    again = stub_request(:get, @entries).with(query: @scope.merge(after: "1", limit: "200"))
+      .to_return(body: page([], cursor: 1, more: true).to_json).then.to_raise(RuntimeError.new("asked again for the same page"))
+
+    assert_raises(Conversation::StuckCursor) { @conversation.sync! }
+
+    assert_requested again, times: 1
+    assert_equal 1, @conversation.reload.last_entry_id, "what came is kept"
+    assert_equal %w[ user ], @conversation.messages.shown.pluck(:role)
+  end
+
+  test "sync stops with StuckCursor when more is promised under a cursor that isn't a whole number" do
+    first = stub_request(:get, @entries).with(query: @scope.merge(limit: "200"))
+      .to_return(body: page([ entry(1, "user", "Hello") ], cursor: "1", more: true).to_json).then.to_raise(RuntimeError.new("asked again for the same page"))
+
+    assert_raises(Conversation::StuckCursor) { @conversation.sync! }
+
+    assert_requested first, times: 1
+    assert_nil @conversation.reload.last_entry_id
+  end
+
   test "sync keeps what the model thought and the pictures a tool returned, and shows both" do
     jpeg = Base64.strict_encode64("\xFF\xD8\xFF fixture".b)
     stub_request(:get, @entries).with(query: @scope.merge(limit: "200")).to_return(body: page([
@@ -95,7 +120,7 @@ class ConversationTest < ActiveSupport::TestCase
     streams = capture_turbo_stream_broadcasts(@conversation) { @conversation.receive_frame(seq: 1, busy: true, tail: "", thinking: "Hmm, **maybe**", failure: nil) }
     live = streams.find { it["target"] == "live_conversation_#{@conversation.id}" }.to_html
     assert_includes live, "Thinking…"
-    assert_match %r{<details[^>]*class="ui-reasoning"}, live
+    assert_match %r{<details[^>]*class="ui-reasoning work"}, live
     assert_no_match %r{<details[^>]*\bopen\b}, live, "the thinking stays closed while it streams"
     assert_includes live, "<strong>maybe</strong>"
 
@@ -158,6 +183,44 @@ class ConversationTest < ActiveSupport::TestCase
   test "a reply that failed before its first word leaves no empty bubble" do
     failed = @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "assistant", content: "")
     assert_empty ApplicationController.render(partial: "messages/message", locals: { message: failed }).strip
+  end
+
+  test "a bash call with a summary says it in its line, escaped, running, done and nested in a script" do
+    call = { "id" => "call_s", "name" => "bash", "arguments" => { "command" => "git status", "summary" => "Check <b>git</b> status" } }
+    reply = @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "assistant", content: "", tool_calls: [ call ])
+    running = ApplicationController.render(partial: "messages/message", locals: { message: reply })
+    assert_includes running, "Running bash: Check &lt;b&gt;git&lt;/b&gt; status…"
+    @conversation.messages.create!(entry_key: "2", entry_id: 2, role: "toolResult", content: "clean", tool_name: "bash", tool_call_id: "call_s")
+    assert_includes ApplicationController.render(partial: "messages/message", locals: { message: reply.reload }), "Ran bash: Check &lt;b&gt;git&lt;/b&gt; status"
+
+    nested = { "callId" => "call_c/1", "name" => "bash", "status" => "done", "output" => "ok", "arguments" => { "command" => "ls", "summary" => "List files" } }
+    assert_includes ApplicationController.render(partial: "messages/live_tool_call", locals: { tool: nested }), "Ran bash: List files"
+  end
+
+  # H7: the checklist is the live view's (Sidecar::FramesController); in the thread its call and result show nothing.
+  test "an update_steps call and its result show nowhere in the thread; the reply's words and other calls still do" do
+    steps = { "id" => "call_s", "name" => "update_steps", "arguments" => { "steps" => [ { "title" => "Draft it", "status" => "done" } ] } }
+    bash = { "id" => "call_b", "name" => "bash", "arguments" => { "command" => "ls" } }
+    only = @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "assistant", content: "[tool: update_steps]", tool_calls: [ steps ])
+    result = @conversation.messages.create!(entry_key: "2", entry_id: 2, role: "toolResult", content: "Steps updated.", tool_name: "update_steps", tool_call_id: "call_s")
+    both = @conversation.messages.create!(entry_key: "3", entry_id: 3, role: "assistant", content: "On it.[tool: update_steps][tool: bash]",
+      tool_calls: [ steps.merge("id" => "call_t"), bash ])
+    render = ->(message) { ApplicationController.render(partial: "messages/message", locals: { message: message }) }
+
+    assert_empty render.(only).strip
+    assert_empty render.(result).strip
+    html = render.(both)
+    assert_includes html, "On it."
+    assert_includes html, "Running bash…"
+    assert_not_includes html, "update steps"
+    assert_not_includes html, "Draft it"
+    failed = @conversation.messages.create!(entry_key: "4", entry_id: 4, role: "assistant", content: "[tool: update_steps]", tool_calls: [ steps.merge("id" => "call_u") ], error: true)
+    assert_includes render.(failed), "This reply failed.", "a failed reply whose only call was the checklist still says so"
+    thought = @conversation.messages.create!(entry_key: "5", entry_id: 5, role: "assistant", content: "[tool: update_steps]", thinking: "Plan the reply.",
+      tool_calls: [ steps.merge("id" => "call_v") ])
+    html = render.(thought)
+    assert_includes html, "Plan the reply."
+    assert_not_includes html, "This reply ended without any words.", "it went on to work; it did not end"
   end
 
   test "a sidecar tool's line shows what went in, and its result fills it in, live and on a reload" do
@@ -341,6 +404,8 @@ class ConversationTest < ActiveSupport::TestCase
   test "a frame morphs the live tail and moves the status; the last frame puts the reply on the page before it clears the tail" do
     streams = capture_turbo_stream_broadcasts(@conversation) { @conversation.receive_frame(seq: 5, busy: true, tail: "Half a rep", failure: nil) }
     assert_equal "running", @conversation.status
+    assert streams.any? { it["target"] == "status_conversation_#{@conversation.id}" }, "the status says the run started"
+    assert_not streams.any? { it["action"] == "remove" }, "a run that starts keeps the typing dots"
     live = streams.find { it["target"] == "live_conversation_#{@conversation.id}" }
     assert_equal "morph", live["method"]
     assert_includes live.to_html, "Half a rep"
@@ -357,7 +422,8 @@ class ConversationTest < ActiveSupport::TestCase
     assert_equal "idle", @conversation.status
     assert_equal [ "Half a reply." ], @conversation.messages.pluck(:content)
     live = "live_conversation_#{@conversation.id}"
-    assert_equal [ "messages", live, "status_conversation_#{@conversation.id}", live ], streams.map { it["target"] }
+    dots = ".chat__live > .ui-message:has(.ui-typing)"
+    assert_equal [ "messages", live, "status_conversation_#{@conversation.id}", dots, live ], streams.map { it["target"] || it["targets"] }
     assert_includes streams.first.to_html, "Half a reply."
     assert_operator streams.last.to_html[/data-seq="(\d+)"/, 1].to_i, :>, 6
     assert_not_includes streams.last.to_html, "Half a reply."
@@ -371,7 +437,8 @@ class ConversationTest < ActiveSupport::TestCase
       streams = capture_turbo_stream_broadcasts(@conversation) { @conversation.receive_frame(seq: 6, busy: false, tail: "", failure: nil) }
     end
     assert_equal "idle", @conversation.status
-    assert_equal [ "status_conversation_#{@conversation.id}" ], streams.map { it["target"] }
+    # The tail stays for its message; the typing dots go with the status.
+    assert_equal [ "status_conversation_#{@conversation.id}", ".chat__live > .ui-message:has(.ui-typing)" ], streams.map { it["target"] || it["targets"] }
 
     stub_request(:get, @entries).with(query: @scope.merge(limit: "200")).to_return(body: page([ entry(1, "assistant", "Done.") ], cursor: 1).to_json)
     streams = capture_turbo_stream_broadcasts(@conversation) { ConversationSyncJob.perform_now(@conversation) }
@@ -421,8 +488,8 @@ class ConversationTest < ActiveSupport::TestCase
     assert_not_includes sent.first["content"], "document_changes"
     assert sent.second["content"].start_with?("I moved the flight.\n\n<document_changes>")
     assert_includes sent.second["content"], "-Fly Monday\n+Fly Tuesday\n Stay three nights"
-    assert_equal "Thanks", sent.third["content"]
-    assert_not document.reload.changed_since_seen?
+    assert_equal "Thanks", words(sent.third["content"])
+    assert_not_includes @agent.documents.changed_since_seen, document.reload
   end
 
   test "mail from anyone brings an archived thread back" do
@@ -482,9 +549,11 @@ class ConversationTest < ActiveSupport::TestCase
     streams = capture_turbo_stream_broadcasts(@conversation) { @conversation.sync! }
 
     appended = streams.index { it["action"] == "append" && it["target"] == "messages" }
-    card = streams.index { it["action"] == "replace" && it["target"] == Invocation.dom_target("toolu_1") }
+    invocation = @conversation.invocations.find_by!(call_id: "toolu_1")
+    card = streams.index { it["action"] == "refetch" && it["target"] == Invocation.dom_target("toolu_1") }
     assert appended && card && card > appended, "the card follows its reply"
-    assert_includes streams[card].to_html, "Allow once"
+    assert_equal Rails.application.routes.url_helpers.conversation_invocation_path(@conversation, invocation), streams[card]["src"]
+    assert_not_includes streams[card].to_html, "Allow once"
   end
 
   test "a steer is held by a card on the agent's own call, not by a background helper's" do
@@ -549,6 +618,16 @@ class ConversationTest < ActiveSupport::TestCase
     assert_includes html, %(href="/agents/new?from=#{answer.id}")
     assert_not_includes html, %(href="/agents/new?from=#{working.id}")
     assert_includes html, %(data-clipboard-text-value="**Done** &lt;b&gt;")
+  end
+
+  test "a page load on a thread already idle takes no entries: only a run found ended has its reply taken" do
+    @conversation.update!(status: "idle", execution_status: "idle")
+    stub_request(:get, "#{SIDECAR}/v1/conversations/12").with(query: @scope).to_return(body: { status: "done", pendingInputs: [] }.to_json)
+
+    @conversation.refresh_status!
+
+    assert_equal "idle", @conversation.reload.execution_status
+    assert_not_requested :get, %r{\A#{@entries}}
   end
 
   test "a page load takes the status from the sidecar, so a lost last frame cannot leave it running" do
@@ -621,6 +700,51 @@ class ConversationTest < ActiveSupport::TestCase
     assert_no_match(/stopped/i, status.to_html)
   end
 
+  # An error turn has no words of its own, so why it failed is kept with it: the kind (as the run's failure is
+  # classed) and a short message, never shown to the owner, whose thread still says the reply failed.
+  test "an error turn keeps why it failed: its kind and a short message" do
+    stub_request(:get, @entries).with(query: @scope.merge(limit: "200"))
+      .to_return(body: page([ entry(1, "user", "Book it"), entry(2, "assistant", "", isError: true, failure: "rate_limited",
+        errorMessage: "429 rate_limit_error: usage limit reached") ], cursor: 2).to_json)
+    @conversation.sync!
+
+    failed = @conversation.messages.find_by!(entry_id: 2)
+    assert failed.error
+    assert_equal "", failed.content
+    assert_equal({ "failure" => "rate_limited", "error" => "429 rate_limit_error: usage limit reached" }, failed.usage&.slice("failure", "error"))
+  end
+
+  # So a read of production can count failed turns by what failed: the provider's error type or the transport's
+  # code, its HTTP status, and the model's route, as the sidecar found them (agent/runtime.mjs guardedModels).
+  test "an error turn keeps what failed: its class, status and route, each only in its shape" do
+    stub_request(:get, @entries).with(query: @scope.merge(limit: "200"))
+      .to_return(body: page([ entry(1, "user", "Book it"),
+        entry(2, "assistant", "", isError: true, failure: "model_error", errorMessage: "529 overloaded",
+          errorClass: "overloaded_error", errorStatus: 529, route: "anthropic/claude-sonnet-5-5"),
+        entry(3, "assistant", "", isError: true, failure: "model_error", errorMessage: "Connection error.",
+          errorClass: "UND_ERR_SOCKET", route: "anthropic/claude-sonnet-5-5"),
+        entry(4, "assistant", "", isError: true, failure: "model_error", errorMessage: "boom",
+          errorClass: "not a class", errorStatus: "529", route: 7) ], cursor: 4).to_json)
+    @conversation.sync!
+
+    usage = ->(id) { @conversation.messages.find_by!(entry_id: id).usage.slice("class", "status", "route") }
+    assert_equal({ "class" => "overloaded_error", "status" => 529, "route" => "anthropic/claude-sonnet-5-5" }, usage.(2))
+    assert_equal({ "class" => "UND_ERR_SOCKET", "route" => "anthropic/claude-sonnet-5-5" }, usage.(3))
+    assert_equal({}, usage.(4), "a class, status or route not of its shape is left out")
+  end
+
+  test "an error turn caps a long errorMessage at 200 characters in usage" do
+    long_message = "x" * 300
+    stub_request(:get, @entries).with(query: @scope.merge(limit: "200"))
+      .to_return(body: page([ entry(1, "user", "Book it"), entry(2, "assistant", "", isError: true, failure: "rate_limited",
+        errorMessage: long_message) ], cursor: 2).to_json)
+    @conversation.sync!
+
+    failed = @conversation.messages.find_by!(entry_id: 2)
+    assert_equal 200, failed.usage["error"].length
+    assert_equal long_message.first(200), failed.usage["error"]
+  end
+
   test "an error, or a reply already recorded, leaves the failure as it is" do
     @conversation.update!(failure: "rate_limited", execution_status: "error", status: "error")
     stub_request(:get, @entries).with(query: @scope.merge(limit: "200"))
@@ -630,7 +754,265 @@ class ConversationTest < ActiveSupport::TestCase
     assert_equal "error", @conversation.execution_status
   end
 
+  test "waking_from_cold? reports sidecar errors to Rails.error while returning false" do
+    @agent.create_computer!(provider: "sprites", state: "on")
+    stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/12/computer}).to_return(status: 503, body: { error: "unavailable" }.to_json)
+
+    report = assert_error_reported(DurableAssistants::PiDurable::Client::Error) do
+      assert_not @conversation.waking_from_cold?
+    end
+    assert report.handled
+    assert_equal @conversation.id, report.context[:conversation_id]
+  end
+
+  test "sync_quietly reports sidecar and mismatch errors to Rails.error while broadcasting the flash notice" do
+    stub_request(:get, @entries).with(query: hash_including({})).to_return(status: 503, body: { error: "unavailable" }.to_json)
+
+    sidecar_report = assert_error_reported(DurableAssistants::PiDurable::Client::Error) do
+      @conversation.sync_quietly
+    end
+    assert sidecar_report.handled
+    assert_equal @conversation.id, sidecar_report.context[:conversation_id]
+
+    @conversation.define_singleton_method(:sync!) { raise Conversation::Mismatch }
+    mismatch_report = assert_error_reported(Conversation::Mismatch) do
+      @conversation.sync_quietly
+    end
+    assert mismatch_report.handled
+    assert_equal @conversation.id, mismatch_report.context[:conversation_id]
+  end
+
+  # A page's refresh (ConversationSyncJob, refresh: true) that meets a deploy's swap, the socket gone for a moment
+  # (Client::Unavailable), rides it out like the job's own pull (#1635): nothing reported, and the page is told it
+  # shows the saved copy, as before. GlitchTip 2581, 20 Dec 11:16Z.
+  test "sync_quietly rides out a sidecar not there: nothing reported, the saved copy still said" do
+    stub_request(:get, @entries).with(query: hash_including({})).to_raise(Errno::ENOENT)
+
+    streams = capture_turbo_stream_broadcasts(@conversation) { assert_no_error_reported { @conversation.sync_quietly } }
+    assert_equal [ "flash" ], streams.map { it["target"] }
+  end
+
+  test "sync_quietly reports a sidecar still not there five minutes on, once; a sync that succeeds ends the gap" do
+    saved, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    gone = stub_request(:get, @entries).with(query: hash_including({})).to_raise(Errno::ENOENT)
+    t0 = Time.utc(2026, 12, 20, 11, 16, 0)
+    travel_to(t0) { assert_no_error_reported { @conversation.sync_quietly } }
+    travel_to(t0 + 6.minutes) do
+      report = assert_error_reported(DurableAssistants::PiDurable::Client::Unavailable) { @conversation.sync_quietly }
+      assert report.handled
+    end
+    travel_to(t0 + 7.minutes) { assert_no_error_reported { @conversation.sync_quietly } }
+
+    remove_request_stub(gone)
+    back = stub_request(:get, @entries).with(query: hash_including({})).to_return(body: page([], cursor: 0).to_json)
+    travel_to(t0 + 8.minutes) { @conversation.sync! }
+    remove_request_stub(back)
+    stub_request(:get, @entries).with(query: hash_including({})).to_raise(Errno::ENOENT)
+    travel_to(t0 + 1.day) { assert_no_error_reported { @conversation.sync_quietly } }
+  ensure
+    Rails.cache = saved
+  end
+
+  test "broadcast_held reports sidecar errors to Rails.error while returning nil" do
+    stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/12/}).to_return(status: 503, body: { error: "unavailable" }.to_json)
+
+    report = assert_error_reported(DurableAssistants::PiDurable::Client::Error) do
+      assert_nil @conversation.broadcast_held
+    end
+    assert report.handled
+    assert_equal @conversation.id, report.context[:conversation_id]
+  end
+
+  test "pull reports sidecar errors before queueing ConversationSyncJob" do
+    stub_request(:get, @entries).with(query: @scope.merge(limit: "200")).to_return(status: 503, body: { error: "down" }.to_json)
+
+    report = assert_error_reported(DurableAssistants::PiDurable::Client::Error) do
+      assert_enqueued_with(job: ConversationSyncJob, args: [ @conversation ]) do
+        assert_equal false, @conversation.pull
+      end
+    end
+    assert report.handled
+    assert_equal @conversation.id, report.context[:conversation_id]
+  end
+
+  # GlitchTip 2582: a deploy restarting the sidecar refused a sync's pull (Client::Unavailable: nothing was sent), and
+  # ConversationSyncJob pulled it seconds later. Only a gap that lasts five minutes is reported (sidecar_swap_gap_test).
+  test "a pull the sidecar isn't there for is logged, not reported, and pulled by ConversationSyncJob once it is back" do
+    stub_request(:get, @entries).with(query: @scope.merge(limit: "200")).to_raise(Errno::ECONNREFUSED)
+      .then.to_return(body: page([ entry(1, "assistant", "Done.") ], cursor: 1).to_json)
+    log = StringIO.new
+    Rails.logger.broadcast_to(capture = ActiveSupport::Logger.new(log))
+
+    assert_no_error_reported do
+      assert_enqueued_with(job: ConversationSyncJob, args: [ @conversation ]) { assert_equal false, @conversation.pull }
+      perform_enqueued_jobs
+    end
+    assert_match(/Conversation #{@conversation.id}: pull failed, the sidecar isn't there \(DurableAssistants::PiDurable::Client::Unavailable\)/, log.string)
+    assert_equal "Done.", @conversation.messages.sole.content
+  ensure
+    Rails.logger.stop_broadcasting_to(capture) if capture
+  end
+
+  test "a sidecar still not there when ConversationSyncJob runs is logged, not tried again on a clock: the next ping pulls it" do
+    stub_request(:get, @entries).with(query: @scope.merge(limit: "200")).to_raise(Errno::ECONNREFUSED)
+
+    assert_no_error_reported do
+      assert_equal false, @conversation.pull
+      perform_enqueued_jobs(only: ConversationSyncJob)
+    end
+    assert_no_enqueued_jobs only: ConversationSyncJob
+    assert_requested :get, @entries, query: @scope.merge(limit: "200"), times: 2 # the pull, then the job once
+  end
+
+  test "pull reports at once a sidecar that answered with an error or never answered" do
+    [ { status: 500 }, Net::ReadTimeout ].each do |failure|
+      stub = stub_request(:get, @entries).with(query: @scope.merge(limit: "200"))
+      failure.is_a?(Hash) ? stub.to_return(**failure) : stub.to_raise(failure)
+
+      report = assert_error_reported(DurableAssistants::PiDurable::Client::Error) do
+        assert_enqueued_with(job: ConversationSyncJob, args: [ @conversation ]) { assert_equal false, @conversation.pull }
+      end
+      assert report.handled, failure.inspect
+      assert_not_kind_of DurableAssistants::PiDurable::Client::Unavailable, report.error
+      clear_enqueued_jobs
+    end
+  end
+
+  test "sync reports invalid base64 images instead of dropping them silently" do
+    stub_request(:get, @entries).with(query: @scope.merge(limit: "200")).to_return(body: page([
+      entry(1, "toolResult", "Shot", toolName: "visit_website", toolCallId: "call_img",
+        images: [ { mimeType: "image/png", data: "not base64!" } ])
+    ], cursor: 1).to_json)
+
+    report = assert_error_reported(ArgumentError) { @conversation.sync! }
+    assert report.handled
+    assert_equal({ conversation_id: @conversation.id }, report.context.except(:rails, :job))
+    assert_empty @conversation.messages.sole.images
+  end
+
+  # An agent's deletion leaves no file of hers in storage.
+  test "destroying an agent purges the files on its messages and held sends, and keeps a file someone else still has" do
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/helper_cancellations").to_return(body: { cancelled: true, count: 0, tools: [] }.to_json)
+    stub_request(:delete, "#{SIDECAR}/v1/conversations/12").with(query: @scope).to_return(status: 202, body: { forgetting: true }.to_json) # ConversationForgetJob (#1538)
+    blob = ->(name) { ActiveStorage::Blob.create_and_upload!(io: StringIO.new("bytes of #{name}"), filename: name) }
+    message = @conversation.messages.create!(entry_key: "2", entry_id: 2, role: "user", content: "Look")
+    message.images.attach(picture = blob.("dot.png"))
+    message.files.attach(notes = blob.("notes.txt"))
+    # The same picture, still on another person's agent's message.
+    other = create_conversation(create_user(name: "Bea").agents.sole, durable_id: "13")
+    kept = other.messages.create!(entry_key: "1", entry_id: 1, role: "user", content: "Mine too")
+    kept.images.attach(shared = blob.("shared.png"))
+    message.images.attach(shared)
+    # The held send's id is the kept message's, as ids from two tables can be (Train #44' SQLite rerun, 18 Dec): only the
+    # agent's own records' attachments are asked for, never another record of either type that shares an id.
+    submission = @conversation.submissions.create!(id: kept.id, request_id: "held-1", input_digest: "d", payload_digest: "d", definition_digest: "d")
+    submission.files.attach(held = blob.("held.pdf"))
+    stored = [ picture, notes, held, shared ].map(&:key)
+    assert stored.all? { ActiveStorage::Blob.service.exist?(it) }, "each file is in storage to start with"
+
+    perform_enqueued_jobs { @agent.destroy! }
+
+    assert_not ActiveStorage::Attachment.where(record: message).or(ActiveStorage::Attachment.where(record: submission)).exists? # tenancy-ok: proves the agent's attachments went
+    assert ActiveStorage::Attachment.where(record: kept).exists?, "the kept message keeps its picture" # tenancy-ok: the other person's record
+    assert_equal [ shared.id ], ActiveStorage::Blob.where(id: [ picture, notes, held, shared ].map(&:id)).pluck(:id) # tenancy-ok: proves only the shared file is kept
+    assert_equal [ false, false, false, true ], stored.map { ActiveStorage::Blob.service.exist?(it) }
+  ensure
+    ActiveStorage::Blob.service.delete(shared.key) if shared
+  end
+
   private
     def entry(id, role, content, **extra) = { id: id.to_s, entryId: id, role: role, content: content, **extra }
     def page(entries, cursor:, more: false) = { entries: entries, cursor: cursor, more: more }
+end
+
+class ConversationDestroyHelperLockingTest < ActiveSupport::TestCase
+  include AgentTestHelper
+
+  self.use_transactional_tests = false
+
+  setup do
+    install_sidecar_settings
+    @probe = create_user(name: "Helper Probe", email: "helper-probe@example.test")
+    @alice = create_user(name: "Helper Alice", email: "helper-alice@example.test")
+    @agent = @alice.agents.sole
+    @conversation = create_conversation(@agent, durable_id: "12")
+  end
+
+  teardown do
+    if @conversation && (reloaded = Conversation.find_by(id: @conversation.id)) # tenancy-ok: test cleanup for non-transactional test
+      reloaded.destroy!
+    end
+    if @agent && (reloaded = Agent.find_by(id: @agent.id)) # tenancy-ok: test cleanup for non-transactional test
+      reloaded.destroy!
+    end
+    User.find_by(id: @alice.id)&.destroy! if @alice # tenancy-ok: test cleanup for non-transactional test
+    User.find_by(id: @probe.id)&.destroy! if @probe # tenancy-ok: test cleanup for non-transactional test
+    remove_sidecar_settings
+  end
+
+  test "destroying a conversation cancels running helpers after commit outside any database lock" do
+    helper = @conversation.helpers.create!(call_id: "toolu_h1", task: "Look around.")
+    probes = []
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/helper_cancellations").to_return do
+      probes << probe_lock
+      { body: { cancelled: true, count: 0, tools: [] }.to_json }
+    end
+
+    @conversation.destroy!
+
+    assert_equal [ { open_tx: false, sqlite_busy: nil } ], probes
+    assert_not Conversation.exists?(@conversation.id) # tenancy-ok: proves conversation was deleted
+    assert_not Helper.exists?(helper.id) # tenancy-ok: proves helper was deleted
+  end
+
+  test "destroying an agent cancels running helpers after commit outside any database lock" do
+    helper = @conversation.helpers.create!(call_id: "toolu_h2", task: "Look around.")
+    probes = []
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/helper_cancellations").to_return do
+      probes << probe_lock
+      { body: { cancelled: true, count: 0, tools: [] }.to_json }
+    end
+
+    @agent.destroy!
+
+    assert_equal [ { open_tx: false, sqlite_busy: nil } ], probes
+    assert_not Agent.exists?(@agent.id) # tenancy-ok: proves agent was deleted
+    assert_not Helper.exists?(helper.id) # tenancy-ok: proves helper was deleted
+  end
+
+  test "a helper cancellation failure after destroy commits logs loudly and does not undo the destroy" do
+    helper = @conversation.helpers.create!(call_id: "toolu_h3", task: "Look around.")
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/helper_cancellations")
+      .to_return(status: 503, body: { error: "unavailable" }.to_json)
+
+    log = StringIO.new
+    capture = ActiveSupport::Logger.new(log).tap { it.level = :error }
+    Rails.logger.broadcast_to(capture)
+
+    @conversation.destroy!
+
+    assert_not Conversation.exists?(@conversation.id) # tenancy-ok: proves destroy committed despite 503
+    assert_not Helper.exists?(helper.id) # tenancy-ok: proves helper deleted despite 503
+    assert_includes log.string, "Helper #{helper.id} not stopped:"
+  ensure
+    Rails.logger.stop_broadcasting_to(capture) if capture
+  end
+
+  private
+    def probe_lock
+      open_tx = ActiveRecord::Base.connection.transaction_open?
+      sqlite_busy = nil
+      if ActiveRecord::Base.connection_db_config.adapter == "sqlite3"
+        db = SQLite3::Database.new(ActiveRecord::Base.connection_db_config.database)
+        db.busy_timeout = 0
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE users SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", [ @probe.id ])
+        db.execute("COMMIT")
+      end
+      { open_tx: open_tx, sqlite_busy: sqlite_busy }
+    rescue SQLite3::BusyException => error
+      { open_tx: open_tx, sqlite_busy: error.message }
+    ensure
+      db&.close
+    end
 end

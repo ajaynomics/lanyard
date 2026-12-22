@@ -5,9 +5,9 @@ class Connectors::ToolsController < ApplicationController
   include ConnectorPages
 
   def update
-    connector = find_in_workspace(:connectors, params[:connector_id])
+    connector = find_active_connector(params[:connector_id])
     name = params[:name]
-    raise ActiveRecord::RecordNotFound, "#{connector} lists no tool #{name}" unless connector.tools.any? { it["name"] == name }
+    raise ActiveRecord::RecordNotFound, "#{connector} lists no tool #{name}" unless connector.listing.any? { it["name"] == name }
     off = params[:on] == "1" ? connector.disabled_tools - [ name ] : connector.disabled_tools | [ name ]
     if connector.update(disabled_tools: off)
       saved connector_page(connector)

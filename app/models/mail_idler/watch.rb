@@ -21,6 +21,7 @@ class MailIdler::Watch
   def initialize(box, idle_for: IDLE_FOR, backoff: BACKOFF)
     @box, @idle_for, @backoff = box, idle_for, backoff
     @stopped = Concurrent::Event.new
+    @outage = PollingOutage.new("mail_idler_watch/#{@box.key}")
   end
 
   # Starts the thread, or starts it again where it has stopped: a watcher
@@ -42,11 +43,17 @@ class MailIdler::Watch
       until @stopped.set?
         begin
           hold
+          @outage.recover
           wait = @backoff
         rescue *EXPECTED => problem
           Rails.logger.warn("Mail idler: #{@box.key} is not watched (#{problem.class.name})")
         rescue StandardError => problem
-          Rails.logger.error("Mail idler: #{@box.key} stopped being watched (#{problem.class.name})")
+          @outage.report(
+            problem,
+            severity: :error,
+            context: { component: "mail_idler", box: @box.key },
+            log: "Mail idler: #{@box.key} stopped being watched (#{problem.class.name})"
+          )
         end
         @stopped.wait(wait)
         wait = [ wait * 2, LONGEST_BACKOFF ].min
@@ -61,7 +68,9 @@ class MailIdler::Watch
       return @stopped.wait(LONGEST_BACKOFF) unless @imap
       wake # a message may have landed while nobody was watching
       until @stopped.set?
-        wake if DurableAssistants::Email.idle(@imap, @idle_for)
+        woke = DurableAssistants::Email.idle(@imap, @idle_for)
+        @outage.recover
+        wake if woke
       end
     ensure
       disconnect
@@ -73,7 +82,14 @@ class MailIdler::Watch
 
     def disconnect
       @imap&.disconnect
-    rescue StandardError
+    rescue *Agent::MailAccount::Inbox::UNREACHABLE
+      nil
+    rescue StandardError => problem
+      Rails.logger.error("Mail idler: #{@box.key} failed to disconnect (#{problem.class.name})")
+      # Pre-populate backtrace so ErrorReporter#ensure_backtrace does not re-raise and attach $! as cause.
+      error = RuntimeError.new("Mail idler failed to disconnect (#{problem.class.name})")
+      error.set_backtrace(caller_locations)
+      Rails.error.report(error, handled: true, severity: :error, context: { component: "mail_idler", box: @box.key })
       nil
     ensure
       @imap = nil

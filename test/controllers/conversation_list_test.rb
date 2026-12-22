@@ -179,6 +179,39 @@ class ConversationListTest < ActionDispatch::IntegrationTest
     assert_select ".conversation-row", count: 12
   end
 
+  # A waiting thread whose card has run out, or that has none, still says what it waits for:
+  # its newest card asking the person, looked up for every such row at once.
+  test "a thread's sidebar costs the same number of queries for two waiting agents as for twelve" do
+    current = conversation("Current")
+    stub_page_load(current)
+    waiting_rows = ->(range) { range.each { |index| waiting("Waits #{index}", ("Lunch #{index}?" if index.even?)) } }
+    waiting_rows.(0...2)
+    get conversation_path(current)
+
+    baseline = queries_in { get conversation_path(current) }
+    waiting_rows.(2...12)
+
+    assert_same_queries(baseline) { get conversation_path(current) }
+    assert_select ".chat-sidebar .conversation-row[data-standing=needs_you]", count: 12
+    assert_select ".chat-sidebar .conversation-row__preview", text: "Lunch 10?"
+    assert_select ".chat-sidebar .conversation-row__marker[title=?]", "Needs you: Lunch 10?"
+    assert_select ".chat-sidebar .conversation-row__marker[title=?]", "Needs you: waiting for your answer", count: 6
+  end
+
+  # A card saved before cards kept what they ask works it out from the agent's tools,
+  # which the list's own copy of the agent has not loaded.
+  test "a waiting thread's newest card says what it asks even when that reads more of its agent" do
+    current = conversation("Current")
+    stub_page_load(current)
+    waiting("Waits", "Lunch?")
+    Invocation.where(digest: "Lunch?").sole.update_columns(asked: nil) # tenancy-ok: the card this test made
+
+    get conversation_path(current)
+
+    assert_response :success
+    assert_select ".chat-sidebar .conversation-row__preview", text: "Lunch?"
+  end
+
   test "opening a thread reads it; Turbo fetching it ahead of a click does not, and a reply seen as it arrives is read too" do
     talk = conversation("Talk")
     talk.update!(replied_at: 1.minute.ago)
@@ -211,6 +244,18 @@ class ConversationListTest < ActionDispatch::IntegrationTest
     def conversation(name, **attributes)
       @count = @count.to_i + 1
       @user.start_agent(name).conversation.tap { it.update_columns(durable_id: "d-#{@count}", **attributes) }
+    end
+
+    # A waiting thread; with a question, its newest card asking the person asked it, after an older one,
+    # and both have run out; a later card has been answered. The status goes last: a new card sets the thread's own.
+    def waiting(name, question)
+      conversation(name).tap do |thread|
+        [ [ "Earlier #{@count}?", "awaiting_person" ], [ question, "awaiting_person" ], [ "Done #{@count}?", "succeeded" ] ].each.with_index do |(asked, state), index|
+          thread.invocations.create!(task_id: "7", call_id: "toolu_#{@count}_#{index}", tool_name: "ask_person",
+            arguments: { "question" => asked }, digest: asked, state:, expires_at: 1.minute.ago)
+        end if question
+        thread.update_columns(status: "waiting")
+      end
     end
 
     def stub_page_load(conversation)

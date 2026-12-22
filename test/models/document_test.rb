@@ -56,14 +56,12 @@ class DocumentTest < ActiveSupport::TestCase
   end
 
   test "the agent has seen what it wrote; the person's versions wait, as a diff, until it sees them" do
-    assert_not @document.changed_since_seen?
     assert_empty @agent.documents.changed_since_seen
 
     @document.revise("Day 1: Lisbon\nDay 2: Sintra\nDay 3: home\n", by: "person")
-    assert @document.changed_since_seen?
     assert_equal [ @document ], @agent.documents.changed_since_seen
 
-    assert_equal <<~DIFF.strip, @document.changes_since_seen
+    assert_equal <<~DIFF.strip, @document.context.fetch("diff")
       --- Trip plan (document #{@document.id}, version 1, the one you last saw)
       +++ Trip plan (document #{@document.id}, version 2, the person's)
       @@ -1,3 +1,3 @@

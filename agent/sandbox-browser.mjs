@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import { defineExtension, defineTool } from '@earendil-works/pi-durable';
 import { obj, opt, str } from '@earendil-works/pi-schema';
 import { publicUrl } from './browser.mjs';
-import { BROWSERS, NAME } from './fill-socket.mjs';
+import { formatError } from './error-code.mjs';
+export const BROWSERS = '/run/agent-browser';
+// As the host names them (/etc/agent-browser/agents.tsv), and Rails (Agent#sandbox_browser).
+export const NAME = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 
 // One request over the socket, with Node's built-ins on the SSH computer.
 const ACT = `import { request } from 'node:http';
@@ -58,7 +61,7 @@ function refusal(reply) {
 }
 
 // The tool is given only when Rails grants this conversation the browser (targetFor).
-export function sandboxBrowser(targetFor, { root = BROWSERS } = {}) {
+export function sandboxBrowser(targetFor, { root = BROWSERS, log = line => console.error(line) } = {}) {
   const visit = defineTool({
     name: 'visit_website',
     description: 'Open an HTTPS page in your sandbox browser. Returns its address, without any query, and its title; not its text or a picture. ' +
@@ -72,7 +75,10 @@ export function sandboxBrowser(targetFor, { root = BROWSERS } = {}) {
         throw new Error('Pass an HTTPS address to open, or action "submit" without a url.');
       const url = submit ? null : new URL(publicUrl(args.url));
       if (url && url.protocol !== 'https:') throw new Error('Open an HTTPS address in the sandbox browser.');
-      const target = await targetFor(api, context).catch(() => null);
+      const target = await targetFor(api, context).catch(error => {
+        log(`sidecar: sandbox browser target lookup failed: ${formatError(error)}`);
+        return null;
+      });
       if (!NAME.test(target?.name ?? '') || !target.env?.id?.startsWith('ssh:')) return text(UNREACHABLE, true);
       const socket = join(root, target.name, 'act.sock');
       const reply = submit ? await act(target.env, socket, 'POST', '/submit', {}, context) :

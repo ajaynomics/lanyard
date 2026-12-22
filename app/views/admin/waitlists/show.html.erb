@@ -1,0 +1,26 @@
+<% content_for :title, "Waitlist · Settings" %>
+<header class="settings__header"><h1>Waitlist</h1></header>
+
+<section class="ui-group" aria-labelledby="admin_waitlist_title">
+  <h2 class="ui-group__title" id="admin_waitlist_title">Newest first</h2>
+  <ul class="ui-group__rows" id="admin_waitlist">
+    <% @entries.each do |entry| %>
+      <li class="ui-row" id="<%= dom_id(entry, :admin) %>">
+        <span class="ui-row__label"><%= entry.email %></span>
+        <span class="ui-row__value">
+          <% if entry.admitted_at %>
+            Let in <%= tag.time "#{time_ago_in_words(entry.admitted_at)} ago", datetime: entry.admitted_at.iso8601 %>
+          <% else %>
+            <%= tag.time "#{time_ago_in_words(entry.created_at)} ago", datetime: entry.created_at.iso8601 %>
+            <%= button_to "Let in", admin_waitlist_entry_admission_path(entry), class: "button", form_class: "inline",
+                  data: { size: "sm" }, aria: { label: "Let in #{entry.email}" } %>
+          <% end %>
+        </span>
+      </li>
+    <% end %>
+  </ul>
+  <% if @entries.none? %>
+    <p class="ui-group__help">Nobody is waiting.</p>
+  <% end %>
+  <p class="ui-group__help">Let in emails them that they can sign in. Adding their email to ACCESS__EMAILS lets them in too.</p>
+</section>

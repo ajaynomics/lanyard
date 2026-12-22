@@ -18,10 +18,24 @@ class WorkspaceStreamsChannel < Turbo::StreamsChannel
     # own broadcast, and one saved in between at worst twice, by the same ids.
     # The cursor is only compared: what may be heard is decided above.
     def catch_up
-      conversation = GlobalID::Locator.locate(verified_stream_name_from_params, only: Conversation)
-      return unless conversation
+      stream = verified_stream_name_from_params
+      if (conversation = GlobalID::Locator.locate(stream, only: Conversation))
+        conversation.sync_later
+        transmit self.class.turbo_stream_refresh_tag if params[:cursor].present? && conversation.last_entry_id.to_i != params[:cursor].to_i
+      elsif params[:replied].present? && stream&.end_with?(":conversations")
+        catch_up_list(stream.delete_suffix(":conversations"))
+      end
+    end
 
-      conversation.sync_later
-      transmit self.class.turbo_stream_refresh_tag if params[:cursor].present? && conversation.last_entry_id.to_i != params[:cursor].to_i
+    def catch_up_list(workspace_gid)
+      workspace = GlobalID::Locator.locate(workspace_gid, only: Workspace)
+      return unless workspace
+
+      now = Time.current
+      cursor = params[:replied].to_i.clamp(0, now.to_i * 1_000_000 + now.usec)
+      since = Time.at(cursor / 1_000_000, cursor % 1_000_000, :usec).utc
+      workspace.conversations.threads.where("replied_at > ?", since).find_each do |conversation|
+        transmit conversation.row_replace_stream
+      end
     end
 end

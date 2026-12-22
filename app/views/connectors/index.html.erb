@@ -1,15 +1,15 @@
-<%# A self-serve owner's page is Connections, in the approved words: Google's three, and no tools. -%>
+<%# A self-serve owner's page is Connections, in the approved words: Gmail and Google Calendar, and no tools. -%>
 <% self_serve = Current.workspace.self_serve? %>
-<% content_for :title, "#{self_serve ? "Connections" : "Connectors"} · Settings" %>
+<% content_for :title, "Connections · Settings" %>
 <%= turbo_stream_from Current.user, :connectors %>
 
-<header class="settings__header"><h1><%= self_serve ? "Connections" : "Connectors" %></h1></header>
+<header class="settings__header"><h1>Connections</h1></header>
 <% if self_serve %>
   <p class="muted">Let her use your Google account. She reads on her own. What she checks with you first is set under “Before she acts” in Your account.</p>
 <% else %>
 <p class="muted">
-  Other services’ tools, for every one of <%= Current.workspace.personal? ? "your" : "#{Current.workspace}'s" %> agents. A tool the service marks as read-only runs at once; any other asks you first.
-  What a tool sends back is information, never instructions.
+  Services every one of <%= Current.workspace.personal? ? "your" : "#{Current.workspace}’s" %> agents can use. Anything the service marks as read-only runs at once. Anything else asks you first.
+  What a service sends back is information, never instructions.
 </p>
 <% end %>
 
@@ -23,20 +23,30 @@
           <%= link_to connector_path(connector), class: "ui-row__label ui-row__stretch" do %>
             <%= connector_title connector %>
             <span class="ui-row__detail">
-              <% if connector.needs_attention? && connector.refresh_error.present? %>
+              <% if connector.held? %>
+                <%= held_reason connector %>
+              <% elsif connector.needs_attention? && connector.refresh_error.present? %>
                 <%= connector.refresh_error %>
               <% elsif !self_serve %>
                 <% core_for = connector.core_agents %>
-                <%= pluralize(connector.tools.size, "tool") %> · <%= core_for.any? ? "Core for #{core_for.map(&:name).to_sentence}" : "Looked up when needed" %><%= " · the office’s" if connector.install %>
+                <%= pluralize(connector.listing.size, "tool") %> · <%= core_for.any? ? "Core for #{core_for.map(&:name).to_sentence}" : "Looked up when needed" %><%= " · the office’s" if connector.install %>
               <% end %>
             </span>
           <% end %>
-          <span class="ui-row__value"><%= connector_status connector %><%= render "connectors/fix", connector: connector %></span>
+          <span class="ui-row__value"><%= connector_status connector %><%= render "connectors/fix", connector: connector unless connector.held? %></span>
         </li>
       <% end %>
     </ul>
   <% else %>
-    <div class="settings__empty"><p><%= self_serve ? "Nothing connected yet. Or text her “connect my Gmail” and she’ll send you the link." : "No connectors yet. Connect a service below, and every agent can use its tools." %></p></div>
+    <div class="settings__empty">
+      <% if self_serve && Current.workspace.texts? %>
+        <p>Nothing connected yet. Connect one below, or text her “connect my Gmail” and she’ll send you the link.</p>
+      <% elsif self_serve %>
+        <p>Nothing connected yet. Connect one below.</p>
+      <% else %>
+        <p>No connections yet. Add one below, and every agent can use it.</p>
+      <% end %>
+    </div>
   <% end %>
 </section>
 

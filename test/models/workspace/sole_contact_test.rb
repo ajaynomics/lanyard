@@ -40,7 +40,7 @@ class Workspace::SoleContactTest < ActiveSupport::TestCase
   end
 
   test "another agent's mail to the member is refused, naming the agent to go through, even where everything is approved" do
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       [ { "to" => [ "Quinn@Example.com" ] }, { "to" => [ "olive@example.com" ], "cc" => [ "quinn@example.com" ] },
         { "to" => [ "olive@example.com" ], "bcc" => [ "quinn@example.com" ] } ].each_with_index do |to, index|
         outcome = run_call(@bo, "send_email", { **to, "subject" => "Invoice", "body" => "Attached." }, call_id: "bo-#{index}")
@@ -69,7 +69,7 @@ class Workspace::SoleContactTest < ActiveSupport::TestCase
 
   test "the named agent's mail and texts go" do
     forms = stub_voipms
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       outcome = run_call(@ada, "send_email", { "to" => [ "quinn@example.com" ], "subject" => "Invoice", "body" => "Attached." }, call_id: "ada-1")
       assert_not outcome[:isError], outcome.to_json
       outcome = run_call(@ada, "send_text", { "to" => "4165550111", "body" => "Sent you the invoice." }, call_id: "ada-2")
@@ -81,7 +81,8 @@ class Workspace::SoleContactTest < ActiveSupport::TestCase
 
   test "another agent's text to the member's number is refused; to anyone else it goes" do
     forms = stub_voipms
-    with_setting(:app, :approve_everything, true) do
+    texted_before(@bo, "4165550199")
+    with_setting(:app, :approvals, "everything") do
       outcome = run_call(@bo, "send_text", { "to" => "4165550111", "body" => "Your parcel is here." }, call_id: "bo-text")
       assert outcome[:isError], outcome.to_json
       assert_match "Go through Ada", outcome[:result][:error]
@@ -107,7 +108,7 @@ class Workspace::SoleContactTest < ActiveSupport::TestCase
       oauth_tokens: { "access_token" => "access-1", "refresh_token" => "refresh-1", "expires_at" => 1.hour.from_now.to_i })
     make_core(@bo, gmail)
     mail = { "to" => [ "quinn@example.com" ], "subject" => "Invoice", "body" => "Attached." }
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       outcome = receive(@bo, "mcp__gmail__send_message", mail, call_id: "bo-gmail")
       assert outcome[:isError], outcome.to_json
       assert_match "Go through Ada", outcome[:result][:error]
@@ -132,7 +133,7 @@ class Workspace::SoleContactTest < ActiveSupport::TestCase
   test "an agent in another workspace is not bound by it" do
     elsewhere = @owner.personal_workspace.agents.sole
     create_conversation(elsewhere, durable_id: "own-1")
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       outcome = run_call(elsewhere, "send_email", { "to" => [ "quinn@example.com" ], "subject" => "Hi", "body" => "Hello." }, call_id: "own-1")
       assert_not outcome[:isError], outcome.to_json
     end

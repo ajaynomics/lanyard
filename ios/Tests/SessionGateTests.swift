@@ -46,6 +46,32 @@ final class SessionGateTests: XCTestCase {
         XCTAssertFalse(watch.isOverdue(second, at: start.addingTimeInterval(60)), "loaded or failed: nothing to show")
     }
 
+    /// A first page only slow loads after the error screen showed: that screen
+    /// goes. A page that fails keeps its own error; Try again starts afresh.
+    func testAnOverduePageThatLoadsAfterAllLosesTheErrorScreen() {
+        var watch = FirstVisitWatch()
+        let start = Date()
+        let first = watch.started(at: start)
+        XCTAssertFalse(watch.loaded(), "loaded in time: no error screen to take away")
+
+        _ = watch.started(at: start)
+        watch.overdue()
+        XCTAssertTrue(watch.gaveUp)
+        XCTAssertFalse(watch.isOverdue(first, at: start.addingTimeInterval(60)), "shown once")
+        XCTAssertTrue(watch.loaded(), "loaded after all: the error screen goes")
+        XCTAssertFalse(watch.loaded(), "once")
+
+        _ = watch.started(at: start)
+        watch.overdue()
+        watch.settled()
+        XCTAssertFalse(watch.loaded(), "failed after all: its own error stands")
+
+        _ = watch.started(at: start)
+        watch.overdue()
+        _ = watch.started(at: start)
+        XCTAssertFalse(watch.gaveUp, "Try again: waiting afresh")
+    }
+
     func testTheTabsAreNeverRebuiltTwiceWithinTheGap() {
         var gate = SessionGate()
         let start = Date()

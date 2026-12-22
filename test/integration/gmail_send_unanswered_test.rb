@@ -73,6 +73,24 @@ class GmailSendUnansweredTest < ActionDispatch::IntegrationTest
     assert_match(/Don't send it again/, outcome.dig("result", "note"))
   end
 
+  test "when Sent cannot be searched, LookupFailed is reported without leaking provider details while staying unknown" do
+    stub_request(:get, "#{GMAIL}/messages").with(query: hash_including({}))
+      .to_return(status: 500, headers: { "Content-Type" => "application/json" }, body: { error: { message: "canary-gmail-detail" } }.to_json)
+
+    outcome = nil
+    report = assert_error_reported(Dispatch::LookupFailed) do
+      outcome = run_call(MAIL, "c1")
+    end
+
+    assert_equal [ "sam@example.net" ], outcome.dig("result", "unknown")
+    assert_equal "checking", dispatch("c1")["state"]
+    assert report.handled
+    assert_nil report.error.cause
+    assert_equal({ dispatch_id: dispatch("c1")["id"], agent_id: @agent.id }, report.context.slice(:dispatch_id, :agent_id))
+    assert_not_includes report.error.message, "canary-gmail-detail"
+    assert_not_includes report.error.message, "sam@example.net"
+  end
+
   test "a send through the connector is Gmail's, not SMTP: nothing is filed over IMAP, even with its own mail account" do
     @agent.create_mail_account!(address: "desk@mail.example.com", smtp_host: "smtp.mail.example.com", imap_host: "imap.mail.example.com",
       vault_entry: "Agent mailbox")
@@ -88,7 +106,51 @@ class GmailSendUnansweredTest < ActionDispatch::IntegrationTest
     Net::IMAP.define_singleton_method(:new, original) if original
   end
 
+  # Sends rest with the server's other tools (McpServer::Backoff): one rate-limited send counts, one that works
+  # starts the count again.
+  test "Gmail refusing sends as rate-limited five times in a row rests it; the next send never reaches Gmail" do
+    with_backoff_cache do
+      sends = stub_send_limited
+      McpServer::Backoff::LIMIT.times do |i|
+        assert_match(/Rate Limit Exceeded/, run_call(MAIL.merge("subject" => "Try #{i}"), "c#{i}").dig("result", "error"))
+      end
+      assert_requested sends, times: McpServer::Backoff::LIMIT
+
+      assert_match(/gmail is temporarily unavailable or rate-limited/, run_call(MAIL.merge("subject" => "Try 5"), "c5").dig("result", "error"))
+      assert_requested sends, times: McpServer::Backoff::LIMIT
+    end
+  end
+
+  test "a send that works starts Gmail's count again" do
+    with_backoff_cache do
+      stub_send_limited
+      4.times { |i| run_call(MAIL.merge("subject" => "Before #{i}"), "b#{i}") }
+      stub_request(:post, "#{GMAIL}/messages/send").to_return(status: 200, headers: { "Content-Type" => "application/json" },
+        body: { id: "m1", threadId: "t1" }.to_json)
+      assert_not run_call(MAIL, "ok")["isError"]
+
+      WebMock::RequestRegistry.instance.reset!
+      sends = stub_send_limited
+      4.times do |i|
+        assert_match(/Rate Limit Exceeded/, run_call(MAIL.merge("subject" => "After #{i}"), "a#{i}").dig("result", "error"), "#{i + 1} since it worked")
+      end
+      assert_requested sends, times: 4
+    end
+  end
+
   private
+    def with_backoff_cache
+      cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+      yield
+    ensure
+      Rails.cache = cache
+    end
+
+    def stub_send_limited
+      stub_request(:post, "#{GMAIL}/messages/send").to_return(status: 429, headers: { "Content-Type" => "application/json" },
+        body: { error: { code: 429, message: "Rate Limit Exceeded" } }.to_json)
+    end
+
     def stub_sent
       searched = []
       stub_request(:get, "#{GMAIL}/messages").with(query: hash_including({})).to_return do |request|

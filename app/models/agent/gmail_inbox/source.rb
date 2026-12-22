@@ -1,4 +1,9 @@
 class Agent::GmailInbox::Source
+  # Gmail gave a history page token it gave before (#read): followed, it would give the same pages forever.
+  class RepeatedPageToken < StandardError; end
+
+  TRANSIENT = [ DurableAssistants::Google::Error, DurableAssistants::PiDurable::Client::Error ].freeze
+
   def initialize(inbox, agent:, connector:)
     @inbox, @agent, @connector = inbox, agent, connector
   end
@@ -6,25 +11,34 @@ class Agent::GmailInbox::Source
   def fetch
     return unless permitted?
     return @inbox.pause!("Choose a Gmail connector in this workspace.") unless @connector
+    return @inbox.pause!("#{@connector.user} left #{@connector.workspace}, so their Gmail connection is off. Turn the inbox back on with a Gmail connection that’s on.") if @connector.held?
 
-    McpServer::Google.new(@connector).read_gmail_inbox do |gmail|
-      next unless permitted?
+    read_outage = PollingOutage.new("gmail_inbox_read/#{@inbox.id}")
+    PollingOutage.new("gmail_inbox/#{@inbox.id}").ride_out(TRANSIENT) do
+      McpServer::Google.new(@connector).read_gmail_inbox do |gmail|
+        next unless permitted?
 
-      profile = gmail.profile
-      next unless permitted?
-      unless profile.email == @inbox.mailbox
-        next @inbox.pause!("The connector is signed in to a different Gmail account. Sign in to the chosen mailbox, then turn copying back on.")
+        profile = gmail.profile
+        next unless permitted?
+        unless profile.email == @inbox.mailbox
+          next @inbox.pause!("The connector is signed in to a different Gmail account. Sign in to the chosen mailbox, then turn copying back on.")
+        end
+
+        read(gmail, baseline: profile.history_id)
+        read_outage.recover
       end
-
-      read(gmail, baseline: profile.history_id)
     end
   rescue McpServer::SignInNeeded
     pause_for_sign_in
   rescue ActiveRecord::StaleObjectError
     # Someone turned off or changed this inbox while the read was in flight.
-  rescue DurableAssistants::Google::Error, DurableAssistants::PiDurable::Client::Error, Conversation::Mismatch,
-         Conversation::ImagesRefused, Conversation::Submission::Refused, Mail::Field::ParseError => problem
-    Rails.logger.warn("Gmail inbox #{@inbox.id}: not read (#{problem.class.name})")
+  rescue Conversation::Mismatch, Conversation::ImagesRefused, Conversation::Submission::Refused, Mail::Field::ParseError, RepeatedPageToken => problem
+    read_outage.report(
+      problem,
+      severity: :error,
+      context: { gmail_inbox_id: @inbox.id, agent_id: @agent.id },
+      log: "Gmail inbox #{@inbox.id}: not read (#{problem.class.name})"
+    )
   end
 
   private
@@ -47,7 +61,7 @@ class Agent::GmailInbox::Source
     def read(gmail, baseline:)
       return @inbox.update!(history_id: baseline) unless @inbox.history_id
 
-      page_token = nil
+      page_token, seen = nil, Set.new
       loop do
         return unless permitted?
 
@@ -56,9 +70,11 @@ class Agent::GmailInbox::Source
         return unless permitted?
         page_token = page.next_page_token
         break @inbox.update!(history_id: page.history_id) unless page_token
+        raise RepeatedPageToken, "Gmail inbox #{@inbox.id}: history page token repeated" unless seen.add?(page_token)
       end
-    rescue DurableAssistants::Google::GmailInbox::ExpiredHistory
+    rescue DurableAssistants::Google::GmailInbox::ExpiredHistory => problem
       Rails.logger.warn("Gmail inbox #{@inbox.id}: history expired; starting at the current history ID")
+      Rails.error.report(problem, handled: true, severity: :warning, context: { gmail_inbox_id: @inbox.id, agent_id: @agent.id })
       @inbox.update!(history_id: baseline) if permitted?
     end
 

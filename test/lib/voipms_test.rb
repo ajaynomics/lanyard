@@ -1,11 +1,16 @@
 require "test_helper"
+require_relative "../test_helpers/agent_test_helper"
+require_relative "../test_helpers/passbolt_test_helper"
 require_relative "../test_helpers/voipms_test_helper"
 
 class VoipmsTest < ActiveSupport::TestCase
-  include VoipmsTestHelper
+  include VoipmsTestHelper, AgentTestHelper, PassboltTestHelper
 
   setup { install_voipms_settings }
-  teardown { remove_voipms_settings }
+  teardown do
+    remove_fake_passbolt
+    remove_voipms_settings
+  end
 
   test "a short text goes as SMS, by a multipart POST, with the password in the body and never the URL" do
     forms = stub_voipms
@@ -14,6 +19,56 @@ class VoipmsTest < ActiveSupport::TestCase
     assert_requested(:post, "https://voip.ms/api/v1/rest.php", times: 1) { it.uri.query.nil? && it.headers["Content-Type"].start_with?("multipart/form-data; boundary=") }
     assert_equal({ "api_username" => "texts@example.com", "api_password" => "synthetic-api-password", "method" => "sendSMS",
                    "did" => "6475550123", "dst" => "4165550199", "message" => "On my way." }, forms.sole)
+  end
+
+  test "the balance is the install account's current balance, in dollars" do
+    forms = stub_voipms({ status: "success", balance: { current_balance: "32.686208" } })
+
+    assert_in_delta 32.686208, DurableAssistants::Voipms.balance
+    assert_equal "getBalance", forms.sole["method"]
+  end
+
+  test "a balance answer without a current balance raises rather than reading as zero" do
+    stub_voipms({ status: "success", balance: {} })
+
+    assert_raises(TypeError) { DurableAssistants::Voipms.balance }
+  end
+
+  test "route_calls sends setDIDRouting for sys:noservice and vm:<digits>" do
+    forms = stub_voipms(status: "success")
+
+    DurableAssistants::Voipms.route_calls("6505550142", routing: "sys:noservice")
+    DurableAssistants::Voipms.route_calls("6505550142", routing: "vm:1234")
+
+    assert_equal [
+      { "api_username" => "texts@example.com", "api_password" => "synthetic-api-password",
+        "method" => "setDIDRouting", "did" => "6505550142", "routing" => "sys:noservice" },
+      { "api_username" => "texts@example.com", "api_password" => "synthetic-api-password",
+        "method" => "setDIDRouting", "did" => "6505550142", "routing" => "vm:1234" }
+    ], forms
+  end
+
+  test "route_calls refuses any routing other than sys:noservice or vm:<digits> before any HTTP" do
+    stub_voipms(status: "success")
+
+    [ "account:100001_agents", "fwd:6505550100", "sys:busy", "vm:", "vm:abc",
+      "vm:1234\n", "sys:noservice\n", " vm:1234", "", nil, 1234, :"sys:noservice" ].each do |bad|
+      assert_raises(DurableAssistants::Voipms::InvalidRouting, bad.inspect) do
+        DurableAssistants::Voipms.route_calls("6505550142", routing: bad)
+      end
+    end
+    assert_not_requested :any, /voip\.ms/
+  end
+
+  test "route_calls fails loudly on a voip.ms API error with no retry" do
+    forms = stub_voipms(status: "ip_not_enabled")
+
+    error = assert_raises(DurableAssistants::Voipms::Error) do
+      DurableAssistants::Voipms.route_calls("6505550142", routing: "sys:noservice")
+    end
+    assert_equal :refused, error.reason
+    assert_equal "ip_not_enabled", error.status
+    assert_equal 1, forms.size, "must not retry setDIDRouting"
   end
 
   TABLE = "Your table for four is booked for 7:30 tonight. Ask for the window seat when you arrive, and call the front desk " \
@@ -27,7 +82,7 @@ class VoipmsTest < ActiveSupport::TestCase
 
     assert_equal 23434, DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: body)
     assert_equal [ [ "sendSMS", body ] ], forms.map { it.values_at("method", "message") }
-    assert_equal [ "a" * 70 ], DurableAssistants::Voipms.parts("a" * 70)
+    assert DurableAssistants::Voipms.sms?("a" * 70)
   end
 
   # Live, Dec 6: part 1 of a two-part approval ask was taken by voip.ms and never reached the phone.
@@ -45,162 +100,132 @@ class VoipmsTest < ActiveSupport::TestCase
     assert_equal [ body ], texts_in(forms)
   end
 
-  test "a 172-character reply goes as standalone SMS of at most 70, split between sentences, unnumbered, back to back, five seconds apart" do
-    forms = stub_voipms
-    parts = DurableAssistants::Voipms.parts(TABLE)
-    assert_equal 172, TABLE.length
-
-    assert_equal [ "Your table for four is booked for 7:30 tonight.", "Ask for the window seat when you arrive, and call the front desk if",
-      "the train is late; they hold a table 15 minutes. See you" ], parts
-    assert parts.all? { it.length <= 70 }, parts.map(&:length).inspect
-    assert parts.none? { it.match?(%r{\A\d+/\d+ }) }, "no 1/2"
-
-    assert_equal 23434, DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: TABLE)
-    assert_equal parts, texts_in(forms), "every part, in order, from the one call"
-    assert_equal [ DurableAssistants::Voipms::PART_GAP ] * 2, @voipms_pauses, "five seconds between parts"
-  end
-
-  # Live on a live install: a 10-line reply split at each line went as ten texts, and the phone got three.
-  test "a text past one SMS is split between sentences and words, never at a line's end" do
-    lines = (1..6).map { "point #{it} about the quote for the Thursday job" }
-    parts = DurableAssistants::Voipms.parts(lines.join("\n"))
-
-    assert_operator parts.size, :<, lines.size, "fewer parts than lines"
-    assert parts.all? { it.length <= 70 }, parts.map(&:length).inspect
-    assert_equal lines.join(" "), parts.join(" ")
-  end
-
-  # Her own reply (reply: true): one SMS each part, filled to 160 in GSM-7.
-  # Live on a live install: a six-line numbered answer went as seven texts, its numbers stripped.
   NUMBERED = [ "1. Lundi : plombier chez Marc a 9 h, cuisine.", "2. Mardi : devis pour la salle de bain des Roy.",
     "3. Mercredi : facture envoyee a Mme Caron.", "4. Jeudi : rien de prevu, journee libre.",
     "5. Vendredi : livraison du bois vers 14 h.", "6. Samedi : rappeler le client de Laval." ].freeze
 
-  test "her numbered reply goes in the fewest SMS of up to 160, its numbers, lines and order whole, five seconds apart" do
+  test "a 172-character text goes whole as one MMS, with no pause" do
+    forms = stub_voipms
+    assert_equal 172, TABLE.length
+
+    assert_equal 23434, DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: TABLE)
+    assert_equal [ [ "sendMMS", TABLE ] ], forms.map { it.values_at("method", "message") }
+    assert_empty @voipms_pauses
+  end
+
+  test "a numbered multi-line reply goes whole as one MMS, keeping all lines and numbers intact" do
     forms = stub_voipms
     body = NUMBERED.join("\n")
     assert_operator body.length, :>, 160
 
-    DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: body, reply: true)
-    assert_equal [ [ "sendSMS", NUMBERED.first(3).join("\n") ], [ "sendSMS", NUMBERED.last(3).join("\n") ] ],
-      forms.map { it.values_at("method", "message") }
-    assert_equal [ DurableAssistants::Voipms::PART_GAP ], @voipms_pauses
+    assert_equal 23434, DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: body)
+    assert_equal [ [ "sendMMS", body ] ], forms.map { it.values_at("method", "message") }
+    assert_empty @voipms_pauses
   end
 
-  test "her reply past one SMS is split between lines, keeping each break, then between sentences, never after a list's number" do
-    lines = (1..6).map { "point #{it} about the quote for the Thursday job" }
-    parts = DurableAssistants::Voipms.parts(lines.join("\n"), reply: true)
-    assert_operator parts.size, :<, lines.size, "fewer parts than lines"
-    assert_equal lines, parts.flat_map { it.split("\n") }
-
-    assert_equal [ "Your table for four is booked for 7:30 tonight.",
-      "Ask for the window seat when you arrive, and call the front desk if the train is late; they hold a table 15 minutes. See you" ],
-      DurableAssistants::Voipms.parts(TABLE, reply: true)
-    long = "1. " + "word " * 40
-    assert DurableAssistants::Voipms.parts(long, reply: true).first.start_with?("1. word"), "the number stays with its line"
-  end
-
-  test "her reply's one line past 160, with no sentence end, splits between words: each part one SMS, every word whole and in order" do
-    line = (1..45).map { "item#{it}" }.join(" ")
-    assert_operator line.length, :>, 160
-
-    parts = DurableAssistants::Voipms.parts(line, reply: true)
-    assert_operator parts.size, :>, 1
-    assert parts.all? { it.length <= 160 }, parts.map(&:length).inspect
-    assert_equal line.split, parts.flat_map(&:split)
-    assert_equal (line.length / 160.0).ceil, parts.size, "the fewest parts"
-  end
-
-  # A text arrives whole as one text while it fits one SMS: her typographic quotes, dashes and ellipses go as
-  # their GSM-7 forms, so they never push a text past one SMS into parts.
+  # A text arrives whole as one SMS while it fits: typographic quotes, dashes and ellipses fold to
+  # GSM-7 so they never push a short text past one SMS into MMS.
   test "a 90-character reply with a curly apostrophe goes as one SMS, the apostrophe straight" do
     forms = stub_voipms
     body = "I’ve booked the dentist for Friday at 10, and moved your call with Sam to Monday morning!!"
     assert_equal 90, body.length
 
-    DurableAssistants::Voipms.send_text(from: "6475550123", to: "15555550100", body: body, reply: true)
-    assert_equal [ body.tr("’", "'") ], texts_in(forms)
+    DurableAssistants::Voipms.send_text(from: "6475550123", to: "15555550100", body: body)
+    assert_equal [ [ "sendSMS", body.tr("’", "'") ] ], forms.map { it.values_at("method", "message") }
   end
 
   test "quotes, dashes, an ellipsis and a non-breaking space go as their GSM-7 forms, in one SMS" do
     forms = stub_voipms
-    DurableAssistants::Voipms.send_text(from: "6475550123", to: "15555550100", body: "‘Yes’ – “maybe” — later on…", reply: true)
-    assert_equal [ %('Yes' - "maybe" - later on...) ], texts_in(forms)
+    DurableAssistants::Voipms.send_text(from: "6475550123", to: "15555550100", body: "‘Yes’ – “maybe” — later on…")
+    assert_equal [ [ "sendSMS", %('Yes' - "maybe" - later on...) ] ], forms.map { it.values_at("method", "message") }
   end
 
   test "a 160-character GSM-7 reply goes as one SMS" do
     forms = stub_voipms
     body = ("Tuesday at 2 works for Sam. " * 6)[0, 160]
-    DurableAssistants::Voipms.send_text(from: "6475550123", to: "15555550100", body: body, reply: true)
-    assert_equal [ body ], texts_in(forms)
+    DurableAssistants::Voipms.send_text(from: "6475550123", to: "15555550100", body: body)
+    assert_equal [ [ "sendSMS", body ] ], forms.map { it.values_at("method", "message") }
   end
 
-  test "the welcome and the STOP and START answers stay one SMS of at most 70 each" do
-    texts = [ *Agent::Welcome.constants.flat_map { Array(Agent::Welcome.const_get(it)).grep(String) },
-      *Agent::IncomingText::STOPPED.values, *Agent::IncomingText::STARTED ]
+  # The welcome's confirmation (at acn.test) and the STOP and START answers are GSM-7 past 70, one SMS each.
+  test "the welcome and the STOP and START answers stay one SMS each, and of at most 70 but the longer filed four" do
+    longer = [ format(Agent::Welcome::OPT_IN, app: "Acorn", site: "acn.test"), Agent::IncomingText.fill(Agent::IncomingText::ENGLISH_STOPPED),
+      Agent::IncomingText.fill(Agent::IncomingText::FRENCH_STOPPED), *Agent::IncomingText::STARTED.map { Agent::IncomingText.fill(it) } ]
+    texts = [ *longer, *Agent::IncomingText::STOPPED.values.map { Agent::IncomingText.fill(it) }, *Agent::IncomingText::STARTED.map { Agent::IncomingText.fill(it) } ]
     assert texts.any?
-    texts.each { assert_equal [ it ], DurableAssistants::Voipms.parts(it), it }
-    assert texts.all? { it.length <= DurableAssistants::Voipms::SMS_LIMIT }
+    texts.each { assert DurableAssistants::Voipms.sms?(it), it }
+    assert (texts - longer).all? { it.length <= DurableAssistants::Voipms::SMS_LIMIT }
+    longer.each { assert_operator it.length, :<=, DurableAssistants::Voipms::GSM7_LIMIT }
   end
 
-  test "each part of a text sent is logged with its number and voip.ms's id, never its words" do
+  # The French STOP and the Code 611 START reply fit one GSM-7 SMS at the longest live app name.
+  # é is GSM-7; a curly ’ or a non-breaking space would not be.
+  test "the French STOP and START replies fit one GSM-7 SMS at the longest live app name, and read as filed on acn.test" do
+    [ Agent::IncomingText::FRENCH_STOPPED, *Agent::IncomingText::STARTED ].each do |words|
+      text = format(words, app: "Example Shared", support: "support@acn.test")
+      assert DurableAssistants::Voipms.send(:gsm7?, text), text
+      assert DurableAssistants::Voipms.sms?(text), text
+      assert_no_match(/[\u2019\u00a0]/, text)
+    end
+    assert_equal "Acorn: plus de textos de ce numéro. Répondez START pour les réactiver. Aide : support@acn.test",
+      format(Agent::IncomingText::FRENCH_STOPPED, app: "Acorn", support: "support@acn.test")
+    assert_equal "Acorn: texts from this number are back on. Msg frequency varies. Msg & data rates may apply. Reply HELP for help, STOP to opt out.",
+      format(Agent::IncomingText::STARTED.sole, app: "Acorn", support: "support@acn.test")
+  end
+
+  test "this test file names no private live install" do
+    forbidden = Regexp.new(
+      Regexp.union(
+        [ "lanyard", "io.test" ].join("."),
+        [ "josh", "io.test" ].join("."),
+        [ "Lanyard", "Shared" ].join(" ")
+      ).source,
+      Regexp::IGNORECASE
+    )
+    assert_no_match forbidden, File.read(__FILE__)
+  end
+
+  test "each item sent is logged with its index and voip.ms's id, never its words" do
     stub_voipms
     logged = StringIO.new
     previous, Rails.logger = Rails.logger, ActiveSupport::Logger.new(logged)
-    DurableAssistants::Voipms.send_text(from: "6475550123", to: "15555550100", body: TABLE)
+    DurableAssistants::Voipms.send_text(from: "6475550123", to: "15555550100", body: [ "First item.", "Second item." ])
     lines = logged.string.lines.grep(/voipms sent part/)
-    assert_equal [ "voipms sent part 1/3 id=23434", "voipms sent part 2/3 id=23434", "voipms sent part 3/3 id=23434" ], lines.map(&:strip)
-    assert_no_match(/table/i, logged.string)
+    assert_equal [ "voipms sent part 1/2 id=23434", "voipms sent part 2/2 id=23434" ], lines.map(&:strip)
+    assert_no_match(/First item|Second item/i, logged.string)
   ensure
     Rails.logger = previous
   end
 
-  test "her reply with a character outside GSM-7 keeps parts of up to 70" do
-    parts = DurableAssistants::Voipms.parts("🎉" + "abcd " * 20, reply: true)
-    assert_operator parts.size, :>, 1
-    assert parts.all? { it.encode(Encoding::UTF_16LE).bytesize / 2 <= 70 }, parts.map(&:length).inspect
-  end
-
-  test "her reply is found again by its last part as she sent it" do
-    body = (NUMBERED + NUMBERED.first(3)).join("\n")
-    last = DurableAssistants::Voipms.parts(body, reply: true).last
-    answer_lookup("getSMS", [ sms(id: 778, message: last) ])
-    assert_equal 778, DurableAssistants::Voipms.sent_id(from: "6475550123", to: "4165550199", body: body, since: 1.minute.ago, reply: true)
-  end
-
-  # Past GSM-7 one SMS is 70 UCS-2 characters, and a part is at most 70 whatever its alphabet. An emoji has no
-  # GSM-7 form; a curly apostrophe has one (PLAIN).
-  test "a text with a character outside GSM-7 is one SMS up to 70, and parts of up to 70 past it" do
+  # Past GSM-7 one SMS is 70 UCS-2 characters; longer texts go as one MMS.
+  test "a text with a character outside GSM-7 is one SMS up to 70, and one MMS past it" do
     forms = stub_voipms
     DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: "🎉" + "a" * 68)
-    assert_equal [ "🎉" + "a" * 68 ], forms.map { it["message"] }
+    assert_equal [ [ "sendSMS", "🎉" + "a" * 68 ] ], forms.map { it.values_at("method", "message") }
 
     forms.clear
     body = "🎉" + "abcd " * 20
     send_now(body)
-    assert_equal %w[ sendSMS sendSMS ], forms.map { it["method"] }
-    assert forms.all? { it["message"].encode(Encoding::UTF_16LE).bytesize / 2 <= 70 }, forms.map { it["message"].length }.inspect
-    assert_equal body.strip, texts_in(forms).join(" ")
+    assert_equal [ [ "sendMMS", body ] ], forms.map { it.values_at("method", "message") }
   end
 
-  # voip.ms refuses a part past one SMS (sms_toolong), and a refusal after the first part leaves the text half gone:
-  # the line before a link ending at its colon. So every part is checked before any goes.
-  test "a word longer than one SMS, a link, is refused before any part goes" do
+  test "an item longer than TEXT_LIMIT in a multi-item send is refused before anything goes" do
     forms = stub_voipms
-    link = "https://example.com/#{"a" * 150}"
+    oversized = "#{"word " * 409}aaaa"
 
-    error = assert_raises(DurableAssistants::Voipms::Error) { send_now("Sign in here: #{link} It lasts ten minutes.") }
+    error = assert_raises(DurableAssistants::Voipms::Error) { send_now([ "First item.", oversized ]) }
     assert_equal :too_long, error.reason
-    assert_match "longer than one text", error.message
+    assert_match "too long for a text", error.message
     assert_empty forms
   end
 
-  test "a link that fits one SMS goes alone and whole" do
+  test "a text with a long link past 160 goes whole as one MMS" do
     forms = stub_voipms
-    link = "https://example.com/#{"a" * 120}"
+    link = "https://example.com/#{"a" * 150}"
+    body = "Sign in here: #{link} It lasts ten minutes."
 
-    send_now("Sign in here: #{link} It lasts ten minutes, so open it soon, before you go out for the evening, please.")
-    assert_includes texts_in(forms), link
+    send_now(body)
+    assert_equal [ [ "sendMMS", body ] ], forms.map { it.values_at("method", "message") }
   end
 
   # An answer back voip.ms refuses (a JSON status: nothing went) is sent again.
@@ -217,13 +242,14 @@ class VoipmsTest < ActiveSupport::TestCase
     assert_equal 3, forms.size, "three tries in all"
   end
 
-  test "a refused later part is sent again alone; a part voip.ms took never is" do
+  test "a refused later item in an array is sent again alone; an item voip.ms took never is" do
     answers = [ { status: "success", sms: 901 }, { status: "sms_failed" }, { status: "success", sms: 902 }, { status: "success", sms: 903 } ].each
     forms = stub_voipms { answers.next }
-    first, second, third = DurableAssistants::Voipms.parts(TABLE)
+    items = [ "First item.", "Second item.", "Third item." ]
 
-    send_now(TABLE, tries: 3)
-    assert_equal [ first, second, second, third ], forms.map { it["message"] }
+    send_now(items, tries: 3)
+    assert_equal [ items[0], items[1], items[1], items[2] ], forms.map { it["message"] }
+    assert_equal [ DurableAssistants::Voipms::PART_GAP ] * 3, @voipms_pauses
   end
 
   test "a send that may have gone, or failed on voip.ms's side, is never sent again, whatever the tries" do
@@ -241,19 +267,13 @@ class VoipmsTest < ActiveSupport::TestCase
     assert_requested write, times: 1
   end
 
-  test "a long text is looked up by its last part" do
-    body = ("Done: your dentist is now Friday at 10. " * 5).strip
-    answer_lookup("getSMS", [ sms(id: 778, message: DurableAssistants::Voipms.parts(body).last) ])
-    assert_equal 778, DurableAssistants::Voipms.sent_id(from: "6475550123", to: "4165550199", body: body, since: 1.minute.ago)
-  end
-
   test "a recognised JSON refusal exposes only its status and the HTTP code" do
     stub_voipms(status: "invalid_credentials", reason: "synthetic-api-password")
     error = assert_raises(DurableAssistants::Voipms::Error) { DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: "Hi") }
     assert_equal "voip.ms refused the request (HTTP 200; invalid_credentials)", error.message
   end
 
-  { "a short text" => "Fixture text", "a long text's first part" => "word " * 40 }.each do |kind, text|
+  { "a short text" => [ "Fixture text", "sendSMS" ], "a long MMS" => [ "word " * 40, "sendMMS" ] }.each do |kind, (text, method_name)|
     test "an HTTP 200 IP denial for #{kind} refuses after one request" do
       with_local_voipms({ status: "ip_not_enabled", detail: "private_provider_payload" },
         { status: "success", sms: 23434 }) do |requests|
@@ -265,7 +285,7 @@ class VoipmsTest < ActiveSupport::TestCase
         assert_nil error.cause
         assert_no_match(/private_provider_payload/, error.full_message)
         assert_equal [ "POST /api/v1/rest.php HTTP/1.1\r\n" ], requests.map(&:second)
-        assert_includes requests.sole.last, %(name="method"\r\n\r\nsendSMS\r\n)
+        assert_includes requests.sole.last, %(name="method"\r\n\r\n#{method_name}\r\n)
       end
     end
   end
@@ -359,12 +379,10 @@ class VoipmsTest < ActiveSupport::TestCase
   # old 15, and the texts went. Connecting still gives up at 15.
   test "a send waits 45 seconds for voip.ms's answer, and 15 to connect" do
     stub_voipms
-    Net::HTTP.singleton_class.prepend(RecordsTimeouts)
-    opened = Thread.current[:net_http_timeouts] = []
-    DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: "On my way.")
-    assert_equal [ { open_timeout: 15, read_timeout: 45 } ], opened
-  ensure
-    Thread.current[:net_http_timeouts] = nil
+    recording_starts do |opened|
+      DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: "On my way.")
+      assert_equal [ { open_timeout: 15, read_timeout: 45 } ], opened
+    end
   end
 
   test "a send that times out waiting for the answer is looked up, and found there it was sent, with its id" do
@@ -375,13 +393,11 @@ class VoipmsTest < ActiveSupport::TestCase
     assert_equal [ "6475550123", "4165550199", "0" ], looked_up.sole.values_at("did", "contact", "type"), "only the agent's own number, to that recipient, sent"
   end
 
-  test "each part of a long text that times out is looked up by its own words, never as MMS" do
-    sent_after_timeout("sendSMS")
-    first, second, last = DurableAssistants::Voipms.parts(TABLE)
-    looked_up = answer_lookup("getSMS", [ sms(id: 775, message: first), sms(id: 776, message: second), sms(id: 777, message: last) ])
-    assert_equal 777, send_now(TABLE), "the last part's id"
-    assert_equal 3, looked_up.size
-    assert_not_requested(:post, /voip\.ms/) { voipms_form(it)["method"].to_s.end_with?("MMS") }
+  test "a long text that times out is looked up via getMMS by its whole body" do
+    sent_after_timeout("sendMMS")
+    looked_up = answer_lookup("getMMS", [ sms(id: 777, message: TABLE) ])
+    assert_equal 777, send_now(TABLE)
+    assert_equal 1, looked_up.size
   end
 
   test "not found, or found only from another number, to another, with other words or from before the send, it is unknown, never failed" do
@@ -418,7 +434,7 @@ class VoipmsTest < ActiveSupport::TestCase
   # a list that can't be had must be told apart, as only the first says it
   # never went.
   test "a later lookup tells nothing listed from a list it couldn't have" do
-    answer_lookup("getSMS", [ sms(id: 777, message: DurableAssistants::Voipms.parts("a" * 161).last) ])
+    answer_lookup("getMMS", [ sms(id: 777, message: "a" * 161) ])
     assert_equal 777, DurableAssistants::Voipms.sent_id(from: "6475550123", to: "4165550199", body: "a" * 161, since: 1.minute.ago)
 
     stub_request(:post, /voip\.ms/).with { voipms_form(it)["method"] == "getSMS" }.to_return(body: { status: "no_sms" }.to_json)
@@ -440,12 +456,10 @@ class VoipmsTest < ActiveSupport::TestCase
   end
 
   test "connection refusal before Net::HTTP yields sends nothing and does not read back" do
-    Net::HTTP.singleton_class.prepend(RecordsTimeouts)
-    starts = Thread.current[:net_http_timeouts] = []
-    Thread.current[:voip_connection_failure] = Errno::ECONNREFUSED.new("private_connection_payload")
-
-    error = assert_raises(DurableAssistants::Voipms::Error) do
-      DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: "Hi")
+    error, starts = recording_starts(failure: Errno::ECONNREFUSED.new("private_connection_payload")) do |started|
+      [ assert_raises(DurableAssistants::Voipms::Error) do
+        DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: "Hi")
+      end, started ]
     end
     assert_equal :connection_failed, error.reason
     assert_equal Errno::ECONNREFUSED, error.source_class
@@ -456,9 +470,6 @@ class VoipmsTest < ActiveSupport::TestCase
     assert_not_requested :any, /voip\.ms/
     assert_equal "Could not reach voip.ms (connection was refused; unrecognised status); the request was not sent.", error.message
     assert_equal "connection was refused (unrecognised status)", error.diagnostic
-  ensure
-    Thread.current[:net_http_timeouts] = nil
-    Thread.current[:voip_connection_failure] = nil
   end
 
   test "an unreadable transport response after a send checks the list, never resends" do
@@ -475,70 +486,18 @@ class VoipmsTest < ActiveSupport::TestCase
     assert_requested read, times: 1
   end
 
-  # What each Net::HTTP.start was asked to wait, while a test listens.
-  module RecordsTimeouts
-    def start(*arguments, **options, &block)
-      Thread.current[:net_http_timeouts]&.push(options.slice(:open_timeout, :read_timeout))
-      failure = Thread.current[:voip_connection_failure]
-      raise failure if failure
-      options[:cert_store] = Thread.current[:voip_test_cert_store] if Thread.current[:voip_test_cert_store]
-      super
-    end
-  end
-
   private
-    def with_local_voipms(*answers)
-      key = OpenSSL::PKey::EC.generate("prime256v1")
-      certificate = OpenSSL::X509::Certificate.new
-      certificate.version, certificate.serial, certificate.public_key = 2, 1, key
-      certificate.subject = certificate.issuer = OpenSSL::X509::Name.parse("/CN=localhost")
-      certificate.not_before, certificate.not_after = 1.minute.ago, 1.minute.from_now
-      certificate.sign(key, OpenSSL::Digest.new("SHA256"))
-      tls = OpenSSL::SSL::SSLContext.new.tap { it.cert, it.key = certificate, key }
-      store = OpenSSL::X509::Store.new.tap { it.add_cert(certificate) }
-
-      Net::HTTP.singleton_class.prepend(RecordsTimeouts)
-      Thread.current[:voip_test_cert_store] = store
-      TCPServer.open("127.0.0.1", 0) do |listener|
-        local = URI("https://localhost:#{listener.local_address.ip_port}/api/v1/rest.php")
-        server = OpenSSL::SSL::SSLServer.new(listener, tls)
-        requests = []
-        worker = Thread.new do
-          loop do
-            peer = server.accept
-            begin
-              request_line = peer.gets
-              headers = {}
-              while (line = peer.gets) && line != "\r\n"
-                name, value = line.split(":", 2)
-                headers[name.downcase] = value.strip
-              end
-              requests << [ peer.io.remote_address.ip_port, request_line, peer.read(Integer(headers.fetch("content-length"))) ]
-              body = answers.shift&.to_json || '{"status":"unexpected_request"}'
-              peer.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
-            ensure
-              peer.close
-            end
-          end
-        end
-        stub_const(DurableAssistants::Voipms, :URL, local) { Timeout.timeout(4) { yield requests } }
-      ensure
-        worker&.kill&.join
-      end
-    ensure
-      Thread.current[:voip_test_cert_store] = nil
-    end
-
     # voip.ms took the send but its answer never came in time.
     def sent_after_timeout(method)
       stub_request(:post, /voip\.ms/).with { voipms_form(it)["method"] == method }.to_raise(Net::ReadTimeout)
     end
 
     def answer_lookup(method, messages)
+      key = method.delete_prefix("get").downcase
       forms = []
       stub_request(:post, /voip\.ms/).with { voipms_form(it)["method"] == method }.to_return do |request|
         forms << voipms_form(request)
-        { body: { status: "success", sms: messages }.to_json, headers: { "Content-Type" => "application/json" } }
+        { body: { status: "success", key => messages }.to_json, headers: { "Content-Type" => "application/json" } }
       end
       forms
     end
@@ -548,20 +507,13 @@ class VoipmsTest < ActiveSupport::TestCase
       { id: id.to_s, date: date.utc.strftime("%Y-%m-%d %H:%M:%S"), type: type, did: did, contact: contact, message: message }
     end
 
-  test "the private transport accepts the exact recording file lookup" do
-    forms = stub_voipms
-    DurableAssistants::Voipms.send(:request, "getRecordingFile", account: nil, recording: "7")
-    assert_equal({ "method" => "getRecordingFile", "recording" => "7" }, forms.sole.except("api_username", "api_password"))
-    assert_requested(:post, DurableAssistants::Voipms::URL.to_s, times: 1) { it.uri.query.nil? }
-  end
-
   # The API password is the whole account's: no other code may hold it,
   # and only the methods the app needs are reachable.
   test "only the allowed operations can reach voip.ms, and this is the only code that can ask" do
-    assert_equal %w[ sendSMS sendMMS getSMS getMMS getDIDsInfo setSMS getVoicemails setVoicemail getRecordings setRecording getRecordingFile
-                     getRateCentersCAN getDIDsCAN searchDIDsCAN orderDID ], DurableAssistants::Voipms::METHODS
+    assert_equal %w[ sendSMS sendMMS getSMS getMMS getDIDsInfo setSMS getVoicemails setVoicemail
+                     getRateCentersCAN getDIDsCAN searchDIDsCAN orderDID getBalance setDIDRouting ], DurableAssistants::Voipms::METHODS
     stub_voipms
-    %w[ setDIDInfo getVoicemailMessages setDIDRouting cancelDID ].each do |method|
+    %w[ setDIDInfo getVoicemailMessages cancelDID getRecordings setRecording getRecordingFile ].each do |method|
       assert_raises(ArgumentError) { DurableAssistants::Voipms.send(:request, method, account: nil, did: "6475550123") }
     end
     assert_not_requested :any, /voip\.ms/
@@ -575,4 +527,150 @@ class VoipmsTest < ActiveSupport::TestCase
   private
     # A long text with its later parts sent at once, as their jobs would (Agent#text).
     def send_now(body, tries: 1) = DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body:, tries:)
+
+    def own_voip_account
+      install_fake_passbolt(name: "Acorn voip.ms", uri: "https://voip.ms")
+      agent = create_user.agents.sole
+      agent.workspace.update!(voipms_vault_entry: "Acorn voip.ms")
+      agent.voipms_account
+    end
+
+  public
+
+  test "a 900-character body goes as one sendMMS request, with no pause, returning the mms id" do
+    body = ("Long status update for the team. " * 28)[0, 900]
+    assert_equal 900, body.length
+    forms = stub_voipms(status: "success", mms: 55501)
+
+    assert_equal 55501, DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body:)
+    assert_equal [ [ "sendMMS", body ] ], forms.map { it.values_at("method", "message") }
+    assert_empty @voipms_pauses
+  end
+
+  test "a 100-character body goes as one sendSMS request returning the sms id" do
+    body = ("Short status update. " * 5)[0, 100]
+    assert_equal 100, body.length
+    forms = stub_voipms(status: "success", sms: 55502)
+
+    assert_equal 55502, DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body:)
+    assert_equal [ [ "sendSMS", body ] ], forms.map { it.values_at("method", "message") }
+  end
+
+  test "a 2049-character body raises TOO_LONG without sending any request" do
+    body = "#{"word " * 409}aaaa"
+    assert_equal 2049, body.length
+    forms = stub_voipms
+
+    error = assert_raises(DurableAssistants::Voipms::Error) do
+      DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body:)
+    end
+    assert_equal :too_long, error.reason
+    assert_empty forms
+  end
+
+  test "an own-voip account sends 900 chars as sendMMS, 100 chars as sendSMS, and refuses 2049 chars with TOO_LONG" do
+    account = own_voip_account
+    long_body = ("Own account update. " * 45)[0, 900]
+    short_body = ("Own short update. " * 6)[0, 100]
+    oversized = "#{"word " * 409}aaaa"
+
+    forms = stub_voipms(status: "success", mms: 55601)
+    assert_equal 55601, DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: long_body, account:)
+    assert_equal [ [ "sendMMS", long_body, "maya", PassboltTestHelper::PASSWORD ] ],
+      forms.map { it.values_at("method", "message", "api_username", "api_password") }
+
+    forms = stub_voipms(status: "success", sms: 55602)
+    assert_equal 55602, DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: short_body, account:)
+    assert_equal [ [ "sendSMS", short_body, "maya", PassboltTestHelper::PASSWORD ] ],
+      forms.map { it.values_at("method", "message", "api_username", "api_password") }
+
+    forms = stub_voipms
+    error = assert_raises(DurableAssistants::Voipms::Error) do
+      DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199", body: oversized, account:)
+    end
+    assert_equal :too_long, error.reason
+    assert_empty forms
+  end
+
+  test "sent_id reads back a 900-character MMS via getMMS on install and own-voip accounts" do
+    body = ("Long readback body. " * 45)[0, 900]
+    forms = answer_lookup("getMMS", [ sms(id: 779, message: body) ])
+    assert_equal 779, DurableAssistants::Voipms.sent_id(from: "6475550123", to: "4165550199", body:, since: 1.minute.ago)
+    assert_equal [ "getMMS" ], forms.map { it.fetch("method") }
+
+    account = own_voip_account
+    forms = answer_lookup("getMMS", [ sms(id: 780, message: body) ])
+    assert_equal 780, DurableAssistants::Voipms.sent_id(from: "6475550123", to: "4165550199", body:, since: 1.minute.ago, account:)
+    assert_equal [ [ "getMMS", "maya", PassboltTestHelper::PASSWORD ] ],
+      forms.map { it.values_at("method", "api_username", "api_password") }
+  end
+
+  test "limit_reached on part 2 raises a refused Error without retrying or sending later parts" do
+    with_local_voipms({ status: "success", sms: 901 }, { status: "limit_reached" }, { status: "success", sms: 903 }) do |requests|
+      error = assert_raises(DurableAssistants::Voipms::Error) do
+        DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199",
+          body: [ "First part.", "Second part.", "Third part." ], tries: 3)
+      end
+
+      assert_equal [ :refused, 200, "limit_reached" ], [ error.reason, error.http_code, error.status ]
+      assert error.exhausted?
+      assert error.partial?
+      assert_equal 1, error.sent_parts
+      assert_not error.outcome_unknown?
+      assert_includes error.message, "texts can't go until tomorrow"
+      assert_equal 2, requests.size, "part 1 once, part 2 once; no retry of limit_reached and no part 3"
+      assert_includes requests[0].last, "First part."
+      assert_includes requests[1].last, "Second part."
+    end
+  end
+
+  test "limit_reached on part 1 raises a refused Error at once and sends no part 2" do
+    with_local_voipms({ status: "limit_reached" }, { status: "success", sms: 902 }) do |requests|
+      error = assert_raises(DurableAssistants::Voipms::Error) do
+        DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199",
+          body: [ "First part.", "Second part." ], tries: 3)
+      end
+
+      assert_equal [ :refused, 200, "limit_reached" ], [ error.reason, error.http_code, error.status ]
+      assert error.exhausted?
+      assert_not error.partial?
+      assert_equal 0, error.sent_parts
+      assert_not error.outcome_unknown?
+      assert_includes error.message, "texts can't go until tomorrow"
+      assert_equal 1, requests.size, "no retry and no part 2 after a limit_reached refusal"
+      assert_includes requests.sole.last, "First part."
+    end
+  end
+
+  test "a non-exhausted refusal on part 2 retries up to tries, raises a refused Error, and sends no part 3" do
+    with_local_voipms({ status: "success", sms: 901 }, { status: "sms_failed" }, { status: "sms_failed" },
+      { status: "sms_failed" }, { status: "success", sms: 903 }) do |requests|
+      error = assert_raises(DurableAssistants::Voipms::Error) do
+        DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199",
+          body: [ "First part.", "Second part.", "Third part." ], tries: 3)
+      end
+
+      assert_equal [ :refused, 200, "sms_failed" ], [ error.reason, error.http_code, error.status ]
+      assert_not error.exhausted?
+      assert error.partial?
+      assert_equal 1, error.sent_parts
+      assert_equal 4, requests.size, "part 1 once, part 2 three tries; no part 3"
+      assert_includes requests[0].last, "First part."
+      assert requests[1..3].all? { it.last.include?("Second part.") }
+    end
+  end
+
+  test "an unknown outcome on part 2 still raises Unconfirmed and sends no part 3" do
+    with_local_voipms({ status: "success", sms: 901 }, "<soap:Fault/>", { status: "no_sms" }) do |requests|
+      assert_raises(DurableAssistants::Voipms::Unconfirmed) do
+        DurableAssistants::Voipms.send_text(from: "6475550123", to: "4165550199",
+          body: [ "First part.", "Second part.", "Third part." ], tries: 3)
+      end
+
+      assert_equal 3, requests.size, "part 1 send, part 2 unreadable send, part 2 getSMS readback; no part 3"
+      assert_includes requests[0].last, "First part."
+      assert_includes requests[1].last, "Second part."
+      assert_includes requests[2].last, %(name="method"\r\n\r\ngetSMS\r\n)
+    end
+  end
 end

@@ -3,8 +3,7 @@
 // These run the real runtime with a scripted model and assert what that model
 // is sent: the page as an image block, a wide page shrunk to the model's
 // limits, and a PPM (pdftoppm's default) refused in words rather than read as
-// text. pdftoppm draws the page when this machine has it; otherwise the PNG
-// is made here.
+// text. Requires pdftoppm (poppler-utils) on PATH; no synthetic fallback.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
@@ -20,7 +19,6 @@ import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
 
 const scope = { actorId: 'alice', workspaceId: 'one' };
 const PDF = fileURLToPath(new URL('fixtures/text.pdf', import.meta.url));
-const pdftoppm = (() => { try { execFileSync('pdftoppm', ['-v'], { stdio: 'ignore' }); return true; } catch { return false; } })();
 
 // A PNG of width x height in stripes, so it is not one flat colour.
 function png(width, height) {
@@ -52,7 +50,12 @@ function dimensions(bytes) {
 
 // The PDF's first page drawn by pdftoppm, as PNG or as its default PPM.
 async function drawn(dir, format) {
-  execFileSync('pdftoppm', [...(format === 'png' ? ['-png'] : []), '-r', '50', '-f', '1', '-l', '1', '-singlefile', PDF, join(dir, 'page')]);
+  try {
+    execFileSync('pdftoppm', [...(format === 'png' ? ['-png'] : []), '-r', '50', '-f', '1', '-l', '1', '-singlefile', PDF, join(dir, 'page')]);
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw new Error('pdftoppm (poppler-utils) is required on PATH; no synthetic fallback', { cause: error });
+    throw error;
+  }
   return readFile(join(dir, `page.${format}`));
 }
 
@@ -78,8 +81,7 @@ async function readAll(t, files) {
 }
 
 test('a page drawn as PNG reaches the model as an image, and a wide one is shrunk to fit 2000x2000', async t => {
-  if (!pdftoppm) t.diagnostic('pdftoppm is not on PATH: the page is a PNG made by this test instead');
-  const page = pdftoppm ? await drawn(await privateDir('omakase-pages-'), 'png') : png(425, 550);
+  const page = await drawn(await privateDir('omakase-pages-'), 'png');
   assert.equal(page.subarray(1, 4).toString(), 'PNG');
   const [small, wide] = await readAll(t, [['page-1.png', page], ['wide.png', png(4000, 1000)]]);
 
@@ -88,7 +90,7 @@ test('a page drawn as PNG reaches the model as an image, and a wide one is shrun
   assert.ok(image, `no image block: ${JSON.stringify(small.content)}`);
   assert.equal(image.mimeType, 'image/png');
   assert.match(image.data, /^[A-Za-z0-9+/]+=*$/);
-  assert.deepEqual(Buffer.from(image.data, 'base64'), page, 'a page within the limits arrives as drawn');
+  assert.ok(Buffer.from(image.data, 'base64').equals(page), 'a page within the limits arrives as drawn');
 
   assert.equal(wide.isError, false, JSON.stringify(wide.content));
   const shrunk = wide.content.find(block => block.type === 'image');
@@ -101,9 +103,7 @@ test('a page drawn as PNG reaches the model as an image, and a wide one is shrun
 });
 
 test('a page drawn as PPM, pdftoppm\'s default, is refused in words, not read as text', async t => {
-  if (!pdftoppm) t.diagnostic('pdftoppm is not on PATH: the PPM is made by this test instead');
-  const ppm = pdftoppm ? await drawn(await privateDir('omakase-pages-'), 'ppm') :
-    Buffer.concat([Buffer.from('P6\n2 2\n255\n'), Buffer.alloc(12, 0x80)]);
+  const ppm = await drawn(await privateDir('omakase-pages-'), 'ppm');
   assert.equal(ppm.subarray(0, 2).toString(), 'P6');
   const [result] = await readAll(t, [['page-1.ppm', ppm]]);
   assert.equal(result.isError, true);

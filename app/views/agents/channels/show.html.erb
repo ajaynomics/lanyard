@@ -1,11 +1,18 @@
 <% self_serve = @agent.workspace.self_serve? %>
+<% show_email = @agent.workspace.agents_mail? %>
+<%# Her number's own carrier (Agent#carrier): voip.ms, her workspace's or the install's, or Telnyx for a pool number. -%>
+<% show_phone = @agent.carrier_configured? %>
+<% show_caldav = DurableAssistants::Caldav.configured? %>
+<% show_phone_calendar = @agent.owned_by?(Current.user) %>
 <% content_for :title, "#{self_serve ? "How to reach her" : "Channels"} · #{@agent.name}" %>
 
 <header class="settings__header"><h1><%= self_serve ? "How to reach her" : "Channels" %></h1></header>
 <%= render "agents/cache_warning", agent: @agent %>
-<p class="muted"><%= self_serve ? "Her email address, phone number and calendar." : "How people and other agents reach #{@agent.name}, besides you here." %></p>
+<% if (subtitle = self_serve ? self_serve_channels_summary(email: show_email, phone: show_phone, calendar: show_caldav || show_phone_calendar) : "How people and other agents reach #{@agent.name}, besides you here.") %>
+  <p class="muted"><%= subtitle %></p>
+<% end %>
 
-<% if @agent.workspace.agents_mail? %>
+<% if show_email %>
   <section class="ui-group" aria-labelledby="channel_email">
     <h2 class="ui-group__title" id="channel_email">Email</h2>
     <ul class="ui-group__rows">
@@ -15,14 +22,14 @@
       </li>
     </ul>
     <% if self_serve && !@agent.mail_primary? %>
-    <p class="ui-group__help">Mail to this address reaches her. Her replies to you don’t need your OK. Other mail she sends waits for it, unless you told her “Always” for that person.</p>
+    <p class="ui-group__help">Mail to this address reaches her. Her replies to you don’t need your yes. Other mail she sends waits for it, unless you told her “Always” for that person.</p>
     <% else %>
     <p class="ui-group__help"><%= @agent.mail_primary? ? "#{@agent.name} uses its own mail account alone, and mail to its address here is turned away." : "Mail to this address reaches #{@agent.name}." %> Sending mail asks you first, unless you allowed it “Always”.</p>
     <% end %>
   </section>
 <% end %>
 <%# A self-serve workspace has her number, her email (and when her mail goes) and her calendar, which her reminders and routines reach her through. -%>
-<% if DurableAssistants::Voipms.configured?(@agent.voipms_account) && self_serve %>
+<% if show_phone && self_serve %>
   <section class="ui-group" aria-labelledby="channel_phone" id="phone_number">
     <h2 class="ui-group__title" id="channel_phone">Phone</h2>
     <ul class="ui-group__rows">
@@ -32,7 +39,7 @@
       </li>
     </ul>
   </section>
-<% elsif DurableAssistants::Voipms.configured?(@agent.voipms_account) %>
+<% elsif show_phone %>
   <%= form_with model: @agent, url: agent_phone_number_path(@agent), method: :patch, id: "phone_number",
         data: { controller: "autosave", action: "change->autosave#save" } do |form| %>
     <section class="ui-group" aria-labelledby="channel_phone">
@@ -40,7 +47,7 @@
       <ul class="ui-group__rows">
         <li class="ui-row">
           <%= form.label :phone_number, "Number", class: "ui-row__label" %>
-          <span class="ui-row__value"><%= form.telephone_field :phone_number, value: @agent.phone_label, class: "input", placeholder: "None", autocomplete: "off" %></span>
+          <span class="ui-row__value"><%= form.telephone_field :phone_number, value: @agent.phone_label, class: "ui-row__input", placeholder: "None", autocomplete: "off" %></span>
         </li>
       </ul>
       <p class="ui-group__help">
@@ -53,7 +60,7 @@
     </section>
   <% end %>
 <% end %>
-<% if DurableAssistants::Caldav.configured? %>
+<% if show_caldav %>
   <%= form_with model: @agent, url: agent_calendar_account_path(@agent), method: :patch, id: "calendar_account",
         data: { controller: "autosave", action: "change->autosave#save" } do |form| %>
     <section class="ui-group" aria-labelledby="channel_calendar">
@@ -61,11 +68,11 @@
       <ul class="ui-group__rows">
         <li class="ui-row">
           <%= form.label :caldav_username, "Account", class: "ui-row__label" %>
-          <span class="ui-row__value"><%= form.text_field :caldav_username, class: "input", placeholder: "None", autocomplete: "off", spellcheck: false %></span>
+          <span class="ui-row__value"><%= form.text_field :caldav_username, class: "ui-row__input", placeholder: "None", autocomplete: "off", spellcheck: false %></span>
         </li>
         <li class="ui-row">
           <%= form.label :caldav_password, "App password", class: "ui-row__label" %>
-          <span class="ui-row__value"><%= secret_field form, :caldav_password, value: nil, class: "input",
+          <span class="ui-row__value"><%= secret_field form, :caldav_password, value: nil, class: "ui-row__input",
                 placeholder: @agent.caldav_password ? "Saved" : "None" %></span>
         </li>
       </ul>
@@ -81,7 +88,7 @@
     </section>
   <% end %>
 <% end %>
-<%= render "agents/phone_calendar", agent: @agent if @agent.owned_by?(Current.user) %>
+<%= render "agents/phone_calendar", agent: @agent if show_phone_calendar %>
 <% unless self_serve %>
 <% if DurableAssistants::Passbolt.configured?(@agent) %>
   <%# All three are linked together, by the button, and unlinked together: one alone means nothing (Agent::LinkedCalendar). -%>
@@ -95,7 +102,7 @@
       <ul class="ui-group__rows">
         <li class="ui-row">
           <%= form.label :linked_calendar_server, "Server", class: "ui-row__label" %>
-          <span class="ui-row__value"><%= form.url_field :linked_calendar_server, class: "input", placeholder: "https://caldav.example.com", autocomplete: "off", spellcheck: false %></span>
+          <span class="ui-row__value"><%= form.url_field :linked_calendar_server, class: "ui-row__input", placeholder: "https://caldav.example.com", autocomplete: "off", spellcheck: false %></span>
         </li>
         <li class="ui-row">
           <%= form.label :linked_calendar, "Calendar", class: "ui-row__label" %>
@@ -103,7 +110,7 @@
         </li>
         <li class="ui-row">
           <%= form.label :linked_calendar_entry, "Saved sign-in", class: "ui-row__label" %>
-          <span class="ui-row__value"><%= form.text_field :linked_calendar_entry, class: "input", placeholder: "Its name in the password manager", autocomplete: "off", spellcheck: false %></span>
+          <span class="ui-row__value"><%= form.text_field :linked_calendar_entry, class: "ui-row__input", placeholder: "Its name in the password manager", autocomplete: "off", spellcheck: false %></span>
         </li>
       </ul>
       <div class="form__actions"><%= form.submit "Link calendar", class: "button" %></div>
@@ -145,6 +152,6 @@
   </section>
 <% end %>
 <% end %>
-<% unless channels?(@agent) %>
+<% unless channels?(@agent) || show_phone_calendar %>
   <div class="settings__empty"><p>This install has no channels set up: no email, phone, calendar, password manager, Concourse or Campfire.</p></div>
 <% end %>

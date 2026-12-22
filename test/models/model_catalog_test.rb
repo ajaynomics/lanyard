@@ -52,6 +52,18 @@ class ModelCatalogTest < ActiveSupport::TestCase
     assert_equal "GPT-6.1 Sol · API key", ModelCatalog::Choice.new(id: "openai/gpt-6.1-sol", name: "GPT-6.1 Sol", thinking_levels: []).option_label
   end
 
+  test "Google AI Ultra plan offers pi's four Gemini models, gated behind sign-in" do
+    %w[ production development ].each do |env|
+      config = Rails.application.config_for(:pi_durable, env: env)
+      assert_equal %w[ gemini-4-neon gemini-4-hydrogen gemini-4-carbon gemini-3.5-flash-lite ],
+        config[:models].grep(%r{\Agoogle-ai-ultra/}).map { it.delete_prefix("google-ai-ultra/") }, env
+    end
+    assert_includes ModelCatalog::SIGNED_IN_FIRST, "google-ai-ultra"
+    choice = ModelCatalog::Choice.new(id: "google-ai-ultra/gemini-4-neon", name: "Gemini 4 Neon", thinking_levels: %w[ low medium high xhigh ])
+    assert_equal "Gemini 4 Neon (Google AI Ultra plan)", choice.label
+    assert_equal "Gemini 4 Neon · Subscription", choice.option_label
+  end
+
   # Antigravity comes only through Google's own agy CLI, run as a tool whose
   # output is a tool result: never a model, a provider or a sign-in here.
   test "neither Antigravity nor agy is a model, a provider, the default or a fallback" do
@@ -81,8 +93,74 @@ class ModelCatalogTest < ActiveSupport::TestCase
     Rails.cache.write(ModelCatalog::CACHE_KEY, { "models" => {}, "signed_in" => [ "openai-codex" ] })
     assert_raises(DurableAssistants::PiDurable::Client::Error) { subscription.disconnect(2) }
     assert_nil Rails.cache.read(ModelCatalog::CACHE_KEY), "even when the sidecar's answer is lost"
+
+    key_url = "#{AgentTestHelper::SIDECAR}/v1/subscriptions/anthropic-api/key"
+    stub_request(:put, key_url).to_return(body: { connected: true, version: 1, hint: "wxyz" }.to_json)
+    stub_request(:delete, key_url).to_return(body: { connected: false, version: 2, hint: nil }.to_json)
+    api_key = ApiKey.new("anthropic-api", {})
+
+    Rails.cache.write(ModelCatalog::CACHE_KEY, { "models" => {}, "signed_in" => [] })
+    api_key.update(key: "sk-ant-api03-made-up-test-key", version: 0)
+    assert_nil Rails.cache.read(ModelCatalog::CACHE_KEY)
+
+    Rails.cache.write(ModelCatalog::CACHE_KEY, { "models" => {}, "signed_in" => [ "anthropic-api" ] })
+    api_key.destroy(1)
+    assert_nil Rails.cache.read(ModelCatalog::CACHE_KEY)
   ensure
     Rails.cache = saved
     remove_sidecar_settings
   end
+
+  test "a sidecar error reading the model catalogue reports to Rails.error" do
+    install_sidecar_settings
+    stub_request(:get, "#{AgentTestHelper::SIDECAR}/v1/models").to_return(status: 503, body: { error: "unavailable" }.to_json)
+
+    assert_error_reported(DurableAssistants::PiDurable::Client::Error) do
+      ModelCatalog.new.choices
+    end
+  ensure
+    remove_sidecar_settings
+  end
+
+  test "repeated sidecar errors reading the model catalogue report once per outage, log recovery, and report again on a fresh outage" do
+    saved, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    install_sidecar_settings
+    outage = stub_request(:get, "#{AgentTestHelper::SIDECAR}/v1/models").to_return(status: 503, body: { error: "unavailable" }.to_json)
+
+    t0 = Time.utc(2026, 12, 12, 18, 0, 0)
+    travel_to(t0) do
+      assert_error_reported(DurableAssistants::PiDurable::Client::Error) { ModelCatalog.new.choices }
+      assert_no_error_reported { ModelCatalog.new.choices }
+    end
+
+    remove_request_stub(outage)
+    healthy = stub_request(:get, "#{AgentTestHelper::SIDECAR}/v1/models").to_return(
+      body: { "models" => [ { "id" => "anthropic/claude-sonnet-5-5", "name" => "Claude Sonnet 5.5" } ], "signedIn" => [] }.to_json
+    )
+    travel_to(t0 + 2.minutes) do
+      log = capture_log { assert_no_error_reported { ModelCatalog.new.choices } }
+      assert_match(/polling_outage\/model_catalog: recovered/, log)
+    end
+
+    remove_request_stub(healthy)
+    stub_request(:get, "#{AgentTestHelper::SIDECAR}/v1/models").to_return(status: 503, body: { error: "unavailable" }.to_json)
+    travel_to(t0 + 13.minutes) do
+      assert_error_reported(DurableAssistants::PiDurable::Client::Error) { ModelCatalog.new.choices }
+      assert_no_error_reported { ModelCatalog.new.choices }
+    end
+  ensure
+    Rails.cache = saved
+    remove_sidecar_settings
+  end
+
+  private
+    def capture_log
+      output = StringIO.new
+      logger = ActiveSupport::Logger.new(output)
+      Rails.logger.broadcast_to(logger)
+      yield
+      output.string
+    ensure
+      Rails.logger.stop_broadcasting_to(logger)
+    end
 end

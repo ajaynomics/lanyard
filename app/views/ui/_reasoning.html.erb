@@ -1,8 +1,9 @@
 <%# What the model thought before answering (shadcn: Reasoning). Closed unless
     the person opens it, while it streams too, when its summary says so. Other
-    words shown the same way, closed to one line, pass that line as summary. -%>
-<%# locals: (text: nil, streaming: false, summary: nil) -%>
-<%= tag.details class: "ui-reasoning", data: { streaming: streaming } do %>
+    words shown the same way, closed to one line, pass that line as summary. work: the model's own thinking,
+    which a person with Show assistant work off doesn't see (users.show_work). -%>
+<%# locals: (text: nil, streaming: false, summary: nil, work: false) -%>
+<%= tag.details class: class_names("ui-reasoning", work:), data: { streaming: streaming } do %>
   <summary class="ui-reasoning__summary"><%= summary || (streaming ? "Thinking…" : "Thought process") %></summary>
   <div class="ui-reasoning__content"><%= text ? render("ui/markdown", text: text) : yield %></div>
 <% end %>

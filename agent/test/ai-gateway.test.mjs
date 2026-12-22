@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
 import { gatewaySettings, gatewayProvider, GATEWAY_PROVIDER, GATEWAY_MODELS } from '../ai-gateway.mjs';
 import { productionModels, failureReason, cacheRetention, createRuntime, READINESS_REASONS, summaryFallback } from '../runtime.mjs';
@@ -21,6 +22,14 @@ import { createServer } from 'node:http';
 
 const URL_ = 'https://gateway.example.test/v1/';
 const KEY = 'made-up-gateway-key-0123';
+
+// One list of the gateway's routes for Rails and the sidecar: Rails offers a
+// workspace's own gateway only for the Claude models it serves (Credential.kinds_for).
+test('its routes are config/gateway-models.json, the list Rails reads', () => {
+  const shared = JSON.parse(readFileSync(new URL('../../config/gateway-models.json', import.meta.url), 'utf8'));
+  assert.deepEqual(GATEWAY_MODELS, shared);
+  assert.ok(Object.isFrozen(GATEWAY_MODELS));
+});
 
 test('both settings or neither: one alone, or a bad one, stops the boot', () => {
   assert.equal(gatewaySettings(undefined, undefined), null);

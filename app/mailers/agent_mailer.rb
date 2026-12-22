@@ -10,7 +10,7 @@ class AgentMailer < ApplicationMailer
   after_deliver { @sent_through&.file_in_sent(message.encoded) }
 
   # To its own person, when a card waits on them and they have no device to
-  # notify (Conversation::Notifiable): what the card asks, in its own words
+  # notify, or an approval while they are headless (Conversation::Notifiable): what the card asks, in its own words
   # (Invocation#card_title), and a link to the card itself.
   # The app's notice rather than the agent's words, so it goes the install's
   # way even where the agent has its own account: it must arrive while the
@@ -22,7 +22,7 @@ class AgentMailer < ApplicationMailer
     agent = card.conversation.agent
     if (scope = params[:notice_scope])
       audience = Push::Audience.find(agent.workspace.memberships, scope)
-      return unless audience&.agent == agent && audience.user.email == to && audience.fallback_mail?
+      return unless audience&.agent == agent && audience.user.email == to && audience.mails?(card)
     end
 
     title = card.card_title.presence
@@ -118,7 +118,7 @@ class AgentMailer < ApplicationMailer
     # method is what tells a mail program this is an invitation rather than a
     # file, so it is put back on.
     def say_method(message, ical_method)
-      part = message.all_parts.find { it.mime_type == "text/calendar" } or return
+      part = message.all_parts.find { it.mime_type == "text/calendar" } or raise "Invitation mail is missing its text/calendar part"
       part.content_type = "text/calendar; charset=UTF-8; method=#{ical_method}"
     end
 end

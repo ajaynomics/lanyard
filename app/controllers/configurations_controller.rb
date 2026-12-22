@@ -2,6 +2,7 @@
 # signs in (PathConfiguration): rules, nothing about anyone.
 class ConfigurationsController < ApplicationController
   allow_unauthenticated_access
+  include WithoutSession
 
   def show
     expires_in 1.hour, public: true

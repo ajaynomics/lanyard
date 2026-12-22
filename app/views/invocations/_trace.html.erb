@@ -1,0 +1,41 @@
+<%# Folded trace for a completed, running, denied, or failed tool call (invocations/_invocation). -%>
+<%# locals: (invocation:, name:) -%>
+<%# Allowed, then failed: said plainly, not only inside the folded trace. A self-serve owner's never reach here (the branch above), and never meet the error. -%>
+<% if invocation.failed_after_approval? && !invocation.workspace.self_serve? %>
+  <p role="alert">Didn’t work: <%= invocation.error %></p>
+<% end %>
+<%# A self-serve owner's, in the approved words, never name the tool. -%>
+<% title = if invocation.workspace.self_serve?
+     case invocation.state
+     when "succeeded" then "Done"
+     when "denied" then "You said no"
+     when "failed", "awaiting_person" then "Didn’t go through"
+     else "Doing it now…"
+     end
+   else
+     case invocation.state
+     when "succeeded" then invocation.tool_name == "read_skill" ? "Used skill: #{invocation.arguments["name"]}" : "Ran #{name}"
+     when "failed" then invocation.withdrawn? ? (invocation.asked_later? ? "Withdrew the question" : "Withdrew #{name}") :
+       invocation.asked_later? ? "Closed the question unanswered" : "Failed to run #{name}"
+     when "denied" then "Declined #{name}"
+     when "awaiting_person" then "Waited too long to run #{name}"
+     else "Running #{name}…"
+     end
+   end %>
+<%# An ended step is work (Show assistant work); one running or waiting shows, as the steps do, and so does the line
+    above it, that an allowed action failed. A declined one is the owner's own decision, not work. -%>
+<% status = invocation.trace_status %>
+<%= render "ui/trace", title: title, status: (status unless status == "done"), open: (status == "error" && !invocation.denied? && !invocation.workspace.self_serve?), class: ("work" if status.in?(%w[ done error ]) && !invocation.denied?) do %>
+  <%# A self-serve owner's is its title and state alone: nothing raw beneath it. -%>
+  <% next if invocation.workspace.self_serve? %>
+  <% if invocation.arguments.present? && !invocation.instruction_change? %>
+    <%= render "ui/code_block", code: JSON.pretty_generate(invocation.arguments), label: "Input" %>
+  <% end %>
+  <% if invocation.result_cleared? %>
+    <p class="muted">Result cleared after 7 days</p>
+  <% elsif invocation.succeeded? %>
+    <%= render "ui/code_block", code: JSON.pretty_generate(invocation.result), label: "Result" %>
+  <% elsif invocation.error.present? %>
+    <%= render "ui/code_block", code: invocation.error, label: invocation.error_label %>
+  <% end %>
+<% end %>

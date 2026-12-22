@@ -15,7 +15,6 @@ class FramesUnderLoadCheck < ActiveSupport::TestCase
   self.use_transactional_tests = false
 
   STREAMS = 9
-  HELD = 6
 
   setup do
     @path = ActiveRecord::Base.connection_db_config.database
@@ -31,12 +30,12 @@ class FramesUnderLoadCheck < ActiveSupport::TestCase
   end
 
   test "nine runs' frames stream on while another write holds the lock past the primary's wait" do
-    held = Thread::Queue.new
+    held, release = Thread::Queue.new, Thread::Queue.new
     holder = Thread.new do
       SQLite3::Database.new(@path) do |db|
         db.execute("BEGIN IMMEDIATE")
         held << true
-        sleep HELD
+        release.pop
         db.execute("COMMIT")
       end
     end
@@ -51,6 +50,7 @@ class FramesUnderLoadCheck < ActiveSupport::TestCase
     assert_equal [ 204 ] * STREAMS, answers.map(&:first), answers.map(&:last).uniq.join("\n")
     assert_equal [ "running" ] * STREAMS, @conversations.map { it.reload.status }
   ensure
+    release&.push(true)
     holder&.join
   end
 

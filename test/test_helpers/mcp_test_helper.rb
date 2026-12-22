@@ -1,23 +1,15 @@
+require_relative "mcp_contract"
+
 # A stand-in MCP server over WebMock: JSON-RPC over Streamable HTTP, answering
-# the 2025 handshake, tools/list and tools/call. `calls` maps a tool name to a
-# block that takes the arguments and returns the tools/call result.
+# the 2025 handshake, tools/list and tools/call, each request held to
+# McpContract. `calls` maps a tool name to a block that takes the arguments
+# and returns the tools/call result.
 module McpTestHelper
   MCP_URL = "https://mcp.example.test/mcp".freeze
 
   def stub_mcp_server(url: MCP_URL, tools: [], calls: {})
     stub_request(:post, url).to_return do |request|
-      message = JSON.parse(request.body)
-      case message["method"]
-      when "initialize"
-        mcp_reply(message, protocolVersion: MCP::Configuration::LATEST_HANDSHAKE_PROTOCOL_VERSION,
-          capabilities: { tools: {} }, serverInfo: { name: "stand-in", version: "1" })
-      when "notifications/initialized" then { status: 202 }
-      when "tools/list" then mcp_reply(message, tools: tools)
-      when "tools/call"
-        params = message["params"]
-        mcp_reply(message, calls.fetch(params["name"]).call(params["arguments"]))
-      else raise "unexpected #{message['method']}"
-      end
+      McpContract.answer(McpContract.message!(request), tools: tools, call: ->(params) { calls.fetch(params["name"]).call(params["arguments"]) })
     end
   end
 
@@ -46,9 +38,4 @@ module McpTestHelper
       "annotations" => (it[:annotations] || {}).deep_stringify_keys } }
     agent.user.mcp_servers.create!(name: name, url: url, token: token, tools: listed, refreshed_at: Time.current, conversation: conversation)
   end
-
-  private
-    def mcp_reply(message, result)
-      { status: 200, headers: { "Content-Type" => "application/json" }, body: { jsonrpc: "2.0", id: message["id"], result: result }.to_json }
-    end
 end

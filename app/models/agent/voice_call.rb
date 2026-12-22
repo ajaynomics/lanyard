@@ -10,23 +10,32 @@ class Agent::VoiceCall < ApplicationRecord
 
   def self.record_offer(agent, offer, calling_numbers:, caller_assertion_digest:)
     delivery_id, event_id, session_id, body_digest = offer.values_at(:delivery_id, :event_id, :session_id, :body_digest)
-    caller = nil
-    # SQLite's immediate transaction claims the nonce and session together.
-    status = transaction do
-      matches = where(delivery_id:).or(where(event_id:)).or(where(session_id:)).to_a
-      if matches.empty?
-        assertion = assertion_stage(caller_assertion_digest)
-        agent.reload if assertion == :verified
-        caller = Caller.resolve(agent.workspace, calling_numbers, assertion:)
-        nonce = caller_assertion_digest if assertion == :verified
-        agent.voice_calls.create!(offer.merge(caller.references, caller_assertion_digest: nonce))
-      elsif matches.any? { |receipt| receipt.body_digest != body_digest }
-        next :conflict
-      elsif matches.none? { |receipt| receipt.delivery_id == delivery_id }
-        # Claim the fresh delivery ID without attaching it to another agent.
-        insert!({ delivery_id:, body_digest: })
+    retried = false
+    # SQLite's immediate transaction claims the nonce and session together. PostgreSQL lets a second
+    # delivery of the same offer read "no call yet" before the first commits; the unique indexes
+    # refuse its write, and it reads again once, finding the first's row: a replay.
+    begin
+      caller = nil
+      status = transaction do
+        matches = where(delivery_id:).or(where(event_id:)).or(where(session_id:)).to_a
+        if matches.empty?
+          assertion = assertion_stage(caller_assertion_digest)
+          agent.reload if assertion == :verified
+          caller = Caller.resolve(agent.workspace, calling_numbers, assertion:)
+          nonce = caller_assertion_digest if assertion == :verified
+          agent.voice_calls.create!(offer.merge(caller.references, caller_assertion_digest: nonce))
+        elsif matches.any? { |receipt| receipt.body_digest != body_digest }
+          next :conflict
+        elsif matches.none? { |receipt| receipt.delivery_id == delivery_id }
+          # Claim the fresh delivery ID without attaching it to another agent.
+          insert!({ delivery_id:, body_digest: })
+        end
+        :ok
       end
-      :ok
+    rescue ActiveRecord::RecordNotUnique
+      raise if retried
+      retried = true
+      retry
     end
     [ status, caller&.stage || :replayed_offer ]
   end
@@ -109,7 +118,8 @@ class Agent::VoiceCall < ApplicationRecord
           end
         end
         lost = stream == :reattached
-      rescue DurableAssistants::Live::Error
+      rescue DurableAssistants::Live::Error => error
+        Rails.error.report(error, handled: true, context: { voice_call_id: id })
         lost = true
       end
 

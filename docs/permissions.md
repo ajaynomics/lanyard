@@ -14,7 +14,7 @@ An agent's **Permissions** page has four independent switches under
 
 The switches start off for all agents. On asks the person to allow or deny
 each call, even where the install allows or approves everything
-(`APP__APPROVALS=allow`, `APP__APPROVE_EVERYTHING`). A send's card shows the exact
+(`APP__APPROVALS=allow` or `everything`). A send's card shows the exact
 recipients and words, and offers **Allow once** and **Deny**. It does not offer
 or accept an **Always** while any applicable send switch is on. Email to an
 admitted person asks too. An attached file's name and size appear on the
@@ -33,23 +33,16 @@ agent's own page (not the sidebar): each **Always** in words ("Email anyone",
 else, always"), since when, with **Ask me first** to remove it. It has no
 switches and grants nothing; only answering a card does.
 
-## Workspace and install tool switches
+## Workspace tool switches
 
 Under **Tool switches** on a workspace's page, its owner can ask before every
-send of one of the four kinds above or turn off named tools for all its
-agents. The workspace's lists start empty. The install operator can set the
-same restrictions, without a settings screen:
+send of one of the four kinds above (`concourse_send` covers
+`concourse_reply` too) or turn off named tools for all its agents. These
+switches govern Rails tools, not sidecar abilities such as web search. The
+workspace's lists start empty.
 
-- `APP__DISABLED_TOOLS`: comma-separated tool names, such as `send_email,write_document`.
-  Use the exact tool name for a connector's tool. These settings govern Rails
-  tools, not sidecar abilities such as web search.
-- `APP__ASKS_EVERY`: comma-separated names drawn from `send_email`, `send_text`,
-  `imessage_send` and `concourse_send`. The last also covers `concourse_reply`;
-  use only `concourse_send` in the list. An unsupported name fails the boot.
-
-Blank lists add no restrictions. A tool is off or asks every time if any
-level says so. The workspace cannot undo an install restriction, and an agent
-cannot undo either. A locked switch names the workspace or install. The
+A tool is off or asks every time if any level says so. An agent cannot undo
+its workspace's switch, and a locked switch names the workspace. The
 agent's **Tools** page also switches `send_email` off for that agent alone
 when it can send mail. These switches don't change the approval policy below.
 
@@ -61,7 +54,11 @@ else's workspace is ordinary, and a workspace keeps what it started as.
 Each starts with the install's starter agent, at the next free address
 (`assistant-2@`, say); elsewhere the starter is made once per install.
 
-Self-serve workspaces don't get voice tools, and owners cannot turn them on.
+Self-serve agents can place calls only where the install has voice set up
+(`VOICE__ENABLED`, below and in [phone.md](phone.md#calling-out)). Each
+assistant has 120 outbound minutes per UTC month; each call is granted what
+is left, at most 20 minutes, and hangs up there. Calls are outbound only:
+a call to the agent's number still goes to voicemail.
 Their agents get a computer at birth like any other, but only a Sprite, never
 a shell on a machine of the install's, and it sleeps after 15 minutes idle.
 Other workspaces keep their usual permissions.
@@ -83,9 +80,12 @@ default) sets no limit. It must be at least 1, since a new self-serve person
 gets a starter agent at sign-in.
 
 `APP__SELF_SERVE_DAILY_NEW_RECIPIENTS` caps the total new recipients for
-`send_email`, `send_text` and calendar invitations across all agents in a
-self-serve workspace. It resets at midnight UTC. To, Cc and Bcc count;
-repeats to known recipients don't. If a message would exceed the allowance,
+`send_email`, `send_text`, `place_call`, `concourse_send` and calendar invitations across
+all agents in a self-serve workspace. It resets at midnight UTC. To, Cc and
+Bcc count; repeats to known recipients don't. A reply counts as any first
+send does, even to someone who wrote first. On Concourse each address
+counts, the workspace's own organization's too; `concourse_reply`, an answer
+on a task another agent sent, doesn't. If a message would exceed the allowance,
 none of it is sent. An event whose invitation is over the limit is still saved, and the
 agent is told nobody was emailed.
 
@@ -94,9 +94,14 @@ that the message arrived. The app remembers earlier attempts even with the
 limit off. Blank (the default) does not restrict sends; zero allows only
 known recipients. The ordinary approval checks still apply.
 
-`APP__SELF_SERVE_MONTHLY_COST_CENTS` caps a self-serve workspace's model
-spend each calendar month, in UTC, counted from the cost estimates on the
-Usage page. At or over it, no message reaches the workspace's agents: each
+`APP__SELF_SERVE_MONTHLY_COST_CENTS` caps a self-serve workspace's spend
+each calendar month, in UTC: its model spend, from the cost estimates on the
+Usage page, plus its calls at what voip.ms bills: `outbound_rates` in
+`config/voice.yml`, by the dialled number's country ($0.010 a minute to the
+US, $0.009 to Canada), in 6-second steps. A call runs to its transcript's
+last line; a call still under way counts toward the ceiling once its
+transcript arrives. A self-serve call to a country with no rate, a US
+territory or another +1 country included, is refused. At or over it, no message reaches the workspace's agents: each
 one sent is refused, not held, and the thread says the monthly spending
 limit is reached. The agent's next model request or tool call is refused
 too, whatever started its run, so a run under way stops at its next step.
@@ -107,8 +112,9 @@ unchanged. Blank (the default) sets no ceiling; a set value is at least 1.
 
 #### Channels and connectors
 
-Email and texts are a self-serve workspace's only ways to send to people;
-Google Calendar's events can email their guests (below). Anything else that
+Email, texts and calls are a self-serve workspace's only ways to send to people,
+and Concourse in a shared one (below); Google Calendar's events can email
+their guests. Anything else that
 sends to people is not available, even if it was set up
 before: the agent never gets its tools, and the page where a person would set
 it up says so or refuses.
@@ -116,17 +122,18 @@ it up says so or refuses.
 | Channel or connector | Self-serve | Why |
 |---|---|---|
 | Email (`send_email`), texts (`send_text`) | Available | Capped by the daily limit above. |
+| Calls (`place_call`) | Available where the install has voice set up, outbound only, to the US and Canada | Each new number counts against the daily limit above. 120 minutes per assistant per UTC month, at most 20 a call, then refused until the 1st with the monthly limit's message; calls also count toward the monthly ceiling at cost. Calls go out only from the agent's own number. |
 | Phone number settings (`phone_number_settings`, `change_phone_number_settings`) | Not available | They would read and change every number on the install's voip.ms account. Nobody sets an agent's number by hand; only the install gives one. |
 | CalDAV calendar | Available | Invitations count against the daily limit. |
-| Gmail, Gmail inbox | Read and draft | Every tool but `send_message`, `send_draft`, `delete_draft` and `archive_threads`; signs in for `gmail.readonly` and `gmail.compose`, never `gmail.modify`. Sending would be outside the cap. |
+| Gmail, Gmail inbox | Read, draft, label, archive and move to Trash | Every tool but `send_message`, `send_draft` and `delete_draft`; signs in at the gallery's Gmail value (`gmail.modify`). A grant to an agent stays at `gmail.readonly` and `gmail.compose`, search only. Sending would be outside the cap. |
 | iMessage | Not available | Sends texts outside the cap, from the install's own Mac. |
 | Telegram | Not available | Sends to people outside the cap. |
 | Campfire | Not available | Posts in the install's rooms; no bot is made for a new agent. |
-| Concourse | Not available | Sends to people and agents outside the cap. |
+| Concourse | In a shared workspace, where the install has its own caller (`CONCOURSE__INSTALL_CLIENT_ID`): its organization and the `concourse_` tools. Not in a personal one; never the browser join or `join_concourse`. | Each new `concourse_send` recipient counts against the daily limit. Joining any other organization would reach outside it. |
 | `call_api_with_saved_key` | Not available | A saved key can call any API, a messaging one included. |
 | Google Chat, Slack, X, Linear, Notion, GitHub | Not available | Each posts, comments or messages as the person. |
 | Google Calendar | Read, add and change events | `list_calendars`, `list_events`, `get_event`, `create_event`, `update_event`; signs in for the gallery's Calendar scope. Not `respond_to_event` or `delete_event`. Guests are emailed only when `send_updates` says so, and the person is asked first every time; those emails don't count against the daily limit. |
-| Google Drive (both entries) | Read only | `search_files`, `read_file`, `list_permissions`; signs in for `drive.readonly`. |
+| Google Drive | Find, read, make, edit, rename and upload files | Every tool but `share_file`; signs in for the gallery's Drive scope, all of Drive. Sharing emails people outside the cap. |
 | Clio Manage | Read only | Every tool but `create_calendar_entry`. |
 | IMAP (headers only) | Available | Reads only. |
 | DeepWiki | Available | Answers about public repositories; sends nothing. |
@@ -138,8 +145,11 @@ connectors and tools is the app's (`McpServer::SelfServe`).
 ### One-time setup tool settings
 
 A protected operator can prepare one **Enable setup tools** card for one agent.
-The card appears in **Needs you** in the web and phone app, without a text,
-email or push notification. It lists the agent's workspace and the four switches:
+The card appears in **Needs you** in the web and phone app, and only the
+workspace's owner hears of it: by a push notification with no buttons (a tap
+opens the card), and by email linking to the card through the sign-in, as any
+approval is mailed (`Push::Audience#mails?`). Never by text, and neither the
+notification nor the email can answer it. It lists the agent's workspace and the four switches:
 Make workspace, Make agent, Move agent and Invite to workspace.
 
 Only that workspace's current owner, signed in with their own verified email,
@@ -159,10 +169,10 @@ the normal policy: an owner may loosen their own workspace, or leave it to
 the install.
 
 - **Install's default** (blank, `workspaces.approval_policy` null): the
-  install's settings, as before workspaces chose. `APP__APPROVE_EVERYTHING=true`
-  is **Approve everything**; otherwise `APP__APPROVALS=allow` allows every
-  call except what asks every time; otherwise every call that asks for
-  approval asks, unless the person answered **Always**. Only an install
+  install's setting, as before workspaces chose. `APP__APPROVALS=everything`
+  is **Approve everything**; `APP__APPROVALS=allow` allows every
+  call except what asks every time; `ask`, the default, asks every call that
+  asks for approval, unless the person answered **Always**. Only an install
   chooses that last one; no workspace's owner can.
 - **Ask before what reaches other people**, the normal policy: a call asks
   first when its tool reaches another person or account (`Tool.reaches_others`:
@@ -170,18 +180,8 @@ the install.
   API call, a saved-password sign-in), and before it removes a routine.
   **Always** still covers what it covered. Anything else that would ask runs
   at once, except what asks every time. Own-instruction approval is separate.
-  A Concourse send on a network the install names in
-  `APP__INSIDE_CONCOURSE_NETWORKS` (comma-separated organizations, never
-  across a bridge) stays inside and doesn't ask. Blank, every Concourse send
-  asks.
 - **Approve everything**: calls run without cards unless they always ask under
   the rules below.
-  `APP__OWNER_APPROVAL_AGENTS`, comma-separated agent email names, makes the
-  named agents approve everything whatever their workspace's policy. Core
-  never asks on their behalf; give each one instructions for when to ask its
-  owner by text or email. So a workspace set to **Ask before what reaches
-  other people** shows cards for its other agents but none for a named one.
-  Blank, the default, changes nothing.
 
 In a self-serve workspace, under any policy, what the owner asks for herself
 runs at once with no card, sends included: words she typed in the app in her
@@ -209,7 +209,7 @@ grants** on the agent's **Permissions** page. Security questions and named
 password boxes still ask every time. See [Passwords](passwords.md#what-the-agents-can-do).
 
 An install that wants some workspaces stricter than its default sets
-`APP__APPROVE_EVERYTHING` or `APP__APPROVALS` for the rest, then has each
+`APP__APPROVALS` for the rest, then has each
 stricter workspace's owner choose on its page, or an operator set it once
 after deploy:
 
@@ -282,6 +282,22 @@ arrive and still need fresh approval if their bytes change.
 Asking every time doesn't add a tool or switch an unavailable or disabled
 tool on. Campfire's rules and the connector's separate
 [Ask before every write](connectors.md#ask-before-every-write) are unchanged.
+
+## Settings
+
+`change_settings` changes an agent's own title, time zone, thinking and
+model, and its workspace owner's three notification kinds (Messages, Needs
+you, Errors), when asked. It takes nothing else: an agent's name,
+instructions, accounts and approvals are refused before anyone is asked.
+It saves through the same models as the settings pages, so the same rules
+hold: on the basic plan the model and thinking are fixed, as `/model` and
+`/thinking` say. Every change waits on the owner's card, a self-serve
+owner's own ask included. A model or a thinking level is paid for, so
+changing either asks even where everything is approved; the rest run
+unasked only there. Only the workspace's
+owner answers, and there is no **Always**. The card shows each setting as
+it is and as it would be. The answer says what each one was, so asking
+again with that undoes it.
 
 ## Instructions
 

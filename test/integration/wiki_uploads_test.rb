@@ -14,6 +14,7 @@ class WikiUploadsTest < ActionDispatch::IntegrationTest
   DOWNLOAD = "/api/files.get?key=uploads%2Fdot.png&sig=download".freeze
   JSON_HEADERS = { "Content-Type" => "application/json; charset=utf-8" }.freeze
   CONFIRMED = '{"success":true}'.freeze
+  FAILED = "Approved, but it failed: ".freeze
 
   setup do
     install_sidecar_settings
@@ -223,7 +224,7 @@ class WikiUploadsTest < ActionDispatch::IntegrationTest
 
   test "ask before every write still asks without Always even if everything is approved" do
     @connector.update!(asks_every_write: true)
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       upload @png
       assert_equal "waiting", invoke(TOOL, arguments)["status"]
       perform_enqueued_jobs(only: InvocationPreviewJob)
@@ -245,6 +246,138 @@ class WikiUploadsTest < ActionDispatch::IntegrationTest
     assert_empty @created
   end
 
+  test "unreadable JSON from create_attachment reports JSON::ParserError before failing the upload" do
+    @answer_text = "not json"
+    outgoing = stub_request(:post, /\/api\/users\.info/)
+    allow_and_approve("bad-json")
+
+    report = assert_error_reported(JSON::ParserError) do
+      done = run_call(TOOL, arguments, call_id: "bad-json")
+      assert_match(/didn't describe the upload/, done.dig("result", "error"))
+    end
+    assert report.handled
+    assert_equal({ mcp_server_id: @connector.id }, report.context.except(:rails, :job))
+    assert_not_requested outgoing
+  end
+
+  test "a connector with no address offers no upload relay" do
+    @connector.url = nil
+    assert_not McpServer::WikiUpload.enabled?(@connector)
+    @connector.url = @wiki
+    assert McpServer::WikiUpload.enabled?(@connector)
+  end
+
+  test "an upload described wrongly is refused before anything is posted" do
+    outgoing = stub_request(:post, /files\.create/)
+    good = upload_answer("name" => "dot.png", "contentType" => "image/png").deep_stringify_keys
+    form, attachment = good.values_at("form", "attachment")
+    answers = {
+      "a list" => [ good ],
+      "a negative limit" => good.merge("maxUploadSize" => -1),
+      "a limit in words" => good.merge("maxUploadSize" => @max_upload_size.to_s),
+      "a link that isn't text" => good.merge("uploadUrl" => 42),
+      "an unsigned form" => good.merge("form" => form.except("sig")),
+      "a form carrying a file" => good.merge("form" => form.merge("file" => "x")),
+      "a field name with a space" => good.merge("form" => form.merge("bad key" => "x")),
+      "a field that isn't text" => good.merge("form" => form.merge("count" => 1)),
+      "an attachment with no address" => good.merge("attachment" => attachment.merge("url" => "")),
+      "an attachment of no size" => good.merge("attachment" => attachment.merge("size" => "12 bytes"))
+    }.transform_values { [ { type: "text", text: it.to_json } ] }
+    answers["two text items"] = [ { type: "text", text: good.to_json } ] * 2
+    answers["an image item"] = [ { type: "image", text: good.to_json } ]
+    answers["a text item that isn't text"] = [ { type: "text", text: 5 } ]
+
+    answers.each_with_index do |(label, content), i|
+      @answer_content = content
+      allow_and_approve("described-#{i}")
+      assert_equal FAILED + "wiki didn't describe the upload.", run_call(TOOL, arguments, call_id: "described-#{i}").dig("result", "error"), label
+    end
+    assert_not_requested outgoing
+  end
+
+  test "a link that isn't a plain web upload address is refused without posting" do
+    [ "ws://wiki.example.test#{UPLOAD}", "http://#{UPLOAD}", "https://someone:private@wiki.example.test#{UPLOAD}",
+      "https://wiki example.test#{UPLOAD}" ].each_with_index do |link, i|
+      @upload_url = link
+      allow_and_approve("link-#{i}")
+      assert_equal FAILED + "wiki gave a link that isn't an upload.", run_call(TOOL, arguments, call_id: "link-#{i}").dig("result", "error"), link
+    end
+  end
+
+  test "a wiki that refuses the connection is unreachable, by the failure's name alone" do
+    allow_and_approve("closed")
+    @socket.close
+    assert_equal FAILED + "Could not reach wiki: ECONNREFUSED", run_call(TOOL, arguments, call_id: "closed").dig("result", "error")
+  end
+
+  test "an acknowledgement too long to buffer, or not an object, doesn't confirm the upload" do
+    [ %({"success":true,"pad":"#{"x" * 5.kilobytes}"}), "[]", "not JSON" ].each_with_index do |body, i|
+      allow_and_approve("ack-#{i}")
+      invoke(TOOL, arguments, call_id: "ack-#{i}")
+      with_upload_response("200 OK", JSON_HEADERS, body) { }
+      assert_equal FAILED + "wiki didn't confirm the upload.", invoke(TOOL, arguments, call_id: "ack-#{i}").dig("result", "error"), body.first(20)
+    end
+  end
+
+  # An upload that works starts the wiki's failure count again, as any of its tools' answers does (McpServer::Backoff).
+  test "an upload that works starts the wiki's failure count again" do
+    cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    backoff = McpServer::Backoff.new(@connector)
+    (McpServer::Backoff::LIMIT - 1).times { backoff.failed }
+    allow_and_approve("works")
+    invoke(TOOL, arguments, call_id: "works")
+    with_upload_response { }
+    assert_equal @attachment, invoke(TOOL, arguments, call_id: "works")["result"]
+
+    backoff.failed
+    assert_not backoff.open?, "one failure since the upload that worked"
+  ensure
+    Rails.cache = cache if cache
+  end
+
+  test "a name with a folder in it goes as a plain file name" do
+    args = arguments.merge("name" => "maps/dot.png")
+    allow_and_approve("folder", args)
+    invoke(TOOL, args, call_id: "folder")
+    with_upload_response { |request| assert_includes request.fetch(:body), 'filename="maps-dot.png"' }
+    assert_equal "maps-dot.png", @created.sole["name"]
+  end
+
+  test "a file gone from storage, or changed there, is reported and nothing is uploaded" do
+    outgoing = stub_request(:post, /files\.create/)
+    { "gone" => ->(blob) { blob.service.delete(blob.key) },
+      "changed" => ->(blob) { blob.service.upload(blob.key, StringIO.new("not the approved bytes")) } }.each do |state, spoil|
+      allow_and_approve(state)
+      spoil.(@conversation.uploads.find_by!(call_id: state).file.blob)
+      assert_equal FAILED + "Couldn't read the file for wiki, so nothing was uploaded.", run_call(TOOL, arguments, call_id: state).dig("result", "error"), state
+    end
+    assert_not_requested outgoing
+  end
+
+  test "the upload goes on a connection bounded by the connector's timeout and never retried" do
+    connections, real = [], Net::HTTP.method(:new)
+    allow_and_approve("bounded")
+    invoke(TOOL, arguments, call_id: "bounded")
+    Net::HTTP.define_singleton_method(:new) { |*args| real.call(*args).tap { connections << it } }
+    with_upload_response { }
+    http = connections.last
+    assert_equal [ McpServer::TIMEOUT ] * 3, [ http.open_timeout, http.read_timeout, http.write_timeout ]
+    assert_equal 0, http.max_retries
+    assert_not http.use_ssl?
+  ensure
+    Net::HTTP.define_singleton_method(:new, real)
+  end
+
+  test "a connector at an https address uploads over TLS" do
+    @wiki = "https://127.0.0.1:#{@socket.addr[1]}/mcp"
+    stub_wiki
+    @connector.update_column(:url, @wiki)
+    stored = stub_request(:post, "https://127.0.0.1:#{@socket.addr[1]}#{UPLOAD}").to_return(status: 200, headers: JSON_HEADERS, body: CONFIRMED)
+    allow_and_approve("tls")
+    assert_equal @attachment, run_call(TOOL, arguments, call_id: "tls")["result"]
+    assert_requested stored
+  end
+
   private
     def png_chunk(type, data)
       [ data.bytesize ].pack("N") + type + data + [ Zlib.crc32(type + data) ].pack("N")
@@ -258,6 +391,8 @@ class WikiUploadsTest < ActionDispatch::IntegrationTest
         "create_attachment" => ->(args) {
           @created << args
           if @answer_error then { isError: true, content: [ { type: "text", text: "private body" } ] }
+          elsif @answer_text then { content: [ { type: "text", text: @answer_text } ] }
+          elsif @answer_content then { content: @answer_content }
           else { content: [ { type: "text", text: upload_answer(args).to_json } ] }
           end
         }

@@ -10,7 +10,9 @@ require_relative "../../test_helpers/agent_test_helper"
 class Workspace::ImportTest < ActiveSupport::TestCase
   include AgentTestHelper
 
-  SCHEMA = Rails.root.join("test/models/workspace/import/schema_20261115040000.rb")
+  # Text, read and run against the copy alone (#load_source_schema): as a .rb
+  # file, a test list naming it would run it against this install's database.
+  SCHEMA = Rails.root.join("test/models/workspace/import/schema_20261115040000.txt")
   # The other install's own encryption keys, as its credentials would hold them. Made up.
   SOURCE_KEYS = { primary_key: "made-up-primary-key-of-the-other-install", key_derivation_salt: "made-up-salt-of-the-other-install" }.freeze
   NOW = Time.utc(2026, 11, 10, 9, 30, 15, 123456)
@@ -39,6 +41,18 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     connection.disable_referential_integrity do
       connection.tables.excluding("schema_migrations", "ar_internal_metadata").each { connection.execute("DELETE FROM #{it}") }
     end
+  end
+
+  # `bin/rails test` requires each path it is given. A list that names this
+  # file must not rebuild the database it runs against in that release's shape.
+  test "its source schema, required as a test list naming it would be, changes no database" do
+    assert_predicate SCHEMA, :exist?
+    scratch = ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "scratch", adapter: "sqlite3", database: File.join(@directory, "scratch.sqlite3"))
+    tables = ActiveRecord::Tasks::DatabaseTasks.with_temporary_connection(scratch) do |connection|
+      assert_raises(LoadError) { ActiveRecord::Migration.suppress_messages { require SCHEMA.to_s } }
+      connection.tables
+    end
+    assert_empty tables
   end
 
   test "a new person's notification choices are written as booleans" do
@@ -131,6 +145,23 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     assert_empty import.workspace.agents.flat_map(&:notification_preferences)
   end
 
+  test "an agent's memory comes as it holds it: only the last line for each key, and nothing of a key it forgot" do
+    build_install
+    @copy.execute("CREATE TABLE memory_lines (id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL, kind varchar NOT NULL, key varchar NOT NULL, body text, created_at datetime NOT NULL, updated_at datetime NOT NULL)")
+    insert "memory_lines", id: 1, agent_id: 1, kind: "note", key: "seats", body: nil
+    insert "memory_lines", id: 2, agent_id: 1, kind: "forget", key: "seats"
+    insert "memory_lines", id: 3, agent_id: 1, kind: "note", key: "gate", body: "4512 at the side door"
+    insert "memory_lines", id: 4, agent_id: 1, kind: "note", key: "gate", body: "4512"
+    @copy.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    import = Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS), owner: "Maya@example.com")
+    scout = import.workspace.agents.find_by!(name: "Scout")
+    assert_empty scout.notes, "legacy notes table is never written on import"
+    assert_equal [ [ "note", "gate", "4512" ] ], scout.memory_lines.pluck(:kind, :key, :body)
+    assert_equal({ "a later line holds its key" => 3 }, import.report.dig("left", "memory_lines"))
+    assert_equal({ "carried in memory_lines" => 1 }, import.report.dig("left", "notes"))
+  end
+
   test "the importer refuses a reporting cycle instead of writing it" do
     build_install
     @copy.execute("ALTER TABLE agents ADD COLUMN parent_id INTEGER")
@@ -176,7 +207,9 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     assert scout.asks_own_instruction_change?
 
     assert_carried "agent_revisions", 1, scout.revisions.sole, except: %w[ agent_id ]
-    assert_carried "notes", 1, scout.notes.sole, except: %w[ agent_id ]
+    assert_empty scout.notes, "pre-20261215 notes map into memory_lines rather than legacy notes"
+    assert_equal "note", scout.memory_lines.sole.kind
+    assert_carried "notes", 1, scout.memory_lines.sole, except: %w[ agent_id ]
     assert_carried "prompts", 1, scout.prompts.sole, except: %w[ agent_id ]
     skill = scout.skills.sole
     assert_carried "skills", 1, skill, except: %w[ agent_id ]
@@ -576,7 +609,7 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     assert_includes references, [ "agents", scout.id, "instructions", "url", "https://chat.example.com/rooms/12" ]
     assert_includes references, [ "agents", scout.id, "instructions", "campfire room", "12" ]
     assert_includes references, [ "agents", scout.id, "instructions", "email", "omar@example.com" ]
-    assert_includes references, [ "notes", scout.notes.sole.id, "body", "campfire room", "7" ]
+    assert_includes references, [ "memory_lines", scout.memory_lines.sole.id, "body", "campfire room", "7" ]
     assert_includes references, [ "skills", scout.skills.sole.id, "body", "url", "https://wiki.example.com/research" ]
     assert_includes references, [ "campfire_bots", ledger.campfire_bot.id, "rooms", "campfire room", "3" ]
     assert_match %r{^Refers to: agents #{scout.id} instructions, url https://chat\.example\.com/rooms/12$}, import.summary
@@ -640,7 +673,11 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     install_sidecar_settings
     stub_request(:post, "#{SIDECAR}/v1/conversations").to_return(status: 503, body: { category: "starting" }.to_json)
 
-    import = Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS), owner: "maya@example.com", name: "Old office")
+    import = nil
+    report = assert_error_reported(DurableAssistants::PiDurable::Client::Error) do
+      import = Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS), owner: "maya@example.com", name: "Old office")
+    end
+    assert report.handled?
 
     assert_equal [ nil, nil ], import.workspace.conversations.pluck(:durable_id)
     assert_match(/Threads: 2 not carried yet: run bin\/rails workspaces:carry/, import.summary)
@@ -664,7 +701,7 @@ class Workspace::ImportTest < ActiveSupport::TestCase
       import = Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS), owner: "maya@example.com", name: "Old office")
 
       scout, ledger = import.workspace.agents.find_by!(name: "Scout"), import.workspace.agents.find_by!(name: "Ledger")
-      assert_equal "thisoffice-#{ENV.fetch("DEPLOYMENT_ENVIRONMENT", Rails.env)}-b#{scout.id}", scout.computer.name
+      assert_equal "thisoffice-test-b#{scout.id}", scout.computer.name
       assert_carried "computers", 1, scout.computer, except: %w[ agent_id name ]
       assert_carried "computers", 2, ledger.computer, except: %w[ agent_id ]
       assert_equal "ledger", ledger.computer.name, "an SSH computer keeps its name"
@@ -697,7 +734,7 @@ class Workspace::ImportTest < ActiveSupport::TestCase
 
     with_setting(:pi_durable, :sprite_prefix, "thisoffice") { thread.submit("Make a file on your computer.", request_id: "first-tool-call") }
 
-    assert_equal [ "thisoffice-#{ENV.fetch("DEPLOYMENT_ENVIRONMENT", Rails.env)}-b#{thread.agent_id}-c#{thread.durable_id}" ], asked
+    assert_equal [ "thisoffice-test-b#{thread.agent_id}-c#{thread.durable_id}" ], asked
     assert asked.none? { it.start_with?("otheroffice") }
   end
 
@@ -708,6 +745,76 @@ class Workspace::ImportTest < ActiveSupport::TestCase
     error = assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: @directory, keys: Workspace::Import::Keys.new(**SOURCE_KEYS), owner: "maya@example.com", name: "Old office") }
 
     assert_match(/agent-durable.sqlite does not hold 1 thread\(s\) the database names \(42\)/, error.message)
+  end
+
+  test "a copy that is not there, holds writes still in its WAL, or is from a newer release is refused, saying which" do
+    keys = Workspace::Import::Keys.new(**SOURCE_KEYS)
+    missing = File.join(@directory, "nowhere")
+    error = assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: missing, keys:, owner: "maya@example.com", rehearse: true) }
+    assert_match(%r{nowhere/production.sqlite3 is not there}, error.message)
+
+    build_install
+    @copy.execute("PRAGMA wal_autocheckpoint = 0")
+    insert "notes", id: 2, agent_id: 1, key: "late", body: "Written after the last checkpoint."
+    error = assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: @directory, keys:, owner: "maya@example.com", rehearse: true) }
+    assert_match(/production.sqlite3-wal holds writes not yet in the database/, error.message)
+
+    @copy.execute("INSERT INTO schema_migrations (version) VALUES ('99991231000000')")
+    @copy.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    error = assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: @directory, keys:, owner: "maya@example.com", rehearse: true) }
+    assert_match(/the copy is from a newer release \(99991231000000\) than this one/, error.message)
+  end
+
+  test "the owner must be in the copy, and a refusal names whose import it is and which connectors clash" do
+    build_install
+    keys = Workspace::Import::Keys.new(**SOURCE_KEYS)
+    office = Workspace.create!(name: "Office").tap { it.memberships.create!(user: @maya, role: "owner") }
+
+    error = assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: @directory, keys:, owner: "nobody@example.com", into: office) }
+    assert_match(/nobody in the copy has the email nobody@example.com/, error.message)
+
+    error = assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: @directory, keys:, owner: "omar@example.com", into: office) }
+    assert_no_match(/does not own/, error.message, "Omar does not sign in here yet, which is said once")
+
+    theirs = Workspace.create!(name: "Theirs").tap { it.memberships.create!(user: User.create!(oidc_sub: "sub-ines", email: "ines@example.com"), role: "owner") }
+    error = assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: @directory, keys:, owner: "maya@example.com", into: theirs) }
+    assert_match(/Maya@Example.com does not own Theirs/, error.message, "as the copy writes her email")
+
+    @maya.personal_workspace.update!(name: "Maya's own")
+    error = assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: @directory, keys:, owner: "maya@example.com", into: @maya.personal_workspace) }
+    assert_match(/Maya's own is a personal workspace/, error.message)
+
+    office.mcp_servers.create!(user: @maya, name: "crm", url: "https://other-crm.example.com/mcp")
+    office.mcp_servers.create!(user: @maya, name: "notes", url: "https://other-notes.example.com/mcp")
+    error = assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: @directory, keys:, owner: "maya@example.com", into: office) }
+    assert_match(/connector crm is already in Office/, error.message)
+    assert_no_match(/connector notes/, error.message, "a thread's own connector stays with its thread")
+  end
+
+  test "a second run names the earlier import, for the copy and for its agents, and a protected value taken here is only counted" do
+    build_install
+    keys = Workspace::Import::Keys.new(**SOURCE_KEYS)
+    first = Workspace::Import.run!(source: @directory, keys:, owner: "maya@example.com", name: "Old office")
+
+    error = assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: @directory, keys:, owner: "maya@example.com", name: "Again") }
+    assert_match(/this copy was already imported, as workspace #{first.workspace_id}, on #{first.created_at.to_date}/, error.message)
+    assert_match(/agents.email_name already here: .+ \(already imported, as workspace #{first.workspace_id}\)/, error.message)
+    assert_match(/agents.phone_number already here: 1 protected value\(s\)/, error.message)
+    assert_no_match(/5550100/, error.message)
+  end
+
+  test "an attached file that does not come is not looked for, and one that comes and is missing is named" do
+    build_install
+    keys = Workspace::Import::Keys.new(**SOURCE_KEYS)
+    insert "active_storage_blobs", id: 99, key: "madeupkeywatch#{"x" * 16}", filename: "face.png", content_type: "image/png",
+      metadata: json({}), service_name: "local", byte_size: 1, checksum: "x"
+    insert "active_storage_attachments", id: 50, name: "file", record_type: "Watch", record_id: 1, blob_id: 99
+    @copy.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert_nothing_raised { Workspace::Import.run!(source: @directory, keys:, owner: "maya@example.com", rehearse: true) }
+
+    FileUtils.rm(Workspace::Import::Source.new(@directory).file("madeupkey1#{"x" * 20}"))
+    error = assert_raises(Workspace::Import::Refused) { Workspace::Import.run!(source: @directory, keys:, owner: "maya@example.com", rehearse: true) }
+    assert_match(/1 attached file\(s\) missing from the copy's folder: madeupkey1x{20}\z/, error.message)
   end
 
   private
@@ -903,13 +1010,16 @@ class Workspace::ImportTest < ActiveSupport::TestCase
 
     # Every column the release here shares with the other, but those named,
     # holds the same value as stored there.
+    # The copy's row in `table`, and the record it came in as, read from the record's own table: a copy's
+    # notes come in as memory_lines (#1658).
     def assert_carried(table, source_id, record, except: [])
       source = @copy.select_one("SELECT * FROM #{table} WHERE id = #{source_id}")
       connection = record.class.connection
-      target = connection.select_one("SELECT * FROM #{table} WHERE id = #{record.id}")
+      target = connection.select_one("SELECT * FROM #{record.class.table_name} WHERE id = #{record.id}")
+      assert target, "#{table} #{source_id} came in as #{record.class.table_name} #{record.id}"
       columns = source.keys & target.keys - %w[ id ] - Workspace::Import::Table::METADATA.fetch(table, []) - except
       # SELECT * also sees columns ignored by the model.
-      schema = connection.schema_cache.columns_hash(table)
+      schema = connection.schema_cache.columns_hash(record.class.table_name)
       stored = columns.index_with { |column| sqlite_fixture_value(schema.fetch(column).type, target[column]) }
       # A body sealed here (Message, Note, TelegramMessage) is compared by its words, read with each install's keys.
       sealed = columns.select { record.class.encrypted_attributes.to_a.include?(it.to_sym) && ActiveRecord::Encryption.encryptor.encrypted?(target[it]) }

@@ -19,7 +19,11 @@ class Conversations::Invocations::LocationRequestsController < ApplicationContro
 
   def destroy
     @invocation.skip_location!(by: Current.user, outcome: params[:outcome])
-    redirect_to conversation_page_path(@conversation), status: :see_other
+    if params[:from] == "approvals"
+      refresh_or_redirect_to approvals_path, status: :see_other
+    else
+      redirect_to conversation_page_path(@conversation), status: :see_other
+    end
   end
 
   private

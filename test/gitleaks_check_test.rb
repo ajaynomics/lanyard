@@ -1,12 +1,12 @@
 require "test_helper"
 require "open3"
 require "fileutils"
+require "rbconfig"
 require "tmpdir"
 
-# bin/gitleaks-check run for real in a scratch repository, against a stub
-# gitleaks that records how it was called and writes the report a real one
-# would. What CI sees: which commits are scanned, under which rules, and that
-# a finding fails the step naming its rule and file but never what matched.
+# bin/gitleaks-check run for real in a scratch repository against the pinned
+# gitleaks binary. Verifies offline resolution, binary SHA-256 pinning,
+# redacted reporting, unknown-base refusal, and config/ci.rb range selection.
 class GitleaksCheckTest < ActiveSupport::TestCase
   SCRIPT = Rails.root.join("bin/gitleaks-check")
 
@@ -17,78 +17,174 @@ class GitleaksCheckTest < ActiveSupport::TestCase
     @base = git("rev-parse", "HEAD").strip
     commit "settings.txt", "nothing here\n"
 
-    @gitleaks = File.join(@repo, "stub-gitleaks")
-    File.write(@gitleaks, <<~RUBY)
+    @fake_bin = File.join(@repo, "fake-gitleaks")
+    File.write(@fake_bin, <<~RUBY)
       #!/usr/bin/env ruby
-      require "json"
-      File.write(File.join(__dir__, "args"), ARGV.join("\\n"))
-      report = ARGV[ARGV.index("--report-path") + 1]
-      findings = File.exist?(File.join(__dir__, "findings.json")) ? JSON.parse(File.read(File.join(__dir__, "findings.json"))) : []
-      File.write(report, JSON.generate(findings))
-      # As gitleaks does: findings exit with --exit-code's value, 1 by default.
-      code = ARGV.find { it.start_with?("--exit-code=") }&.delete_prefix("--exit-code=")&.to_i || 1
-      exit(findings.any? ? code : 0)
+      idx = ARGV.index("--report-path")
+      File.write(ARGV[idx + 1], "[]") if idx
+      exit 0
     RUBY
-    FileUtils.chmod(0o755, @gitleaks)
+    FileUtils.chmod(0o755, @fake_bin)
   end
 
   teardown { FileUtils.remove_entry(@repo) }
 
-  test "a change with nothing found passes, scanning only its own commits under the app's rules, redacted" do
-    output, status = check
+  test "a clean change passes with pinned gitleaks" do
+    output, status = check(@base)
 
     assert status.success?, output
-    args = File.read(File.join(@repo, "args")).split("\n")
-    assert_equal "git", args.first
-    assert_includes args, "--log-opts=#{@base}..HEAD"
-    assert_includes args, "--redact=100"
-    assert_equal Rails.root.join(".gitleaks.toml").to_s, args[args.index("--config") + 1]
     assert_match(/no secrets/i, output)
   end
 
   test "a finding fails the step, naming its rule, file, line and commit, never what matched" do
-    File.write(File.join(@repo, "findings.json"), JSON.generate([
-      { "RuleID" => "generic-api-key", "File" => "settings.txt", "StartLine" => 3, "Commit" => "abcdef1234567890",
-        "Secret" => "made-up-leaked-value", "Match" => "key = made-up-leaked-value", "Line" => "key = made-up-leaked-value" }
-    ]))
+    fake_key = synthetic_pat
+    before = git("rev-parse", "HEAD").strip
+    sha = commit("leak.txt", "token = #{fake_key}\n")
 
-    output, status = check
-
-    assert_not status.success?
-    assert_includes output, "generic-api-key settings.txt:3 (commit abcdef12)"
-    assert_no_match(/made-up-leaked-value/, output)
-  end
-
-  test "a gitleaks that cannot run fails the step" do
-    File.write(@gitleaks, "#!/bin/sh\nexit 2\n")
-
-    output, status = check
+    output, status = check(before)
 
     assert_not status.success?, output
+    assert_includes output, "github-pat leak.txt:1 (commit #{sha[0, 8]})"
+    assert_no_match(/#{Regexp.escape(fake_key)}/, output)
   end
 
-  test "gitleaks is pinned by version and by each platform's checksum" do
-    script = SCRIPT.read
+  test "a secret inside a test file is still flagged under .gitleaks.toml" do
+    fake_key = synthetic_pat
+    before = git("rev-parse", "HEAD").strip
+    sha = commit("test/fixture_leak.txt", "token = #{fake_key}\n")
 
-    assert_match(/^VERSION = "\d+\.\d+\.\d+"$/, script)
-    assert_match(/"x86_64" => "\h{64}"/, script)
-    assert_match(/"aarch64" => "\h{64}"/, script)
+    output, status = check(before)
+
+    assert_not status.success?, output
+    assert_includes output, "github-pat test/fixture_leak.txt:1 (commit #{sha[0, 8]})"
+    assert_no_match(/#{Regexp.escape(fake_key)}/, output)
   end
 
-  test "the allowlist extends gitleaks's own rules and allows only named values" do
-    rules = Rails.root.join(".gitleaks.toml").read
+  test "an unpinned or tampered gitleaks binary is refused via arg, env and PATH" do
+    out_arg, st_arg = check(@base, @fake_bin)
+    assert_not st_arg.success?, out_arg
+    assert_match(/checksum mismatch/i, out_arg)
 
-    assert_match(/^\[extend\]\s*\nuseDefault = true$/, rules)
-    assert_no_match(/^\s*paths\s*=/, rules, "no whole file or folder is allowed")
+    out_env, st_env = check(@base, env: { "GITLEAKS_BIN" => @fake_bin })
+    assert_not st_env.success?, out_env
+    assert_match(/checksum mismatch/i, out_env)
+
+    fake_path = File.join(@repo, "fake-path")
+    FileUtils.mkdir_p(fake_path)
+    File.symlink(which("git"), File.join(fake_path, "git"))
+    FileUtils.cp(@fake_bin, File.join(fake_path, "gitleaks"))
+    FileUtils.chmod(0o755, File.join(fake_path, "gitleaks"))
+
+    out_path, st_path = Open3.capture2e(
+      { "GITLEAKS_BIN" => "", "PATH" => fake_path },
+      RbConfig.ruby, SCRIPT.to_s, @base, chdir: @repo
+    )
+    assert_not st_path.success?, out_path
+    assert_match(/checksum mismatch/i, out_path)
   end
 
-  test "bin/ci runs it on a pull request's commits" do
-    assert_match(/step "Security: Secrets in this change", "bin\/gitleaks-check #\{/, Rails.root.join("config/ci.rb").read)
+  test "a missing gitleaks fails loudly without downloading or skipping" do
+    missing = File.join(@repo, "no-such-gitleaks")
+
+    out_arg, st_arg = check(@base, missing)
+    assert_not st_arg.success?, out_arg
+    assert_no_match(/\bskip/i, out_arg)
+
+    out_env, st_env = check(@base, env: { "GITLEAKS_BIN" => missing })
+    assert_not st_env.success?, out_env
+    assert_no_match(/\bskip/i, out_env)
+
+    git_only = File.join(@repo, "git-only")
+    FileUtils.mkdir_p(git_only)
+    File.symlink(which("git"), File.join(git_only, "git"))
+    File.write(File.join(git_only, "curl"), "#!/bin/sh\necho UNEXPECTED_DOWNLOAD >&2\nexit 99\n")
+    FileUtils.chmod(0o755, File.join(git_only, "curl"))
+
+    out_path, st_path = Open3.capture2e(
+      { "GITLEAKS_BIN" => "", "PATH" => git_only },
+      RbConfig.ruby, SCRIPT.to_s, @base, chdir: @repo
+    )
+    assert_not st_path.success?, out_path
+    assert_match(/not found/i, out_path)
+    assert_no_match(/UNEXPECTED_DOWNLOAD/, out_path)
+  end
+
+  test "an unknown base commit fails loudly" do
+    output, status = check("deadbeefdeadbeef")
+
+    assert_not status.success?, output
+    assert_match(/unknown base commit/i, output)
+  end
+
+  test "config/ci.rb defaults gitleaks to the merge-base with origin/main so every branch commit is scanned" do
+    git "update-ref", "refs/remotes/origin/main", @base
+    commit "second.txt", "second commit\n"
+
+    assert_equal "bin/gitleaks-check #{@base}", ci_gitleaks_command
+  end
+
+  test "config/ci.rb honors CI_CHANGED_FROM when set" do
+    git "update-ref", "refs/remotes/origin/main", @base
+    commit "second.txt", "second commit\n"
+
+    assert_equal "bin/gitleaks-check deadbeef", ci_gitleaks_command("CI_CHANGED_FROM" => "deadbeef")
+  end
+
+  test "config/ci.rb fails the gitleaks step loudly when CI_CHANGED_FROM is unset and no usable merge-base exists" do
+    argv = ci_gitleaks_argv
+    out, status = Open3.capture2e(*argv, chdir: @repo)
+    assert_not status.success?, "expected failure when origin/main is absent, got:\n#{out}"
+    assert_includes out, "gitleaks-check: no base commit"
+
+    head = git("rev-parse", "HEAD").strip
+    git "update-ref", "refs/remotes/origin/main", head
+    argv = ci_gitleaks_argv
+    out, status = Open3.capture2e(*argv, chdir: @repo)
+    assert_not status.success?, "expected failure when HEAD equals origin/main, got:\n#{out}"
+    assert_includes out, "gitleaks-check: no base commit"
   end
 
   private
-    def check
-      Open3.capture2e(SCRIPT.to_s, @base, @gitleaks, chdir: @repo)
+    def synthetic_pat
+      [ "ghp_", "A1b2C3d4E5f6G7h8I9j0", "K1l2M3n4O5p6Q7r8" ].join
+    end
+
+    def which(name)
+      ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).each do |dir|
+        candidate = File.join(dir, name)
+        return candidate if File.file?(candidate) && File.executable?(candidate)
+      end
+      raise "#{name} not found in PATH"
+    end
+
+    def check(base, gitleaks = nil, env: {})
+      args = [ SCRIPT.to_s, base ]
+      args << gitleaks if gitleaks
+      Open3.capture2e(env, *args, chdir: @repo)
+    end
+
+    def ci_gitleaks_command(env = {}) = ci_gitleaks_argv(env).join(" ")
+
+    def ci_gitleaks_argv(env = {})
+      script = <<~RUBY
+        require "json"
+        class CI
+          def self.run(&block)
+            new.instance_eval(&block)
+          end
+
+          def group(*, &block) = instance_eval(&block)
+
+          def step(title, *command)
+            puts JSON.generate(command) if title == "Security: Secrets in this change"
+          end
+        end
+
+        load(#{Rails.root.join("config/ci.rb").to_s.inspect})
+      RUBY
+      out, status = Open3.capture2e({ "CI_CHANGED_FROM" => nil }.merge(env), RbConfig.ruby, "-e", script, chdir: @repo)
+      raise out unless status.success?
+      JSON.parse(out.strip)
     end
 
     def git(*args)
@@ -98,8 +194,11 @@ class GitleaksCheckTest < ActiveSupport::TestCase
     end
 
     def commit(path, content)
-      File.write(File.join(@repo, path), content)
+      full = File.join(@repo, path)
+      FileUtils.mkdir_p(File.dirname(full))
+      File.write(full, content)
       git "add", path
       git "commit", "-q", "-m", "Add #{path}"
+      git("rev-parse", "HEAD").strip
     end
 end

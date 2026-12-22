@@ -10,17 +10,10 @@ class PhoneTest < ApplicationSystemTestCase
   include EmailTestHelper
   include McpTestHelper
 
-  driven_by :selenium, using: :headless_chrome, screen_size: [ 390, 844 ], options: { name: :phone } do |options|
-    chromium = ENV.fetch("CHROME_BIN") { %w[/usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome /usr/bin/google-chrome-stable].find { |path| File.executable?(path) } }
-    options.binary = chromium if chromium
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    # A phone: its width, and a finger for a pointer.
-    options.add_emulation(device_metrics: { width: 390, height: 844, pixelRatio: 3, touch: true })
-    # Without motion, as the shared browser: Turbo keeps <html aria-busy> until a page's slide ends, and on a busy
-    # machine a 380 ms slide outlasted the wait for it. The test of the slides turns motion back on (below).
-    options.add_argument("--force-prefers-reduced-motion")
-  end
+  # A phone: 390×844, DPR 3, and a finger for a pointer (coarse). The shared
+  # :selenium browser already reduces motion; the test of the slides turns motion
+  # back on via CDP (below).
+  emulate_phone
 
   LONG = "https://example.com/a/very/long/address/that/has/no/place/to/break/at/all/on/a/phone/screen"
 
@@ -31,6 +24,7 @@ class PhoneTest < ApplicationSystemTestCase
     visit "/auth/ajent/callback"
     choose_the_list
     @agent = User.find_by!(oidc_sub: "42").agents.sole # tenancy-ok: the test reads the person it signed in
+    @agent.user.update!(show_work: true) # Details and a declined step are drawn here
     @conversation = create_conversation(@agent)
     @agent.routines.create!(schedule: "every day at 8am", prompt: "Check the weather and say if I need an umbrella.")
     ask("ask_person", { "question" => "Tea or coffee?", "options" => %w[ Tea Coffee ] }, "call_1")
@@ -50,6 +44,11 @@ class PhoneTest < ApplicationSystemTestCase
     remove_sidecar_settings
     remove_email_settings
     OmniAuth.config.mock_auth[:ajent] = nil
+  end
+
+  test "the phone's browser is given 30 seconds to answer a command, not Selenium's two minutes" do
+    visit "/up"
+    assert_equal 30, page.driver.options[:http_client].read_timeout
   end
 
   test "an agent's thread fits the screen: long words wrap, code and tables scroll inside, the composer stays in view" do
@@ -90,24 +89,32 @@ class PhoneTest < ApplicationSystemTestCase
 
   # As in Messages: a phone's Return is for lines; Send sends. A computer's Enter still sends (ConversationTest).
   test "on a phone Return makes a new line, twice too, and only Send sends" do
-    sent = nil
-    submit = stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").with { sent = JSON.parse(it.body) }.to_return(status: 202, body: { id: 3 }.to_json)
+    sent = Queue.new
+    submit = stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
+      sent << JSON.parse(request.body)
+      { status: 202, body: { id: 3 }.to_json }
+    }
     visit conversation_path(@conversation)
     assert evaluate_script("matchMedia('(pointer: coarse)').matches"), "a phone's pointer is a finger"
     box = find("#composer textarea")
     assert_equal "enter", box[:enterkeyhint], "the keyboard's key says return, not send"
 
+    page.execute_script(<<~JS)
+      window.__submitted = 0
+      document.querySelector("#composer").addEventListener("submit", () => window.__submitted++)
+    JS
     box.send_keys("Pack the passport", :enter, :enter, "and the charger")
     assert_equal "Pack the passport\n\nand the charger", box.value
-    sleep 0.3
-    assert_no_selector "#messages > [data-pending]"
+    page.evaluate_async_script("requestAnimationFrame(() => arguments[0](true))")
+    assert_equal 0, evaluate_script("window.__submitted")
+    assert_no_selector "#messages > [data-pending]", wait: 0
     assert_not_requested submit
 
     click_on "Send"
     assert_selector "#messages > [data-pending]", text: "and the charger"
-    wait_until { sent }
+    body = take_request(sent, "the phone submission")
     # A form sends its lines as CRLF, as every form does.
-    assert sent["content"].gsub("\r\n", "\n").start_with?("Pack the passport\n\nand the charger"), "sent as typed, its lines and all"
+    assert body["content"].gsub("\r\n", "\n").start_with?("Pack the passport\n\nand the charger"), "sent as typed, its lines and all"
   end
 
   # Messages to an agent are mostly sentences: a phone's keyboard capitalises and corrects them, as in any message
@@ -134,7 +141,6 @@ class PhoneTest < ApplicationSystemTestCase
   end
 
   test "deleting the slash turns the keyboard's capitals and corrections back on" do
-    skip "Quarantined: Cable connections failed on SQLite system (a re-land, c00622c0). Owner: core, the cable cause-hunt on fix/system-cable-connected, which removes this skip."
     visit conversation_path(@conversation)
     box = find("#composer textarea")
     box.send_keys("/stop the timer")
@@ -163,7 +169,6 @@ class PhoneTest < ApplicationSystemTestCase
   end
 
   test "on a phone, Settings is one level at a time: tap in, and the header goes back up" do
-    skip "Quarantined: flaky, never-settles class: the settle check's script timed out for the whole wait on a loaded runner (docs/flaky-tests.md)"
     visit settings_path
     assert_selector ".settings__nav", visible: true
     assert_no_selector ".settings__pane", visible: true
@@ -187,6 +192,10 @@ class PhoneTest < ApplicationSystemTestCase
 
   test "an agent's General rows keep one line, label left and value right, at 390 px and at 320 px with a long time zone" do
     @agent.update!(time_zone: "International Date Line West", title: "Chief of Staff to the Household")
+    # Her model in the sidecar's catalogue, its provider signed in, so Model and Thinking are the pickers this lays out:
+    # with none, Model is the "Connect a subscription" row and there is no Thinking (#1653, ModelCatalog#setup_for?).
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [ { id: @agent.model,
+      thinkingLevels: %w[ off low medium high ] } ], signedIn: [ @agent.model.split("/").first ] }.to_json)
     [ 390, 320 ].each do |width|
       page.driver.browser.execute_cdp("Emulation.setDeviceMetricsOverride", width:, height: 844, deviceScaleFactor: 3, mobile: true)
       visit agent_path(@agent)
@@ -419,12 +428,25 @@ class PhoneTest < ApplicationSystemTestCase
     long_thread(40)
     visit conversation_path(@conversation)
     assert_text "Message 40"
+    last_from_end = nil
+    wait_until("the thread to open at its end", observed: -> { { from_end: last_from_end } }) { (last_from_end = from_end) < 2 }
+    assert_selector "turbo-frame.chat__earlier[src]", visible: :all
     bar = evaluate_script("(s => [ s.backdropFilter, s.backgroundColor ])(getComputedStyle(document.querySelector('.chat__header')))")
     assert_match "blur", bar.first
     assert_match(/\/ 0\.\d|, 0\.\d+\)/, bar.last, "the bar lets the messages show through")
 
+    # Setup's 2 messages + long_thread(40) = 42 > Conversation::Page::SIZE (40), so
+    # scrolling to 0 loads lazy turbo-frame.chat__earlier and message-scroller#restore
+    # anchors scrollTop below the prepended page. Let that load finish before scrolling
+    # to the real top of the thread.
     execute_script("scrollTo(0, 0)")
-    wait_until { evaluate_script("scrollY").zero? }
+    assert_selector "turbo-frame.chat__earlier[complete] > .ui-message", visible: :all
+    assert_no_selector "turbo-frame.chat__earlier:not([complete])", visible: :all
+
+    execute_script("scrollTo(0, 0)")
+    assert_selector ".chat__jump"
+    last_scroll_y = nil
+    wait_until("the page to reach the top", observed: -> { { scrollY: last_scroll_y } }) { (last_scroll_y = evaluate_script("scrollY")).zero? }
     assert_operator rect(".chat__messages")["top"], :>=, rect(".chat__header")["bottom"], "at the top the bar covers no message"
   end
 
@@ -488,7 +510,6 @@ class PhoneTest < ApplicationSystemTestCase
   end
 
   test "on a phone, Your office goes back to the list, as Messages does" do
-    skip "Quarantined: Cable connections failed on SQLite system (a re-land, c00622c0). Owner: core, the cable cause-hunt on fix/system-cable-connected, which removes this skip."
     visit conversation_path(@conversation)
     assert_no_selector ".chat-panel__open", visible: true
     assert_thumb_sized ".chat__back"
@@ -572,6 +593,10 @@ class PhoneTest < ApplicationSystemTestCase
       assert_selector ".sign-in .button"
       assert_fits_width
       assert_thumb_sized ".sign-in .button"
+    rescue Minitest::Assertion => failure
+      cookies = page.driver.browser.manage.all_cookies.map { it[:name] }.sort
+      viewport = page.evaluate_script("`${window.innerWidth}x${window.innerHeight}`")
+      raise Minitest::Assertion, "#{failure.message}\ncontext: url=#{page.current_url} cookies=#{cookies.inspect} viewport=#{viewport}"
     end
   end
 

@@ -1,0 +1,14 @@
+<%# Collapsed summary row for consecutive plain tool calls from one turn or codemode run. -%>
+<%# locals: (group:, invocations: {}, results: {}, helpers: nil, seq: 0) -%>
+<%= render "ui/trace", title: group.title, status: (:running if group.running?), class: class_names("tool-call-group", work: group.work?) do %>
+  <% group.items.each do |item| %>
+    <% case item.kind %>
+    <% when :invocation %>
+      <%= render "invocations/invocation", invocation: item.payload %>
+    <% when :tool_call %>
+      <%= render "messages/tool_call", call: item.payload, result: results[item.payload["id"]], invocations: invocations, helpers: helpers %>
+    <% when :live_tool %>
+      <%= render "messages/live_tool_call", tool: item.payload, seq: seq %>
+    <% end %>
+  <% end %>
+<% end %>

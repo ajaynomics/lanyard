@@ -9,7 +9,7 @@ class GoogleAccountStartRaceTest < ActiveSupport::TestCase
     @owner = create_user(name: "GoogleRace#{SecureRandom.hex(6)}", email: "operator@example.com")
     @connector = @owner.personal_workspace.mcp_servers.create!(user: @owner, name: "gmail_race", enabled: false,
       url: "https://gmailmcp.googleapis.com/mcp/v1", conversation: @owner.agents.sole.conversation,
-      oauth_scope: "https://www.googleapis.com/auth/gmail.readonly",
+      oauth_scope: "https://www.googleapis.com/auth/gmail.modify",
       oauth_client: { "client_id" => "synthetic", "client_secret" => "synthetic" })
   end
 

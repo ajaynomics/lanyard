@@ -107,6 +107,10 @@ class AgentCalendarServerTest < ActionDispatch::IntegrationTest
       post_call = -> { post "/agent/invocations", params: invocation_payload(@conversation, tool:, arguments:, call_id:), headers: rails_bearer, as: :json }
       post_call.call
       perform_enqueued_jobs(only: InvocationCallJob)
+      # A delete asks every time: the person allows it, and it runs.
+      approve_if_waiting(@conversation, call_id)
+      post_call.call
+      perform_enqueued_jobs(only: InvocationCallJob)
       post_call.call
       response.parsed_body
     end

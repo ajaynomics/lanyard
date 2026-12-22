@@ -116,6 +116,16 @@ class MemoryWatchdogTest < ActiveSupport::TestCase
     dog&.stop
   end
 
+  test "an unexpected error in the watch loop reports to Rails.error before stopping" do
+    dog = MemoryWatchdog.new(limit_mb: 1_500, status: @status.path, settle: 0, every: 0, restart: -> { @restarts << Time.current })
+    dog.define_singleton_method(:check) { raise RuntimeError, "boom" }
+
+    assert_error_reported(RuntimeError) do
+      dog.send(:watch)
+    end
+    assert_match(/Memory watchdog stopped \(RuntimeError\)/, @log.string)
+  end
+
   test "every destination's job role has room under its cap for the limit" do
     Dir[Rails.root.join("config/deploy.*.yml").to_s].each do |path|
       job = YAML.safe_load(ERB.new(File.read(path)).result, aliases: true).dig("servers", "job") or next

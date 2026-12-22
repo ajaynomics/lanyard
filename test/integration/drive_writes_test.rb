@@ -11,6 +11,7 @@ class DriveWritesTest < ActionDispatch::IntegrationTest
   NAME = "Vacation: plan.pdf".freeze
   PATH = "/home/agent/files/#{NAME}".freeze
   PDF = "%PDF-1.7\x00\xff\r\nSynthetic plan".b.freeze
+  FOLDER = "application/vnd.google-apps.folder".freeze
 
   setup do
     install_sidecar_settings
@@ -43,6 +44,17 @@ class DriveWritesTest < ActionDispatch::IntegrationTest
     assert_match(/more than one/i, result.dig("structuredContent", "error"))
     assert_equal [ [ "one", [ "sam@example.com" ], first[:webViewLink] ], [ "two", [ "jordan@example.com" ], second[:webViewLink] ] ],
       result.dig("structuredContent", "matches").map { it.values_at("file_id", "owners", "link") }
+    assert_not_requested :patch, %r{#{DRIVE}/files/}
+  end
+
+  # A page token Drive gives again would be followed forever. The second ask
+  # for that page raises in the stub, so a loop fails here rather than hangs.
+  test "rename refuses when Drive gives a page token it gave before, and renames nothing" do
+    search("name = 'Plan'", files: [ match("one", "sam@example.com") ], nextPageToken: "p2")
+    again = search("name = 'Plan'", page_token: "p2", files: [], nextPageToken: "p2").then.to_raise(RuntimeError.new("asked again for the same page"))
+
+    assert_refusal rename("Plan", "New"), /repeated a page/i
+    assert_requested again, times: 1
     assert_not_requested :patch, %r{#{DRIVE}/files/}
   end
 
@@ -80,7 +92,7 @@ class DriveWritesTest < ActionDispatch::IntegrationTest
     assert_requested renamed, times: 1
   end
 
-  test "Drive upload takes one attachment and creates a root file with the approved bytes and original name" do
+  test "Drive upload takes one attachment and creates a root file with its bytes and original name, with no card" do
     stub = stub_request(:post, UPLOAD_URL).with(query: hash_including(uploadType: "multipart"), headers: authorization("drive-token"))
       .to_return do |request|
         boundary = request.headers.fetch("Content-Type")[/\Amultipart\/related; boundary=([a-f0-9]+)\z/, 1]
@@ -100,16 +112,10 @@ class DriveWritesTest < ActionDispatch::IntegrationTest
       upload(PATH)
       assert_response :no_content
       args = { "attachments" => [ PATH ] }
-      assert_equal "waiting", invoke(args)["status"]
-      perform_enqueued_jobs(only: InvocationPreviewJob)
-      call = @conversation.invocations.sole.reload
-      assert_equal [ "#{NAME} (#{PDF.bytesize} Bytes)" ], call.preview.fetch("attachments")
-      assert call.approvable?
-      assert_not_requested stub
-      call.approve!(by: @person)
       invoke(args)
       perform_enqueued_jobs(only: InvocationCallJob)
       assert_equal({ "file_id" => "new", "name" => NAME, "size" => PDF.bytesize }, invoke(args)["result"])
+      assert_nil @conversation.invocations.sole.approval
       assert_requested stub, times: 1
     end
   end
@@ -139,11 +145,82 @@ class DriveWritesTest < ActionDispatch::IntegrationTest
     assert_requested sent, times: 1
   end
 
-  test "read-only Drive scopes do not offer either write" do
+  test "read-only Drive scopes do not offer any write" do
     @server.update!(oauth_scope: "https://www.googleapis.com/auth/drive.readonly")
 
-    assert_empty @server.listing.pluck("name") & %w[ rename_file upload_file ]
-    assert_includes @server.listing.pluck("name"), "search_files"
+    assert_empty @server.listing.pluck("name") & %w[ rename_file upload_file create_folder move_file ]
+    assert_empty %w[ search_files list_folder ] - @server.listing.pluck("name")
+  end
+
+  test "create_folder makes a Drive folder in My Drive's top level, or inside the folder given" do
+    top = stub_request(:post, "#{DRIVE}/files").with(query: hash_including(supportsAllDrives: "true"), headers: authorization("drive-token"),
+      body: { name: "Receipts", mimeType: FOLDER }).to_return(json(id: "d1", name: "Receipts", mimeType: FOLDER))
+    inside = stub_request(:post, "#{DRIVE}/files").with(query: hash_including(supportsAllDrives: "true"), headers: authorization("drive-token"),
+      body: { name: "2026", mimeType: FOLDER, parents: [ "d1" ] }).to_return(json(id: "d2", name: "2026", mimeType: FOLDER))
+
+    assert_equal({ "file_id" => "d1", "name" => "Receipts", "type" => FOLDER }, @server.call_tool("create_folder", { name: "Receipts" })["structuredContent"])
+    assert_equal({ "file_id" => "d2", "name" => "2026", "type" => FOLDER },
+      @server.call_tool("create_folder", { name: "2026", parent_id: "d1" })["structuredContent"])
+    assert_requested top, times: 1
+    assert_requested inside, times: 1
+
+    assert_refusal @server.call_tool("create_folder", { name: "" }), /name/
+    assert_not_requested :post, "#{DRIVE}/files", body: { name: "", mimeType: FOLDER }
+  end
+
+  test "move_file puts a file in the folder given and takes it out of the one it was in" do
+    parents = stub_request(:get, "#{DRIVE}/files/f1").with(query: { fields: "parents", supportsAllDrives: "true" }, headers: authorization("drive-token"))
+      .to_return(json(parents: [ "old" ]))
+    moved = stub_request(:patch, "#{DRIVE}/files/f1").with(query: hash_including({}), headers: authorization("drive-token")) { |request|
+      values = request.uri.query_values
+      values["addParents"] == "d1" && values["removeParents"] == "old" && values["supportsAllDrives"] == "true"
+    }.to_return(json(id: "f1", name: "plan.pdf"))
+
+    assert_equal({ "file_id" => "f1", "name" => "plan.pdf" }, @server.call_tool("move_file", { file_id: "f1", folder_id: "d1" })["structuredContent"])
+    assert_requested parents, times: 1
+    assert_requested moved, times: 1
+  end
+
+  test "move_file into the folder a file is already in removes nothing" do
+    stub_request(:get, "#{DRIVE}/files/f1").with(query: { fields: "parents", supportsAllDrives: "true" }).to_return(json(parents: [ "d1" ]))
+    kept = stub_request(:patch, "#{DRIVE}/files/f1").with(query: hash_including({})) { |request|
+      values = request.uri.query_values
+      values["addParents"] == "d1" && !values.key?("removeParents")
+    }.to_return(json(id: "f1", name: "plan.pdf"))
+
+    assert_equal "f1", @server.call_tool("move_file", { file_id: "f1", folder_id: "d1" }).dig("structuredContent", "file_id")
+    assert_requested kept, times: 1
+  end
+
+  test "list_folder lists one folder's files that aren't in the trash, folders first, and My Drive's top level as root" do
+    listed = stub_request(:get, "#{DRIVE}/files").with(query: hash_including({}), headers: authorization("drive-token")) { |request|
+      values = request.uri.query_values
+      values["q"] == "'d1' in parents and trashed = false" && values["pageSize"] == "50" && values["orderBy"] == "folder,name" &&
+        values["supportsAllDrives"] == "true" && values["includeItemsFromAllDrives"] == "true" && values["pageToken"].nil?
+    }.to_return(json(files: [ { id: "d2", name: "2026", mimeType: FOLDER }, { id: "f1", name: "plan.pdf", mimeType: "application/pdf" } ], nextPageToken: "p2"))
+    top = stub_request(:get, "#{DRIVE}/files").with(query: hash_including({})) { |request|
+      values = request.uri.query_values
+      values["q"] == "'root' in parents and trashed = false" && values["pageSize"] == "10" && values["pageToken"] == "p1"
+    }.to_return(json(files: []))
+
+    result = @server.call_tool("list_folder", { folder_id: "d1" })["structuredContent"]
+    assert_equal [ [ "d2", FOLDER ], [ "f1", "application/pdf" ] ], result["files"].map { it.values_at("file_id", "type") }
+    assert_equal [ "d1", "p2" ], result.values_at("folder_id", "next_page_token")
+    assert_equal [], @server.call_tool("list_folder", { folder_id: "root", page_size: 10, page_token: "p1" }).dig("structuredContent", "files")
+    assert_requested listed, times: 1
+    assert_requested top, times: 1
+  end
+
+  # An id goes into a Drive query (list_folder) and a path: only Drive's own id characters pass, so none can widen either.
+  test "a file or folder id that isn't one is refused before Drive sees it" do
+    [ "d1' or name contains '", "d1\\", "../d1", "d1/x", "d1 ", "d1\nx", "", "a" * 201, nil, 7, [ "d1" ] ].each do |bad|
+      calls = [ [ "list_folder", { folder_id: bad } ], [ "move_file", { file_id: bad, folder_id: "d1" } ], [ "move_file", { file_id: "f1", folder_id: bad } ] ]
+      calls << [ "create_folder", { name: "Receipts", parent_id: bad } ] unless bad.nil? || bad == ""
+      calls.each do |name, arguments|
+        assert_refusal @server.call_tool(name, arguments), /isn't a Drive id/
+      end
+    end
+    assert_not_requested :any, /googleapis\.com/
   end
 
   private

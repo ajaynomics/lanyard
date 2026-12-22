@@ -1,0 +1,7 @@
+{
+  "radicale_version": "3.8.0.0",
+  "with_location_etag": "\"dd923e04fe7c04e0fc0a51020913b1098c5045d6387fbd22795b14fc25b704e4\"",
+  "without_location_etag": "\"f85d3905309ae83397f8a62decc020f4de3a8ff00865993e2a3b552720c30a80\"",
+  "put_create_status": 201,
+  "put_update_status": 204
+}

@@ -1,0 +1,2 @@
+<% content_for :title, @page.title %><h1><%= @page.title %></h1>
+<%= form_with url: "#{page_path(@page.token)}/responses", method: :post, authenticity_token: true, class: "outside__form" do %><div class="ui-markdown"><%= @page.rendered_body %></div><% end %>

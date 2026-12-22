@@ -31,6 +31,7 @@ class Agent::CalendarServer < ApplicationRecord
   validates :vault_entry, presence: true, length: { maximum: 200 }
   before_validation { self.url = pinned_collections.first if event_only? && pinned_collections.is_a?(Array) }
   validate :validate_pinned_collections, if: :event_only?
+  validate { errors.add(:full_access, "cannot be set on a read-only calendar server") if full_access? && read_only? }
   validate :url_is_a_calendar_home, if: -> { url && !event_only? }
 
   # Used only where the agent can read the vault; otherwise the install's account, as before.
@@ -45,7 +46,7 @@ class Agent::CalendarServer < ApplicationRecord
   end
 
   def caldav
-    return DurableAssistants::Caldav::EventOnly::Collections.new(agent, urls: pinned_collections, entry: vault_entry) if event_only?
+    return DurableAssistants::Caldav::EventOnly::Collections.new(agent, urls: pinned_collections, entry: vault_entry, full_access: full_access?) if event_only?
     home = DurableAssistants::Caldav::Home.new(agent, home: url, entry: vault_entry)
     read_only? ? DurableAssistants::Caldav::ReadOnly.new(home, host) : home
   end
@@ -74,7 +75,11 @@ class Agent::CalendarServer < ApplicationRecord
     # account's. URI would resolve . and .. away, so what was typed is
     # checked, %2e too, as a server may decode it.
     def url_is_a_calendar_home
-      uri = URI(url) rescue nil
+      uri = begin
+        URI(url)
+      rescue URI::InvalidURIError
+        nil
+      end
       segments = url.split(/[?#]/, 2).first.to_s.split("/").map { it.gsub(/%2e/i, ".") }
       problem =
         if uri&.scheme != "https" || uri.host.blank? then "must be an https address"

@@ -32,6 +32,10 @@ class Helper < ApplicationRecord
   # Invocation::WAIT) and then while its end report is retried (a day, the
   # sidecar's helperReportForMs); a third day is the margin.
   QUIET = 3.days
+  # Ended this long ago and not handed in: the minute's sweep hands it in, its own report's tries aside.
+  HAND_IN_AFTER = 1.minute
+  # Still not handed in this long after it ended: reported, once.
+  REPORT_AFTER = 1.hour
   # Why one stopped, in words, by the reason the sidecar reports.
   REASONS = {
     "request_limit" => "it reached its limit of model requests",
@@ -48,6 +52,8 @@ class Helper < ApplicationRecord
 
   validates :call_id, :task, presence: true
 
+  # Ended, and its answer not yet with the agent: the sidecar gives up telling of it after a day.
+  scope :undelivered, -> { where(state: FINISHED, delivered_at: nil, finished_at: ...HAND_IN_AFTER.ago) }
   scope :untold, -> { cancelled.where(told_at: nil) }
   scope :newest_first, -> { order(created_at: :desc, id: :desc) }
   # Those that have ended, the latest to end first, for the Helpers panel.
@@ -81,14 +87,24 @@ class Helper < ApplicationRecord
   # again. One the sidecar can't be asked about now waits for the next minute.
   def self.settle_lost
     running.where(updated_at: ...ASK_AFTER.ago).find_each do |helper| # tenancy-ok: the recurring sweep covers every conversation
-      reason = helper.lost_because
-      next unless reason
-      helper.receive(state: "failed", reason: reason, calls: helper.calls, count: helper.call_count)
-      next unless helper.failed? && helper.reason == reason # an end report came first
-      Rails.logger.info "Settled helper #{helper.id} (#{helper.call_id}) of conversation #{helper.conversation_id} as failed (#{reason})"
-    rescue DurableAssistants::PiDurable::Client::Error
-      next
+      PollingOutage.new("helper_settle/#{helper.id}").ride_out([ DurableAssistants::PiDurable::Client::Error ]) do
+        reason = helper.lost_because
+        next unless reason
+        helper.receive(state: "failed", reason: reason, calls: helper.calls, count: helper.call_count)
+        next unless helper.failed? && helper.reason == reason # an end report came first
+        Rails.logger.info "Settled helper #{helper.id} (#{helper.call_id}) of conversation #{helper.conversation_id} as failed (#{reason})"
+      end
     end
+  end
+
+  # Handed in again (HelperDeliveryJob), by the request id it always had, so never twice. A paused agent's waits for it.
+  def hand_in
+    return if conversation.agent.paused?
+    deliver
+    delivery_outage.recover
+  rescue StandardError => error
+    return delivery_outage.report(error, context: { helper_id: id, conversation_id: }) if finished_at <= REPORT_AFTER.ago
+    Rails.logger.warn "Helper #{id} not handed in: #{error.class.name}; trying again next minute"
   end
 
   # "quiet" when it has said nothing for too long, the sidecar told to stop it;
@@ -180,6 +196,8 @@ class Helper < ApplicationRecord
   end
 
   private
+    def delivery_outage = PollingOutage.new("helper_delivery/#{id}")
+
     # A background helper runs apart from its thread, so its thread's totals
     # never count it: what it used is recorded here, once, as it ends.
     def meter(usage)
@@ -215,6 +233,16 @@ class Helper < ApplicationRecord
         step.run.show
       else
         broadcast_replace_to conversation, target: "#{Invocation.dom_target(call_id)}_helper", partial: "helpers/helper", locals: { helper: self }
+        unless conversation.agent.workspace.self_serve?
+          broadcast_replace_to conversation, "helper_#{id}", target: ActionView::RecordIdentifier.dom_id(self, :thread),
+            partial: "conversations/helpers/thread", locals: { helper: self }
+          if saved_change_to_state? || previously_new_record?
+            Turbo::StreamsChannel.broadcast_replace_to(conversation.agent.workspace, :conversations,
+              target: ActionView::RecordIdentifier.dom_id(conversation, :helpers),
+              partial: "conversations/helper_list",
+              locals: { conversation: conversation, helpers: conversation.helpers.own.running.newest_first.to_a, current_helper: nil })
+          end
+        end
       end
       conversation.broadcast_status_line if saved_change_to_state? || previously_new_record?
     end

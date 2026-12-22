@@ -79,6 +79,90 @@ export function apply(patch, base = root) {
 
 const durable = 'node_modules/@earendil-works/pi-durable';
 const rawReturn = '                return view;\n            }),\n            now: () => {';
+
+// Until earendil-works/pi#12644 ships (https://github.com/earendil-works/pi/issues/12644),
+// then drop it: Durable asks for a summary in a request of its own, with another
+// system prompt, no tools, the thread flattened to text and no cache, so none of
+// it reads the cache the conversation wrote. An Anthropic model is asked instead
+// in the conversation's own request at the summary's tail, through the
+// generation's beforeRequest and beforeProviderRequest hooks, in its session
+// and cached as the conversation is, with one user message after it asking for
+// the summary; tool choice and thinking are the conversation's. Other providers
+// keep Durable's request. So does a thread with no room left for the prompt and
+// the summary (after an overflow), decided by size before any request: Durable's
+// request reads only the part before the cut. A reply with a tool call fails the
+// summary, which is never asked again the other way. test/cached-compaction.test.mjs.
+const cachedSummary = [
+  ['import { orderToolResults } from "./context.js";', 'import { agentHooks } from "./agent.js";\nimport { orderToolResults } from "./context.js";'],
+  ['            const now = runtime.now();\n            const messages = [\n', `            const now = runtime.now();
+            // Core's agent/patches.mjs, until earendil-works/pi#12644: an Anthropic model reads the conversation's cache.
+            // Decided by size before any request: a thread with no room left for the prompt and the summary takes Durable's.
+            const prompt = cachedSummaryPrompt(task.input.instructions, now);
+            const cached = model.api === "anthropic-messages" &&
+                (model.contextWindow <= 0 || estimateContext(view, [prompt]) + maxTokens <= model.contextWindow);
+            const messages = cached ? await cachedSummaryMessages(runtime, view, prompt, context) : [
+`],
+  ['            const { deferred: _deferred, ...forwarded } = streamOptions;\n            const options = {\n                ...forwarded,\n                cacheRetention: "none",\n', `            const { deferred: _deferred, ...forwarded } = streamOptions;
+            const options = {
+                ...forwarded,
+                ...(cached ? { onPayload: (payload) => providerPayload(runtime, model, payload, context) } : { cacheRetention: "none" }),
+`],
+  ['                const live = await tx.doc(LiveDoc, runtime.conversationId);\n                if (summary !== undefined)\n', `                const live = await tx.doc(LiveDoc, runtime.conversationId);
+                if (cached && message.content.some((content) => content.type === "toolCall"))
+                    return cachedSummaryFailed(live, runtime, new CachedSummaryError("tool_call", "Summarization failed: the model called a tool instead of writing the summary"));
+                if (summary !== undefined)
+`],
+  ['/** Place a summary supplied by a hook in its own commit. */', `/** A summary asked in the conversation's own request that failed (Core's agent/patches.mjs, earendil-works/pi#12644). */
+class CachedSummaryError extends Error {
+    constructor(reason, message) {
+        super(message);
+        this.name = "CachedSummaryError";
+        this.reason = reason;
+    }
+}
+const CACHED_SUMMARY_PROMPT = "Do not continue the conversation above, answer anything in it or call a tool.\\n\\n" + SUMMARIZATION_PROMPT;
+/**
+ * Each of the generation's own hooks named \`name\`, as its request runs them, so this request starts as the conversation's
+ * did. A hook that throws fails the summary rather than sending a request that differs from the conversation's.
+ */
+async function generationHooks(runtime, name, invoke, context) {
+    for (const { handlers } of agentHooks(await runtime.agent(context), "pi.generation")) {
+        if (typeof handlers[name] === "function")
+            await invoke(handlers[name].bind(handlers));
+    }
+}
+/** The summary prompt that follows the conversation's own request. */
+function cachedSummaryPrompt(instructions, now) {
+    const focus = instructions === undefined ? "" : "\\n\\nAdditional focus: " + instructions;
+    return { role: "user", content: [{ type: "text", text: CACHED_SUMMARY_PROMPT + focus }], timestamp: now };
+}
+/** The conversation's request at the summary's tail, as its \`beforeRequest\` hooks leave it, then the summary prompt. */
+async function cachedSummaryMessages(runtime, view, prompt, context) {
+    let messages = view.messages;
+    await generationHooks(runtime, "beforeRequest", async (hook) => {
+        const replaced = await hook({ messages }, runtime, context);
+        if (replaced !== undefined)
+            messages = replaced.messages;
+    }, context);
+    return [...messages, prompt];
+}
+/** The generation's \`beforeProviderRequest\` chain over the provider body. */
+async function providerPayload(runtime, model, payload, context) {
+    let current = payload;
+    await generationHooks(runtime, "beforeProviderRequest", async (hook) => {
+        const replaced = await hook({ model, payload: current }, runtime, context);
+        if (replaced !== undefined)
+            current = replaced.payload;
+    }, context);
+    return current;
+}
+/** Fail the compaction with \`error\`; nothing asks for the summary again. */
+function cachedSummaryFailed(live, runtime, error) {
+    failCompactionStatus(live, runtime.taskId, error.message);
+    return { status: "terminal", outcome: { status: "failed", error: { message: error.message, detail: { reason: error.reason } } } };
+}
+/** Place a summary supplied by a hook in its own commit. */`]
+];
 const versionBound = [
   ['harness', 'd609227fdad775947555702fa75acccdee5300978f0ecc172b9e08eb26c548b5', [
     ['            registry: options.registry,', '            registry: options.registry,\n            omitUserEntry: options.omitUserEntry,'],
@@ -114,8 +198,8 @@ export function projectUserEntries(view, omitUserEntry) {
 function emptyView() {`]
   ]],
   // Pin the callers too: a new request, retry or summary path must not bypass this seam.
-  ['generation', 'c47cbc7bedfb6e073dfee740acc7f3caceebdbc27ef714da0db3e13bb5c8134d', []],
-  ['compaction', 'b5cc2294787fdf3513f42a6398cb1d3575ded6c0cf8dd9104e7819a9a7aafaba', []]
+  ['generation', '3272bc1e20db12df9f68af2e268b1e08d10a80cf790c1347ba30e323d51454cc', []],
+  ['compaction', '5be53169f4a71ba9fce9aa9db171a48303839f875aca445b93780b14c7ff4375', cachedSummary]
  ];
 
 // Validate every source before writing any of them. An already installed patch
@@ -127,7 +211,7 @@ function pendingUserEntryProjection(base) {
     if (realpathSync(path) !== path || statSync(path).nlink !== 1) throw new Error('projection needs a private package copy');
     return path;
   };
-  if (JSON.parse(readFileSync(owned('package.json'), 'utf8')).version !== '1.6.1') throw new Error('projection requires pi-durable 1.6.1');
+  if (JSON.parse(readFileSync(owned('package.json'), 'utf8')).version !== '1.10.0') throw new Error('projection requires pi-durable 1.10.0');
   const writes = [];
   for (const [name, hash, replacements] of versionBound) {
     const path = owned(`dist/harness/${name}.js`);
@@ -173,16 +257,19 @@ function codexVoiceGuard(base) {
   const path = join(realpathSync(base), CODEX);
   const text = readFileSync(path, 'utf8');
   const original = text.replace(checkedCodexOptions, codexOptions).replace(checkedCodexSend, codexSend);
-  if (createHash('sha256').update(original).digest('hex') !== '2ad1b8b3f345b2c913fbc7ba16d1cc81e422f1a50e0db555793d14287895dbf4')
+  if (createHash('sha256').update(original).digest('hex') !== '8bcfc825f0304c77b2d13c6bbe4502987c75c3e88c53fc87fea07d8f2c6e71ce')
     throw new Error('Codex voice send has changed; review the actual send before enabling voice');
   return { path, text, patched: original.replace(codexOptions, checkedCodexOptions).replace(codexSend, checkedCodexSend) };
 }
 
-export function codexVoiceGuardInstalled(base = root) {
+export function codexVoiceGuardInstalled(base = root, logError = line => console.error(line)) {
   try {
     const { text, patched } = codexVoiceGuard(base);
     return text === patched;
-  } catch { return false; }
+  } catch (error) {
+    logError(`patches: codex voice guard check failed: ${error?.message ?? error}`);
+    return false;
+  }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

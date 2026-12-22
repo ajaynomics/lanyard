@@ -9,8 +9,8 @@ require_relative "../test_helpers/agent_test_helper"
 class ConnectGoogleLinkTest < ApplicationSystemTestCase
   include AgentTestHelper
 
-  GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly".freeze
-  EXPIRED = "This link has expired. Text Bari for a new one.".freeze
+  GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.modify".freeze
+  EXPIRED = "This link has expired. Ask Bari for a new one.".freeze
 
   setup do
     install_sidecar_settings
@@ -46,7 +46,7 @@ class ConnectGoogleLinkTest < ApplicationSystemTestCase
     end
   end
 
-  test "at 390, an expired link says only to text Bari for a new one" do
+  test "at 390, an expired link says only to ask Bari for a new one" do
     admitted do
       link = welcome_connect_path
       travel 30.days do
@@ -57,20 +57,21 @@ class ConnectGoogleLinkTest < ApplicationSystemTestCase
     end
   end
 
-  test "at 390, a used link says only to text Bari for a new one, and its old button starts OAuth for no one" do
+  test "at 390, a used link says only to ask Bari for a new one, and its old button starts OAuth for no one" do
     admitted do
       link = welcome_connect_path
       visit link
       assert_button "Connect Gmail"
 
-      # In another tab her sign-in goes through, and her Gmail connects as GoogleAccountStart#save_grant leaves it.
+      # In another tab her sign-in goes through, and her Gmail connects as GoogleAccountStart#save_grant leaves it
+      # from her link: the gallery's Gmail, turned on, with no search-only grant.
       within_window(open_new_window) do
         visit link
         at_googles_door { click_on "Connect Gmail" }
       end
       connector = GoogleAccountStart.sole.mcp_server
-      connector.update!(enabled: true, oauth_tokens: { "access_token" => "synthetic", "refresh_token" => "synthetic" },
-        gmail_grant: connector.gmail_grant.merge("granted_at" => Time.current.iso8601))
+      assert_nil connector.gmail_grant
+      connector.update!(enabled: true, oauth_tokens: { "access_token" => "synthetic", "refresh_token" => "synthetic" })
 
       starts = GoogleAccountStart.pluck(:id)
       at_googles_door(reached: false) { click_on "Connect Gmail" }
@@ -107,39 +108,39 @@ class ConnectGoogleLinkTest < ApplicationSystemTestCase
     end
   end
 
-  test "at 390, the page after the code has a Connect section below her card, with the same link as the email" do
+  test "at 390, the step after meeting her connects Gmail in one press, with the same link as the email" do
     post_code_connect_at(390, 844)
   end
 
-  test "at 1280, the page after the code has a Connect section below her card, with the same link as the email" do
+  test "at 1280, the step after meeting her connects Gmail in one press, with the same link as the email" do
     post_code_connect_at(1280, 800)
   end
 
   private
-    # Signed in as Robin, her cell confirmed: /setup ("Check your phone and your email.") offers what the email does.
+    # Signed in as Robin, her cell confirmed: /setup ("Check your email."), then its Gmail step, whose button is
+    # the email's link's own POST, so one press reaches Google (friction #3).
     def post_code_connect_at(width, height)
       page.current_window.resize_to(width, height)
       admitted do
         sign_in_via_ajent(subject: @user.oidc_sub, email: @user.email, name: @user.name)
         ApprovalPhone.create!(user: @user, agent: @agent, number: "6045550199", confirmed_at: Time.current)
         visit setup_path
-        assert_selector "h1", text: "Check your phone and your email."
+        assert_selector "h1", text: "Check your email."
+        assert_no_link "Connect Gmail"
+        click_on "Next"
 
         within "section", text: "connect your Gmail" do
-          assert_selector "h2", text: "Connect"
+          assert_selector "h1", text: "Connect your Gmail."
           assert_text "Optional: connect your Gmail so Bari can work your inbox."
-          link = find_link("Connect Gmail")[:href]
-          assert_match %r{\A/connect/google/[^/]+\z}, URI(link).path
+          assert_no_link "Connect Gmail"
+          action = find_button("Connect Gmail").ancestor("form")[:action]
+          assert_match %r{\A/connect/google/[^/]+\z}, URI(action).path
           assert_no_selector "a[href*='/conversations/']"
         end
-        card = page.evaluate_script("document.querySelector('.agent-directory__cards').getBoundingClientRect().bottom")
-        connect = page.evaluate_script("[...document.querySelectorAll('h2')].find(h => h.textContent.trim() == 'Connect').getBoundingClientRect().top")
-        assert_operator connect, :>=, card, "the section sits below her card"
         save_screenshot(Rails.root.join("tmp/screenshots/setup-connect-#{width}.png"))
 
-        click_on "Connect Gmail"
-        assert_button "Connect Gmail", count: 1
-        assert_text "Bari reads your mail and drafts replies for you to send."
+        google = at_googles_door { click_on "Connect Gmail" }
+        assert_includes Rack::Utils.parse_query(google.query)["scope"].to_s.split, GMAIL_SCOPE
       end
     end
 

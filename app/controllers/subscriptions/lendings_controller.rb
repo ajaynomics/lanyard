@@ -7,6 +7,7 @@ class Subscriptions::LendingsController < ApplicationController
 
   def create
     borrower.update!(install_sign_in: true)
+    borrower.is_a?(Agent) ? borrower.workspace.deliver_held_for_plan(borrower) : borrower.deliver_held_for_plan
     redirect_to subscriptions_path, status: :see_other, notice: "Lent the install’s Claude sign-in to #{borrower}."
   end
 

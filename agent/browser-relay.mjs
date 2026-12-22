@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { defineExtension, defineTool } from '@earendil-works/pi-durable';
 import { publicUrl, visitWebsite } from './browser.mjs';
 import { AGENT_RING, SSH_HOST, SSH_USER, hostKeyAlias, keyringFiles, validPort } from './ssh-computers.mjs';
+import { formatError } from './error-code.mjs';
 
 export const CONTRACT = 'kali-browser/1';
 const READY = '/opt/agent/ready.mjs';
@@ -114,10 +115,13 @@ const httpsOrigin = address => {
 };
 
 // targetFor(api, context) is what Rails grants the conversation now, or null.
-export function browserRelay(targetFor, { run }) {
+export function browserRelay(targetFor, { run, log = line => console.error(line) }) {
   // The page each conversation last opened here, which fill.mjs fills.
   const visited = new Map();
-  const target = (api, context) => targetFor(api, context).catch(() => null);
+  const target = (api, context) => targetFor(api, context).catch(error => {
+    log(`sidecar: browser relay target lookup failed: ${formatError(error)}`);
+    return null;
+  });
 
   const visit = defineTool({
     ...visitWebsite,
@@ -172,7 +176,10 @@ export function browserRelay(targetFor, { run }) {
     try {
       secret = await signIn({ actorId: call.actorId, workspaceId: call.workspaceId, conversationId: call.conversationId,
         taskId: call.taskId, callId: call.callId, screenCheck: SCREEN_CHECK }, context.abortSignal);
-    } catch { secret = null; }
+    } catch (error) {
+      log(`sidecar: browser relay sign-in redeem failed: ${formatError(error)}`);
+      secret = null;
+    }
     if (!Array.isArray(secret?.sites) || JSON.stringify(secret.sites) !== JSON.stringify(result.sites))
       return text('The saved sign-in could not be fetched, was already used, or its site changed. Ask to use it again.', true);
     if (typeof secret.password !== 'string' || !secret.password) return text('The saved sign-in has no password in the password manager.', true);
@@ -181,7 +188,10 @@ export function browserRelay(targetFor, { run }) {
       ...(secret.account ? { account: secret.account } : {}) };
     const ran = await run(relay, FILL, [], { AGENT_SIGN_IN: JSON.stringify(given) });
     let reply;
-    try { reply = ran && JSON.parse(ran.output.trim().split('\n').at(-1)); } catch { reply = null; }
+    try { reply = ran && JSON.parse(ran.output.trim().split('\n').at(-1)); } catch (error) {
+      log(`sidecar: browser relay fill reply parse failed: ${formatError(error)}`);
+      reply = null;
+    }
     if (!reply) return text('The browser did not answer, so it may not be filled. Open the sign-in page with visit_website, then ask again.', true);
     if (reply.ok !== true || !Array.isArray(reply.filled)) return text(String(reply.error ?? 'The page could not be filled.'), true);
     return text(`Filled the ${reply.filled.join(' and ')} for ${result.signIn ?? 'the saved sign-in'} on ${reply.url}. ` +

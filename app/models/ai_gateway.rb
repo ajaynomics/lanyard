@@ -21,6 +21,14 @@ module AiGateway
 
   def self.workspace_ids = DurableAssistants.config(:gateway, :workspace_ids, default: [])
 
+  def self.header
+    name = DurableAssistants.config(:gateway, :header, default: "apikey").to_s.strip.presence || "apikey"
+    unless name.match?(/\A[a-z0-9-]{1,64}\z/i) && !name.downcase.in?(%w[ x-api-key authorization ])
+      raise ArgumentError, "GATEWAY_HEADER must be a valid header name, never x-api-key or Authorization"
+    end
+    name
+  end
+
   def self.invited?(email)
     clients = Workspace.where(gateway_only: true).or(Workspace.where(id: workspace_ids)) # tenancy-ok: every client workspace, to find the one the person was invited to
     Workspace::Invitation.approved.exists?(email: email.to_s.downcase, workspace: clients) # tenancy-ok: the invitations to the email the person just verified

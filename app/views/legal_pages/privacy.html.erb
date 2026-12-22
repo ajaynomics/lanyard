@@ -1,0 +1,9 @@
+<% content_for :title, "Privacy" %>
+<% content_for :head, stylesheet_link_tag("sign_in") %>
+<%# The install's approved text, word for word, kept as markdown in its APP__LEGAL_DIR/privacy.md (LegalText). -%>
+
+<% content_for :signed_out_header, render("header") %>
+
+<article class="page legal">
+  <%= legal_page("privacy.md") %>
+</article>

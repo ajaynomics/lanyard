@@ -6,9 +6,10 @@ module Workspaces
   # (`secret` is a filtered parameter). For anyone else it is not found.
   # One agent's own are on its page the same way (Agents::CredentialsController).
   class CredentialsController < ApplicationController
-    # What a person can paste: a Claude sign-in (`claude setup-token`) or a
-    # Claude API key. An OpenAI key waits until a real OpenAI call is proven.
-    OFFERED = %w[ claude_sub anthropic_key ].freeze
+    # What a person can paste: a Claude sign-in (`claude setup-token`), a
+    # Claude API key, or an AI gateway's address and key. An OpenAI key waits
+    # until a real OpenAI call is proven.
+    OFFERED = %w[ claude_sub anthropic_key gateway ].freeze
 
     layout "settings"
 
@@ -19,22 +20,34 @@ module Workspaces
       @credential = Credential.new(kind: OFFERED.first)
     end
 
-    # One of each kind: a second replaces the first.
+    # One of each kind: a second replaces the first, as a new row, so the
+    # kind saved last runs a model more than one suits (Credential.thinking).
+    # A refused one replaces nothing: the old row is removed only in the same
+    # transaction that saves the new one.
     def create
-      fields = params.expect(credential: %i[ kind secret ])
+      fields = params.expect(credential: %i[ kind secret base_url ])
       kind = fields[:kind].presence_in(OFFERED)
-      @credential = (@owner.credentials.find_by(kind: kind) if kind) || @owner.credentials.new(kind: kind)
-      if @credential.update(name: Credential.named(kind).to_s, secret: { "key" => fields[:secret].to_s.strip })
+      @credential = @owner.credentials.new(kind: kind, name: Credential.named(kind).to_s, secret: secret_from(fields, kind))
+      if replace(@credential)
+        @credential.refresh_gateway_models! if @credential.gateway?
         redirect_to [ @owner, :credentials ], status: :see_other, notice: saved(@credential)
       else
         render :index, status: :unprocessable_entity
       end
     end
 
+    def refresh
+      credential = @owner.credentials.find(params[:id])
+      raise ActiveRecord::RecordNotFound unless credential.gateway?
+      credential.refresh_gateway_models!
+      notice = credential.gateway_models_fetched? ? "Refreshed models from your gateway." : "Couldn’t refresh models from your gateway; using the default models."
+      redirect_to [ @owner, :credentials ], status: :see_other, notice: notice
+    end
+
     def destroy
       credential = @owner.credentials.find(params[:id])
       credential.destroy!
-      redirect_to [ @owner, :credentials ], status: :see_other, notice: "Removed your #{credential.name}."
+      redirect_to [ @owner, :credentials ], status: :see_other, notice: "Removed your #{credential.phrase}."
     end
 
     private
@@ -42,6 +55,18 @@ module Workspaces
         @owner = @workspace = Current.user.owned_workspaces.find(params[:workspace_id])
       end
 
-      def saved(credential) = "Saved. Your assistants use your #{credential.name} from their next message."
+      def replace(credential)
+        Credential.transaction do
+          @owner.credentials.where(kind: credential.kind).destroy_all if credential.kind
+          credential.save || raise(ActiveRecord::Rollback)
+        end
+      end
+
+      # A gateway's address is sealed with its key; no other kind has one.
+      def secret_from(fields, kind)
+        { "key" => fields[:secret].to_s.strip, "base_url" => (fields[:base_url].to_s.strip if kind == "gateway") }.compact
+      end
+
+      def saved(credential) = credential.saved
   end
 end

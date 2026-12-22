@@ -56,6 +56,31 @@ class CardHomeConnectorsTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # She pressed Connect Gmail in setup and left Google's page. Her link makes a Gmail on her
+  # thread, off until she signs in (Agent::GmailConnect), which the card doesn't list; it took Gmail off the offer too, so
+  # the chip went. Unfinished, it still says Gmail not connected, to where she connects it; once signed in, it doesn't.
+  test "in a self-serve workspace, a Gmail on her thread she never finished signing in to still shows Gmail not connected" do
+    with_google do
+      sign_in_via_ajent
+      workspace.update!(self_serve: true)
+      unfinished = starter.conversation.mcp_servers.create!(**McpServer.gallery_attributes(:gmail), user: person, name: "gmail", enabled: false)
+
+      get root_path
+      assert_select "##{dom_id(starter, :home)} .home-card__chips" do
+        assert_select "a[href=?][data-connected=false]", workspace_connectors_path(workspace), text: "Gmail not connected"
+      end
+
+      unfinished.update_columns(enabled: true, oauth_tokens: { "access_token" => "made-up" })
+      get root_path
+      assert_select "##{dom_id(starter, :home)} .home-card__chips a", text: "Gmail not connected", count: 0
+
+      # One for every agent, never signed in, still holds the name: the card lists it, to its own page.
+      unfinished.destroy!
+      workspace.mcp_servers.create!(**McpServer.gallery_attributes(:gmail), user: person, name: "gmail")
+      assert_not_includes Conversation::Opening.new(starter).connect_offer.to_h.keys, :gmail
+    end
+  end
+
   private
     def person = User.find_by!(oidc_sub: "42") # tenancy-ok: test reads the person it signed in
 

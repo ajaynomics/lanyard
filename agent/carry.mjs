@@ -17,23 +17,38 @@ import { ApiError } from './state.mjs';
 
 export const CARRIED = 'app.carried';
 
-export function carrier({ storePath, models, context }) {
+export function carrier({ storePath, models, context, logError = line => console.error(line) }) {
   // The storage folder the sidecar's store lives in (storage/agent/durable.sqlite).
   const root = dirname(dirname(storePath));
   const opened = new Map();
+  const dropFolder = async (folder, why) => {
+    if (!folder) return;
+    try { await rm(folder, { recursive: true, force: true }); }
+    catch (error) { logError(`carry: temp folder cleanup failed (${why}): ${error?.message ?? error}`); }
+  };
 
   async function open(store) {
     let path;
     try { path = await realpath(store); } catch { throw new ApiError(422, 'invalid_carry'); }
     const within = await realpath(root);
     if (!path.startsWith(within + sep) || !(await stat(path)).isFile()) throw new ApiError(422, 'invalid_carry');
-    if (!opened.has(path)) opened.set(path, (async () => {
-      const folder = await mkdtemp(join(tmpdir(), 'carry-'));
-      await copyFile(path, join(folder, 'store.sqlite'));
-      const harness = await Harness.open(await openNodeSqliteStorage(join(folder, 'store.sqlite')), { models, registry: createRegistry() },
-        context, { readOnly: true });
-      return { harness, folder };
-    })());
+    if (!opened.has(path)) {
+      let pending;
+      pending = (async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'carry-'));
+        try {
+          await copyFile(path, join(folder, 'store.sqlite'));
+          const harness = await Harness.open(await openNodeSqliteStorage(join(folder, 'store.sqlite')), { models, registry: createRegistry() },
+            context, { readOnly: true });
+          return { harness, folder };
+        } catch (error) {
+          if (opened.get(path) === pending) opened.delete(path);
+          await dropFolder(folder, 'open failed');
+          throw error;
+        }
+      })();
+      opened.set(path, pending);
+    }
     return (await opened.get(path)).harness;
   }
 
@@ -53,12 +68,23 @@ export function carrier({ storePath, models, context }) {
       return view.messages.filter(message => message.role !== 'system');
     },
     async close() {
-      for (const pending of opened.values()) {
-        const { harness, folder } = await pending.catch(() => ({}));
-        await harness?.close(context).catch(() => {});
-        if (folder) await rm(folder, { recursive: true, force: true });
-      }
+      const pendingStores = [...opened.entries()];
       opened.clear();
+      for (const [path, pending] of pendingStores) {
+        let openedStore;
+        try {
+          openedStore = await pending;
+        } catch (error) {
+          logError(`carry close: store open failed (${path}): ${error?.message ?? error}`);
+          continue;
+        }
+        try {
+          await openedStore.harness?.close(context);
+        } catch (error) {
+          logError(`carry close: harness close failed (${path}): ${error?.message ?? error}`);
+        }
+        await dropFolder(openedStore.folder, path);
+      }
     }
   };
 }

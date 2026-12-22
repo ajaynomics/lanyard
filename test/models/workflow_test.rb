@@ -46,7 +46,10 @@ class WorkflowTest < ActiveSupport::TestCase
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 202, body: { id: 1, status: "queued" }.to_json)
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/12/entries}).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
     run = @conversation.workflows.create!(name: "Hotels", kind: "pipeline", steps: [ { "task" => "One." }, { "task" => "Two." } ]).start(call_id: "toolu_w")
-    perform_enqueued_jobs { run.advance }
+    report = assert_error_reported(RuntimeError) { perform_enqueued_jobs { run.advance } }
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::PiDurable::Client::Error"
+    assert_equal({ workflow_step_id: run.steps.first.id, workflow_run_id: run.id }, report.context.except(:rails, :controller, :job))
     assert_equal [ "failed", "it couldn't start (conversation_not_started)" ], [ run.steps.first.state, run.steps.first.reason ]
     assert_equal %w[ failed skipped ], run.steps.reload.map(&:state)
     assert_predicate run.reload, :failed?
@@ -73,7 +76,7 @@ class WorkflowTest < ActiveSupport::TestCase
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/helpers").to_return { |request|
       Workflow::Step.where(id: step.id).update_all(started_at: Time.current) # tenancy-ok: the other job, which got there first
       { status: 429, body: { error: "helpers_busy" }.to_json } }
-    assert_equal false, step.start
+    assert_no_error_reported { assert_equal false, step.start }
     assert_predicate step.reload, :running?
     assert step.started_at
   end
@@ -131,6 +134,45 @@ class WorkflowTest < ActiveSupport::TestCase
     assert_equal "\n\n<workflows_cancelled>\nThe person cancelled the workflow “Hotels”. No step had finished.\n</workflows_cancelled>", note
     message = @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "user", content: "Hi#{note}")
     assert_equal "Hi", message.content
+  end
+
+  test "pipeline?, done_count, quoted_name, ended?, and startable? reflect workflow and step states" do
+    fan_out = @conversation.workflows.create!(name: "  Hotels\n  in   Lisbon  ", kind: "fan_out",
+      steps: [ { "task" => "One." }, { "task" => "Two." }, { "task" => "Three." } ])
+    pipeline = @conversation.workflows.create!(name: "Review", kind: "pipeline", steps: [ { "task" => "One." } ])
+
+    assert_not fan_out.pipeline?
+    assert_predicate pipeline, :pipeline?
+
+    run = fan_out.start(call_id: "toolu_states")
+    assert_equal "“Hotels in Lisbon”", run.quoted_name
+    long_run = @conversation.workflows.build(name: "a" * 105, kind: "fan_out").runs.build
+    assert_equal "“#{"a" * 97}...”", long_run.quoted_name
+
+    first, second, third = run.steps.to_a
+    assert_equal 0, run.done_count
+    first.update!(state: "done", started_at: Time.current, finished_at: Time.current)
+    second.update!(state: "failed", started_at: Time.current, finished_at: Time.current)
+    assert_equal 1, run.reload.done_count
+    third.update!(state: "done", started_at: Time.current, finished_at: Time.current)
+    assert_equal 2, run.reload.done_count
+
+    Workflow::Step::ENDED.each do |state|
+      step = run.steps.build(position: 9, task: "Check.", state: state)
+      assert_predicate step, :ended?, "#{state} should be ended"
+      assert_not step.startable?, "#{state} should not be startable"
+    end
+
+    pending_step = run.steps.build(position: 9, task: "Check.", state: "pending")
+    unconfirmed_running = run.steps.build(position: 9, task: "Check.", state: "running", started_at: nil)
+    confirmed_running = run.steps.build(position: 9, task: "Check.", state: "running", started_at: Time.current)
+
+    assert_not pending_step.ended?
+    assert_predicate pending_step, :startable?
+    assert_not unconfirmed_running.ended?
+    assert_predicate unconfirmed_running, :startable?
+    assert_not confirmed_running.ended?
+    assert_not confirmed_running.startable?
   end
 
   private

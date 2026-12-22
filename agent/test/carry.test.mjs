@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, readFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Harness } from '@earendil-works/pi-durable';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
+import { carrier } from '../carry.mjs';
 import { createRuntime } from '../runtime.mjs';
 import { definition } from './rails-stand-in.mjs';
 import { scriptedProvider, fauxAssistantMessage as message } from './scripted-provider.mjs';
@@ -67,4 +69,75 @@ test('a carry names a store in this storage folder and a thread it holds', async
   await assert.rejects(runtime.create({ ...scope, requestId: 'b', carry: { store: join(root, 'import', 'none.sqlite'), conversationId: from } }), /invalid_carry/);
   await assert.rejects(runtime.create({ ...scope, requestId: 'c', carry: { store, conversationId: 999999 } }), /invalid_carry/);
   await assert.rejects(runtime.create({ ...scope, requestId: 'd', carry: { store } }), /invalid_carry/);
+});
+
+test('carrier cleans temp folder, evicts cache, and logs open failures without silent catch', async t => {
+  const root = await privateDir('omakase-carry-');
+  const tmp = join(root, 'tmp');
+  await mkdir(tmp);
+  const prevTmp = process.env.TMPDIR;
+  process.env.TMPDIR = tmp;
+  t.after(() => { if (prevTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = prevTmp; });
+
+  const { store, from } = await otherInstall(root);
+  const corrupt = join(root, 'import', 'corrupt.sqlite');
+  await writeFile(corrupt, 'not a sqlite database');
+  const logged = [];
+  const carried = carrier({ storePath: join(root, 'agent', 'durable.sqlite'), models: scriptedProvider([]).models, context: ctx, logError: line => logged.push(line) });
+  t.after(() => carried.close());
+
+  await assert.rejects(carried.messages({ store: corrupt, conversationId: 1 }));
+  assert.deepEqual(await readdir(tmp), [], 'failed carry open must not leak temp folder');
+
+  // Replacing the corrupt store at the same path must succeed (failed open must not stay cached).
+  await copyFile(store, corrupt);
+  const recovered = await carried.messages({ store: corrupt, conversationId: from });
+  assert.equal(recovered.length, 2);
+
+  // An open failure still pending when close() runs must log via logError instead of swallowing.
+  await carried.close();
+  const inflightCorrupt = join(root, 'import', 'inflight-corrupt.sqlite');
+  await copyFile(store, inflightCorrupt);
+  let markEntered, rejectOpen;
+  const entered = new Promise(resolve => { markEntered = resolve; });
+  const origOpen = Harness.open.bind(Harness);
+  t.mock.method(Harness, 'open', async (storage, ...rest) => {
+    markEntered();
+    try { await new Promise((_, reject) => { rejectOpen = reject; }); }
+    finally { await storage.close?.(ctx).catch(() => {}); }
+    return origOpen(storage, ...rest);
+  });
+  const inflight = carried.messages({ store: inflightCorrupt, conversationId: 1 });
+  inflight.catch(() => {});
+  await entered;
+  const closing = carried.close();
+  rejectOpen(new Error('inflight open failed'));
+  await closing;
+  assert.ok(logged.some(line => /carry close:.*inflight open failed/.test(line)), `expected open error log on close, got: ${logged.join('; ')}`);
+  assert.deepEqual(await readdir(tmp), [], 'close must leave no temp folder behind');
+});
+
+test('carrier.close logs harness.close failures through logError and still removes temp folder', async t => {
+  const root = await privateDir('omakase-carry-');
+  const tmp = join(root, 'tmp');
+  await mkdir(tmp);
+  const prevTmp = process.env.TMPDIR;
+  process.env.TMPDIR = tmp;
+  t.after(() => { if (prevTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = prevTmp; });
+
+  const { store, from } = await otherInstall(root);
+  const origOpen = Harness.open.bind(Harness);
+  t.mock.method(Harness, 'open', async (...args) => {
+    const h = await origOpen(...args);
+    t.mock.method(h, 'close', async () => { throw new Error('sqlite close busy'); });
+    return h;
+  });
+
+  const logged = [];
+  const carried = carrier({ storePath: join(root, 'agent', 'durable.sqlite'), models: scriptedProvider([]).models, context: ctx, logError: line => logged.push(line) });
+  await carried.messages({ store, conversationId: from });
+  await carried.close();
+
+  assert.ok(logged.some(line => /carry close:.*sqlite close busy/.test(line)), `expected harness.close error log, got: ${logged.join('; ')}`);
+  assert.deepEqual(await readdir(tmp), [], 'temp folder must still be removed after harness.close error');
 });

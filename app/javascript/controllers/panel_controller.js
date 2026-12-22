@@ -6,6 +6,11 @@ import { Controller } from "@hotwired/stimulus"
 export default class extends Controller {
   static targets = ["dialog"]
 
+  disconnect() {
+    clearTimeout(this.closeTimer)
+    clearTimeout(this.swipeTimer)
+  }
+
   // Focus on the open agent, not the search box, which would raise a phone's keyboard.
   open() {
     const dialog = this.dialogTarget
@@ -32,8 +37,8 @@ export default class extends Controller {
     delete dialog.dataset.shown
     dialog.style.translate = ""
     getComputedStyle(dialog).translate
-    await Promise.race([Promise.allSettled(dialog.getAnimations().map(it => it.finished)), new Promise(done => setTimeout(done, 300))])
-    if (!("shown" in dialog.dataset)) dialog.close()
+    await Promise.race([Promise.allSettled(dialog.getAnimations().map(it => it.finished)), new Promise(done => { this.closeTimer = setTimeout(done, 300) })])
+    if (this.element.isConnected && !("shown" in dialog.dataset) && dialog.open) dialog.close()
   }
 
   closeNow(event) {
@@ -68,6 +73,6 @@ export default class extends Controller {
     this.swipe = null
     delete this.dialogTarget.dataset.dragging
     far ? this.close() : (this.dialogTarget.style.translate = "")
-    setTimeout(() => (this.swiped = false))
+    this.swipeTimer = setTimeout(() => (this.swiped = false))
   }
 }

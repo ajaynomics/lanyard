@@ -90,14 +90,8 @@ class BackupTest < ActiveSupport::TestCase
   # only in the -wal while a connection holds the database open.
   test "a write that is still only in the live -wal is in the snapshot" do
     live = File.join(@storage, "production.sqlite3")
-    holder = IO.popen([ "sqlite3", live ], "r+")
-    holder.puts "PRAGMA journal_mode=WAL;"
-    holder.puts "INSERT INTO things (name) VALUES ('uncheckpointed');"
-    holder.puts "SELECT 'ready';"
-    holder.flush
-    while (line = holder.gets)
-      break if line.strip == "ready"
-    end
+    holder = SQLite3::Database.new(live)
+    holder.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO things (name) VALUES ('uncheckpointed')")
     assert File.size?("#{live}-wal"), "the write was checkpointed; this test would prove nothing"
     assert_equal "2", sqlite_main_file_only(live), "a plain copy of the file would lose the write"
 
@@ -125,6 +119,29 @@ class BackupTest < ActiveSupport::TestCase
       "the restored copy answers the same query the live database does"
     assert_equal before, Digest::SHA256.file(File.join(snapshot, "production.sqlite3")).hexdigest,
       "restore opened the snapshot in place instead of a copy"
+  end
+
+  # The commands themselves, read from ops/backup/README.md. SQLite applies a -wal left beside a database to whatever
+  # file is there, so a copy put over the old one alone would take in the writes it was meant to undo.
+  test "the steps to put a backup live bring it back, though the app left its last writes in a -wal" do
+    assert_predicate run_backup.last, :success?
+    restored = File.join(@sandbox, "restored")
+    assert_predicate run_restore(File.join(@stage, "backups"), restored).last, :success?
+    File.delete(File.join(@storage, "up", "10", UPLOAD))
+    stores = { "production.sqlite3" => "things", "agent/durable.sqlite" => "conversations" }
+    stores.each do |name, table|
+      leave_in_wal File.join(@storage, name), "DELETE FROM #{table}"
+      assert_equal "0", sqlite_copy(File.join(@storage, name), "SELECT count(*) FROM #{table}"), "the -wal holds no write; this test would prove nothing"
+    end
+
+    steps = Rails.root.join("ops/backup/README.md").read[/^### Putting a backup live$.*?^((?: {7}[^\n]*\n)+)/m, 1].to_s
+    out, status = Open3.capture2e({ "STORAGE" => @storage, "RESTORED" => restored }, "bash", "-ec", steps)
+
+    assert_predicate status, :success?, out
+    assert_equal "2", sqlite(File.join(@storage, "production.sqlite3"), "SELECT count(*) FROM things")
+    assert_equal "1", sqlite(File.join(@storage, "agent", "durable.sqlite"), "SELECT count(*) FROM conversations")
+    assert_equal "uploaded words", File.read(File.join(@storage, "up", "10", UPLOAD))
+    assert_equal "0", sqlite(File.join(@storage, "before-restore", "production.sqlite3"), "SELECT count(*) FROM things"), "the old database is kept, with its last writes"
   end
 
   test "restore without a scratch argument cleans up after itself" do
@@ -242,14 +259,15 @@ class BackupTest < ActiveSupport::TestCase
     assert_match(/^Environment=BACKUP_STAGE_DIR=\//, Rails.root.join("ops/backup/systemd/durable_assistants-backup.service").read)
   end
 
-  test "BACKUP_SERVICE names the containers an install's deployment runs as" do
+  test "BACKUP_SERVICE names the container an install's deployment runs as" do
     _out, stderr, status = run_backup("BACKUP_SERVICE" => "myapp")
 
     assert_predicate status, :success?, stderr
-    assert_equal [ "stop myapp-agent-production-abc123", "start myapp-agent-production-abc123" ], docker_log
+    assert_equal [ "ps myapp-web" ], docker_log.grep(/\Aps /)
+    assert_includes docker_log, "exec myapp-web-production-abc123"
   end
 
-  test "the sidecar is stopped for a consistent store snapshot and started again" do
+  test "the sidecar keeps running while its store is snapshotted, before the databases" do
     _out, stderr, status = run_backup
 
     assert_predicate status, :success?, stderr
@@ -258,38 +276,26 @@ class BackupTest < ActiveSupport::TestCase
     assert_equal "1", sqlite(staged, "SELECT count(*) FROM conversations")
     manifest = JSON.parse(File.read("#{staged}.manifest.json"))
     assert_equal Digest::SHA256.file(staged).hexdigest, manifest.fetch("sha256")
-    assert_equal [ "stop #{AGENT}", "start #{AGENT}" ], docker_log
+    assert_equal [ "ps durable_assistants-web" ], docker_log.grep(/\Aps /), "no agent container is looked for"
+    assert_empty docker_log.grep(/\A(stop|start)\b/), "no container is stopped or started: #{docker_log.inspect}"
+    assert docker_log.all? { it.start_with?("ps ", "exec ", "cp ") }, "unexpected docker command: #{docker_log.inspect}"
+    snapshotted = File.readlines(File.join(@sandbox, "backup.log")).filter_map { it[/ (\S+) snapshot OK$/, 1] }
+    assert_equal [ "agent-durable.sqlite", *DATABASES.map { "#{it}.sqlite3" } ], snapshotted,
+      "the Rails databases are taken after the store, so a restored Rails is never older than it"
     assert_empty tar_members(File.join(@stage, "backups", "storage.tar")).grep(%r{\A\./agent/.*\.(sqlite|sock)}),
       "the live agent store travels as its snapshot, never inside the tarball"
   end
 
-  test "the sidecar is started again when its snapshot fails, and nothing is published" do
+  test "a failed store snapshot publishes nothing" do
     File.binwrite(File.join(@storage, "agent", "durable.sqlite"), "not a database" * 100)
 
     _out, stderr, status = run_backup
 
     assert_not status.success?
     assert_match(/agent store snapshot failed/, stderr)
-    assert_equal [ "stop #{AGENT}", "start #{AGENT}" ], docker_log
-    assert_not File.exist?(File.join(@stage, "LAST_STAGED_AT"))
-  end
-
-  test "a sidecar that does not start again fails the run, though the backup is published" do
-    _out, stderr, status = run_backup("FAKE_DOCKER_START_FAILS" => "1")
-
-    assert_not status.success?, "the monitor would push up while the agent stays down"
-    assert_match(/did not start again/, stderr)
-    assert File.exist?(File.join(@stage, "LAST_STAGED_AT")), "the snapshots were good; they are still published"
-  end
-
-  test "no running sidecar, or one that will not stop, is a failure" do
-    _out, stderr, status = run_backup("FAKE_DOCKER_NO_AGENT" => "1")
-    assert_not status.success?
-    assert_match(/no running \S+-agent container/, stderr)
-
-    _out, stderr, status = run_backup("FAKE_DOCKER_STOP_FAILS" => "1")
-    assert_not status.success?
-    assert_match(/could not stop the sidecar/, stderr)
+    assert_equal [ "ps durable_assistants-web" ], docker_log.grep(/\Aps /)
+    assert_empty docker_log.grep(/\A(stop|start)\b/), "no container is stopped or started: #{docker_log.inspect}"
+    assert docker_log.all? { it.start_with?("ps ", "exec ", "cp ") }, "unexpected docker command: #{docker_log.inspect}"
     assert_not File.exist?(File.join(@stage, "LAST_STAGED_AT"))
   end
 
@@ -312,7 +318,6 @@ class BackupTest < ActiveSupport::TestCase
   end
 
   private
-    AGENT = "durable_assistants-agent-production-abc123".freeze
 
     # A sidecar store with one table and row; the snapshot copies it with
     # the app's own bin/agent-store (node:sqlite), as production does.
@@ -320,6 +325,24 @@ class BackupTest < ActiveSupport::TestCase
       FileUtils.mkdir_p(File.join(@storage, "agent"))
       sqlite(File.join(@storage, "agent", "durable.sqlite"),
         "PRAGMA journal_mode=WAL; CREATE TABLE conversations (id integer PRIMARY KEY); INSERT INTO conversations VALUES (1)")
+    end
+
+    # A committed write still only in the -wal, as an app that was killed leaves it: closing would fold it in.
+    def leave_in_wal(path, statement)
+      holder = SQLite3::Database.new(path)
+      holder.execute_batch("PRAGMA journal_mode=WAL; #{statement}")
+      %w[ -wal -shm ].each { FileUtils.cp("#{path}#{it}", "#{path}#{it}.kept") }
+      FileUtils.cp(path, "#{path}.kept")
+      holder.close
+      [ "", "-wal", "-shm" ].each { FileUtils.mv("#{path}#{it}.kept", "#{path}#{it}") }
+    end
+
+    # Read from a copy, so that looking doesn't fold the -wal in either.
+    def sqlite_copy(path, sql)
+      Dir.mktmpdir do |directory|
+        [ "", "-wal" ].each { FileUtils.cp("#{path}#{it}", File.join(directory, "copy#{it}")) }
+        sqlite(File.join(directory, "copy"), sql)
+      end
     end
 
     def docker_log
@@ -354,9 +377,10 @@ class BackupTest < ActiveSupport::TestCase
     end
 
     def sqlite(path, sql)
-      out, err, status = Open3.capture3("sqlite3", path, sql)
-      assert_predicate status, :success?, err
-      out.strip
+      db = SQLite3::Database.new(path)
+      sql.include?(";") ? db.execute_batch(sql) : db.get_first_value(sql).to_s
+    ensure
+      db&.close
     end
 
     def run_backup(extra = {})
@@ -384,25 +408,23 @@ class BackupTest < ActiveSupport::TestCase
           ps)
             # One running container, named as Kamal names it, for the filter asked.
             filter=$(printf '%s\n' "$@" | sed -n 's/^name=\^//p')
+            echo "ps $filter" >>"$FAKE_STORAGE/../docker.log"
             case "$filter" in
-              *-agent) [ -n "${FAKE_DOCKER_NO_AGENT:-}" ] || echo "$filter-production-abc123" ;;
               *) [ -n "${FAKE_DOCKER_NO_CONTAINER:-}" ] || echo "$filter-production-abc123" ;;
             esac
             ;;
           exec)
+            echo "exec $2" >>"$FAKE_STORAGE/../docker.log"
             shift 2
             for argument in "$@"; do set -- "$@" "$(remap "$argument")"; shift; done
             exec "$@"
             ;;
           cp)
+            echo "cp $2 $3" >>"$FAKE_STORAGE/../docker.log"
             cp -- "$(remap "${2#*:}")" "$3"
             ;;
-          stop|start)
-            echo "$1 $2" >>"$FAKE_STORAGE/../docker.log"
-            [ "$1" != stop ] || [ -z "${FAKE_DOCKER_STOP_FAILS:-}" ] || exit 1
-            [ "$1" != start ] || [ -z "${FAKE_DOCKER_START_FAILS:-}" ] || exit 1
-            ;;
           *)
+            echo "$*" >>"$FAKE_STORAGE/../docker.log"
             echo "unexpected docker $*" >&2
             exit 99
             ;;

@@ -114,6 +114,31 @@ class Conversations::MessagesControllerTest < ActionDispatch::IntegrationTest
     assert_equal 0, queries_in { cards.each(&:outside_texter) }
   end
 
+  # A self-serve owner's failed tries look for a retry later in their turn (Invocation#retried_after?): the page
+  # finds those for all of its cards at once, not once a card, and with none failed, not at all.
+  test "a page's failed cards find whether they were made again with no query of their own" do
+    @agent.workspace.update!(self_serve: true)
+    calls = 7.times.map { |n| { "id" => "toolu_r#{n}", "name" => "add_routine", "arguments" => {} } }
+    @conversation.messages.create!(entry_key: "retries", entry_id: 1, role: "assistant", tool_calls: calls)
+    went = ->(call, prompt) { @conversation.invocations.create!(task_id: "retries", call_id: call["id"], tool_name: "add_routine",
+      digest: call["id"], arguments: { "at" => "2027-03-10T14:10", "prompt" => prompt }, state: "succeeded", result: {}) }
+    went.(calls.first, "Stretch 1") # before the failed "Stretch 1": no retry of it
+    assert_no_queries_match(/"invocations"\."state" = /) { Conversation::Page.new(@conversation.reload).invocations }
+
+    passed = "2027-03-10T14:09 has already passed: it is now 2027-03-10 14:09 in your time zone. Give a time in the future."
+    calls[1, 5].each_with_index do |call, n|
+      @conversation.invocations.create!(task_id: "retries", call_id: call["id"], tool_name: "add_routine", digest: call["id"],
+        arguments: { "at" => "2027-03-10T14:0#{n}", "prompt" => "Stretch #{n}" }, state: "failed", error: passed)
+    end
+    went.(calls.last, "Stretch 0")
+    failed = Conversation::Page.new(@conversation.reload).invocations.values.select(&:failed?).sort_by(&:id)
+    assert_equal 5, failed.size
+
+    retried = nil
+    assert_equal 0, queries_in { retried = failed.map(&:retried_after?) }
+    assert_equal [ true, false, false, false, false ], retried
+  end
+
   test "another person's thread is not found" do
     theirs = create_conversation(create_user(name: "Mallory").agents.sole, durable_id: "99")
     get conversation_messages_path(theirs, before: 10)

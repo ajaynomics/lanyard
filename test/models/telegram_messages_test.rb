@@ -27,6 +27,7 @@ class TelegramMessagesTest < ActionDispatch::IntegrationTest
     @agent = name_agent(@alice.agents.sole, "Rowan")
     @conversation = create_conversation(@agent)
     @bot = @agent.create_telegram_bot!(vault_entry: "Rowan bot", username: "rowan_example_bot")
+    stub_request(:post, "#{API}/getMe").to_return(body: { ok: true, result: { id: 123456789, is_bot: true, first_name: "Rowan", username: "rowan_example_bot" } }.to_json)
     @submissions = []
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
       @submissions << JSON.parse(request.body)

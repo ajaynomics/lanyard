@@ -43,7 +43,7 @@ module DurableAssistants
     def self.get(url, limit:, accept: nil, redirects: REDIRECTS)
       uri = URI(url)
       request = Net::HTTP::Get.new(uri, { "User-Agent" => "durable-assistants", "Accept" => accept }.compact)
-      Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) do |http|
+      Net::HTTP.start(uri.host, uri.port, nil, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) do |http|
         http.request(request) do |response|
           case response
           when Net::HTTPSuccess then return read(response, limit)

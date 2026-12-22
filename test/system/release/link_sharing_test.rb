@@ -2,12 +2,14 @@ require "application_system_test_case"
 require_relative "../../test_helpers/agent_test_helper"
 
 # "My assistant sends me a link, to connect my Gmail or to see her
-# screen. I open it and land where it says. Someone who isn't me, signed in
-# or not, is plainly refused. An old or tampered link is refused."
+# screen. I open it and land where it says. An old or tampered link is refused."
 #
-# The approved words for someone signed in who isn't the owner, and a check:
-# once they sign out and the owner signs in, the same link still works,
-# within its 3 days (connect) or 10 minutes (screen).
+# Her Gmail link opens with no sign-in to the app, for anyone who has it
+# (Agent::GmailConnect): the Google start it issues is for her owner's own
+# address, and another account connects nothing (google_link_connects_thread_test).
+# Her screen link asks for a sign-in, and someone signed in who isn't the
+# owner gets the approved words; once they sign out and the owner signs in,
+# the same link still works, within its 10 minutes.
 #
 # Robin is a self-serve owner; Juniper is her assistant; Sam is someone else,
 # with a workspace of his own. Juniper's links come from her own calls, as the
@@ -21,6 +23,8 @@ class LinkSharingTest < ApplicationSystemTestCase
   OWNER_ONLY = "This link is for the assistant’s owner".freeze
   SIGNED_IN_AS = "You’re signed in as #{SAM_EMAIL}. To use it, sign out and sign in as the owner, or ask the owner to open it.".freeze
   EXPIRED = "This link has expired".freeze
+  CONNECT_GMAIL = "Connect your Gmail".freeze
+  LINK_EXPIRED = "Link expired".freeze
   NOT_ON_FILE = "This page isn’t on file.".freeze
 
   setup do
@@ -68,28 +72,21 @@ class LinkSharingTest < ApplicationSystemTestCase
   test "Robin taps the Gmail link Juniper sent her and lands on one Connect Gmail button" do
     visit gmail_link
 
-    assert_selector "h1", exact_text: "Connect Gmail"
-    assert_text "Juniper asked to connect your Gmail."
+    assert_selector "h1", exact_text: CONNECT_GMAIL
+    assert_text "Juniper reads your mail and drafts replies for you to send."
     assert_button "Connect Gmail"
   end
 
-  test "Sam, signed in, opens Juniper's Gmail link and is told it's for her owner; once he signs out, Robin opens the same link within its 3 days" do
+  test "Sam, signed in, opens Juniper's Gmail link on the same page, with no sign-in asked and no one's address on it, within its 30 minutes" do
     issued = Time.current
     link = gmail_link
     Capybara.reset_sessions!
     sign_in_as_sam
-    with_setting(:app, :name, "Example") do
+    travel_to(issued + Tool::LinkToConnect::LASTS - 1.minute) do
       visit link
-      assert_owner_only
-    end
-
-    within("h1 + [role=status]") { click_on "sign out" }
-    assert_current_path sign_in_path
-    travel_to(issued + Tool::LinkToConnect::LASTS - 1.hour) do
-      sign_in_as_robin
-      visit link
-      assert_selector "h1", exact_text: "Connect Gmail"
+      assert_selector "h1", exact_text: CONNECT_GMAIL
       assert_button "Connect Gmail"
+      [ OWNER_ONLY, ROBIN[:email], SAM_EMAIL ].each { assert_no_text it }
     end
   end
 
@@ -114,29 +111,31 @@ class LinkSharingTest < ApplicationSystemTestCase
     end
   end
 
-  # Today a link opened signed out asks for a sign-in first, and goes on to the link after it.
-  test "Sam, signed out, is asked to sign in at either link, and once signed in is told it's for her owner" do
-    [ gmail_link, screen_link ].each do |link|
-      Capybara.reset_sessions!
-      visit link
-      assert_current_path sign_in_path
-      assert_no_text OWNER_ONLY
+  # A screen link opened signed out asks for a sign-in first, and goes on to the link after it; the Gmail link asks none.
+  test "Sam, signed out, is asked to sign in at the screen link and once signed in is told it's for her owner; the Gmail link asks no sign-in" do
+    link = screen_link
+    Capybara.reset_sessions!
+    visit link
+    assert_current_path sign_in_path
+    assert_no_text OWNER_ONLY
 
-      with_setting(:app, :name, "Example") do
-        sign_in_as_sam
-        assert_owner_only
-      end
+    with_setting(:app, :name, "Example") do
+      sign_in_as_sam
+      assert_owner_only
     end
+
+    Capybara.reset_sessions!
+    visit gmail_link
+    assert_selector "h1", exact_text: CONNECT_GMAIL
+    assert_no_text OWNER_ONLY
   end
 
-  test "an old or tampered Gmail link, or one for another service, says it has expired, even to Robin" do
+  test "an old or tampered Gmail link says it has expired, even to Robin" do
     issued = Time.current
     link = gmail_link
 
-    [ tampered(link), link.sub("/gmail/", "/calendar/") ].each do |path|
-      visit path
-      assert_expired
-    end
+    visit tampered(link)
+    assert_expired
     travel_to(issued + Tool::LinkToConnect::LASTS + 1.minute) do
       visit link
       assert_expired
@@ -161,7 +160,8 @@ class LinkSharingTest < ApplicationSystemTestCase
     def sign_in_as_sam = sign_in_via_ajent(subject: @sam.oidc_sub, email: SAM_EMAIL, name: "Sam")
 
     # The link Juniper sends, as the path a phone opens.
-    def gmail_link = URI(her_link("link_to_connect", { "service" => "gmail" })).path
+    # The app sends her owner the link itself (Tool::LinkToConnect); the path it opens.
+    def gmail_link = URI(Tool::LinkToConnect.link(@conversation.agent, "gmail")).path
 
     # Bare, as a text autolinks it.
     def screen_link = URI("https://#{her_link("screen_link", {})}").path
@@ -186,7 +186,7 @@ class LinkSharingTest < ApplicationSystemTestCase
     end
 
     def assert_expired
-      assert_selector "h1", exact_text: EXPIRED
+      assert_selector "h1", exact_text: LINK_EXPIRED
       assert_no_text OWNER_ONLY
       assert_no_button "Connect Gmail"
     end

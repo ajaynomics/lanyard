@@ -75,6 +75,29 @@ class ConnectorFilesTest < ActionDispatch::IntegrationTest
     assert_response :gone
   end
 
+  # The 48-hour Lanyard audit (Item 7b): purging what a call held touched its row, so FILE_WITHIN started again from
+  # the purge, and a link in the same answer could still be fetched for up to twice as long.
+  test "once FILE_WITHIN has passed and what the call held is purged, a link in the same answer is fetched no longer" do
+    bytes = stub_request(:get, "#{ORIGIN}/files/c.csv").with(headers: { "Authorization" => "Bearer records-key" }).to_return(body: "a,b\n")
+    answer_with({ type: "resource", resource: { uri: "file:///Report.zip", mimeType: "application/zip", blob: Base64.strict_encode64(ZIP) } },
+      { type: "resource_link", uri: "#{ORIGIN}/files/c.csv", name: "c.csv", mimeType: "text/csv" })
+    run_call
+    invocation = @conversation.invocations.sole
+    finished = invocation.reload.updated_at
+    held = invocation.held_files.blobs.pluck(:id)
+
+    travel(Invocation::FILE_WITHIN + 1.minute) do
+      perform_enqueued_jobs(only: InvocationFilePurgeJob)
+      assert_not invocation.reload.held_files.attached?
+      assert_not ActiveStorage::Blob.exists?(id: held), "its bytes are gone, not only let go of"
+      assert_equal finished, invocation.updated_at, "purging what it held leaves when the call finished"
+
+      post "/agent/files", params: fetch.merge(index: 1), headers: rails_bearer, as: :json
+      assert_response :gone
+    end
+    assert_not_requested bytes
+  end
+
   test "a long answer that carries a file saves both: the file, and the whole answer" do
     long = "これは長い答えの一行です。\n" * 2_000
     answer_with({ type: "text", text: long },
@@ -113,6 +136,46 @@ class ConnectorFilesTest < ActionDispatch::IntegrationTest
     assert_equal [ "Report.zip" ], done.dig("result", "not_saved").pluck("name")
     assert_match "no computer of this app's", done.dig("result", "note")
     assert_not @conversation.invocations.sole.held_files.attached?
+  end
+
+  test "file download failures report without leaking credentials and answer bad_gateway" do
+    stub_request(:get, "#{ORIGIN}/files/report.zip?v=2").to_timeout
+    answer_with({ type: "resource_link", uri: "#{ORIGIN}/files/report.zip?v=2", name: "report.zip", mimeType: "application/zip", size: ZIP.bytesize })
+    run_call
+    invocation = @conversation.invocations.sole
+
+    connector_report = assert_error_reported(RuntimeError) do
+      post "/agent/files", params: fetch, headers: rails_bearer, as: :json
+    end
+    assert_response :bad_gateway
+    assert_equal "connector", response.parsed_body["error"]
+    assert connector_report.handled
+    assert_includes connector_report.error.message, "McpServer::Unreachable"
+    assert_equal invocation.id, connector_report.context[:invocation_id]
+    assert_not_includes connector_report.inspect, "records-key"
+
+    Invocation.alias_method :original_download_file_for_test, :download_file
+    [
+      [ DurableAssistants::Google::Error.new("google token-secret-1"), "google", "DurableAssistants::Google::Error" ],
+      [ DurableAssistants::Bluebubbles::Error.new("bb token-secret-2"), "bluebubbles", "DurableAssistants::Bluebubbles::Error" ],
+      [ TelegramBot::SignInError.new("tg token-secret-3"), "telegram", "TelegramBot::SignInError" ]
+    ].each do |failure, error_key, class_name|
+      Invocation.define_method(:download_file) { |_index = 0| raise failure }
+      report = assert_error_reported(RuntimeError) do
+        post "/agent/files", params: fetch, headers: rails_bearer, as: :json
+      end
+      assert_response :bad_gateway
+      assert_equal error_key, response.parsed_body["error"]
+      assert report.handled
+      assert_includes report.error.message, class_name
+      assert_equal invocation.id, report.context[:invocation_id]
+      assert_no_match(/token-secret-/, report.inspect)
+    end
+  ensure
+    if Invocation.method_defined?(:original_download_file_for_test)
+      Invocation.alias_method :download_file, :original_download_file_for_test
+      Invocation.remove_method :original_download_file_for_test
+    end
   end
 
   private

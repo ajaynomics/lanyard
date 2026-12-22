@@ -35,17 +35,17 @@ class LinkOwnerOnlyTest < ActionDispatch::IntegrationTest
 
   test "signed in as someone else, her connect link says it is for her owner; signed out and in as the owner, it opens within its 3 days" do
     with_google_app do
-      path = gmail_link
+      path = connect_link
       sign_in_via_ajent(**SAM)
       with_setting(:app, :name, "Example") { get path }
       assert_owner_only
 
       delete sign_out_path
-      travel Tool::LinkToConnect::LASTS - 1.hour
+      travel Tool::LinkToConnect::LASTS - 1.minute
       sign_in_via_ajent(**ROBIN)
       get path
       assert_response :success
-      assert_select "h1", "Connect Gmail"
+      assert_select "h1", "Connect Notion"
     end
   end
 
@@ -63,7 +63,7 @@ class LinkOwnerOnlyTest < ActionDispatch::IntegrationTest
   end
 
   test "signed out, either link asks for a sign-in first" do
-    paths = [ with_google_app { gmail_link }, screen_link ]
+    paths = [ with_google_app { connect_link }, screen_link ]
     reset!
     paths.each do |path|
       get path
@@ -73,9 +73,9 @@ class LinkOwnerOnlyTest < ActionDispatch::IntegrationTest
 
   test "a lapsed, changed or other service's connect link still says it has expired, to someone else and to her owner" do
     with_google_app do
-      path = gmail_link
+      path = connect_link
       sign_in_via_ajent(**SAM)
-      [ tampered(path), path.sub("/gmail/", "/calendar/") ].each do |changed|
+      [ tampered(path), path.sub("/notion/", "/calendar/") ].each do |changed|
         get changed
         assert_expired
       end
@@ -104,7 +104,9 @@ class LinkOwnerOnlyTest < ActionDispatch::IntegrationTest
   end
 
   private
-    def gmail_link = URI(her_link("link_to_connect", { "service" => "gmail" })).path
+    # The app sends her owner the link itself (Tool::LinkToConnect); the path it opens.
+    # Gmail, Calendar and Drive open with no sign-in instead (GoogleLinkConnectsThreadTest).
+    def connect_link = URI(Tool::LinkToConnect.link(@conversation.agent, "notion")).path
 
     # Bare, as a text autolinks it.
     def screen_link = URI("https://#{her_link("screen_link", {})}").path

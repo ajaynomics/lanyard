@@ -1,0 +1,8 @@
+<% content_for :title, "Terms" %>
+<%# The approved text, word for word, kept as markdown in its APP__LEGAL_DIR/terms.md; "fr-CA: " marks its French (LegalPagesHelper). -%>
+
+<% content_for :signed_out_header, render("header", switch: link_to("Lire en français", terms_fr_path, lang: "fr-CA", hreflang: "fr-CA", class: "button", data: { variant: "ghost", size: "sm" })) %>
+
+<article class="page">
+  <%= legal_page("terms.md") %>
+</article>

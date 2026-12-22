@@ -7,7 +7,10 @@ module Tool::Attaching
   ARGUMENT = { "type" => "array", "items" => { "type" => "string", "minLength" => 1, "maxLength" => 1_024 }, "maxItems" => 10,
     "uniqueItems" => true, "description" => "Paths of files on your computer to attach, up to 10." }.freeze
 
-  def self.limits = { each: DurableAssistants::Email.attachment_bytes, total: DurableAssistants::Email.attachments_bytes }
+  # What an agent may attach to one message: each file, and all together.
+  LIMITS = { each: 10.megabytes, total: 20.megabytes }.freeze
+
+  def self.limits = LIMITS
 
   private
     def attached_paths = attaching_arguments["attachments"].to_a

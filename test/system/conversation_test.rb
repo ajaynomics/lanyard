@@ -12,6 +12,7 @@ class ConversationTest < ApplicationSystemTestCase
     mock_ajent_auth
     visit "/auth/ajent/callback"
     @agent = User.find_by!(oidc_sub: "42").agents.sole # tenancy-ok: the test reads the person it signed in
+    @agent.user.update!(show_work: true) # these walk the work too: thinking, each step in full
     @conversation = create_conversation(@agent)
     payload = invocation_payload(@conversation, tool: "ask_person", arguments: { "question" => "Tea or coffee?", "options" => %w[ Tea Coffee ] }, call_id: "call_1")
     Invocation.receive(@conversation, task_id: 7, call_id: "call_1", tool: "ask_person", arguments: payload[:arguments], digest: payload[:digest])
@@ -109,7 +110,11 @@ class ConversationTest < ApplicationSystemTestCase
     assert_selector ".ui-trace[data-status=running]", text: "Running ask person…"
     assert_equal [ "Coffee" ], @conversation.invocations.sole.answer.selections
 
-    submit = stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return(status: 202, body: { id: 3 }.to_json)
+    submitted = Queue.new
+    submit = stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return {
+      submitted << true
+      { status: 202, body: { id: 3 }.to_json }
+    }
     # Answered, the agent works again, though the sidecar still holds the wait:
     # the composer's stop square says so, and the header says nothing.
     assert_selector ".chat__status[data-status=running]", text: ""
@@ -119,7 +124,7 @@ class ConversationTest < ApplicationSystemTestCase
     # Shown at once, last, until its committed copy arrives.
     assert_selector "#messages > [data-pending]:last-child", text: "Thanks!"
     assert_selector "#composer textarea" do |box| box.value.empty? end
-    wait_until { WebMock::RequestRegistry.instance.times_executed(submit.request_pattern).positive? }
+    take_request(submitted, "the queued submission to reach the sidecar")
     assert_requested submit
   end
 
@@ -270,6 +275,51 @@ class ConversationTest < ApplicationSystemTestCase
     assert_requested submit, times: 2
   end
 
+  # Review, 2026-11-16: with the server down, Send took the message back and put the words in the box, and said
+  # nothing, so it looked as if Send did nothing. Chrome offline stands in for a server that can't be reached.
+  test "a send that never reaches the server keeps the words and says why" do
+    visit conversation_path(@conversation)
+    wait_for_live_updates
+    page.driver.browser.execute_cdp("Network.enable")
+    page.driver.browser.execute_cdp("Network.emulateNetworkConditions", offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1)
+    find("#composer textarea").fill_in(with: "Are you there?")
+    find("#composer textarea").send_keys(:enter)
+
+    assert_selector "#composer_error", text: "Not sent: no connection. Try again."
+    assert_selector "#composer textarea" do |box| box.value == "Are you there?" end
+    assert_no_selector "#messages > [data-pending]"
+  ensure
+    page.driver.browser.execute_cdp("Network.emulateNetworkConditions", offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1)
+  end
+
+  test "a send refused outside the app keeps the words, offers support, and logs the status" do
+    with_setting(:app, :support_address, "help@office.example") do
+      visit conversation_path(@conversation)
+      wait_for_live_updates
+      page.execute_script(<<~JS)
+        const form = document.querySelector("#composer")
+        form.addEventListener("turbo:before-fetch-request", ({ detail: { fetchOptions } }) => {
+          const fetch = window.fetch
+          window.fetch = async (resource, options) => {
+            if (options?.signal !== fetchOptions.signal) return fetch.call(window, resource, options)
+            window.fetch = fetch
+            return new Response("Blocked", { status: 403, headers: { "Content-Type": "text/plain" } })
+          }
+        }, { once: true })
+      JS
+
+      find("#composer textarea").fill_in(with: "Are you there?")
+      find("#composer textarea").send_keys(:enter)
+
+      assert_selector "#composer_error", text: "Not sent. Try again. If it still fails, write to support."
+      assert_selector "#composer_error a[href='mailto:help@office.example']", text: "write to support"
+      assert_no_selector "#composer_error", text: "403"
+      assert_selector "#composer textarea" do |box| box.value == "Are you there?" end
+      assert_no_selector "#messages > [data-pending]"
+      assert ActOnSettledPage.console_entries(page).any? { it.message.include?("403") }, "status kept in the log"
+    end
+  end
+
   # The page is the window: a flash floats above the composer, never over it,
   # the composer stays on screen, and only the sidebar and the messages scroll.
   test "with a flash showing, a conversation's page fits the window and does not scroll" do
@@ -330,7 +380,6 @@ class ConversationTest < ApplicationSystemTestCase
   end
 
   test "a message waiting for the agent shows its state under the reply; Edit takes it back into the box" do
-    skip "Quarantined: PG system, seed 58848, the box was empty after Edit though the withdraw answered 200 (docs/flaky-tests.md). Owner: core, on quarantine/conversation-362; the fix removes this skip."
     busy = create_conversation(@agent, durable_id: "16")
     snapshot = stub_request(:get, "#{SIDECAR}/v1/conversations/16").with(query: hash_including({}))
       .to_return(body: { status: "running", failure: nil, pendingInputs: [], queued: [ { id: "31", mode: "followUp", text: "Rome, not Paris", pictures: 0 } ] }.to_json)
@@ -364,6 +413,40 @@ class ConversationTest < ApplicationSystemTestCase
     assert_requested withdraw
   end
 
+  # The queued list's redraw can remove Edit's form before the DELETE answer
+  # arrives. Turbo then dispatches turbo:submit-end on document instead of the
+  # disconnected form, and echo#recall must still restore the words.
+  test "Edit takes the words back into the box when the list is redrawn before its answer" do
+    busy = create_conversation(@agent, durable_id: "16")
+    stub_request(:get, "#{SIDECAR}/v1/conversations/16").with(query: hash_including({}))
+      .to_return(body: { status: "running", failure: nil, pendingInputs: [], queued: [ { id: "31", mode: "followUp", text: "Rome, not Paris", pictures: 0 } ] }.to_json)
+    stub_request(:get, "#{SIDECAR}/v1/conversations/16/entries").with(query: hash_including({}))
+      .to_return(body: { entries: [ { id: "1", entryId: 1, role: "user", content: "Book Paris" } ], cursor: 1, more: false }.to_json)
+    visit conversation_path(busy)
+    wait_for_live_updates
+    ConversationSyncJob.perform_now(busy, refresh: true)
+    assert_selector ".chat__queued", text: "Rome, not Paris"
+
+    entered = Queue.new
+    release = Queue.new
+    withdraw = stub_request(:delete, "#{SIDECAR}/v1/conversations/16/queued/31").with(query: hash_including({})).to_return do
+      busy.broadcast_queued([])
+      entered << true
+      release.pop
+      { body: { withdrawn: true }.to_json }
+    end
+
+    execute_script("document.querySelector('.chat__queued form[data-recall] button').click()")
+    assert entered.pop(timeout: 5), "withdraw request never reached the sidecar"
+    assert_no_selector ".chat__queued [data-queued]"
+    release << true
+
+    assert_field "content", with: "Rome, not Paris"
+    assert_requested withdraw
+  ensure
+    release << true if defined?(release) && release
+  end
+
   test "a page drawn as working hears, once it listens, that the run ended and what waits; an unreachable agent is said" do
     ended = create_conversation(@agent, durable_id: "17")
     ended.update!(status: "running", execution_status: "running")
@@ -385,7 +468,7 @@ class ConversationTest < ApplicationSystemTestCase
     remove_request_stub(entries)
     stub_request(:get, "#{SIDECAR}/v1/conversations/17/entries").with(query: hash_including({})).to_timeout
     ConversationSyncJob.perform_now(ended, refresh: true)
-    assert_selector ".flash[role=alert]", text: "The agent is not reachable right now; showing what was saved."
+    assert_selector ".flash[role=alert]", text: "The agent couldn’t be reached. Here’s everything saved so far."
     assert_selector ".ui-bubble", text: "Book Paris"
   end
 
@@ -436,8 +519,15 @@ class ConversationTest < ApplicationSystemTestCase
     third = "#{second} book them?"
     frame.(13, third, second)
     assert_selector ".chat__live .ui-bubble", text: "Shall I book them?"
+    page.execute_script(<<~JS)
+      window.__lateFrameDone = false
+      document.addEventListener("turbo:before-stream-render", event => {
+        if (event.target.templateContent?.firstElementChild?.dataset.seq !== "12") return
+        requestAnimationFrame(() => { window.__lateFrameDone = true })
+      })
+    JS
     frame.(12, "#{second} bo", second) # late
-    sleep 0.3
+    wait_until("the late frame to arrive and settle") { page.evaluate_script("window.__lateFrameDone") }
     blocks = all(".chat__live .ui-bubble .ui-markdown .ui-markdown").map(&:text)
     assert_equal [ "Here's the plan:", "Flights on the 12th.", "Shall I book them?" ], blocks
     assert_selector ".chat__live .ui-reasoning", text: "Thought process", visible: :all
@@ -453,8 +543,12 @@ class ConversationTest < ApplicationSystemTestCase
     busy.sync_quietly
     steer = stub_request(:post, "#{SIDECAR}/v1/conversations/14/submissions").with(body: hash_including("whenBusy" => "steer"))
       .to_return(status: 202, body: { id: 2 }.to_json)
+    queued = Queue.new
     queue = stub_request(:post, "#{SIDECAR}/v1/conversations/14/submissions").with(body: hash_including("whenBusy" => "followUp"))
-      .to_return(status: 202, body: { id: 3 }.to_json)
+      .to_return {
+        queued << true
+        { status: 202, body: { id: 3 }.to_json }
+      }
     page.current_window.resize_to(700, 900)
     visit conversation_path(busy)
 
@@ -483,7 +577,7 @@ class ConversationTest < ApplicationSystemTestCase
     box.send_keys(" this")
     click_on "Queue"
     assert_selector "#messages > [data-pending]", text: "And then this"
-    wait_until { WebMock::RequestRegistry.instance.times_executed(queue.request_pattern).positive? }
+    take_request(queued, "the follow-up submission to reach the sidecar")
     assert_requested queue
   ensure
     page.current_window.resize_to(1400, 1400)
@@ -536,8 +630,11 @@ class ConversationTest < ApplicationSystemTestCase
   test "the person attaches a picture, sees it before and after sending, and the agent gets it" do
     png = Base64.strict_decode64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
     file = Rails.root.join("tmp/system-test-dot-#{SecureRandom.hex(4)}.png").tap { it.binwrite(png) }
-    sent = nil
-    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").with { sent = JSON.parse(it.body) }.to_return(status: 202, body: { id: 3 }.to_json)
+    sent = Queue.new
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
+      sent << JSON.parse(request.body)
+      { status: 202, body: { id: 3 }.to_json }
+    }
     visit conversation_path(@conversation)
 
     find("#composer input[type=file][name='images[]']", visible: false).attach_file(file.to_s)
@@ -551,10 +648,12 @@ class ConversationTest < ApplicationSystemTestCase
     assert_selector "#messages > [data-pending] a.ui-images__link[target=_blank] img[src^='blob:']"
     assert_selector "#messages > [data-pending]", text: "What is this?"
     assert_no_selector ".composer__thumb"
-    wait_until { sent }
-    assert sent, "the sidecar received the picture submission"
-    assert_equal [ { "type" => "text", "text" => "What is this?" }, { "type" => "image", "data" => Base64.strict_encode64(png), "mimeType" => "image/png" } ],
-      sent["content"].map { it["text"] ? it.merge("text" => words(it["text"])) : it }
+    payload = take_request(sent, "the picture submission to reach the sidecar")
+    # With no computer to save it on (Conversation::Handover), the words say so, as a file's do.
+    listed = "What is this?\n\n<attached_files>\n#{Conversation::Attachments::HEADING}\n" \
+      "- #{file.basename} (image/png, 70 Bytes): not saved: you have no computer here to save it on.\n</attached_files>"
+    assert_equal [ { "type" => "text", "text" => listed }, { "type" => "image", "data" => Base64.strict_encode64(png), "mimeType" => "image/png" } ],
+      payload["content"].map { it["text"] ? it.merge("text" => words(it["text"])) : it }
   ensure
     file&.delete
   end
@@ -598,9 +697,11 @@ class ConversationTest < ApplicationSystemTestCase
   end
 
   test "a pasted picture too large to send is made smaller first, and one the browser can't read is refused at once" do
-    skip "Quarantined: flaky, never-settles class: the form stayed form[aria-busy] past the wait after the picture was sent (docs/flaky-tests.md)"
-    sent = nil
-    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").with { sent = JSON.parse(it.body) }.to_return(status: 202, body: { id: 3 }.to_json)
+    sent = Queue.new
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |request|
+      sent << JSON.parse(request.body)
+      { status: 202, body: { id: 3 }.to_json }
+    }
     visit conversation_path(@conversation)
 
     # Just over 2,000 pixels of noise: over both limits, and still too large as a PNG at 2,000.
@@ -618,7 +719,7 @@ class ConversationTest < ApplicationSystemTestCase
     JS
     assert_text "This browser can't open IMG_1.HEIC (HEIC)."
     assert_selector ".composer__thumb", count: 1
-    assert_no_selector ".composer__thumb[data-preparing]", wait: 10
+    assert_no_selector ".composer__thumb[data-preparing]"
     name, bytes, width, height = evaluate_async_script(<<~JS)
       const file = document.querySelector("#composer input[type=file]").files[0]
       createImageBitmap(file).then(bitmap => arguments[0]([ file.name, file.size, bitmap.width, bitmap.height ]))
@@ -629,8 +730,8 @@ class ConversationTest < ApplicationSystemTestCase
 
     find("#composer textarea").send_keys("Look", :enter)
     assert_selector "#messages > [data-pending] img"
-    50.times { break if sent; sleep 0.1 }
-    image = sent["content"].find { it["type"] == "image" }
+    payload = take_request(sent, "the image submission to reach the sidecar")
+    image = payload["content"].find { it["type"] == "image" }
     assert_equal "image/jpeg", image["mimeType"]
     assert_equal bytes, Base64.decode64(image["data"]).bytesize, "the agent gets the picture as prepared"
   end
@@ -686,4 +787,125 @@ class ConversationTest < ApplicationSystemTestCase
     menu, more = %w[ #chat_actions .chat__more ].map { page.evaluate_script("document.querySelector(#{it.to_json}).getBoundingClientRect().toJSON()") }
     assert_in_delta more["bottom"] + 4, menu["top"], 2, "a wide screen's menu hangs under its button"
   end
+
+  BOUND = 10
+
+  test "a lost send with no response while online brings the draft back and says Not sent" do
+    text, committed = "Please hold the afternoon slot", "#messages > [data-role=user]:not([data-pending])"
+    request_id, sent, submit = open_idle_composer_with_abort(after_commit: false)
+    send_composer(text)
+    assert_selector "html[data-no-response]", wait: BOUND
+    assert_selector("#messages > [data-pending]", text: text, wait: BOUND) { it.has_text?("Not confirmed yet") }
+    assert_equal [ 0, 1 ], [ @conversation.submissions.where(request_id: request_id).count, evaluate_script("window.__timers.size") ]
+
+    execute_script("window.__flush()")
+    assert_no_selector "#messages > [data-pending]", wait: BOUND
+    assert_no_text "Not confirmed yet"
+    assert_selector "#composer_error", text: "Not sent: no connection. Try again.", wait: BOUND
+    assert_equal [ text, request_id ], [ find("#composer textarea").value, find("#composer_request_id", visible: :all).value ]
+
+    find("#composer button[value=followUp]").click
+    dispatched = sent.pop(timeout: BOUND)
+    flunk "resending draft timed out after #{BOUND}s" if dispatched.nil?
+    assert_equal [ request_id, text ], [ dispatched.fetch("requestId"), words(dispatched.fetch("content")) ]
+    assert_selector committed, text: text, count: 1, wait: BOUND
+    assert_equal "", find("#composer textarea").value
+    assert_requested submit, times: 1
+  end
+
+  test "a send whose response is lost after commit retires its echo with no refill and no duplicate" do
+    text, committed = "Confirming the delivery", "#messages > [data-role=user]:not([data-pending])"
+    request_id, sent, submit = open_idle_composer_with_abort(after_commit: true, hold_words: text)
+    send_composer(text)
+    dispatched = sent.pop(timeout: BOUND)
+    flunk "committed send timed out after #{BOUND}s" if dispatched.nil?
+    assert_equal request_id, dispatched.fetch("requestId")
+    assert_selector "html[data-no-response][data-held-stream]", wait: BOUND
+    assert_selector("#messages > [data-pending]", text: text, wait: BOUND) { it.has_text?("Not confirmed yet") }
+    assert_equal 1, evaluate_script("window.__timers.size")
+
+    execute_script("window.__release()")
+    assert_selector committed, text: text, count: 1, wait: BOUND
+    assert_no_selector "#messages > [data-pending]", wait: BOUND
+    assert_selector "#composer_request_id:not([value='#{request_id}'])", visible: :all, wait: BOUND
+    assert_equal 0, evaluate_script("window.__timers.size")
+
+    execute_script("window.__flush()")
+    assert_equal [ "", "" ], [ find("#composer textarea").value, find("#composer_error", visible: :all).text ]
+    assert_selector committed, text: text, count: 1
+    assert_requested submit, times: 1
+  end
+
+  test "reloading before confirmation restores the draft and says Not sent" do
+    text, req_id, sent, submit = "Reloaded before confirm", *open_idle_composer_with_abort(after_commit: false)
+    send_composer(text)
+    assert_unconfirmed(text)
+    refresh
+    assert_selector "#composer_error", text: "Not sent. Try again.", wait: BOUND
+    assert_equal [ text, req_id, nil ], [ find("#composer textarea").value, find("#composer_request_id", visible: :all).value, pending_draft ]
+    find("#composer button[value=followUp]").click
+    assert_equal [ req_id, text ], sent.pop(timeout: BOUND).then { [ it.fetch("requestId"), words(it.fetch("content")) ] }
+    assert_selector COMMITTED, text: text, count: 1, wait: BOUND
+    assert_nil pending_draft
+    assert_requested submit, times: 1
+  end
+
+  test "reloading after a lost-response commit leaves no ghost draft" do
+    text, req_id, sent, submit = "Committed before reload", *open_idle_composer_with_abort(after_commit: true, hold_words: "Committed before reload")
+    send_composer(text)
+    assert_equal req_id, sent.pop(timeout: BOUND)&.fetch("requestId")
+    assert_unconfirmed(text)
+    refresh
+    assert_selector COMMITTED, text: text, count: 1, wait: BOUND
+    assert_equal [ "", "", nil ], [ find("#composer textarea").value, find("#composer_error", visible: :all).text, pending_draft ]
+    assert_requested submit, times: 1
+  end
+
+  private
+    COMMITTED = "#messages > [data-role=user]:not([data-pending])"
+    def pending_draft = page.evaluate_script("localStorage.getItem('draft:pending:#{@conversation.id}')")
+    def assert_unconfirmed(text) = assert_selector("#messages > [data-pending]", text: text, wait: BOUND) { it.has_text?("Not confirmed yet") }
+    def send_composer(text)
+      find("#composer textarea").fill_in(with: text)
+      find("#composer button[value=followUp]").click
+    end
+
+    def open_idle_composer_with_abort(after_commit:, hold_words: nil)
+      entries, sent = [], Queue.new
+      stub_request(:get, "#{SIDECAR}/v1/conversations/12").with(query: hash_including({})).to_return(body: { status: "idle", pendingInputs: [] }.to_json)
+      stub_request(:get, "#{SIDECAR}/v1/conversations/12/entries").with(query: hash_including({})).to_return { { body: { entries: entries, cursor: entries.size + 2, more: false }.to_json } }
+      submit = stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return { |req|
+        i = JSON.parse(req.body); id = entries.size + 3
+        entries += [ { id: id.to_s, entryId: id, role: "user", content: i.fetch("content"), requestId: i.fetch("requestId"), author: i.fetch("author") } ]
+        sent << i; { status: 202, body: { id: id, status: "placed" }.to_json }
+      }
+      @conversation.sync_quietly; visit conversation_path(@conversation); wait_for_live_updates; wait_for_ready_composer
+      request_id = find("#composer_request_id", visible: :all).value
+      page.execute_script(<<~JS, after_commit, hold_words)
+        const [afterCommit, words] = arguments, t = window.__timers = new Map(), set = setTimeout.bind(window), clr = clearTimeout.bind(window)
+        window.setTimeout = (fn, ms, ...a) => { const id = set(() => { t.delete(id); fn(...a) }, ms); if (ms === 10000) t.set(id, () => fn(...a)); return id }
+        window.clearTimeout = id => { t.delete(id); return clr(id) }
+        window.__flush = () => { for (const [ id, run ] of [ ...t ]) { t.delete(id); clr(id); run() } }
+        const form = document.querySelector("#composer")
+        if (words) {
+          const held = [], hold = new AbortController
+          addEventListener("turbo:before-stream-render", e => {
+            if (e.target.getAttribute("target") !== "messages" || !e.target.templateContent.textContent.includes(words)) return
+            e.preventDefault(); held.push(e.target.outerHTML); document.documentElement.dataset.heldStream = ""
+          }, { signal: hold.signal })
+          window.__release = () => { hold.abort(); held.forEach(s => Turbo.renderStreamMessage(s)) }
+        }
+        form.addEventListener("turbo:before-fetch-request", ({ detail: { fetchOptions: { signal } } }) => {
+          const orig = window.fetch
+          window.fetch = async (u, o) => {
+            if (o?.signal !== signal) return orig.call(window, u, o)
+            window.fetch = orig
+            if (afterCommit) { const r = await orig.call(window, u, o); if (r.status !== 200) return r }
+            throw new DOMException("aborted", "AbortError")
+          }
+        }, { once: true })
+        form.addEventListener("turbo:submit-end", ({ detail }) => { if (!detail.fetchResponse) document.documentElement.dataset.noResponse = "" }, { once: true })
+      JS
+      [ request_id, sent, submit ]
+    end
 end

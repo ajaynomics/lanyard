@@ -72,6 +72,19 @@ class SharesControllerTest < ActionDispatch::IntegrationTest
     assert_select "a.share__agent[href=?]", conversation_path(sam.conversation, share: share), text: /Sam's errands/
   end
 
+  test "with agents in several workspaces, Share with… lists each agent with its workspace" do
+    extra = Workspace.make(name: "Travel", owner: @robin)
+    lee = extra.agents.create!(user: @robin, name: "Lee", instructions: "Help.", model: @iris.model)
+    post shares_path, params: { text: "Flight details" }, headers: FROM_THE_SHARE_SHEET
+    share = @robin.shares.sole
+    assert_redirected_to share_path(share)
+
+    get share_path(share)
+    assert_response :success
+    assert_select "a.share__agent[href=?]", conversation_path(@iris.conversation, share: share), text: /Iris/
+    assert_select "a.share__agent[href=?]", conversation_path(lee.conversation, share: share), text: /Lee.*Travel/m
+  end
+
   test "a file the composer could not send is refused and named; a share of nothing goes nowhere" do
     post shares_path, params: { text: "Notes", files: [ picture("%PDF-1.7 not a picture", name: "itinerary.pdf"), picture(PNG + "x" * Conversation::IMAGE_BYTES, name: "huge.png") ] },
       headers: FROM_THE_SHARE_SHEET

@@ -147,18 +147,19 @@ module ImapServerTestHelper
   end
 
   # Serves `folders` for `name` on the loopback until #stop_imap: Net::IMAP
-  # itself connects to it, trusting its certificate alone.
+  # itself connects to it, trusting its certificate alone (HungImapTestHelper::Loopback).
   def start_imap(name, folders)
     @imap = ImapServer.new(name, folders)
     @imap_ssl, DurableAssistants::Email.ssl = DurableAssistants::Email.ssl, { cert_store: @imap.trust }
-    tcp = @imap_tcp = Socket.method(:tcp)
-    Socket.define_singleton_method(:tcp) { |host, port, *rest, **options| tcp.call(host == name ? "127.0.0.1" : host, port, *rest, **options) }
+    @imap_loopback = HungImapTestHelper::Loopback.new(name, @imap)
     @imap
   end
 
+  # A connect to it that was refused fails the test, saying what it was doing then.
   def stop_imap
-    Socket.define_singleton_method(:tcp, @imap_tcp) if @imap_tcp
+    @imap_loopback&.restore
     DurableAssistants::Email.ssl = @imap_ssl if @imap
     @imap&.stop
+    flunk @imap_loopback.refused.first if @imap_loopback&.refused&.any?
   end
 end

@@ -9,11 +9,19 @@ export default class extends Controller {
   connect() {
     this.held = new Set()
     this.at = 0
+    this.scrollHost = this.element.closest(".chat-sidebar") || window
+    this.onScroll = () => this.scrolled()
+    this.scrollHost.addEventListener("scroll", this.onScroll, { passive: true })
     this.observer = new MutationObserver(() => this.changed())
     this.changed()
   }
 
-  disconnect() { this.observer.disconnect(); clearTimeout(this.timer); clearTimeout(this.scrolling) }
+  disconnect() {
+    this.scrollHost?.removeEventListener("scroll", this.onScroll)
+    this.observer.disconnect()
+    clearTimeout(this.timer)
+    clearTimeout(this.scrolling)
+  }
 
   hold(event) { if (event.type !== "focusin" || event.target.matches(":focus-visible")) this.held.add(HELD[event.type]) }
 
@@ -39,7 +47,7 @@ export default class extends Controller {
 
   changed() {
     this.quiet(() => {
-      this.element.querySelectorAll(".conversation-row__link").forEach(link => {
+      this.element.querySelectorAll(".conversation-row__link, .tree-helper").forEach(link => {
         if (link.pathname === location.pathname) link.setAttribute("aria-current", "page")
         else link.removeAttribute("aria-current")
       })

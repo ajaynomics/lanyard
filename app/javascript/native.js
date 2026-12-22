@@ -16,8 +16,10 @@ import PushDeviceController from "native/push_device_controller"
 import SearchController from "native/search_controller"
 import SessionController from "native/session_controller"
 import TabBadgeController from "native/tab_badge_controller"
+import ToastController from "native/toast_controller"
 
-application.load(controllers)
+// Bridge Components' toast sends only a flash's words: the app's says its kind.
+application.load(controllers.filter(({ identifier }) => identifier !== "bridge--toast"))
 application.register("native--approval", ApprovalController)
 application.register("native--context-menu", ContextMenuController)
 application.register("native--flash", FlashController)
@@ -26,6 +28,7 @@ application.register("native--push-device", PushDeviceController)
 application.register("native--search", SearchController)
 application.register("native--session", SessionController)
 application.register("native--tab-badge", TabBadgeController)
+application.register("bridge--toast", ToastController)
 
 // data-turbo-confirm asks with iOS's own alert (Bridge Components' alert),
 // its button named as the one pressed, in red: what asks is what removes.
@@ -41,17 +44,4 @@ Turbo.config.forms.confirm = (message, element, submitter) => {
       confirm: submitter?.textContent?.trim() || "Continue", dismiss: submitter?.dataset?.confirmDismiss || "Cancel"
     } })
   })
-}
-
-// The keyboard covers the foot of the web view without shrinking its layout,
-// so the composer, stuck to the foot, would sit under it: it rises by as much
-// as the keyboard covers (layout.css, --keyboard-inset).
-const viewport = window.visualViewport
-if (viewport) {
-  const follow = () => {
-    const covered = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop)
-    document.documentElement.style.setProperty("--keyboard-inset", `${Math.round(covered)}px`)
-  }
-  viewport.addEventListener("resize", follow)
-  viewport.addEventListener("scroll", follow)
 }

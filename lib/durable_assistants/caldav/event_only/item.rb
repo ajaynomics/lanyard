@@ -15,21 +15,30 @@ module DurableAssistants
           "DAYLIGHT" => %w[ DTSTART TZOFFSETFROM TZOFFSETTO RRULE RDATE TZNAME ]
         }.freeze
         ORDINARY_PARAMS = /\A(?:;(?:VALUE|TZID|LANGUAGE|RANGE)=(?:"[^"]*"|[^;":]+))*:/i
+        FULL_ACCESS = {
+          "VEVENT" => (ORDINARY["VEVENT"] + %w[ ATTENDEE ORGANIZER REQUEST-STATUS ]).freeze,
+          "VALARM" => %w[ ACTION TRIGGER DESCRIPTION SUMMARY DURATION REPEAT UID ACKNOWLEDGED PROXIMITY ATTENDEE ].freeze
+        }.freeze
+        FULL_ACCESS_PARAMS = /\A(?:;(?:VALUE|TZID|LANGUAGE|RANGE|CN|CUTYPE|ROLE|PARTSTAT|RSVP|DIR|SENT-BY|DELEGATED-FROM|DELEGATED-TO|MEMBER|RELATED|ALTREP|EMAIL|SCHEDULE-AGENT|SCHEDULE-STATUS|SCHEDULE-FORCE-SEND|X-[A-Za-z0-9-]+)=(?:"[^"]*"|[^;":,]+)(?:,(?:"[^"]*"|[^;":,]+))*)*:/i
 
-        def initialize(body)
+        def initialize(body, full_access: false)
           @body = body.to_s.dup.force_encoding(Encoding::UTF_8)
+          @full_access = full_access == true
           @ordinary = true
+          @has_guests = false
           check_shape!
         end
 
-        def writable!
-          refuse unless @ordinary
+        def writable!(list: nil)
+          return if @ordinary
+          raise Error.new(EventOnly.invite_refusal(list), status: 403) if list && @has_guests && !@full_access
+          refuse
         end
 
         def calendar
           parsed = Icalendar::Calendar.parse(@body)
           refuse unless parsed.size == 1 && parsed.first.events.any?
-          parsed.first.tap { |cal| cal.events.each { |event| event.alarms.clear } }
+          parsed.first.tap { |cal| cal.events.each { |event| event.alarms.clear } unless @full_access }
         rescue ArgumentError, TypeError
           refuse
         end
@@ -53,21 +62,26 @@ module DurableAssistants
                   refuse unless CHILDREN.fetch(stack.last, []).include?(kind)
                 end
                 events += 1 if kind == "VEVENT"
-                @ordinary = false if kind == "VALARM"
+                @ordinary = false if kind == "VALARM" && !@full_access
                 stack << kind
               when "END"
                 kind = line[/\AEND:([A-Za-z]+)\z/i, 1]&.upcase
                 refuse unless kind && stack.pop == kind
               else
                 refuse if stack.empty? || name == "METHOD"
-                @ordinary &&= ORDINARY.fetch(stack.last, []).include?(name) && line[name.length..].match?(ORDINARY_PARAMS)
+                @has_guests ||= stack.last == "VEVENT" && name == "ATTENDEE"
+                # Servers add their own X- properties to stored events; those never invite, alert or schedule.
+                allowed = (@full_access ? FULL_ACCESS[stack.last] : nil) || ORDINARY.fetch(stack.last, [])
+                params = @full_access ? FULL_ACCESS_PARAMS : ORDINARY_PARAMS
+                @ordinary &&= name.start_with?("X-") || allowed.include?(name) && line[name.length..].match?(params)
               end
             end
             refuse unless seen_root && stack.empty? && events.positive?
           end
 
           def refuse
-            raise Error.new("This calendar allows only ordinary events without guests, alarms or scheduling to be changed.", status: 403)
+            message = @full_access ? "This calendar allows only events, without methods, attachments or non-event items." : "This calendar allows only ordinary events without guests, alarms or scheduling to be changed."
+            raise Error.new(message, status: 403)
           end
       end
     end

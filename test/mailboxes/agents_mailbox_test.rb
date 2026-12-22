@@ -80,6 +80,31 @@ class AgentsMailboxTest < ActionMailbox::TestCase
     AgentsMailbox.define_method(:process, original)
   end
 
+  # Lanyard, GlitchTip 2544: the sidecar refused 275 sends as conflicts, each reported as handled, and Action Mailbox
+  # marked their mail delivered though no agent had it. A conflict fails the mail, loudly, and the sweep that gives
+  # its send up never tells the sender to send it again: the sidecar holds that request id already.
+  test "a send the sidecar refuses as a conflict fails the mail, reported as unhandled, and its sender is told nothing" do
+    stub_request(:post, %r{\A#{SIDECAR}/v1/conversations/c-thread/submissions\z})
+      .to_return(status: 409, body: { error: "request_conflict" }.to_json)
+
+    report = assert_error_reported(Conversation::Submission::Conflict) do
+      assert_raises(Conversation::Submission::Conflict) do
+        receive_inbound_email_from_mail(from: @agent.user.email, to: "travel@agents.example", subject: "Lunch", body: "Tuesday?",
+          message_id: "conflict@example.com")
+      end
+    end
+    assert_not report.handled
+    assert_equal @agent.id, report.context[:agent_id]
+    assert ActionMailbox::InboundEmail.find_by!(message_id: "conflict@example.com").failed?, "failed, never delivered"
+
+    sent = @agent.conversation.submissions.find_by!(request_id: "email:#{@agent.id}:conflict@example.com")
+    travel 2.minutes do
+      assert_no_enqueued_emails { ConversationRecoveryJob.perform_now }
+    end
+    assert sent.reload.given_up_at, "given up, never sent again"
+    assert_nil sent.answered_back_at, "its sender is not told it couldn't finish"
+  end
+
   test "mail to a renamed agent's address still reaches the same agent's thread" do
     thread = @agent.conversation
     @agent.update!(name: "Sam")
@@ -596,4 +621,27 @@ class AgentsMailboxTest < ActionMailbox::TestCase
       conversation.receive_frame(seq: 1, busy: true, tail: reply, failure: nil)
       perform_enqueued_jobs { conversation.receive_frame(seq: 2, busy: false, tail: "", failure: nil) }
     end
+
+  # Its owner hasn't signed the sign-up card (SignUp): the Terms, the emergency
+  # notice, the cell check. Until then her mail starts nothing.
+  test "mail to an agent whose owner hasn't signed the card starts no run, and leaves her address free to follow her name" do
+    owner = @agent.user
+    owner.update_columns(username: nil)
+    with_setting(:app, :sign_up_card, true) do
+      assert SignUp.for?(owner.reload), "the card is owed"
+
+      email = receive_inbound_email_from_mail(from: "maya@example.com", to: "travel@agents.example", subject: "Lunch",
+        body: "Tuesday?", message_id: "before-card@example.com")
+
+      assert_not email.bounced?, "it named an agent"
+      assert_empty @submissions
+      assert_not @agent.reload.mailed?
+
+      # An ordinary workspace: the bare address it had still reaches it once she has a username.
+      owner.update_columns(username: "maya")
+      receive_inbound_email_from_mail(from: "maya@example.com", to: "travel@agents.example", subject: "Lunch",
+        body: "Tuesday?", message_id: "after-card@example.com")
+      assert_equal "email:#{@agent.id}:after-card@example.com", @submissions.sole["requestId"], "once signed, as before"
+    end
+  end
 end

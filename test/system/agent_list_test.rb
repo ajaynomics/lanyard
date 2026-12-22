@@ -122,7 +122,7 @@ class AgentListTest < ApplicationSystemTestCase
 
     @open.messages.create!(entry_key: "1", entry_id: 1, role: "assistant", content: "Booked.")
     assert_selector ".ui-bubble", text: "Booked."
-    50.times { break unless @open.reload.unread?; sleep 0.1 }
+    wait_until("the open thread to be marked read") { !@open.reload.unread? }
     assert_not @open.reload.unread?
 
     @other.messages.create!(entry_key: "1", entry_id: 1, role: "assistant", content: "Here are three options.")
@@ -133,28 +133,43 @@ class AgentListTest < ApplicationSystemTestCase
   # Turbo fetches a link ahead under the pointer, and the click then uses that
   # page: Rails never sees the visit, so the page itself says it was opened.
   test "a thread opened by a click after the pointer rested on it is read, and turns unread again only for a new reply" do
-    skip "Quarantined: the row did not turn unread again after a new reply (owner: core, #1051, docs/flaky-tests.md)."
     stub_request(:get, "#{SIDECAR}/v1/conversations/21").with(query: hash_including({})).to_return(body: { status: "idle", failure: nil, pendingInputs: [] }.to_json)
     stub_request(:get, "#{SIDECAR}/v1/conversations/21/entries").with(query: hash_including({})).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
     @other.messages.create!(entry_key: "1", entry_id: 1, role: "assistant", content: "Here are three options.")
     visit conversation_path(@open)
+    assert_selector "turbo-cable-stream-source[data-replied]", visible: :all
     assert_selector "#{rows(@other).first}[data-standing=unread]"
 
     link = find(".chat-sidebar #{rows(@other).first} a")
-    link.hover
-    sleep 0.5 # past Turbo's prefetch delay, so the click uses the page fetched ahead
+    hover_until_prefetched(link, conversation_path(@other))
     link.click
     assert_selector "#{rows(@other).first} a[aria-current=page]"
-    50.times { break unless @other.reload.unread?; sleep 0.1 }
+    wait_until("the opened thread to be marked read") { !@other.reload.unread? }
     assert_not @other.reload.unread?, "opened is read"
 
     find(".chat-sidebar #{rows(@open).first} a").click
     assert_selector "#{rows(@open).first} a[aria-current=page]"
     assert_selector "#{rows(@other).first}[data-standing=idle]", text: "Here are three options."
     assert_not @other.reload.unread?, "leaving it doesn't make it unread"
+    wait_for_live_updates
+
+    execute_script(<<~JS)
+      window.__lastCableStream = null
+      document.addEventListener("turbo:before-stream-render", event => {
+        window.__lastCableStream = event.target?.outerHTML?.slice(0, 400) || null
+      })
+    JS
 
     @other.messages.create!(entry_key: "2", entry_id: 2, role: "assistant", content: "One more thing.")
-    assert_selector "#{rows(@other).first}[data-standing=unread]", text: "One more thing."
+    begin
+      assert_selector "#{rows(@other).first}[data-standing=unread]", text: "One more thing."
+    rescue Minitest::Assertion => error
+      row_data = evaluate_script("Object.assign({}, document.querySelector(#{rows(@other).first.to_json})?.dataset || {})")
+      last_cable = evaluate_script("window.__lastCableStream")
+      @other.reload
+      raise error.class, "#{error.message}\n#1051 context: row=#{row_data.inspect} unread=#{@other.unread?} " \
+        "replied_at=#{@other.replied_at&.iso8601(6)} read_at=#{@other.read_at&.iso8601(6)} last_cable=#{last_cable.inspect}", error.backtrace
+    end
   end
 
   # The thread says it was read only once it shows (fetched ahead, as above), after Turbo kept its copy of the
@@ -168,11 +183,10 @@ class AgentListTest < ApplicationSystemTestCase
     assert_selector "#{rows(@other).first}[data-standing=unread]"
 
     link = find("#{rows(@other).first} a")
-    link.hover
-    sleep 0.5 # past Turbo's prefetch delay
+    hover_until_prefetched(link, conversation_path(@other))
     link.click
     assert_current_path conversation_path(@other)
-    50.times { break unless @other.reload.unread?; sleep 0.1 }
+    wait_until("the opened thread to be marked read") { !@other.reload.unread? }
     assert_not @other.reload.unread?
 
     page.go_back
@@ -186,32 +200,116 @@ class AgentListTest < ApplicationSystemTestCase
     visit conversation_path(@open)
     assert_no_selector "turbo-cable-stream-source:not([connected])", visible: :all
     assert_equal rows(@open, @other), sidebar
+    page.execute_script(<<~JS)
+      window.__pendingTimers = new Map()
+      const realSet = window.setTimeout.bind(window), realClear = window.clearTimeout.bind(window)
+      window.setTimeout = (fn, ms, ...args) => {
+        const id = realSet(() => { window.__pendingTimers.delete(id); fn(...args) }, ms)
+        window.__pendingTimers.set(id, () => fn(...args))
+        return id
+      }
+      window.clearTimeout = id => { window.__pendingTimers.delete(id); return realClear(id) }
+      window.__flushTimers = () => {
+        for (const [ id, run ] of [ ...window.__pendingTimers ]) {
+          window.__pendingTimers.delete(id)
+          realClear(id)
+          run()
+        }
+      }
+    JS
 
     find(".chat-sidebar #{rows(@open).first}").hover
     @other.update!(status: "waiting")
     assert_selector "#{rows(@other).first}[data-standing=needs_you]"
-    sleep 2.5
+    page.execute_script("window.__flushTimers()")
     assert_equal rows(@open, @other), sidebar, "held under the pointer"
 
     find(".chat-composer, main", match: :first).hover
+    page.execute_script("window.__flushTimers()")
     assert_selector ".chat-sidebar #{rows(@other).first}:first-child"
   end
 
   test "a click that ends on another row than it began on opens nothing" do
     visit conversation_path(@open)
     path = current_path
-    page.execute_script(<<~JS, rows(@open).first, rows(@other).first)
-      document.querySelector(`.chat-sidebar ${arguments[0]} a`).dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))
-      document.querySelector(`.chat-sidebar ${arguments[1]} a`).click()
+    prevented = page.evaluate_script(<<~JS, rows(@open).first, rows(@other).first)
+      (() => {
+        let visited = false
+        const onVisit = () => { visited = true }
+        document.addEventListener("turbo:before-visit", onVisit, { once: true })
+        document.querySelector(`.chat-sidebar ${arguments[0]} a`).dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))
+        const click = new MouseEvent("click", { bubbles: true, cancelable: true })
+        document.querySelector(`.chat-sidebar ${arguments[1]} a`).dispatchEvent(click)
+        document.removeEventListener("turbo:before-visit", onVisit)
+        return click.defaultPrevented && !visited
+      })()
     JS
-    sleep 0.5
+    assert prevented, "cross-row click was not prevented"
     assert_equal path, current_path
 
     find(".chat-sidebar #{rows(@other).first} a").click
     assert_current_path conversation_path(@other)
   end
 
+  test "a failed read receipt logs the status and keeps the thread unseen until a later attempt succeeds" do
+    stub_request(:get, "#{SIDECAR}/v1/conversations/21").with(query: hash_including({})).to_return(body: { status: "idle", failure: nil, pendingInputs: [] }.to_json)
+    stub_request(:get, "#{SIDECAR}/v1/conversations/21/entries").with(query: hash_including({})).to_return(body: { entries: [], cursor: nil, more: false }.to_json)
+    @other.messages.create!(entry_key: "1", entry_id: 1, role: "assistant", content: "Unread reply.")
+    visit conversation_path(@open)
+    link = find(".chat-sidebar #{rows(@other).first} a")
+    hover_until_prefetched(link, conversation_path(@other))
+
+    execute_script(<<~JS)
+      window.__readErrors = []
+      const origError = console.error.bind(console)
+      console.error = (...args) => { window.__readErrors.push(args.join(" ")); origError(...args) }
+      const origFetch = window.fetch.bind(window)
+      window.fetch = (input, init) => {
+        const url = typeof input === "string" ? input : input?.url
+        if (url?.endsWith("/reading")) {
+          window.fetch = origFetch
+          return Promise.resolve(new Response("", { status: 503 }))
+        }
+        return origFetch(input, init)
+      }
+    JS
+
+    link.click
+    assert_selector "#{rows(@other).first} a[aria-current=page]"
+    wait_until("failed read error logged") { evaluate_script("window.__readErrors.length") == 1 }
+    assert_includes evaluate_script("window.__readErrors[0]"), "503"
+    assert @other.reload.unread?, "thread stays unread when the server refuses"
+    wait_until("reading attempt to settle") do
+      evaluate_script("(() => { const c = window.Stimulus.getControllerForElementAndIdentifier(document.getElementById('messages'), 'reading'); return !!c && !c.reading && c.unseen })()")
+    end
+
+    execute_script('document.dispatchEvent(new Event("visibilitychange"))')
+    wait_until("the retried read receipt to mark the thread read") { !@other.reload.unread? }
+    assert_not @other.reload.unread?
+  end
+
   private
+    def hover_until_prefetched(link, path)
+      execute_script(<<~JS, path)
+        window.__prefetched = false
+        const target = arguments[0]
+        const original = window.fetch
+        window.fetch = function(input, init) {
+          const url = typeof input === "string" ? input : input?.url
+          const headers = input instanceof Request ? input.headers : new Headers(init?.headers)
+          const purpose = headers.get("X-Sec-Purpose") || headers.get("Sec-Purpose") || ""
+          const pending = original.apply(this, arguments)
+          if (purpose.includes("prefetch") && url && new URL(url, location.href).pathname === target) {
+            window.fetch = original
+            pending.then(response => response.clone().text()).then(() => { window.__prefetched = true })
+          }
+          return pending
+        }
+      JS
+      link.hover
+      wait_until("Turbo to prefetch #{path}") { evaluate_script("window.__prefetched") }
+    end
+
     def rows(*conversations) = conversations.map { "#row_conversation_#{it.id}" }
 
     # A row's time is drawn by the browser, from its own clock and in its own zone, which Ruby's travel_to

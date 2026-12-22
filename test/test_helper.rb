@@ -16,6 +16,7 @@ require "webmock/minitest"
 WebMock.disable_net_connect!(allow_localhost: true)
 # Every text a test sends meets voip.ms's own length rule (VoipmsTestHelper.too_long?), whatever stub answers it.
 require_relative "test_helpers/voipms_test_helper"
+require_relative "test_helpers/parallel_workers"
 
 # WebMock swaps Async::HTTP::Client for a stand-in with no connection pool,
 # and a websocket needs one: the screen's link to the sidecar
@@ -51,8 +52,8 @@ end
 
 module ActiveSupport
   class TestCase
-    # Run tests in parallel with specified workers
-    parallelize(workers: :number_of_processors)
+    # Run tests in parallel with specified workers; one that dies fails the run (ParallelWorkers).
+    ParallelWorkers.apply(self)
 
     # Small or explicitly serial runs never call the fork hook.
     agent_computers = Dir.mktmpdir("computers")
@@ -72,18 +73,30 @@ module ActiveSupport
     setup { ActionMailer::Base.deliveries.clear }
 
     # Tests run with no cache (config/environments/test.rb). A test may swap in
-    # a memory store for itself, but one left behind made later tests in its
-    # worker read answers cached earlier: the context meter showed a model's
-    # size the sidecar had just refused to give (compaction_test, run 12033).
-    # The test that leaves one fails, by name, and the next starts uncached.
+    # a memory store for itself, but one left behind — or a NullStore left with
+    # LocalCache active by an unclosed Rack response body — made later tests in
+    # its worker read answers cached earlier: the context meter showed a model's
+    # size the sidecar had just refused to give (compaction_test, run 12033),
+    # and Passbolt.sign_in_by_name cached an entry id (phone_number_settings_test). The test that leaves either fails by name, and the next starts
+    # uncached.
     NO_CACHE = ActiveSupport::Cache::NullStore
+    TEST_CACHE = Rails.cache
     teardown do
-      next if Rails.cache.is_a?(NO_CACHE)
-      Rails.cache = NO_CACHE.new
-      flunk "#{self.class}##{name} left Rails.cache swapped; put it back in an ensure or teardown"
+      if !Rails.cache.is_a?(NO_CACHE)
+        Rails.cache = TEST_CACHE
+        Rails.cache.unset_local_cache if Rails.cache.respond_to?(:unset_local_cache)
+        flunk "#{self.class}##{name} left Rails.cache swapped; put it back in an ensure or teardown"
+      elsif Rails.cache.respond_to?(:local_cache) && Rails.cache.local_cache
+        Rails.cache.unset_local_cache
+        flunk "#{self.class}##{name} left Rails.cache's local cache active; close any Rack response body"
+      end
     end
 
     # A setting changed for one block, as a deploy's ENV would change it.
+    # Logs name jobs and requests by random UUIDs, whose hex can hold any short run of digits (a phone's last four, say):
+    # what a test says must not leak is looked for in the rest.
+    def without_uuids(text) = text.gsub(/\h{8}-\h{4}-\h{4}-\h{4}-\h{12}/, "[uuid]")
+
     def with_setting(service, key, value)
       settings = Rails.application.config.x.public_send(service)
       previous = settings[key]
@@ -143,10 +156,25 @@ module OmniAuthTestHelper
     patch username_path, params: { user: { username: username } }
     follow_redirect! while response.redirect?
   end
+
+  # The provider's discovery document, as signing out asks for it (SessionsController#ajent_sign_out_url): every
+  # sign-out goes on to the provider's end_session_endpoint, with the ID token or this app's client. A test's
+  # own stub, declared after this, answers instead.
+  def stub_ajent_discovery(end_session_endpoint:, authorization_endpoint: "#{Rails.application.config.x.oidc.issuer}/oidc/authorize")
+    issuer = Rails.application.config.x.oidc.issuer
+    stub_request(:get, "https://#{URI(issuer).host}/.well-known/openid-configuration").to_return(
+      headers: { "content-type" => "application/json" },
+      body: { issuer: issuer, authorization_endpoint: authorization_endpoint, end_session_endpoint: end_session_endpoint,
+              token_endpoint: "#{issuer}/oidc/token", userinfo_endpoint: "#{issuer}/oidc/userinfo", jwks_uri: "#{issuer}/oidc/jwks",
+              response_types_supported: %w[ code ], subject_types_supported: %w[ public ],
+              id_token_signing_alg_values_supported: %w[ RS256 ] }.to_json)
+  end
 end
 
 class ActionDispatch::IntegrationTest
   include OmniAuthTestHelper
+
+  setup { stub_ajent_discovery(end_session_endpoint: "#{Rails.application.config.x.oidc.issuer}/oauth/logout") }
 
   # Home is the directory's cards; a test of the agents' threads as a list chooses it, as the person does, and it stays chosen.
   def choose_the_list

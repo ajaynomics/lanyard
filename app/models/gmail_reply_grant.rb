@@ -48,7 +48,10 @@ class GmailReplyGrant < ApplicationRecord
     return unless last["message-id"]&.match?(MESSAGE_ID) && last["subject"].present?
     return if arguments["subject"].present? && subject_of(arguments["subject"]) != subject_of(last["subject"])
     thread["messages"].last if headers.any? { includes_mailbox?(it) }
-  rescue DurableAssistants::Google::Error, McpServer::SignInNeeded, Mail::Field::ParseError
+  rescue DurableAssistants::Google::Error => error
+    Rails.error.report(error, handled: true, context: { gmail_reply_grant_id: id, mcp_server_id: mcp_server_id, agent_id: agent_id })
+    nil
+  rescue McpServer::SignInNeeded, Mail::Field::ParseError
     nil
   end
 

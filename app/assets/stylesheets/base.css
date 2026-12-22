@@ -13,6 +13,9 @@
   /* A tap answers at once, in the app's own way (.button:active), not with the browser's grey flash or a
      wait for a second tap; a radio or checkbox the browser draws is in the accent. */
   html { -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; accent-color: var(--brand); }
+  /* Thin scrollbars in the theme's grey. */
+  html { scrollbar-color: color-mix(in oklch, var(--muted-foreground) 50%, transparent) transparent; }
+  * { scrollbar-width: thin; }
   :where(a, button, label, summary, select, input) { touch-action: manipulation; }
 
   body {

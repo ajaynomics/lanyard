@@ -3,11 +3,13 @@ require_relative "../../test_helpers/agent_test_helper"
 require_relative "../../test_helpers/voipms_test_helper"
 require_relative "../../test_helpers/email_test_helper"
 
-# No unprompted daily send. On the basic plan (Agent#basic_plan?),
-# her first answer of the day to her owner, by text or email, carries the plan's
-# line under it (Agent::BasicPlan::NUDGE), added by the app as it goes out
-# (Conversation::AnswerBack). Once a day per owner, whatever agent answers; never to
-# anyone else, never on the web, and none once her own Claude plan is connected.
+# No unprompted daily send. On the install's lent plan, with no credential of
+# her own, her workspace's or her owner's for the model she runs (Agent#on_lent_plan?),
+# her first answer of the day to her owner, by text or email, carries the
+# plan's line under it (Agent::BasicPlan::NUDGE), added by the app as it goes
+# out (Conversation::AnswerBack). Once a day per owner, whatever agent
+# answers; never to anyone else, never on the web, and none once her own
+# Claude plan, key or gateway is connected.
 class Conversation::BasicPlanLineTest < ActiveSupport::TestCase
   include AgentTestHelper, VoipmsTestHelper, EmailTestHelper, ActiveJob::TestHelper
 
@@ -27,8 +29,6 @@ class Conversation::BasicPlanLineTest < ActiveSupport::TestCase
     @agent.update_columns(phone_number: "6475550123", model: "anthropic/claude-haiku-5-5")
     ApprovalPhone.create!(user: @owner, agent: @agent, number: CELL, confirmed_at: Time.current)
     @conversation = create_conversation(@agent)
-    @delivers = ApplicationMailer.method(:delivers?)
-    ApplicationMailer.define_singleton_method(:delivers?) { true }
     ActionMailer::Base.deliveries.clear
     # The plan's words name the install and link its Models page.
     @app = Rails.application.config.x.app.slice(:name, :url)
@@ -38,10 +38,17 @@ class Conversation::BasicPlanLineTest < ActiveSupport::TestCase
 
   teardown do
     Rails.application.config.x.app.merge!(@app)
-    ApplicationMailer.define_singleton_method(:delivers?, @delivers)
     remove_voipms_settings
     remove_email_settings
     remove_sidecar_settings
+  end
+
+  test "the line's approved words name the install's plan and link its Models page, which offers a Claude plan and a gateway" do
+    assert_equal "I’m running on Example’s plan. You can connect your own Claude plan or gateway any time: http://localhost/workspaces/#{@workspace.id}/credentials",
+      line(curly: true)
+    assert_equal "I'm running on Example's plan. You can connect your own Claude plan or gateway any time: http://localhost/workspaces/#{@workspace.id}/credentials",
+      line(curly: false)
+    assert_equal %w[ claude_sub anthropic_key gateway ], Workspaces::CredentialsController::OFFERED
   end
 
   test "her owner's first text answer of the day carries the line, straight-quoted, as one more text; the second that day doesn't; a day on, it's back" do
@@ -73,6 +80,15 @@ class Conversation::BasicPlanLineTest < ActiveSupport::TestCase
     texted_back(1)
     texted_back(2, conversation: create_conversation(second))
     assert_equal [ WORDS, line(curly: false), WORDS ], texts_in(@texts)
+  end
+
+  test "after an answer too long for one SMS, which goes as one MMS, the line still follows as its own last text, whole" do
+    # Past one SMS, so the answer goes whole as one MMS; the line would fit beside its end.
+    long = "#{Array.new(2) { "Tuesday at ten works, and I will bring the notes from our last visit with me." }.join(" ")} See you then."
+    texted_back(1, words: long)
+
+    sent = @texts.select { it["method"].in?(%w[ sendSMS sendMMS ]) }.map { it.values_at("method", "message") }
+    assert_equal [ [ "sendMMS", long ], [ "sendSMS", line(curly: false) ] ], sent, "the answer as one MMS, then the line on its own"
   end
 
   test "her owner's email answer carries the line, curly-quoted, as its last paragraph" do
@@ -117,16 +133,42 @@ class Conversation::BasicPlanLineTest < ActiveSupport::TestCase
     assert_empty ActionMailer::Base.deliveries
   end
 
-  test "none once her own Claude plan is connected, and none off the basic plan" do
-    @workspace.credentials.create!(kind: "claude_sub", name: "Claude sign-in", secret: { "key" => "sk-ant-oat01-#{"a" * 40}" })
+  test "any reply on the install's lent credential carries it, not only the basic plan's: a team workspace's agent with none of its own" do
+    @workspace.update!(self_serve: false, install_sign_in: false)
+    @agent.update_columns(model: "anthropic/claude-opus-5-5")
+    assert_not @agent.basic_plan?
+
     texted_back(1)
-    Credential.where(kind: "claude_sub").delete_all # tenancy-ok: the test's own
+    assert_equal [ WORDS, line(curly: false) ], texts_in(@texts)
+  end
 
-    @workspace.update!(install_sign_in: false)
-    texted_back(2)
-
+  test "none on what lends no Claude plan: the install's AI gateway for a client workspace, or the stand-in" do
+    @workspace.update!(self_serve: false, install_sign_in: false)
+    [ "gateway/bedrock/claude-opus-5-5", "local/stand-in" ].each_with_index do |model, i|
+      @agent.update_columns(model: model)
+      texted_back(i + 1)
+    end
     assert_equal [ WORDS, WORDS ], texts_in(@texts)
     assert_nil @owner.reload.plan_nudged_at
+  end
+
+  test "it stops once her own Claude plan, key or gateway is connected, her workspace's or her owner's" do
+    secrets = { "claude_sub" => { "key" => "sk-ant-oat01-#{"a" * 40}" }, "anthropic_key" => { "key" => "sk-ant-api03-#{"b" * 40}" },
+                "gateway" => { "key" => "gw-made-up-key-1234", "base_url" => "https://gateway.example.test" } }
+    id = 0
+    [ @workspace, @owner ].each do |holder|
+      secrets.each do |kind, secret|
+        credential = holder.credentials.create!(kind: kind, name: Credential.named(kind), secret: secret)
+        texted_back(id += 1)
+        assert_equal [ WORDS ], texts_in(@texts), "#{holder.class.name}'s #{kind}"
+        assert_nil @owner.reload.plan_nudged_at, "#{holder.class.name}'s #{kind}"
+        credential.destroy!
+        @texts.clear
+      end
+    end
+
+    texted_back(id + 1)
+    assert_equal [ WORDS, line(curly: false) ], texts_in(@texts), "removed, she is on the lent plan again"
   end
 
   private

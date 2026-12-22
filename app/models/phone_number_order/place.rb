@@ -73,32 +73,6 @@ class PhoneNumberOrder::Place < Data.define(:country, :region, :city, :area_code
     new(region:, area_code:) if region
   end
 
-  # A Canadian postal code's first letter names its province (Canada Post), without a geocoder. Prince Edward
-  # Island's numbers are listed with Nova Scotia's, and the territories' with Yukon's (AREA_CODES).
-  POSTAL_REGIONS = {
-    "A" => "NL", "B" => "NS", "C" => "NS", "E" => "NB", "G" => "QC", "H" => "QC", "J" => "QC", "K" => "ON", "L" => "ON",
-    "M" => "ON", "N" => "ON", "P" => "ON", "R" => "MB", "S" => "SK", "T" => "AB", "V" => "BC", "X" => "YT", "Y" => "YT"
-  }.freeze
-  POSTAL_CODE = /\b([ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z]) ?\d[ABCEGHJ-NPRSTV-Z]\d\b/i
-
-  # A province written out in capitals, for an address without a postal code.
-  PROVINCES = AREA_CODES.keys.index_with(&:itself).merge("PE" => "NS", "NT" => "YT", "NU" => "YT").freeze
-  PROVINCE = /\b(#{PROVINCES.keys.join("|")})\b/
-
-  # A province written out, in any case or accent, PEI, or abbreviated in lower case: each its abbreviation.
-  PROVINCE_NAMES = {
-    "ontario" => "ON", "quebec" => "QC", "british columbia" => "BC", "nova scotia" => "NS", "newfoundland and labrador" => "NL",
-    "prince edward island" => "PE", "pei" => "PE", "new brunswick" => "NB", "manitoba" => "MB", "saskatchewan" => "SK",
-    "alberta" => "AB", "yukon" => "YT", "northwest territories" => "NT", "nunavut" => "NU"
-  }.merge(PROVINCES.keys.index_by(&:downcase)).freeze
-  WRITTEN_PROVINCE = /\b(#{PROVINCE_NAMES.keys.sort_by { -it.length }.join("|")})\b/
-  # A US state and ZIP code: an address in the US, whose "Ontario, CA" is no province.
-  US_ZIP = /\b[A-Z]{2},? \d{5}(?:-\d{4})?\b/
-
-  # The territories off Yukon's zone: the Northwest Territories (X, NT) keep Mountain time, Baffin Island (X0A, and
-  # Nunavut named alone, Iqaluit's) Eastern.
-  TERRITORY_ZONES = { "X0A" => "America/Iqaluit", "X" => "America/Edmonton", "NT" => "America/Edmonton", "NU" => "America/Iqaluit" }.freeze
-
   # A zone in words: its region's where it keeps the region's clock all year, daylight saving included (Saskatchewan's
   # all year without it); else its city's (Mountain would be wrong half the year for Yukon, Creston or Phoenix).
   ZONE_WORDS = {
@@ -113,33 +87,6 @@ class PhoneNumberOrder::Place < Data.define(:country, :region, :city, :area_code
   }.flat_map { |words, zones| zones.map { [ it, words ] } }.to_h.freeze
 
   def self.zone_words(zone) = ZONE_WORDS[zone] || "#{zone.split("/").last.tr("_", " ")} time"
-
-  # A street address's province, by its postal code, else a province in capitals; nil for neither.
-  def self.from_address(address)
-    key = address_key(address) or return
-    new(region: key.length == 3 ? POSTAL_REGIONS[key.first] : PROVINCES[key])
-  end
-
-  # The zone a street address is in, for her hours where the person is: before the browser's and the cell's.
-  def self.address_time_zone(address)
-    key = address_key(address) or return
-    TERRITORY_ZONES.values_at(key, key.first).compact.first || PROVINCE_ZONES.key(from_address(address).region)
-  end
-
-  # The last postal code's first three characters, else the last province written after the street, else the last
-  # in capitals anywhere.
-  def self.address_key(address)
-    text = address.to_s
-    text.scan(POSTAL_CODE).last&.first&.upcase || written_province(text) || text.scan(PROVINCE).last&.first
-  end
-
-  # Read after the first comma, so a street named for one ("12 Ontario St, Halifax") never places her; none in a US address.
-  def self.written_province(text)
-    _, comma, after = text.partition(",")
-    return if comma.empty? || text.match?(US_ZIP)
-    PROVINCE_NAMES[ActiveSupport::Inflector.transliterate(after).downcase.scan(WRITTEN_PROVINCE).last&.first]
-  end
-  private_class_method :address_key, :written_province
 
   # The busiest US area codes off Pacific time, by zone. Any other is left Pacific, the starter's.
   US_AREA_CODES = {

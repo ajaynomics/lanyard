@@ -45,6 +45,25 @@ class Tool::MakeAgentTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # The address it's given goes under its person's username, as New agent's field does (AgentsController#create).
+  test "for a person with a username, the card and the new agent both have the address under it" do
+    @person.update!(username: "maya")
+    @agent.update!(tool_names: @agent.tool_names + [ "make_agent" ])
+    arguments = { "name" => "Jordan Reyes", "address" => "jordan" }
+
+    with_install do
+      receive(arguments, call_id: "c3")
+      invocation = @conversation.invocations.find_by!(call_id: "c3")
+      card = Nokogiri::HTML5.fragment(ApplicationController.render(partial: "invocations/invocation", locals: { invocation: invocation }))
+      assert_equal "Make Jordan Reyes at jordan.maya@agents.example, a permanent agent with its own computer and Campfire bot?",
+        card.at_css(".approval .ui-card__title").text.strip
+
+      invocation.approve!(by: @person)
+      assert_equal "jordan.maya@agents.example", receive(arguments, call_id: "c3")[:result][:address]
+      assert_equal "jordan.maya", @person.agents.find_by!(name: "Jordan Reyes").email_name
+    end
+  end
+
   test "a taken address is refused, and nothing is made" do
     @agent.update!(tool_names: @agent.tool_names + [ "make_agent" ])
     arguments = { "name" => "Casey Reyes", "address" => @agent.email_name }

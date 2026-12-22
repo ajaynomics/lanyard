@@ -196,11 +196,11 @@ class ProductionDeployConfigTest < ActiveSupport::TestCase
   SECRET_NAME = /TOKEN|SECRET|PASSWORD|PASSPHRASE|KEY|DSN|HEADERS/
   NOT_SECRET = %w[
     CONCOURSE__TOKEN_URL
-    AGENT_COMPACT_AT_TOKENS
-  ].freeze # an address, and a size
+  ].freeze # an address
 
   test "secrets never ride in clear env, and the settings production requires are stated or in credentials" do
     %w[GLITCHTIP__DSN OIDC__CLIENT_SECRET OTEL_EXPORTER_OTLP_HEADERS RAILS_MASTER_KEY PI_DURABLE__RAILS_TOKEN SPRITES_TOKEN SUBSCRIPTION_VAULT_KEY
+       GOOGLE_AI_ULTRA_CLIENT_SECRET
        PASSBOLT__PRIVATE_KEY PASSBOLT__PASSPHRASE MAIL__SMTP_PASSWORD CONNECTORS__GOOGLE__CLIENT_SECRET].each do |name|
       assert_match SECRET_NAME, name, "the rule below has stopped seeing #{name}"
     end
@@ -288,6 +288,15 @@ class ProductionDeployConfigTest < ActiveSupport::TestCase
 
       forbidden.each do |value|
         assert_not_includes source, value, "#{path} grants `#{value}`. No app here needs any of them."
+      end
+    end
+  end
+
+  test "deploy files name the computer image PI_DURABLE__COMPUTER_IMAGE, not SPRITES_IMAGE" do
+    destinations.each do |destination|
+      merged(destination).fetch("servers").each do |role, server|
+        assert_not server.dig("env", "clear")&.key?("SPRITES_IMAGE"),
+          "#{destination}/#{role}: bin/agent reads PI_DURABLE__COMPUTER_IMAGE, not SPRITES_IMAGE"
       end
     end
   end

@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
+ActiveRecord::Schema[8.2].define(version: 2026_12_20_230000) do
   create_table "account_memberships", force: :cascade do |t|
     t.integer "account_id", null: false
     t.integer "user_id", null: false
@@ -84,6 +84,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.datetime "updated_at", null: false
     t.boolean "read_only", default: false, null: false
     t.json "pinned_collections"
+    t.boolean "full_access", default: false, null: false
     t.index ["agent_id", "url"], name: "index_agent_calendar_servers_on_agent_id_and_url", unique: true
     t.index ["agent_id"], name: "index_agent_calendar_servers_writable", unique: true, where: "NOT read_only"
   end
@@ -241,7 +242,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.json "tool_names", default: [], null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
-    t.json "capabilities", default: ["codemode", "subagents", "web_search"], null: false
+    t.json "capabilities", default: ["codemode", "subagents", "web_search", "steps"], null: false
     t.string "email_name", null: false
     t.json "disabled_tools", default: [], null: false
     t.string "title"
@@ -255,7 +256,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.boolean "asks_every_text", default: false, null: false
     t.boolean "asks_every_imessage", default: false, null: false
     t.boolean "asks_every_concourse_send", default: false, null: false
-    t.boolean "promotes_found_tools", default: false, null: false
+    t.boolean "asks_external_email", default: false, null: false
     t.datetime "paused_at"
     t.datetime "resumed_at"
     t.string "linked_calendar_server"
@@ -265,7 +266,6 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.string "send_from"
     t.string "send_until"
     t.string "send_time_zone"
-    t.boolean "asks_every_instruction_change", default: true, null: false
     t.string "claude_route"
     t.boolean "priority_notifications", default: true, null: false
     t.integer "parent_id"
@@ -281,6 +281,12 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.json "texts_stopped", default: [], null: false
     t.boolean "install_sign_in", default: false, null: false
     t.string "handle"
+    t.json "alarm_lists_held", default: {}, null: false
+    t.string "delivery"
+    t.boolean "texts_approvals", default: false, null: false
+    t.integer "assignee_id"
+    t.datetime "taken_at"
+    t.index ["assignee_id"], name: "index_agents_on_assignee_id"
     t.index ["calendar_feed_token"], name: "index_agents_on_calendar_feed_token", unique: true
     t.index ["email_name"], name: "index_agents_on_email_name", unique: true
     t.index ["mail_to_agent_id"], name: "index_agents_on_mail_to_agent_id"
@@ -345,6 +351,8 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.datetime "confirmed_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.datetime "code_send_failed_at"
+    t.datetime "texts_agreed_at"
     t.index ["agent_id"], name: "index_approval_phones_on_agent_id"
     t.index ["number"], name: "index_approval_phones_on_number"
     t.index ["user_id"], name: "index_approval_phones_on_user_id", unique: true
@@ -359,7 +367,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.integer "attempts", default: 0, null: false
     t.datetime "expires_at", null: false
     t.datetime "answered_at"
-    t.bigint "last_reply_id"
+    t.string "last_reply_id"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
     t.index ["agent_id"], name: "index_approval_texts_on_agent_id"
@@ -374,6 +382,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.integer "decided_by_id", null: false
     t.string "decision", null: false
     t.datetime "created_at", null: false
+    t.datetime "verbal_consent_at"
     t.index ["decided_by_id"], name: "index_approvals_on_decided_by_id"
     t.index ["invocation_id"], name: "index_approvals_on_invocation_id", unique: true
   end
@@ -428,6 +437,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.string "image"
     t.datetime "image_told_at"
     t.boolean "keep_image", default: false, null: false
+    t.string "sprite_service"
     t.index ["agent_id"], name: "index_computers_on_agent_id", unique: true
   end
 
@@ -478,6 +488,8 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.boolean "waiting_for_computer", default: false, null: false
     t.json "answer_back"
     t.datetime "answered_back_at"
+    t.datetime "failed_at"
+    t.datetime "given_up_at"
     t.index ["conversation_id", "request_id"], name: "idx_on_conversation_id_request_id_10dc5d00ac", unique: true
     t.index ["conversation_id"], name: "index_conversation_submissions_on_conversation_id"
   end
@@ -702,6 +714,15 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.index ["state", "expires_at"], name: "index_invocations_on_state_and_expires_at"
   end
 
+  create_table "mailbox_places", force: :cascade do |t|
+    t.string "name", null: false
+    t.bigint "validity"
+    t.bigint "last_uid", default: 0, null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["name"], name: "index_mailbox_places_on_name", unique: true
+  end
+
   create_table "mcp_client_secret_setups", force: :cascade do |t|
     t.integer "mcp_server_id", null: false
     t.integer "issued_by_id", null: false
@@ -757,6 +778,17 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.index ["user_id"], name: "index_mcp_servers_on_user_id"
     t.index ["workspace_id", "name"], name: "index_mcp_servers_on_workspace_id_and_name", unique: true, where: "conversation_id IS NULL"
     t.index ["workspace_id"], name: "index_mcp_servers_on_workspace_id"
+  end
+
+  create_table "memory_lines", force: :cascade do |t|
+    t.integer "agent_id", null: false
+    t.text "body"
+    t.datetime "created_at", null: false
+    t.string "key", null: false
+    t.string "kind", null: false
+    t.datetime "updated_at", null: false
+    t.index ["agent_id", "key"], name: "index_memory_lines_on_agent_id_and_key"
+    t.index ["agent_id"], name: "index_memory_lines_on_agent_id"
   end
 
   create_table "messages", force: :cascade do |t|
@@ -820,7 +852,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
   end
 
   create_table "outbound_calls", force: :cascade do |t|
-    t.integer "invocation_id", null: false
+    t.integer "invocation_id"
     t.string "key", null: false
     t.text "purpose", null: false
     t.text "transcript"
@@ -830,8 +862,33 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.datetime "reported_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.string "from_number"
+    t.integer "max_seconds"
+    t.datetime "agent_deleted_at"
+    t.index ["agent_deleted_at"], name: "index_outbound_calls_on_agent_deleted_at"
     t.index ["invocation_id"], name: "index_outbound_calls_on_invocation_id", unique: true
     t.index ["key"], name: "index_outbound_calls_on_key", unique: true
+  end
+
+  create_table "page_responses", force: :cascade do |t|
+    t.integer "page_id", null: false
+    t.json "fields", default: {}, null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["page_id"], name: "index_page_responses_on_page_id"
+  end
+
+  create_table "pages", force: :cascade do |t|
+    t.integer "agent_id", null: false
+    t.string "title", null: false
+    t.text "body", null: false
+    t.string "format", default: "markdown", null: false
+    t.string "token", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["agent_id", "title"], name: "index_pages_on_agent_id_and_title", unique: true
+    t.index ["agent_id"], name: "index_pages_on_agent_id"
+    t.index ["token"], name: "index_pages_on_token", unique: true
   end
 
   create_table "payment_requests", force: :cascade do |t|
@@ -895,6 +952,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.string "detail"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.json "texts_stopped", default: [], null: false
     t.index ["agent_id"], name: "index_phone_number_orders_on_agent_id"
     t.index ["agent_id"], name: "index_phone_number_orders_one_per_agent", unique: true, where: "state <> 'failed'"
   end
@@ -1100,8 +1158,17 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.text "text", null: false
     t.datetime "sent_at", null: false
     t.datetime "created_at", null: false
+    t.json "files", default: [], null: false
     t.index ["telegram_bot_id", "chat_id", "message_id"], name: "idx_on_telegram_bot_id_chat_id_message_id_e45a71d9af", unique: true
     t.index ["telegram_bot_id", "chat_id", "sent_at"], name: "idx_on_telegram_bot_id_chat_id_sent_at_8985ae4aa1"
+  end
+
+  create_table "telnyx_numbers", force: :cascade do |t|
+    t.string "number", null: false
+    t.string "messaging_profile_id", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["number"], name: "index_telnyx_numbers_on_number", unique: true
   end
 
   create_table "text_parts", force: :cascade do |t|
@@ -1154,8 +1221,22 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.datetime "trial_reminded_at"
     t.string "address"
     t.datetime "plan_nudged_at"
+    t.string "terms_version"
+    t.string "terms_locale"
+    t.string "delivery"
+    t.datetime "onboarding_nudged_at"
+    t.boolean "show_work", default: false, null: false
+    t.string "when_missed", default: "email", null: false
     t.index ["oidc_sub"], name: "index_users_on_oidc_sub", unique: true
     t.index ["username"], name: "index_users_on_username", unique: true
+    t.check_constraint "when_missed IN ('app', 'text', 'email')", name: "user_when_missed"
+  end
+
+  create_table "waitlist_entries", force: :cascade do |t|
+    t.string "email", null: false
+    t.datetime "created_at", null: false
+    t.datetime "admitted_at"
+    t.index ["email"], name: "index_waitlist_entries_on_email", unique: true
   end
 
   create_table "watches", force: :cascade do |t|
@@ -1413,6 +1494,9 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
     t.json "model_limits", default: {}, null: false
     t.boolean "install_sign_in", default: false, null: false
     t.boolean "gateway_only", default: false, null: false
+    t.string "delivery"
+    t.text "page_refusals", default: "", null: false
+    t.datetime "concourse_home_named_at"
     t.index ["account_id"], name: "index_workspaces_on_account_id"
     t.index ["payer_id"], name: "index_workspaces_on_payer_id"
     t.index ["phone_line"], name: "index_workspaces_on_phone_line", unique: true
@@ -1445,6 +1529,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
   add_foreign_key "agent_voice_calls", "workspaces", column: "pending_report_workspace_id"
   add_foreign_key "agents", "agents", column: "mail_to_agent_id", on_delete: :nullify
   add_foreign_key "agents", "users"
+  add_foreign_key "agents", "users", column: "assignee_id", on_delete: :nullify
   add_foreign_key "agents", "workspaces"
   add_foreign_key "ahoy_events", "ahoy_visits", column: "visit_id", on_delete: :nullify
   add_foreign_key "ahoy_events", "users", on_delete: :nullify
@@ -1490,6 +1575,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
   add_foreign_key "mcp_servers", "conversations"
   add_foreign_key "mcp_servers", "users"
   add_foreign_key "mcp_servers", "workspaces"
+  add_foreign_key "memory_lines", "agents"
   add_foreign_key "messages", "conversations"
   add_foreign_key "model_usages", "agents", on_delete: :nullify
   add_foreign_key "model_usages", "conversations", on_delete: :nullify
@@ -1498,6 +1584,8 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_10_060000) do
   add_foreign_key "model_usages", "workspaces", on_delete: :cascade
   add_foreign_key "notes", "agents"
   add_foreign_key "outbound_calls", "invocations"
+  add_foreign_key "page_responses", "pages", on_delete: :cascade
+  add_foreign_key "pages", "agents"
   add_foreign_key "payment_requests", "invocations"
   add_foreign_key "peer_tasks", "conversations"
   add_foreign_key "permissions", "agents"

@@ -51,22 +51,29 @@ class TenancyScopingTest < ActiveSupport::TestCase
   # No OWNER_COLUMN of their own: each belongs to an owned record, so reaching
   # one is reaching that owner's records. Scanned all the same.
   REACHED_THROUGH_OWNER = %w[
-    Conversation Agent::Revision Note Invocation Approval ApprovalText Answer Message Computer Skill Skill::BundledFile Prompt ConcourseAgent PeerTask Routine CampfireBot TelegramBot TelegramMessage
+    Conversation Agent::Revision Note MemoryLine Invocation Approval ApprovalText Answer Message Computer Skill Skill::BundledFile Prompt ConcourseAgent PeerTask Routine CampfireBot TelegramBot TelegramMessage
     Permission Document Document::Version Upload PaymentRequest Helper Workflow Workflow::Run Workflow::Step
-    Agent::CoreConnector Agent::ConnectorMove Conversation::Submission Agent::MailAccount Agent::MailAccount::Folder Agent::CalendarServer HeldEmail ScreenPass
+    Agent::CoreConnector Agent::ConnectorMove Conversation::Submission Agent::MailAccount Agent::MailAccount::Folder Agent::CalendarServer ScreenPass
     SignInLink Dispatch McpClientSecretSetup GoogleAccountStart Agent::GmailInbox Agent::GmailInbox::Receipt GmailReplyGrant
     Agent::PilotBudget Agent::PilotBudget::Reservation Agent::PilotBudget::Alert
-    Agent::VoiceCall Agent::NotificationPreference OutboundCall Credential ReceivedText
+    Agent::VoiceCall Agent::NotificationPreference OutboundCall Credential ReceivedText Page Page::Response
   ].freeze
 
+  # Reached through an owner while it has one, and kept without one, stamped, after that owner goes, until a
+  # GLOBAL_SWEEP removes it: the parent is optional only by that stamp (validates presence unless it), never otherwise.
+  # OutboundCall: a deleted agent's calls, kept 90 days for the workspace's record, then purged (#1533).
+  KEPT_AFTER_OWNER = { "OutboundCall" => %w[ agent_deleted_at OutboundCallPurgeJob ] }.freeze
   # Deliberately not owned, each with the reason beside it.
   GLOBAL_MODELS = %w[
-    Ahoy::Visit Ahoy::Event PhoneNumberOrder Agent::AdminView
+    Ahoy::Visit Ahoy::Event PhoneNumberOrder Agent::AdminView WaitlistEntry MailboxPlace TelnyxNumber
   ].freeze
   # Ahoy's visits and events: a visit starts before anyone signs in, so it may
   # have no person. Nothing on a page reads them; the operator does.
   # PhoneNumberOrder is what the install's own account spent, kept when the agent goes, for its monthly cap.
   # Agent::AdminView is the install's admins' record of opening an agent's thread, kept when the agent goes.
+  # WaitlistEntry is an email the install's access list turned away, before it has any person or workspace.
+  # MailboxPlace is where the install's own catch-all box has been read to: the box is the install's, not a workspace's.
+  # TelnyxNumber is one of the install's own Telnyx numbers and its messaging profile, kept with the number, not an agent.
 
   # Jobs that take a record (as a GlobalID) rather than an id are scoped by
   # construction. A job with no arguments is a sweep over everyone's records
@@ -82,20 +89,25 @@ class TenancyScopingTest < ActiveSupport::TestCase
     ShareSweepJob
     UploadSweepJob
     PaymentRequestSweepJob
-    HeldEmailSweepJob
     DocumentPurgeJob
     AlarmSweepJob
     FailedJobsAlertJob
+    ForgottenConversationsCheckJob
     ClioTokenRefreshJob
-    SealContentBodiesJob
+    SpriteRefreshJob
     PhoneNumberSweepJob
+    OnboardingNudgeJob
+    OutboundCallPurgeJob
   ].freeze
 
   # Jobs whose argument is an outside provider's id, not a record of ours:
   # nothing is found by it here, and what it names is read from the provider.
   OUTSIDE_IDS = {
+    "ComputerRemovalJob" => "a deleted owner's id, whose row may be gone by the time the job runs: it reads no row, only names the Sprites to delete",
+    "ConversationForgetJob" => "a deleted owner's id, whose row may be gone by the time the job runs: it reads no row, only names the conversations the sidecar forgets",
     "ApprovalTextReplyJob" => "voip.ms's id for a text to an agent's number, with what its callback said of it or read back from voip.ms (Voipms.received_text)",
-    "TextReceiveJob" => "voip.ms's id for a text to an agent's number that wasn't an approval answer, with what its callback said of it or read back from voip.ms (Voipms.received_text)"
+    "TextReceiveJob" => "voip.ms's id for a text to an agent's number that wasn't an approval answer, with what its callback said of it or read back from voip.ms (Voipms.received_text)",
+    "GoogleGrantRevokeJob" => "a removed Google connector's sign-in, encrypted: its record is gone, and the grant at Google spans workspaces"
   }.freeze
 
   UNSCOPED_CALLS = %w[
@@ -162,12 +174,21 @@ class TenancyScopingTest < ActiveSupport::TestCase
     scanned = OWNED_MODELS + PERSONAL_MODELS + REACHED_THROUGH_OWNER + TENANT_ROOTS
 
     REACHED_THROUGH_OWNER.each do |name|
-      parents = name.constantize.reflect_on_all_associations(:belongs_to).reject { |reflection| reflection.options[:optional] }
+      klass = name.constantize
+      parents = klass.reflect_on_all_associations(:belongs_to).reject { it.options[:optional] && !kept_after_owner?(klass, it) }
 
       assert parents.any? { |reflection| owner_names(name, reflection).all? { scanned.include?(it) } },
         "#{name} needs a required belongs_to to an owned record"
     end
     pass if REACHED_THROUGH_OWNER.empty? # nothing to check until the first record is added
+  end
+
+  test "a record kept after its owner goes is still reached through one, and a named sweep removes it" do
+    KEPT_AFTER_OWNER.each do |name, (stamp, sweep)|
+      assert_includes REACHED_THROUGH_OWNER, name, "#{name} is scanned like any record reached through an owner"
+      assert_includes name.constantize.column_names, stamp
+      assert_includes GLOBAL_SWEEPS, sweep, "#{sweep} removes #{name} once kept long enough"
+    end
   end
 
   test "every job takes the record it works on, or is a named global sweep" do
@@ -247,6 +268,14 @@ class TenancyScopingTest < ActiveSupport::TestCase
         next unless line.match?(pattern)
 
         "  #{relative_path}:#{index + 1}  #{line.strip}"
+      end
+    end
+
+    # An optional belongs_to the record still requires until it is stamped kept (KEPT_AFTER_OWNER).
+    def kept_after_owner?(klass, reflection)
+      stamp, = KEPT_AFTER_OWNER[klass.name]
+      stamp && klass.validators_on(reflection.name).any? do |validator|
+        validator.kind == :presence && validator.options[:unless] == :"#{stamp}?" && validator.options.except(:unless).empty?
       end
     end
 end

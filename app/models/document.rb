@@ -21,10 +21,13 @@ class Document < ApplicationRecord
   include Deletable
 
   belongs_to :agent
+  belongs_to :seen_version, class_name: "Document::Version", optional: true
   broadcasts_refreshes_to :agent
   has_many :versions, -> { order(:number) }, dependent: :delete_all, inverse_of: :document
 
-  validates :title, presence: true, length: { maximum: 200 }, uniqueness: { scope: :agent_id, conditions: -> { kept } }
+  validates :title, presence: true, length: { maximum: 200 }
+  validates :title, uniqueness: { scope: :agent_id, conditions: -> { kept } },
+    if: -> { new_record? || will_save_change_to_title? || will_save_change_to_deleted_at? }
   validates :kind, inclusion: { in: KINDS.keys }
   validates :language, format: { with: /\A[\w+#.-]{1,32}\z/ }, allow_blank: true
 
@@ -45,6 +48,14 @@ class Document < ApplicationRecord
   scope :changed_since_seen, -> {
     where("documents.seen_version_id IS DISTINCT FROM (SELECT MAX(document_versions.id) FROM document_versions WHERE document_versions.document_id = documents.id)")
   }
+
+  def self.changed_contexts(agent)
+    changed = agent.documents.changed_since_seen.includes(:seen_version).to_a
+    return [] if changed.empty?
+    latest_ids = agent.document_versions.reorder(nil).where(document_id: changed.map(&:id)).group(:document_id).maximum(:id).values
+    latest_by_doc = agent.document_versions.where(id: latest_ids).index_by(&:document_id)
+    changed.filter_map { |document| document.context(target: latest_by_doc[document.id], seen: document.seen_version) }
+  end
 
   # What goes after the person's words for the agent: each changed
   # document's diff, inside `room` UTF-16 units of the sidecar's limit, and
@@ -94,12 +105,9 @@ class Document < ApplicationRecord
   def body = current_version&.body.to_s
   def number = current_version&.number.to_i
 
-  def seen_version = (versions.find_by(id: seen_version_id) if seen_version_id)
-  def changed_since_seen? = current_version.present? && current_version.id != seen_version_id
-
   def seen!(version: current_version)
     return unless version
-    target = versions.find(version.is_a?(Version) ? version.id : version)
+    target = version.is_a?(Version) && version.document_id == id ? version : versions.find(version.is_a?(Version) ? version.id : version)
     with_lock do
       update!(seen_version_id: target.id) if target.number > (seen_version&.number || 0)
     end
@@ -107,10 +115,8 @@ class Document < ApplicationRecord
 
   # Versions never change. Capture their words and labels before calculating
   # the diff, without holding a write lock while it does the expensive work.
-  def context
-    target = versions.last
+  def context(target: versions.last, seen: seen_version)
     return if target.nil? || target.id == seen_version_id
-    seen = seen_version
     document_title = title.dup.freeze
     from_body = seen&.body.to_s.dup.freeze
     to_body = target.body.dup.freeze
@@ -125,9 +131,6 @@ class Document < ApplicationRecord
     end
     snapshot
   end
-
-  # The person's changes since the agent's last look, as a unified diff.
-  def changes_since_seen = context&.fetch("diff").to_s
 
   def reload(...)
     @current_version = nil

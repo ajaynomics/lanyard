@@ -77,7 +77,10 @@ export class SubscriptionCredentials {
     const result = this.#tail.then(work);
     this.#tail = result.then(() => undefined, () => undefined);
     // Storage/crypto failures must not leak encrypted/plain records or provider errors.
-    return result.catch(() => { throw Error(CUSTODY); });
+    return result.catch(error => {
+      console.error(`subscription-credentials: custody operation failed (${error?.name ?? 'Error'})`);
+      throw Error(CUSTODY);
+    });
   }
   async #save(tx, record) {
     if (!this.configured()) throw Error(UNAVAILABLE);
@@ -95,7 +98,7 @@ export class SubscriptionCredentials {
     if (record.pending !== null) {
       const p = record.pending;
       if (!p || !UUID.test(p.id) || !/^[a-f0-9]{64}$/.test(p.state) || !/^[a-f0-9]{64}$/.test(p.verifier)
-        || !Number.isSafeInteger(p.expires)) throw Error(CUSTODY);
+        || (p.nonce !== undefined && !/^[a-f0-9]{64}$/.test(p.nonce)) || !Number.isSafeInteger(p.expires)) throw Error(CUSTODY);
     }
     return record;
   }
@@ -140,10 +143,11 @@ export class SubscriptionCredentials {
         if (conflict) return conflict;
         const verifier = hex(crypto.getRandomValues(new Uint8Array(32)));
         const state = hex(crypto.getRandomValues(new Uint8Array(32)));
+        const nonce = hex(crypto.getRandomValues(new Uint8Array(32)));
         const challenge = encode(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(verifier))))
           .replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
-        const authorizationUrl = this.#protocol.authorize({ state, challenge });
-        record.pending = { id: crypto.randomUUID(), verifier, state, expires: this.#now() + 10 * 60 * 1000 };
+        const authorizationUrl = this.#protocol.authorize({ state, challenge, nonce });
+        record.pending = { id: crypto.randomUUID(), verifier, state, nonce, expires: this.#now() + 10 * 60 * 1000 };
         record.version++;
         await this.#save(tx, record);
         // This one-time owner response is sensitive; never include it in routine status/logs/history.
@@ -171,11 +175,12 @@ export class SubscriptionCredentials {
       try {
         const { code, pending, version } = reservation;
         const credential = this.#protocol.validate(await this.#protocol.exchange({ code, state: pending.state,
-          verifier: pending.verifier }), this.#now());
+          verifier: pending.verifier, nonce: pending.nonce }), this.#now());
         const committed = await this.#commit(version, 'exchange', credential);
         return committed ? { status: 200, data: this.#projection(committed) }
           : { status: 412, data: { error: 'oauth_operation_superseded' } };
-      } catch {
+      } catch (error) {
+        console.error(`subscription-credentials: exchange failed (${error?.name ?? 'Error'})`);
         const current = await this.#uncertain(reservation.version, 'exchange');
         return { status: 503, data: { error: 'oauth_outcome_unconfirmed', ...this.#projection(current) } };
       }
@@ -221,19 +226,21 @@ export class SubscriptionCredentials {
         const record = await this.#load(tx);
         if (!record.credential || record.failure || record.pending) return { unavailable: true };
         if (record.credential.expires > this.#now() + 5 * 60 * 1000) return { access: record.credential.access };
+        const previous = record.credential;
         const refresh = record.credential.refresh;
         record.credential = null; record.operation = 'refresh'; record.version++;
         await this.#save(tx, record);
-        return { version: record.version, refresh };
+        return { version: record.version, refresh, credential: previous };
       });
       if (reservation.unavailable) throw Error(UNAVAILABLE);
       if (reservation.access) return reservation.access;
       try {
-        const credential = this.#protocol.validate(await this.#protocol.refresh(reservation.refresh), this.#now());
+        const credential = this.#protocol.validate(await this.#protocol.refresh(reservation.refresh, reservation.credential), this.#now());
         const committed = await this.#commit(reservation.version, 'refresh', credential);
         if (!committed) throw Error(UNAVAILABLE);
         return credential.access;
-      } catch {
+      } catch (error) {
+        console.error(`subscription-credentials: refresh failed (${error?.name ?? 'Error'})`);
         await this.#uncertain(reservation.version, 'refresh');
         throw Error(UNAVAILABLE);
       }

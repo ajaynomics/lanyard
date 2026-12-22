@@ -138,9 +138,13 @@ A message from outside (mail, a text, Concourse, Campfire, a helper's or a
 workflow's answer) is different: nobody is there to shorten it, and a
 refusal would come back on every retry. It is cut to fit beside its notices
 (60,000 units at most) and ends with `Conversation::CUT`, so the agent knows it has only part. A changed
-message under an ID already sent is refused as a conflict; mail, Concourse
-and routines log it and go on, Campfire and workflow runs retry, and a
-helper's report answers 503 so the sidecar tells it again.
+message under an ID already sent is refused as a conflict; Concourse and
+routines log it and go on, Campfire and workflow runs retry, and a helper's
+report answers 503 so the sidecar tells it again. Mail fails: reported as
+unhandled, its Action Mailbox copy marked failed, never delivered, once
+every other agent it names has it. A send the sweep finds refused so is
+given up without telling its sender it couldn't finish, since the agent may
+well have it (Lanyard, GlitchTip 2544).
 
 The migration is additive: existing threads and shares do not change and
 older writers still work. The envelope guarantee starts with updated
@@ -163,11 +167,16 @@ declared in a fixed order.
 The date is told as pi tells it (pi 0.80.7): never in the system prompt, but
 at the end of the newest message, once a day in the agent's zone and again
 after a summary (`Conversation#date_note`, `conversations.dated_on`):
-"Current date: 2026-11-10 (Tuesday), in UTC. For the time, use current_time."
+"Current date: 2026-11-10 (Tuesday), in UTC. Each message says when it was
+sent or received." Later in a turn, the waiting note and a batch's header
+say the time too (below).
 It is new words at the end, so the cached prefix holds; no view shows it.
 Each message from someone else (Concourse, Campfire, mail, texts, a routine)
 says when it was written, from the channel's own time, or when it arrived:
-"Sent 2026-11-10 12:01 PST (20:01Z)" (`Conversation.received`).
+"Sent 2026-11-10 12:01 PST (20:01Z)" (`Conversation.received`). One that
+says when it was written also says the time now, at its end
+(`Conversation.now_at`), and a typed message says when she wrote it
+(`Conversation.typed_at`): the agent needn't ask `current_time` to start a turn.
 The answers of helpers and workflows steer: one that arrives while the
 agent works goes in at its next step, between tool calls, not once its turn
 ends. A peer's answer on a Concourse task the agent sent itself is mail like
@@ -200,9 +209,12 @@ person then waits in the inbox like any other.
 The inbox is pi-durable's own waiting list, so nothing new is stored, the
 person sees and controls those messages as any other waiting message, and
 pausing holds them. While one waits, the agent is told at its next step,
-between tool calls: who sent it, how it starts, how many from others wait,
-and how to take them in sooner ("[Waiting in your inbox: Concourse mail from
-acme/sam, starting "Rome, not Paris?". 1 message from others waits. …]",
+between tool calls: how many from others wait and, for the first ten, each
+one's id, who sent it and how it starts, so it can take them in sooner by id
+without listing them first, and the time it was written ("[Waiting in your
+inbox: 1 message from others. Now 02:20Z. It comes in when you finish; take it
+sooner, with waiting_messages, only if it could change what you are doing now.
+- 12: Concourse mail from acme/sam, starting "Rome, not Paris?"]",
 `agent/waiting.mjs`). The note is a write placed at the next boundary and
 kept, so the cached prefix holds, and Rails never shows it (`entryView`).
 `waiting_messages` (`Tool::WaitingMessages`), a tool every agent looks up
@@ -220,8 +232,9 @@ What piled up while the agent worked goes in together, as one batch (#85):
 at the end of a step every waiting steer, and when a turn would end every
 waiting message, in the inbox's order (pi-durable's `steeringMode` and
 `followUpMode` both `all`). The first of a batch says how many there are and
-from whom, for example "[3 new messages, in order: 1 from the person you work
-for, 2 Concourse mail.]", counting each by the channel Rails marks it with
+from whom, and the time they were placed in UTC, for example "[3 new messages,
+in order: 1 from the person you work for, 2 Concourse mail. Now 02:20Z.]",
+counting each by the channel Rails marks it with
 (`agent/batches.mjs`). Those words are added to each model request, not
 stored: the thread keeps each message as it was sent. A boundary places its
 messages with one timestamp, so the same history always gets the same words
@@ -480,9 +493,8 @@ Rails URL, the provider keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`), the AI
 gateway's address, key and its header (`GATEWAY_URL`, `GATEWAY_KEY`, `GATEWAY_HEADER`), the
 subscriptions' files (`CLAUDE_SUBSCRIPTION_FILE`, `CHATGPT_SUBSCRIPTION_FILE`)
 and their vault key, the
-Sprites settings (`SPRITES_TOKEN`, `SPRITES_IMAGE`, `SPRITES_URL`, `SPRITES_IDLE_MS`),
-`AGENT_MODEL_MODE`, `AGENT_EXECUTION_MODE`, `AGENT_COMPACT_AT_TOKENS`,
-`AGENT_SHELL_NETWORK` and `AGENT_CONFIG` reach it, never the app's other
+Sprites settings (`SPRITES_TOKEN`, `SPRITES_IMAGE`, `SPRITES_URL`),
+`AGENT_MODEL_MODE`, `AGENT_EXECUTION_MODE` and `AGENT_SHELL_NETWORK` reach it, never the app's other
 secrets.
 
 The model pickers cache the sidecar's catalogue for ten minutes. In a
@@ -552,7 +564,6 @@ With summaries near 150k instead, the average call reads about 110k tokens
 instead of 150k and a summary comes about every 50 calls; counting the summaries,
 a call costs about 5 to 8% less. That is close to the cheapest point: below
 about 130k the extra summaries cost more than the smaller calls save.
-`AGENT_COMPACT_AT_TOKENS` changes it.
 
 The summary is a request to the conversation's own model. A provider may
 refuse it for safety (Anthropic's `refusal`, say), however ordinary the
@@ -673,55 +684,17 @@ per-conversation store an agent can read is code mode's `store()`, which a
 hook cannot write and which holds 256 KiB a value. The agent gets the size,
 the start and a note to ask for less.
 
-### Secret-shaped values in results
+### Nothing in a result is masked
 
-Masking is a backstop, not a permission: agents still never print secrets.
-If a command, a page or a file shows one anyway, the model reads a mask in
-its place, and a note says how many (`[masked 2 secret-shaped values]`, an
-`info` diagnostic with code `masked`).
-
-- **What is masked.** Known key prefixes keep the prefix (`sk-ant-[masked]`,
-  `ghp_[masked]`, AWS, Slack, Google, GitLab, SendGrid, Duffel); a
-  `PRIVATE KEY` block keeps its first line; a named value keeps its name
-  (`API_KEY=[masked]`, `"password": "[masked]"`,
-  `Authorization: Bearer [masked]`), as does a password said in words with
-  a digit or a symbol in it (`my password is [masked]`); and a run of 32 or
-  more characters that mixes upper case, lower case and digits like a random
-  key does.
-- **What is not.** Hashes and other hex, UUIDs, ULIDs, ids made of
-  timestamps, paths, pictures (a `data:` URI, base64 over 1 KB), plain links,
-  and links on the install's own address (`APP__URL`, exactly that scheme,
-  host and port), so the sign-in link `ask_outside_for_sign_in` makes goes
-  through whole. A host that only looks like it is masked as any other.
-- **The app's address.** Each side reads `APP__URL` from its own
-  environment; Rails sends nothing new in an agent's definition, so a Rails
-  and a sidecar of different releases still work together. Give the agent
-  process `APP__URL` too (`bin/agent` passes it on; in a Kamal destination,
-  set it in the agent role's `env`). Without it, or with something that is
-  not a web address, the sidecar logs one warning at start and masks those
-  links like any other; it still starts and every message goes through.
-- **Where.** The sidecar masks every tool result the model reads, the
-  agent's and its helpers', before it is kept (`agent/secret-mask.mjs`).
-  A script's own calls get their values whole, since ids and hashes are its
-  data; what the script returns or prints is masked. Rails masks what it
-  sends as a message in place of a tool result: a handed-back card's result,
-  a helper's or a workflow's answer, a sign-in link's or held email's report
-  (`SecretShapes`, through `Conversation.masked`). The same one rule masks
-  every way a person's words come in: what she types in the app, a text, a
-  mail (its subject too), a Telegram, Campfire or Concourse message, what a
-  caller says, and a call's transcript before it is summarized. Someone who
-  texts or says her password has it kept from the thread, the model and the
-  log. A number after "password is" is masked, a short PIN included, even
-  where it is not one ("password is 12 characters long"): a cheap false
-  positive. A code sent as "passcode is …" reaches her masked; ask for it
-  another way.
-- **One list.** Both read `config/secret_shapes.json`, patterns in the part
-  of regular expressions JavaScript and Ruby share, and both suites hold
-  them to the same answers, `test/fixtures/secret_shapes.json`.
-- **Not covered.** Pictures (a secret on screen reaches the model as
-  pixels), a secret split across lines or encoded, a short password with no
-  name, history kept before this, and a result written after the restart
-  limit, when Pi Durable runs no hooks.
+The model reads every tool result whole, and so does a person: a key a
+command printed, a token in a page, a code in a text, an auth code pasted into
+a card. Rails sends what a card, a helper or a workflow reports as it was, and
+a step or a bash call's summary shows as the agent wrote it. Error reports go
+to GlitchTip as sentry-ruby's defaults make them, with nothing of ours in
+between (18 Dec: "remove error reporting scrubbing"). Agents still never
+print secrets: a saved password is filled into a page without the agent
+seeing it (`agent/guest/fill.mjs`, docs/payments.md), and Rails' log filters
+parameters by name (`config/initializers/filter_parameter_logging.rb`).
 
 ### Several helpers from one script
 
@@ -756,6 +729,19 @@ workflow step's row name what it ran on, "Claude Haiku 5.5 · Subscription ·
 Low thinking"; a step names what it asked for until its helper reports. A
 helper that asked for a model or level ends its answer saying what it ran on.
 
+### Research helpers
+
+`subagent` with `mode: "research"` makes a light helper for a focused lookup
+in files or on the web. It gets a short brief in place of the agent's
+instructions, so the call puts any limits it must keep in `task`. It also
+gets only `read`, `grep`, `find`, `web_search` and `web_fetch`, those the
+agent has: nothing that writes, sends, runs code or acts for a person. An
+agent with none of them is refused in words. Its extensions are any
+helper's, so the secret mask, its scope and the request bound hold. With a
+faster offered model it is cheaper again. Without a mode, a helper is as
+above. Rails' workflow steps always start full helpers. Tested in
+`agent/test/subagent-guards.test.mjs` and `agent/test/helper-models.test.mjs`.
+
 ### Helpers in the background
 
 `subagent` with `background: true` (`agent/subagent.mjs`) returns at once and
@@ -767,7 +753,13 @@ the same tools and approvals, but it outlives the run that started it, so:
   a background helper; the person cancels a helper on its line
   (`POST /v1/conversations/:id/helper_cancellations`, which answers with what
   it had done). Rails answers any card it was waiting on for it, and tells the
-  agent with whatever reaches it next, without a turn of its own.
+  agent with the next message from the workspace's own people, without a turn
+  of its own.
+- **Its answer is handed in until it arrives.** The sidecar tries for a day;
+  from a minute after it ended, Rails tries every minute too
+  (`HelperDeliveryJob`), and reports it once if an hour hasn't been enough. One
+  that dies is settled as failed once the sidecar no longer runs it
+  (`Helper.settle_lost`), and handed in the same way.
 - **The agent can check on it or cancel it.** `check_helper` (`Tool::CheckHelper`)
   reads what the helper last reported to Rails: working or how it ended, how
   many calls, and its latest. `cancel_helper` (`Tool::CancelHelper`) is the
@@ -876,44 +868,12 @@ person cancelled it). A running one has Cancel workflow, and each of its
 steps at work a Message for that step's helper, the same as for a helper of
 the agent's own; a step has no Cancel of its own.
 
-### Browser send approval (proof image only)
-
-The separate `hold-proof` target in `Dockerfile.agent` holds the screen
-browser's HTTPS `POST`, `PUT`, `PATCH` and `DELETE`, whether a person,
-an agent or a script caused the request. It passes `GET` and `HEAD` and
-does not cover shell or connector traffic. Only the browser UID can dial
-the loopback proxy; its other network traffic is blocked. The proof image
-requires working nftables and a guest tmpfs at boot. Chromium keeps its
-sandbox, but its DevTools clients connect over a Unix socket instead of
-asking the browser UID to use TCP.
-
-The proxy holds the exact body and request target in the computer for up
-to 90 seconds. It offers HTTP/1.1 only and refuses unreviewable writes,
-including uploads and bodies larger than 64 KiB. The browser trusts a
-throwaway CA in its NSS database only. The CA key file is removed at setup;
-the key stays in the proxy's memory under the `hold` user, never in Rails,
-the sidecar or a vault.
-
-An explicit sidecar proof session (`listenForHeldPosts`) gives `HeldPosts`
-a connected relay and a fixed conversation scope. It reads previews over
-the authenticated relay and calls private `POST /agent/held_posts`.
-The `outside_send` card shows the site, method, path and fields, with
-recognisable secrets withheld. It has Allow once and Deny, never Always.
-The sidecar reads Allow only once. It signs the decision for that exact
-request, and only a live signed Allow can release it. An expired, reused
-or changed decision cannot send anything. The card records the approval,
-not delivery to the site.
-
-The ordinary computer image and the way
-agents choose computers do not change. This is not a rollout: the
-published digest must pass the later real-computer run before anyone can
-turn it on for agents. See [browser hold](design/browser-hold.md).
-
 ### Computers
 
 Each conversation has its own computer: its file, shell and browser tools
-(`read`, `write`, `edit`, `bash`, `visit_website`, and on a Sprite `desktop` and `browser_upload`)
-run there. Rails' `Computer` record is the agent's template: whether its
+(`read`, `write`, `edit`, `bash`, `grep`, `find`, `visit_website`, `bash_task` outside self-serve, and on a Sprite `desktop` and `browser_upload`)
+run there. `grep` and `find` (`agent/file-search.mjs`) search below a folder, never in `.git` or
+`node_modules`, with no shell between the model's words and the command. Rails' `Computer` record is the agent's template: whether its
 conversations have one, which kind (`config/pi_durable.yml` lists the
 kinds an environment may use) and whether the notes file is read. It reaches
 the sidecar in the agent's definition, so turning it on or off applies from the
@@ -923,10 +883,12 @@ derived, and it is made the first time the conversation uses it. An agent made
 with "New agent from here" is a new agent, so it starts with a fresh, empty computer. Archiving leaves the
 computer asleep; nothing deletes it. Helpers share their conversation's computer.
 
-A `bash` command runs at most 10 minutes unless the agent asks for longer,
-and never more than 60: at the limit the computer ends the command and
+A `bash` command runs at most 10 minutes, whatever timeout the agent asks for;
+longer work runs in the background and is polled. At the limit the computer ends the command and
 everything it started, and the agent is told so with what it printed
-(`agent/README.md`, "Run policy").
+(`agent/README.md`, "Run policy"). With `background: true` a command runs for up to an hour
+while the agent carries on, and `bash_task` checks on it or stops it; Stop, or a stalled run's end, ends it.
+A self-serve workspace's agents don't have this (`Agent#background_bash?`); the bounds are each workspace's own.
 
 The conversation's notes file is `AGENTS.md` in its computer's home folder; each
 conversation has its own (agent-wide memory stays in Rails' notes). The owner may drop
@@ -957,7 +919,7 @@ conversation with the notes it last read.
   `agent/guest/entrypoint.sh`; no app code or secrets. The
   screen is a browser desktop stack: Xvfb `:99`, openbox, Chromium
   with its profile in `/home/browser/.config/chromium` (kept across
-  sleeps, sandbox on, `--disable-gpu --disable-gpu-shader-disk-cache`) and
+  sleeps, sandbox on, `--use-angle=gl-egl --disable-gpu-shader-disk-cache`) and
   its DevTools on `127.0.0.1:9222` under a token (below), x11vnc on `127.0.0.1:5900` (no password; never
   reachable from outside the guest), websockify on `127.0.0.1:6080`, and
   a desktop control server (`agent/guest/server.js`, vendored
@@ -995,22 +957,34 @@ conversation with the notes it last read.
   `--remote-debugging-pipe`, so Chromium itself listens on no port.
   `cdp.mjs` serves DevTools on `127.0.0.1:9222` only under a path holding a
   token made at each boot (`/run/browser/cdp-token`, 0600 in a 0700
-  directory, both `browser`'s); anything else gets 404. It multiplexes its
+  directory, both `browser`'s); anything else gets 404, or 503 to anyone
+  until Chromium has answered on the pipe since it last started. A Chromium
+  that has not answered within 30 s of starting is killed and started again;
+  after three such starts in a row it is not started again until the computer
+  restarts: `cdp.mjs` logs `cdp: gave up: ...` once (in
+  `/run/sprite-logs/chromium.log`), stays up and answers 503 with the reason,
+  as its exit would end the entrypoint and restart the whole computer in a
+  loop. A start that never answered resets no wait, however long it ran.
+  `bin/agent-image-smoke` builds the computer image and checks its DevTools
+  answer, and every guest file is open to `browser`. It multiplexes its
   clients over the pipe (a page's socket is a flattened session on that
   page) and holds the port while it starts Chromium again, so nothing else
   can take the port and be sent a filled page. `visit.mjs`, `fill.mjs`,
-  `pay.mjs`, `answer.mjs` and `upload.mjs` run as `browser` too: the sidecar sends each
+  `pay.mjs`, `answer.mjs`, `upload.mjs` and `forget.mjs` run as `browser` too: the sidecar sends each
   through the relay (`AGENT-BROWSER <secret>`, then the command's JSON line),
   which answers `AGENT-BROWSER` and passes it to a second spawner, run as
   `browser` on `/run/browser-spawn/browser.sock` (only `relay` may reach
-  it), which runs only `node` with one of those five scripts, passes on
+  it), which runs only `node` with one of those six scripts, passes on
   only `AGENT_*` variables, and gives each the token's address as
   `AGENT_CDP` once it has seen, in `/proc/net/tcp`, that its own user holds
   the port. So a sign-in or card goes from the sidecar to the filler through
   no process of the agent's, and the agent's user can read neither the
   token nor a filled value over the port. Chromium's
   profile and cookies are in `/home/browser` (0700), out of the agent's
-  reach, and so is `~/.visit-tab`. Its downloads go to the one folder it
+  reach, and so is `~/.visit-tab`. `forget.mjs` forgets them: through
+  `POST /<token>/forget`, `cdp.mjs` kills Chromium, deletes the profile it
+  starts on (`/home/browser/.config/chromium`, never a folder a caller
+  names) and starts Chromium again on a new one. Its downloads go to the one folder it
   shares with the agent, below ("Files between the browser and the agent"). One difference from Chromium's
   own port: `/json/list` is not ordered by last use, which the pipe does not
   give, so `visit.mjs` takes the visible page with the keyboard's focus as
@@ -1025,12 +999,28 @@ conversation with the notes it last read.
   turns developer tools off also turns off the pipe. A Sprite made before
   this keeps its old image: its fillers run as `agent` as before (the relay
   closes `AGENT-BROWSER` unanswered and the sidecar goes the old way), until
-  it is remade. Whether the Sprites platform runs the entrypoint as root
+  it is remade.
+  On `SIGTERM`, the guest leaves Xvfb running while the browser supervisor
+  (`cdp.mjs`) asks Chromium to close over its DevTools pipe, which saves its
+  profile. It waits for both the reply and its own Chromium child's exit, and
+  starts no other browser, not even one it was waiting to start again. If the
+  request fails or Chromium does not close within eight seconds, the
+  supervisor sends TERM to that child, then KILL if it still has not exited
+  after two more seconds.
+  The entrypoint allows 12 seconds for the browser supervisor and two more
+  for its other services before forcing any remaining owned jobs to exit,
+  leaving room in the provider's 20-second stop window. It waits for its
+  children rather than looking for a process by its profile or name.
+  `agent/test/cdp-shutdown.test.mjs` checks the supervisor with a stand-in
+  browser; `agent/test/guest-shutdown-check.mjs` checks the real entrypoint and
+  Chromium, run by hand as root inside a disposable, network-isolated computer
+  image (it refuses to run anywhere else), never on a host.
+  Whether the Sprites platform runs the entrypoint as root
   (an image with no `USER`) has not been checked against the platform; if it
   does not, the entrypoint exits and the Sprite does not start, rather than
   run with every process as one user. **What a deploy changes on a Sprite:** the image, and with it
   everything under `/opt/agent/` (the relay, the entrypoint, the spawner,
-  `cdp.mjs`, `visit.mjs`, `fill.mjs`, `pay.mjs`, `answer.mjs`, `upload.mjs`, `pdf-text.mjs`) and Chromium's policy, is chosen only when
+  `cdp.mjs`, `visit.mjs`, `fill.mjs`, `pay.mjs`, `answer.mjs`, `upload.mjs`, `forget.mjs`, `pdf-text.mjs`) and Chromium's policy, is chosen only when
   the Sprite is created. The packages and the rest of the image stay as the
   Sprite was made until it is remade, which loses its home folder; the guest
   files themselves reach it at its next start, when the sidecar's wake
@@ -1050,8 +1040,10 @@ conversation with the notes it last read.
   and never expiring: `idle_stop_after` and `idle_destroy_after` both `'0'`; a self-serve
   agent's, said `idleStop: true` (`Computer#self_serve?`), asleep after 15 minutes idle,
   so it frees its place under the awake cap), starts it if stopped or
-  cold, waits up to 120 seconds for its entrypoint, then connects to its
-  private address. The platform's cold storage moves a disk asleep for 14 days
+  cold, waits up to ten minutes for its entrypoint, then connects to its
+  private address: a relay that takes no connection in 5 seconds, or refuses
+  them for 30, fails the wake as `RelayUnreachable`, and a wake whose bridge is
+  still running a minute past the boot limit is stopped as `wake_timed_out`. The platform's cold storage moves a disk asleep for 14 days
   to slower storage and brings it back on wake, through the same start; the screen's
   page asks the sidecar first (`GET /v1/conversations/:id/computer`, a lookup
   that wakes nothing) and says "Waking up, this can take a minute" for a cold
@@ -1064,13 +1056,18 @@ conversation with the notes it last read.
   conversation, with their disks: after the agent is gone, `ComputerRemovalJob`
   sends `DELETE /v1/conversations/:id/computer` for each, and the bridge deletes
   the Sprite (one already gone is fine). It retries while the sidecar is down.
+  A Sprite is stopped, its files kept, when its computer is turned off or
+  switched away or its conversation archived: `ComputerStopJob`
+  sends `POST /v1/conversations/:id/computer/stop`, which stops only one that
+  is running and answers 409 `conversation_busy` while its work, a helper or a
+  background command still runs there; the job tries again later.
   Apart from an operator's remake (below), this is the only way a Sprite goes. The relay starts the daemon only for a connection
   that opens with a secret derived from the token and given to the Sprite at
   creation; pi-env's `RemoteExecutionEnv` drives it. The connection opens
   when a conversation with a Sprite runs (Pi builds the environment for each model
   request and tool call); while open the bridge looks the Sprite up each
   minute, since direct traffic is not activity to the platform, and it exits
-  after `SPRITES_IDLE_MS` (60 s) without a request. Nothing of the sidecar's
+  after 60 s without a request. Nothing of the sidecar's
   environment reaches the Sprite. Nothing here limits where a Sprite may
   reach on the internet: the app sets no egress list. Tested against a loopback stand-in of the API
   (`agent/test/sprites-stand-in.mjs`) and with the built image as a plain
@@ -1257,6 +1254,12 @@ page, which a blocklist of those pages lets through. `chrome://policy` stays
 open, to reload a policy. A person's own settings (theme, search engine) are
 out of reach on this screen too.
 
+**Codes on a page show as the page draws them.** The screen's Chromium
+loads no extension of the image's own: a one-time code or a shown password in
+a page's field appears in `visit_website`'s screenshot, the `desktop` tool's
+and the person's "Open screen". A saved password or a card
+the vault fills stays dots (`agent/guest/fill.mjs`, `pay.mjs`).
+
 **Files between the browser and the agent.** The browser's user cannot read
 the agent's files, nor the agent the browser's (#60). They share one folder,
 `/home/agent/browser-files`: the agent's, group `browser`, set-group-ID
@@ -1333,7 +1336,7 @@ has an `agent` role beside `web` and `job`: same host, same image, same
 `storage` volume, `proxy: false`, command `bin/agent-container`.
 
 - **Image.** The `Dockerfile` copies the `node` binary from the pinned
-  `node:24.22.2-bookworm-slim` image and runs `npm ci --ignore-scripts
+  `node:24.24.0-bookworm-slim` image and runs `npm ci --ignore-scripts
   --omit=dev` in `agent/` during the build. npm stays in the build stage. The
   tag is pinned; its digest is not, so pin it before the first deploy.
 - **Order.** Each deploy boots Rails first: Kamal boots the agent role only
@@ -1360,13 +1363,13 @@ has an `agent` role beside `web` and `job`: same host, same image, same
   the agent role gets a provider credential, and it never gets `RAILS_MASTER_KEY`.
 - **Subscriptions.** The agent role reaches Claude through a
   Claude subscription, as Pi does after
-  `/login anthropic` with the pi-anthropic-auth extension; and OpenAI's Codex
+  `/login anthropic` with the pi-anthropic-auth extension, and OpenAI's Codex
   models through a ChatGPT subscription, as Pi does after
   `/login openai-codex`. No deploy-time API key, and no fallback to one. The app owns its
   own grants: an admitted person signs in once to each at `/subscriptions`
   (Rails' owner console, behind sign-in), which calls the sidecar's
   `/v1/subscriptions/:provider` routes. ChatGPT's sign-in ends on
-  `http://localhost:1455/…`, which does not load; the owner pastes that
+  `http://localhost:1455/…`, which doesn't load; the owner pastes that
   address into the console. The sidecar
   keeps the Claude and ChatGPT grants each in its own file,
   `CLAUDE_SUBSCRIPTION_FILE` (`/rails/storage/agent/claude-subscription.json`)
@@ -1374,7 +1377,8 @@ has an `agent` role beside `web` and `job`: same host, same image, same
   the pasted API key in the Claude file (else the ChatGPT one),
   mode 0600, left out of `storage.tar`, encrypted with `SUBSCRIPTION_VAULT_KEY`
   for this install (`AGENT_APPLICATION`) and scope (`SUBSCRIPTION_VAULT_SCOPE`,
-  unset meaning `DEPLOYMENT_ENVIRONMENT`)
+  unset meaning `DEPLOYMENT_ENVIRONMENT`; with a grant file and neither set,
+  the sidecar stops at start, naming both)
   (`agent/subscription-credentials.mjs`, ported from an earlier
   implementation). A grant sealed for another name or scope stays on disk
   but can't be opened: /subscriptions says to sign in again, and an agent's
@@ -1384,7 +1388,8 @@ has an `agent` role beside `web` and `job`: same host, same image, same
   exchange or refresh is recorded before it is sent and never replayed, so an
   interrupted one means signing in again. Never copy another program's grant
   or key here. pi-ai adds Claude Code's identity for the token, and
-  `agent/claude-subscription.mjs` adds the extension's billing block;
+  `agent/claude-subscription.mjs` adds the extension's billing block, also
+  to the thread continuations pi-ai sends for a session's later turns;
   `CLAUDE_CODE_VERSION` there follows pi-ai's, raised when Anthropic answers
   `claude_code_version_too_old`. ChatGPT's requests are pi-ai's `openai-codex`
   provider's, unchanged. `agent/test/claude-subscription.test.mjs` and
@@ -1454,8 +1459,9 @@ has an `agent` role beside `web` and `job`: same host, same image, same
   with the lender's socket absent or refusing the connection,
   it is asked on each next route in turn, each at most once, so the turn goes
   on with no reply lost; refused on the last route too, or with that lender
-  unreachable, the run stops plainly (`rate_limited` or
-  `credential_missing`). Any other error stops the run on the route it came
+  unreachable, the run stops plainly as `rate_limited`, and the owner gets
+  the plain line that it couldn't finish. Only a lender with no sign-in at
+  all stops it as `credential_missing`. Any other error stops the run on the route it came
   from. Calls stay on the
   fallback until the first route's reset time, from the 429's
   `anthropic-ratelimit-unified-*` headers (a `rejected` window's own
@@ -1572,21 +1578,19 @@ handled as before.
 
 ## Backup and restore
 
-`ops/backup/<app>-backup.sh` includes the store. It stops the agent
-container, snapshots the store with `bin/agent-store` inside the web container
-(same volume, same lock), snapshots the Rails databases in the same window, so
-both come from one point in time, and starts the agent container again on
-every path out, success or failure. The staged set gains
-`agent-durable.sqlite` and its `agent-durable.sqlite.manifest.json`; the live
-store, its lock and the socket are kept out of `storage.tar`. The sidecar is
-down for the few seconds the snapshots take. No running agent container, or
-one that will not stop, fails the backup. `ops/backup/<app>-restore.sh`
-checks the snapshot against its manifest's SHA-256 and with `integrity_check`.
+`ops/backup/<app>-backup.sh` includes the store. It snapshots the store with
+`bin/agent-store` inside the web container (same volume) while the sidecar
+runs, then the Rails databases, so a restored Rails is never older than the
+store (below). The sidecar is never stopped: the snapshot is a read of its WAL
+store, which never holds up its writes, and it keeps answering throughout.
+The staged set gains `agent-durable.sqlite` and its
+`agent-durable.sqlite.manifest.json`; the live store, its lock and the socket
+are kept out of `storage.tar`. `ops/backup/<app>-restore.sh` checks the
+snapshot against its manifest's SHA-256 and with `integrity_check`.
 
 By hand (development, or a host without the script), `bin/agent-store` wraps
-`agent/store.mjs`. It takes the same ownership lock as the sidecar, so it
-refuses while `bin/agent` runs: stop the sidecar, confirm it exited, snapshot,
-start it again.
+`agent/store.mjs`. A snapshot runs beside `bin/agent`. A restore takes the
+same ownership lock as the sidecar, so it refuses into a store a sidecar runs.
 
     bin/agent-store snapshot /path/to/stage/agent-durable.sqlite
     bin/agent-store restore /path/to/stage/agent-durable.sqlite storage/agent/restored.sqlite
@@ -1598,7 +1602,8 @@ Restore writes only to a fresh path and checks the digest and integrity
 before the store appears. Point `AGENT_STORE` at the restored file and start
 one sidecar: pending questions and unfinished tasks come back with it.
 
-Restore the Rails database from the same point in time. If they disagree,
+Restore the Rails database from the same backup: taken just after the store,
+it is never older than it. If they disagree,
 Rails refuses to map a sidecar conversation it already knows under another
 request (409) rather than guess. The invocation ledger in Rails is what stops
 a replayed tool call from running twice; a Rails database older than the
@@ -1617,10 +1622,8 @@ nothing and asks Concourse's receipt for that message instead
 The `messages` copy is rebuilt from
 the store with `Conversation#resync!`.
 
-To put a snapshot live: stop the web, job and agent roles, restore the Rails
-databases and `bin/agent-store restore` the store to a fresh path from the
-same set, point `AGENT_STORE` at it (or move it to
-`storage/agent/durable.sqlite` while nothing runs), and boot all three.
+To put a snapshot live, the Rails databases and the store from the same set:
+`ops/backup/README.md`, "Putting a backup live".
 
 Off-host copies have the same gap as the rest of the app: a host whose
 borgmatic cannot reach another host's stage has no generic pull yet, so the

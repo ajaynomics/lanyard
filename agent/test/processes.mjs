@@ -5,6 +5,7 @@ import { rmSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { waitFor } from './wait-for.mjs';
 
 // A browser, and anything a guest script starts, leads its own process group,
 // so stopping it kills every renderer and helper it forked: killing Chromium's
@@ -14,7 +15,11 @@ import { randomUUID } from 'node:crypto';
 const groups = new Set();
 export const stopGroup = child => {
   groups.delete(child.pid);
-  try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch (error) {
+    if (error.code !== 'ESRCH') throw error;
+  }
 };
 process.on('exit', () => { for (const pid of groups) stopGroup({ pid }); });
 export function spawnGroup(t, program, args, options = {}) {
@@ -107,8 +112,47 @@ export async function history(read) {
   }
 }
 
-export async function eventually(fn, timeoutMs = 8000) {
-  const end = Date.now() + timeoutMs;
-  while (Date.now() < end) { const result = await fn(); if (result) return result; await new Promise(resolve => setTimeout(resolve, 10)); }
-  throw new Error('fixture_deadline');
+/**
+ * Waits for cdp.mjs to print its bound loopback port on stdout and returns it.
+ * Fails loudly if the child exits or errors before binding.
+ */
+export function listenCdpPort(child) {
+  return new Promise((resolve, reject) => {
+    let stdout = '', stderr = '';
+    const cleanup = () => {
+      child.stdout?.off('data', onOut);
+      child.stderr?.off('data', onErr);
+      child.off('exit', onExit);
+      child.off('error', onError);
+    };
+    const onOut = chunk => {
+      stdout += String(chunk);
+      const match = stdout.match(/cdp listening on 127\.0\.0\.1:(\d+)/);
+      if (!match) return;
+      const port = Number(match[1]);
+      if (port <= 0) {
+        cleanup();
+        return reject(new Error(`cdp.mjs reported invalid bound port ${match[1]}`));
+      }
+      cleanup();
+      resolve(port);
+    };
+    const onErr = chunk => { stderr = (stderr + String(chunk)).slice(-2000); };
+    const onExit = (code, signal) => {
+      cleanup();
+      reject(new Error(`cdp.mjs exited (${code ?? signal}) before listening:\n${stdout}${stderr}`));
+    };
+    const onError = error => {
+      cleanup();
+      reject(error);
+    };
+    child.stdout.on('data', onOut);
+    child.stderr?.on('data', onErr);
+    child.on('exit', onExit);
+    child.on('error', onError);
+  });
+}
+
+export function eventually(fn, timeoutMs = 8000, what = 'condition did not hold') {
+  return waitFor(fn, timeoutMs, what, 10);
 }

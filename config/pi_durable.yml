@@ -25,15 +25,17 @@
 # supports (GET /v1/models); Fable always thinks, so it has no "off". Known: after a tool result the 5.5 models send
 # the rest of the answer in one burst (anthropics/anthropic-sdk-python#1960).
 #
-# capabilities: the sidecar's built-in abilities an agent may have: code mode, helpers (sub-agents) and web search. Each agent chooses among
+# capabilities: the sidecar's built-in abilities an agent may have: code mode, helpers (sub-agents), web search and its checklist
+# (steps, agent/steps.mjs). Each agent chooses among
 # them; no agent runs extension code of its own.
 #
 # computers: the kinds of computer an agent may use for files and a shell
 # (docs/computers.md). local is a directory on this machine, for one trusted
-# operator only; sprites is a microVM on a Sprites platform (SPRITES_URL); ssh
-# is a folder on a real machine, as one of its users, not isolated. The sidecar
-# must offer the kind too (AGENT_EXECUTION_MODE; SPRITES_TOKEN and SPRITES_IMAGE;
-# ssh always).
+# operator only; sprites is a microVM on a Sprites platform (SPRITES_URL); boxd
+# is a microVM on boxd, for an agent an operator sets to it; ssh is a folder on
+# a real machine, as one of its users, not isolated. The sidecar must offer the
+# kind too (AGENT_EXECUTION_MODE; SPRITES_TOKEN or BOXD_API_KEY, and
+# SPRITES_IMAGE; ssh always).
 shared:
   sidecar_url: <%= (Rails.app.creds.option(:pi_durable, :sidecar_url) || "http://127.0.0.1:4397").to_json %>
   sidecar_token: <%= Rails.app.creds.option(:pi_durable, :sidecar_token).to_json %>
@@ -61,6 +63,10 @@ shared:
     - openai-chatgpt/gpt-6.2-astra
     - openai-chatgpt/gpt-6.1-terra
     - openai-chatgpt/gpt-6-luna
+    - google-ai-ultra/gemini-4-neon
+    - google-ai-ultra/gemini-4-hydrogen
+    - google-ai-ultra/gemini-4-carbon
+    - google-ai-ultra/gemini-3.5-flash-lite
   default_model: anthropic/claude-opus-5-5
   # What each model may do, as JSON: words in its route, and "off" or the most
   # it may think (ModelLimits). A person's, which only an admin sets, stands in
@@ -70,6 +76,7 @@ shared:
     - codemode
     - subagents
     - web_search
+    - steps
   # Claude through several lenders' sockets (docs/agent.md, "Claude routes"):
   # "name=/path/to.sock,other=/path/to/other.sock", the install's order, first
   # then fallbacks. The sidecar reads the same setting (bin/agent) and
@@ -81,16 +88,10 @@ shared:
   sprite_prefix: <%= (Rails.app.creds.option(:pi_durable, :sprite_prefix) || "durable-assistants").to_json %>
   # Comma separated, e.g. "local"; none unless a destination says so.
   computers: <%= Rails.app.creds.option(:pi_durable, :computers).to_s.split(",").map(&:strip).compact_blank.to_json %>
-  # The image new Sprites are made from: the sidecar's SPRITES_IMAGE, which
-  # Rails can't see, set the same here. A computer records it when it is made
-  # (Computer#image); blank records nothing, which reads as an older image.
+  # The image new Sprites are made from and refreshed onto; bin/agent passes
+  # the same setting to the sidecar as SPRITES_IMAGE. A computer records it
+  # when it is made (Computer#image).
   computer_image: <%= Rails.app.creds.option(:pi_durable, :computer_image).to_json %>
-  # The lowest image a computer may run, then any later ones made since,
-  # comma separated; blank checks nothing. Tags are commits, which have no
-  # order here, so the list is the order (Computer::ImageFloor).
-  computer_image_floor: <%= Rails.app.creds.option(:pi_durable, :computer_image_floor).to_s.split(",").map(&:strip).compact_blank.to_json %>
-  named_computer_agent_id: <%= Rails.app.creds.option(:pi_durable, :named_computer_agent_id).to_json %>
-  named_computer: <%= Rails.app.creds.option(:pi_durable, :named_computer).to_json %>
   configured_ssh:
     workspace_id: <%= Rails.app.creds.option(:pi_durable, :configured_ssh_workspace_id).to_json %>
     agent_ids: <%= Rails.app.creds.option(:pi_durable, :configured_ssh_agent_ids).to_json %>
@@ -132,6 +133,10 @@ development:
     - openai-chatgpt/gpt-6.2-astra
     - openai-chatgpt/gpt-6.1-terra
     - openai-chatgpt/gpt-6-luna
+    - google-ai-ultra/gemini-4-neon
+    - google-ai-ultra/gemini-4-hydrogen
+    - google-ai-ultra/gemini-4-carbon
+    - google-ai-ultra/gemini-3.5-flash-lite
   default_model: local/stand-in
   computers:
     - local

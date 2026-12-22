@@ -19,7 +19,8 @@ class Tool::ReadSkill < Tool
     answer = { name: skill.name, content: skill.body }
     return answer unless skill.folder?
     if skill.on_computer?(agent.computer)
-      answer.merge(location: "#{skill.location}/#{Skill::Folder::MARKDOWN}", folder: skill.location, files: skill.files.map(&:path),
+      where = skill.location(agent.computer)
+      answer.merge(location: "#{where}/#{Skill::Folder::MARKDOWN}", folder: where, files: skill.files.map(&:path),
         file: { name: "#{skill.name}.tar", type: "application/x-tar", size: skill.files.sum(&:size), digest: skill.contents_digest })
     else
       answer.merge(files: skill.files.map(&:path), note: "This skill has other files, but you have no computer to put them on, so you have its SKILL.md alone.")
@@ -29,10 +30,10 @@ class Tool::ReadSkill < Tool
   # The folder, for the sidecar to unpack: the version the call answered with,
   # still ready, read whole in one transaction; nothing once it has changed or
   # is no longer ready.
-  def download(name:, file:)
+  def download(name:, saved:)
     Skill.transaction do
       skill = agent.skills.ready.includes(:files).find_by(name: name)
-      skill.tarball if skill && skill.contents_digest == file["digest"]
+      skill.tarball if skill && skill.contents_digest == saved["digest"]
     end
   end
 end

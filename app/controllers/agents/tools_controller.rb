@@ -7,7 +7,7 @@ module Agents
     include AgentSettings
 
     # A self-serve workspace's tools are the install's to choose (Tool::Catalog::SELF_SERVE_OFF): no page to switch them.
-    before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
+    hidden_in_self_serve
     before_action :go_to_address, only: :index
 
     def index

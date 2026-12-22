@@ -52,7 +52,7 @@ class SignUpCodeFlowTest < ApplicationSystemTestCase
         assert_selector "h1", text: "Shortest hiring process you’ll ever run."
         wait_for_settled_turbo
         fill_in "sign_up_number", with: "(647) 555-0157"
-        fill_in "sign_up_address", with: "12 Main Street"
+        check "sign_up_texts"
         check "sign_up_emergency_notice"
         check "sign_up_terms"
         click_on "Sign the offer"
@@ -71,13 +71,12 @@ class SignUpCodeFlowTest < ApplicationSystemTestCase
         wait_for_settled_turbo
         fill_in "Code", with: code
         click_on "Confirm my cell"
-        assert_selector "h1", text: "Check your phone and your email."
+        assert_selector "h1", text: "Check your email."
         assert person.approval_phone.reload.confirmed?
 
         # Due now and in the next few seconds, never at the next 08:00.
-        2.times { perform_enqueued_jobs(only: WelcomeJob, at: 1.minute.from_now) }
-        assert_equal [ "Hi, I'm #{starter.name}, your new assistant. Save this number.", "What should I take off your plate first?" ],
-          texts_to_her.drop(1), "the hello was texted at once"
+        3.times { perform_enqueued_jobs(only: WelcomeJob, at: 1.minute.from_now) }
+        assert_equal [ Agent::IncomingText.fill(Agent::Welcome::OPT_IN) ], texts_to_her.drop(1), "the confirmation was texted at once, once"
         assert_equal [ SPARE ], @texts.select { it["method"] == "sendSMS" }.map { it["did"] }.uniq, "all from her agent's number"
       end
     end

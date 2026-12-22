@@ -11,6 +11,10 @@
 // It refuses an entry that already has a password, so nothing is ever
 // overwritten.
 //
+// `passbolt-save update` updates an existing entry in place (the signed-in
+// person's own form submit in Conversations::Invocations::SignInsController),
+// keeping its existing sharing and permissions.
+//
 // "answers" are security questions, each {"question","answer"}, kept as
 // Passbolt keeps them: custom fields of a v5 entry, the question in its
 // metadata and the answer in its secret (DurableAssistants::Passbolt.answers_in).
@@ -35,8 +39,16 @@ import (
 
 func main() {
 	run := save
-	if len(os.Args) > 1 && os.Args[1] == "fill" {
-		run = fill
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "fill":
+			run = fill
+		case "update":
+			run = update
+		default:
+			fmt.Fprintf(os.Stderr, "passbolt-save: unknown mode %q\n", os.Args[1])
+			os.Exit(1)
+		}
 	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "passbolt-save:", err)
@@ -81,6 +93,14 @@ func save() error {
 }
 
 func fill() error {
+	return writeExisting(false)
+}
+
+func update() error {
+	return writeExisting(true)
+}
+
+func writeExisting(allowOverwrite bool) error {
 	var entry struct {
 		ID, Username, Password, Account string
 		Answers                         []answer
@@ -96,7 +116,7 @@ func fill() error {
 	}
 
 	return withClient(func(ctx context.Context, client *api.Client) (string, error) {
-		return entry.ID, fillEntry(ctx, client, entry.ID, entry.Username, entry.Password, entry.Account, entry.Answers)
+		return entry.ID, fillEntry(ctx, client, entry.ID, entry.Username, entry.Password, entry.Account, entry.Answers, allowOverwrite)
 	})
 }
 
@@ -129,10 +149,12 @@ func withAnswers(metadata, secret map[string]any, answers []answer) {
 	secret["custom_fields"] = values
 }
 
-// fillEntry writes the sign-in into an entry with no password. go-passbolt's
+// fillEntry writes the sign-in into an existing entry. go-passbolt's
 // UpdateResource keeps every field it is not given and encrypts the secret
 // again for each user the entry is shared with, so they all can read it.
-func fillEntry(ctx context.Context, client *api.Client, id, username, password, account string, answers []answer) error {
+// When allowOverwrite is false (`fill`), an entry that already has a password
+// is refused; when true (`update`), the password is replaced in place.
+func fillEntry(ctx context.Context, client *api.Client, id, username, password, account string, answers []answer, allowOverwrite bool) error {
 	resource, err := client.GetResource(ctx, id)
 	if err != nil {
 		return fmt.Errorf("getting the entry: %w", err)
@@ -145,7 +167,7 @@ func fillEntry(ctx context.Context, client *api.Client, id, username, password, 
 	if err != nil {
 		return err
 	}
-	if current != "" {
+	if !allowOverwrite && current != "" {
 		return errors.New("the entry already has a password, and it is never overwritten")
 	}
 	if account != "" {

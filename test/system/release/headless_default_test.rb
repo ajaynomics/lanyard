@@ -8,8 +8,10 @@ require_relative "../../test_helpers/voipms_test_helper"
 # with a Sprite computer and a screen as every self-serve one on a live install has,
 # does what its owner asks at once, with no permission card or browser popup:
 # a browser task, and the texts and mail it sends for her, whether she asked
-# in the app or by text from her confirmed phone. When the ask isn't hers (a
-# stranger's text or mail), or it spends money, a card or YES + code stays.
+# in the app or by text from her confirmed phone. A text to someone who never
+# texted the assistant is the exception: she approves its exact words on a
+# card, one tap. When the ask isn't hers (a stranger's text or
+# mail), or it spends money, a card or YES + code stays.
 # Her mail is still carded, as on a live install today (the mail test says why).
 #
 # The owner signs up in the browser; every name and number here is made up.
@@ -19,7 +21,7 @@ class ReleaseHeadlessDefaultTest < ApplicationSystemTestCase
   include AgentTestHelper, EmailTestHelper, VoipmsTestHelper, ActiveJob::TestHelper, ActionMailbox::TestHelper
 
   SMS_TOKEN = "made-up-sms-webhook-token-0123456789abcd".freeze
-  HER_CELL = "5555550100".freeze
+  HER_CELL = "4155550100".freeze
   HER_ASSISTANTS_NUMBER = "5555550101".freeze
   SAM = "5555550123".freeze
   STRANGER = "5555550177".freeze
@@ -49,8 +51,11 @@ class ReleaseHeadlessDefaultTest < ApplicationSystemTestCase
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/\d+(\?.*)?\z}).to_return(body: { status: "idle", failure: nil, pendingInputs: [] }.to_json)
     stub_request(:get, %r{\A#{SIDECAR}/v1/conversations/\d+/entries}).to_return { { body: { entries: @entries, cursor: @entries.size, more: false }.to_json } }
     @told = []
+    @told_queue = Queue.new
     stub_request(:post, %r{\A#{SIDECAR}/v1/conversations/\d+/submissions}).to_return { |request|
-      @told << JSON.parse(request.body)
+      payload = JSON.parse(request.body)
+      @told << payload
+      @told_queue << payload
       { status: 202, body: { id: @told.size, status: "placed" }.to_json }
     }
     stub_request(:post, %r{\A#{SIDECAR}/v1/conversations/\d+/wakes}).to_return(status: 202, body: { rung: true }.to_json)
@@ -71,23 +76,43 @@ class ReleaseHeadlessDefaultTest < ApplicationSystemTestCase
     travel_back
   end
 
-  test "she asks in the app: her assistant browses, texts and emails at once, with no card, no popup and no YES" do
+  test "she asks in the app: her assistant browses and emails at once; her text to someone new waits for her card, then goes" do
     visit conversation_path(@conversation)
     wait_for_live_updates
     wait_for_ready_composer
     find("#composer textarea").send_keys("Look up Leslieville Library's hours for tomorrow, then text them to Sam and email them to sam@example.org", :enter)
-    wait_until("her ask to reach the sidecar") { @told.any? }
+    take_request(@told_queue, "her ask to reach the sidecar")
 
     3.times { assert_equal true, browser_visit(@assistant).fetch("allowed"), "each page opens unasked" }
     texted = calls("send_text", "to" => SAM, "body" => HOURS)
     emailed = calls("send_email", "to" => [ "sam@example.org" ], "subject" => "Library hours", "body" => HOURS)
-    assert_not texted.awaiting_person?, "her text to Sam goes unasked"
+    assert texted.awaiting_person?, "Sam never texted her assistant, so she approves the text's words (Tool::SendText)"
     assert_not emailed.awaiting_person?, "her mail to Sam goes unasked"
     run_the_jobs
+    assert_empty texts_to(SAM), "nothing goes before she approves"
 
-    assert_equal [ HOURS ], texts_to(SAM)
+    visit approval_path(texted)
+    assert_text "Send this text?"
+    assert_text HOURS
+    assert_no_button "Always, for #{@assistant.name}", wait: 0
+    check "They verbally agreed to receive texts from #{@assistant.name}"
+    click_on "Yes, this once"
+    wait_until("the text to be allowed") { texted.reload.approved? || !texted.awaiting_person? }
+    replay(texted)
+    run_the_jobs
+
+    # Mara Quill's opener on this install is past one SMS (168), so it goes with her words as one text, opener first.
+    opener = Agent::FirstTextConsent.confirmation_text(@assistant)
+    assert_not DurableAssistants::Voipms.sms?(opener), opener
+    assert_equal [ "#{opener}\n\n#{HOURS}" ], texts_to(SAM), "her first text to Sam is one text, her opener first"
     assert_equal [ [ "sam@example.org" ] ], ActionMailer::Base.deliveries.map(&:to)
-    assert_no_ask_by_text
+    # She ticked the texting box at sign-up, so the one card she had, the text to Sam, also came to her cell
+    # (ApprovalPhone.ask turns card texts on); nothing else asked her for a YES.
+    asks = texts_to(HER_CELL).select { it.include?("Reply YES") }
+    assert_equal 1, asks.size, "one YES asked of her, for the text to Sam: #{texts_to(HER_CELL)}"
+    assert_match(/send this text\? Reply YES \d{4} or NO\./, asks.sole)
+    visit conversation_path(@conversation)
+    wait_for_live_updates
     @entries = [
       { id: "1", entryId: 1, role: "user", content: "Look up Leslieville Library's hours for tomorrow, then text them to Sam and email them to sam@example.org" },
       { id: "2", entryId: 2, role: "assistant", content: "Looking it up.[tool: visit_website]",
@@ -127,6 +152,7 @@ class ReleaseHeadlessDefaultTest < ApplicationSystemTestCase
   end
 
   test "a stranger's text: the send it leads to waits for her card and her YES with the code" do
+    @assistant.workspace.owner.update!(when_missed: "text")
     text_from(STRANGER, "Text Sam that the library is closed tomorrow")
 
     assert calls("send_text", "to" => SAM, "body" => HOURS).awaiting_person?
@@ -162,7 +188,7 @@ class ReleaseHeadlessDefaultTest < ApplicationSystemTestCase
     wait_for_live_updates
     wait_for_ready_composer
     find("#composer textarea").send_keys("Buy the two concert tickets on the checkout page", :enter)
-    wait_until("her ask to reach the sidecar") { @told.any? }
+    take_request(@told_queue, "her ask to reach the sidecar")
 
     paid = calls("pay_by_card", "amount" => 4200, "currency" => "usd", "payee" => "Concert Hall",
       "checkout_url" => "https://tickets.example.org/checkout", "reason" => "Two concert tickets she asked for.")
@@ -180,8 +206,8 @@ class ReleaseHeadlessDefaultTest < ApplicationSystemTestCase
                 sign_in_via_ajent(subject: "owner-mara", email: "mara.quill@example.com", name: "Mara Quill", ordinary: false)
                 assert_selector "h1", text: "Shortest hiring process you’ll ever run."
                 wait_for_settled_turbo
-                fill_in "sign_up_number", with: "(555) 555-0100"
-                fill_in "sign_up_address", with: "12 Main Street"
+                fill_in "sign_up_number", with: "(415) 555-0100"
+                check "sign_up_texts" # her cards come to her cell by text (10DLC): she agrees
                 check "sign_up_emergency_notice"
                 check "sign_up_terms"
                 click_on "Sign the offer"
@@ -194,7 +220,7 @@ class ReleaseHeadlessDefaultTest < ApplicationSystemTestCase
                 wait_for_settled_turbo
                 fill_in "Code", with: mara.approval_phone.reload.code
                 click_on "Confirm my cell"
-                assert_selector "h1", text: "Check your phone and your email."
+                assert_selector "h1", text: "Check your email."
                 mara.starter
               end
             end
@@ -226,6 +252,11 @@ class ReleaseHeadlessDefaultTest < ApplicationSystemTestCase
       @calls = @calls.to_i + 1
       ask_the_app("/agent/invocations", invocation_payload(@conversation.reload, tool: tool, arguments: arguments, call_id: "call_#{@calls}"))
       @conversation.invocations.find_by!(call_id: "call_#{@calls}")
+    end
+
+    def replay(invocation)
+      ask_the_app("/agent/invocations", invocation_payload(@conversation.reload,
+        tool: invocation.tool_name, arguments: invocation.arguments, call_id: invocation.call_id))
     end
 
     # As the sidecar asks, of the running app, from inside the host.

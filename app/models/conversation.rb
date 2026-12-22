@@ -1,4 +1,6 @@
 class Conversation < ApplicationRecord
+  # The page's words when the sidecar can't be reached (ApplicationController#agent_unavailable).
+  UNREACHABLE_WORDS = Failure::STANDARD.fetch(:unsent)
   encrypts_content :title
 
   include ActionView::RecordIdentifier
@@ -12,6 +14,9 @@ class Conversation < ApplicationRecord
   class ImagesRefused < StandardError; end
   # Files that cannot go with a message (Conversation::Attachments), likewise.
   class FilesRefused < StandardError; end
+  # The sidecar promised more entries under a cursor that isn't a whole number past the last (#sync!): asked again,
+  # it would answer the same page forever.
+  class StuckCursor < StandardError; end
 
   BUSY_MODES = %w[ followUp steer ].freeze
   QUEUE_MOVES = %w[ up down ].freeze
@@ -19,6 +24,12 @@ class Conversation < ApplicationRecord
   # How long a run may sit stalled (the sidecar's `stalled`: its tasks are
   # there but none runs or sleeps) before Rails ends it.
   STALL_LIMIT = 2.minutes
+  # How long a run the sidecar calls running may show nothing, no frame and no
+  # entry, before Rails ends it: the longest a step may rightly stay quiet,
+  # a bash command at its default limit (600 s, agent/bash-limit.mjs
+  # BASH_DEFAULT_TIMEOUT_SECONDS), plus STALL_LIMIT. One flat limit, whatever
+  # tool is in use.
+  QUIET_LIMIT = 12.minutes
   IMAGES_PER_MESSAGE = 4
   IMAGE_TYPES = { "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp", "image/gif" => "gif" }.freeze
   IMAGE_BYTES = 5.megabytes
@@ -48,8 +59,10 @@ class Conversation < ApplicationRecord
   has_many :sign_in_links, dependent: :delete_all
   has_many :payment_requests, through: :invocations
   has_many :uploads, dependent: :destroy
-  has_many :messages, dependent: :delete_all
-  has_many :submissions, class_name: "Conversation::Submission", inverse_of: :conversation, dependent: :delete_all
+  # Destroyed one by one, not deleted, so Active Storage purges their images and
+  # files after commit; a file another record still has is kept.
+  has_many :messages, dependent: :destroy
+  has_many :submissions, class_name: "Conversation::Submission", inverse_of: :conversation, dependent: :destroy
   # The conversation's own connectors, pi's project .pi/mcp.json.
   has_many :mcp_servers, -> { order(:name) }, dependent: :destroy
   # Concourse tasks a peer sent this conversation, and ones it sent.
@@ -58,10 +71,11 @@ class Conversation < ApplicationRecord
   has_many :workflows, dependent: :destroy
   has_many :workflow_runs, through: :workflows, source: :runs
   has_many :workflow_steps, through: :workflow_runs, source: :steps
-  # Helpers the agent started in the background (Helper), stopped in the
-  # sidecar before the conversation goes, or they would work on for no one.
+  # Helpers the agent started in the background (Helper), remembered before
+  # deletion wipes their rows and stopped in the sidecar after commit.
   has_many :helpers, dependent: :delete_all
-  before_destroy :cancel_helpers, prepend: true
+  before_destroy :remember_helpers, prepend: true
+  after_destroy_commit :cancel_helpers
 
   # A conversation with no messages yet sorts by when it began.
   before_create { self.last_message_at ||= Time.current }
@@ -81,8 +95,14 @@ class Conversation < ApplicationRecord
   # command connector needs the conversation's computer, so without one it is left out.
   def connectors
     own = mcp_servers.scope.to_a
-    (own + workspace.mcp_servers.global.reject { |global| own.any? { it.name == global.name } })
-      .select { it.enabled? && it.usable_by?(self) }.sort_by(&:name)
+    globals = workspace.mcp_servers.global.on.to_a
+    active_own = own.select(&:enabled?)
+    if active_own.any?
+      members = workspace.memberships.pluck(:user_id).to_set
+      active_own.select! { !it.held?(member_user_ids: members) }
+    end
+    (active_own + globals.reject { |global| own.any? { it.name == global.name } })
+      .select { it.usable_by?(self) }.sort_by(&:name)
   end
 
   # How many of the connectors it uses want the person: a sign-in, or a failure.
@@ -106,7 +126,6 @@ class Conversation < ApplicationRecord
   # it, and a code mode script call those by name (agent/extensions.mjs), with
   # the same inputs, questions and switches.
   def tool(name) = tools.find { it.tool_name == name } || lookup_tools.find { it.tool_name == name }
-  def declares?(name) = tools.any? { it.tool_name == name }
 
   # A new explicit send sees current settings. Its retry sees only the
   # prepared envelope, including the original definition and context.
@@ -115,7 +134,7 @@ class Conversation < ApplicationRecord
   # so it is the workspace owner's own words if she is its owner (#owners_message).
   # The person's own words steer unless they chose to queue them (#85).
   def submit(content, request_id:, when_busy: "steer", images: [], files: [], document_changes: true, by_person: true, author: user, typed: false)
-    Submission.prepare(self, self.class.masked(content), request_id: request_id, when_busy: when_busy, images: images, files: files,
+    Submission.prepare(self, content, request_id: request_id, when_busy: when_busy, images: images, files: files,
       document_changes: document_changes, by_person: by_person, author: { userId: author.id.to_s },
       owners_own: typed && author == agent.workspace.owner).deliver.tap { reload }
   end
@@ -158,29 +177,20 @@ class Conversation < ApplicationRecord
     opening: text, sent_at: nil, source: nil, images: [], voice_call: nil, phone_current: nil, answer_back: nil, owners_own: false, quiet_ok: false,
     owners_reminder: false, &report)
     when_busy ||= voice_call ? "reject" : Urgency.when_busy(*Array(opening), marked: marked_urgent, from_person: from_person)
+    # Her own words start a new telling: a turn they start that fails again is told again (Notifiable#notify_error),
+    # as for what she types in the app. Someone else's mail between failures is not hers.
+    update!(error_told_at: nil) if from_person || owners_own
     original = { channel: via, from: from, answer: (answer unless source), trusted: trusted,
       sent_at: sent_at&.utc&.iso8601(6), origin: source }
     # Its sender, where the channel names one, is kept with it in the sidecar (Message#incoming).
     sender = Message.sender_named(via, from)
     Submission.prepare(self, text, request_id: request_id, when_busy: when_busy, images: images, document_changes: false,
       by_person: via.in?(BY_PEOPLE), source: original, quiet_ok:, author: ({ sender: sender } if sender.present?), voice_call:, owners_own:,
-      owners_reminder:) do
+      owners_reminder:, answer_back:) do
       body, reply = report ? report.call : [ text, answer ]
-      body = self.class.masked(body)
       self.class.received(body, from: from, via: via, answer: reply, trusted: trusted, sent_at: sent_at,
         zone: agent.time_zone, steered: when_busy == "steer")
     end.tap { it.update!(answer_back: answer_back) if answer_back && !it.answer_back }.deliver_incoming(phone_current:).tap { reload }
-  end
-
-  # One rule for every way words come in: what a person types in the app,
-  # texts, mails, says on a call or sends by Telegram, and what a tool, a
-  # helper or a workflow reports, is masked on its way to the thread, the
-  # model and the log, as the sidecar masks a tool's result. Someone may text
-  # a password. Masking is a backstop, not a permission: agents still never
-  # print secrets.
-  def self.masked(body)
-    found = SecretShapes.mask(body.to_s)
-    found.count.zero? ? body : "#{found.text}\n\n#{found.note}"
   end
 
   # Messages arrive while the agent is busy and are read later, so each says
@@ -203,6 +213,20 @@ class Conversation < ApplicationRecord
     "#{local.strftime("%Y-%m-%d %H:%M %Z")} (#{at.utc.strftime("%H:%MZ")})"
   end
 
+  # A message typed in the app says when she wrote it, as every channel's does
+  # (.received), for the model alone (Message#content strips it): one the
+  # agent's server took late (Submission.left_behind) reads as late, and the
+  # agent can say so before acting on anything time-bound.
+  TYPED_AT = %r{\n\n<sent_at>\nSent [^\n]*\n</sent_at>\z}
+  def self.typed_at(at, zone) = "\n\n<sent_at>\nSent #{stamp(at, zone)}.\n</sent_at>"
+
+  # A message from someone else whose header says when it was written (.received's "Sent"), which may be long
+  # before the agent reads it, also says the time now, so the agent needn't ask current_time. One whose header says
+  # when it arrived ("Received") is now already. For the model alone (Message#content strips it).
+  WRITTEN_EARLIER = /\A\[[^\n]* Sent \d{4}-\d{2}-\d{2} \d{2}:\d{2} /
+  NOW_AT = %r{\n\n<current_time>\nNow [^\n]*\n</current_time>\z}
+  def self.now_at(at, zone) = "\n\n<current_time>\nNow #{stamp(at, zone)}.\n</current_time>"
+
   # A received message's words without when it was sent or arrived.
   def self.untimed(text) = text.sub(/(?:Sent|Received) \d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+ \(\d{2}:\d{2}Z\)\./, "")
 
@@ -210,13 +234,13 @@ class Conversation < ApplicationRecord
   # system prompt, whose cache then holds from day to day, but at the end of
   # the newest message, once a day in the agent's zone (dated_on) and again
   # after a summary has taken the last one away (Message clears dated_on).
-  # The time is current_time's. Message#content keeps it out of every view:
+  # Each message says its time (.received, .typed_at, .now_at). Message#content keeps it out of every view:
   # it is for the model.
   DATE_NOTE = %r{\n\n<current_date>\nCurrent date: .*\n</current_date>\z}
 
   def date_note(on: today)
     return if dated_on == on
-    "\n\n<current_date>\nCurrent date: #{on.iso8601} (#{on.strftime("%A")}), in #{agent.time_zone}. For the time, use current_time.\n</current_date>"
+    "\n\n<current_date>\nCurrent date: #{on.iso8601} (#{on.strftime("%A")}), in #{agent.time_zone}. Each message says when it was sent or received.\n</current_date>"
   end
 
   def today = Time.current.in_time_zone(agent.time_zone).to_date
@@ -296,7 +320,11 @@ class Conversation < ApplicationRecord
     client.export(access, durable_id, title: to_s, &chunks)
   end
 
-  def screen?(person: agent.user) = shareable_screen? || retained_browser_for?(person) || ssh_screen_for(person).present?
+  def screen?(person: agent.user) = shareable_screen? || own_screen_for?(person) || retained_browser_for?(person) || ssh_screen_for(person).present?
+
+  # A screen its agent's owner alone watches, with none of the screen tools on it: a boxd machine's
+  # (Computer#watchable?, not #screen?). No guest pass opens it.
+  def own_screen_for?(person) = agent.owned_by?(person) && agent.computer.then { it&.watchable? && !it.screen? } == true
 
   # Guest passes can open only an ordinary Sprite screen.
   def shareable_screen?
@@ -332,16 +360,40 @@ class Conversation < ApplicationRecord
     return if agent.texts_stopped?(to)
     return unless setting_up? && with_lock { setting_up_texted_at.nil? && update!(setting_up_texted_at: Time.current) }
 
-    agent.text(to: to, body: SETTING_UP)
-  rescue DurableAssistants::Voipms::Error, DurableAssistants::Voipms::Unconfirmed => error
+    agent.text(to: to, body: SETTING_UP, because: :reply)
+    record_sent_text(SETTING_UP, to:, request_id: "setting-up:#{id}")
+  rescue DurableAssistants::Carrier::Error, DurableAssistants::Carrier::Unconfirmed => error
     Rails.error.report(error, handled: true)
+  end
+
+  # A checklist step's status (agent/steps.mjs) and the word a screen reader says for it.
+  STEP_STATUSES = { "done" => "Done", "in_progress" => "Doing", "pending" => "To do", "skipped" => "Skipped", "failed" => "Failed" }.freeze
+
+  # The note before a text the app sent for the agent (#record_sent_text); Message#incoming reads it back.
+  SENT_TEXT = "[Text you sent to %{to}. Sent %{at}.]".freeze
+
+  # A text the app sent for the agent once it went (Agent::Welcome, #text_setting_up,
+  # ApprovalPhoneCodeJob, which sends a code's digits masked): kept in this thread as
+  # the agent's own, so the model reads what it said at its next turn and the person
+  # sees it, but for the code (Message::AGENTS_ONLY). It sends nothing and starts no turn; its request id makes a retry the same
+  # entry. One the sidecar can't take is reported, never texted again.
+  def record_sent_text(body, to:, request_id:)
+    admit!
+    note = format(SENT_TEXT, to:, at: self.class.stamp(Time.current, agent.time_zone))
+    words = body.to_s.strip.truncate_bytes(3.kilobytes, omission: "…")
+    client.post_sent_text(access, durable_id, request_id: "sent-text:#{request_id}", content: "#{note}\n\n#{words}", sender: agent.name)
+    pull
+  rescue DurableAssistants::PiDurable::Client::Error, Mismatch => error
+    Rails.error.report(error, handled: true, context: { conversation_id: id })
+    false
   end
 
   # Whether opening the screen brings the computer back from cold storage,
   # which takes up to a minute, not seconds. False when the sidecar cannot say.
   def waking_from_cold?
-    client.computer(access, durable_id, computer: agent.computer.name)["waking"] == "cold"
-  rescue DurableAssistants::PiDurable::Client::Error
+    client.computer(access, durable_id, **agent.computer.sidecar_target)["waking"] == "cold"
+  rescue DurableAssistants::PiDurable::Client::Error => error
+    Rails.error.report(error, handled: true, context: { conversation_id: id })
     false
   end
 
@@ -354,7 +406,8 @@ class Conversation < ApplicationRecord
     size = agent.computer.size
     kept = agent.computer.keep_image? ? { keep_image: true } : {}
     kept[:idle_stop] = true if agent.computer.self_serve?
-    client.screen(access, durable_id, computer: agent.computer.name, size: (size.to_param unless size.default?), **kept, &block)
+    kept[:platform] = agent.computer.platform if agent.computer.platform
+    client.screen(access, durable_id, **agent.computer.sidecar_target, size: (size.to_param unless size.default?), **kept, &block)
   end
 
   # Whether a summary is being made, or the newest one failed, as the sidecar
@@ -392,37 +445,75 @@ class Conversation < ApplicationRecord
   # the thread stands and what waits even when nothing changed since it was
   # drawn: a frame may have moved them before it listened, and only the
   # sidecar knows what waits. An unreachable sidecar is said, as the page said
-  # it when it asked itself; the saved copy stays.
+  # it when it asked itself; the saved copy stays. A sidecar not there, as for a
+  # moment while a deploy swaps it, is not reported until it is still gone five
+  # minutes on (sync_outage), as ConversationSyncJob's own pull (#1635).
   def sync_quietly
-    admit!
-    sync!
-    seq = (Time.current.to_f * 1000).to_i
-    refresh_status!
-    broadcast_status
-    broadcast_queued(queued, seq: seq)
-    broadcast_status_line
-  rescue DurableAssistants::PiDurable::Client::Error, Mismatch
-    Turbo::StreamsChannel.broadcast_append_to self, target: "flash", partial: "layouts/flash",
-      locals: { messages: { alert: "The agent is not reachable right now; showing what was saved." } }
+    synced = sync_outage.ride_out([ DurableAssistants::PiDurable::Client::Unavailable ], context: { conversation_id: id }) do
+      admit!
+      sync!
+      seq = (Time.current.to_f * 1000).to_i
+      refresh_status!
+      broadcast_status
+      broadcast_queued(queued, seq: seq)
+      broadcast_status_line
+    end
+    said_saved unless synced
+  rescue DurableAssistants::PiDurable::Client::Error, Mismatch => error
+    Rails.error.report(error, handled: true, context: { conversation_id: id })
+    said_saved
+  end
+
+  # Messages that never went (Submission#unreachable), each said under itself,
+  # until one sent after them goes.
+  def unsent
+    sent = submissions.where.not(accepted_at: nil).maximum(:id)
+    submissions.where.not(failed_at: nil).where(accepted_at: nil).where(id: sent&.succ..).order(:id)
+  end
+
+  # What is said under each, and in its notice: the self-serve lines on a self-serve install.
+  def unsent_words = Failure.said(:unsent, agent)
+
+  def broadcast_unsent
+    Turbo::StreamsChannel.broadcast_replace_to self, target: dom_id(self, :unsent), partial: "conversations/unsent", locals: { conversation: self }
   end
 
   # Pulls the entries the sidecar committed since the last pull. A missed
   # ping heals at the next pull or page load: the cursor, not the ping, says
   # what is new, and each entry is recorded once.
   def sync!
-    newest = nil
+    newest, arrived = nil, []
     loop do
-      page = client.entries(access, durable_id, after: last_entry_id, limit: PAGE)
+      after = last_entry_id
+      page = client.entries(access, durable_id, after:, limit: PAGE)
       transaction do
         Array(page["entries"]).each do |entry|
           message = record_entry(entry)
+          heard_from_run if message&.previously_new_record?
+          arrived << Submission.first_sent(message.request_id) if message&.role == "user" && message.request_id
           newest = message if message&.previously_new_record? && message.role == "assistant"
         end
         update!(last_entry_id: page["cursor"]) if page["cursor"].is_a?(Integer)
       end
       break unless page["more"] == true
+      cursor = page["cursor"]
+      next if cursor.is_a?(Integer) && (after.nil? || cursor > after)
+      raise StuckCursor, "more entries promised after #{cursor.inspect}, from #{after.inspect}"
     end
+    went(arrived)
     recover_by(newest) if newest
+    sync_outage.recover
+  end
+
+  # A gap in which ConversationSyncJob found no sidecar (PollingOutage). Any pull that succeeds ends it, wherever it
+  # runs: the job runs only after a ping's pull failed, and the next ping's own pull is mostly what succeeds. Left behind, the next deploy's first miss would read as a five-minute outage.
+  def sync_outage = PollingOutage.new("conversation_sync/#{id}")
+
+  # Words said not to have gone (Submission#unreachable) that come back from the sidecar under their id went after
+  # all, its answer having been lost on the way: the line under them goes.
+  def went(request_ids)
+    return if request_ids.empty? || !submissions.where(request_id: request_ids).where.not(failed_at: nil).update_all(failed_at: nil).positive?
+    broadcast_unsent
   end
 
   # A reply with words, the newest the agent has made, says it works again
@@ -466,14 +557,18 @@ class Conversation < ApplicationRecord
     answered = AnsweredWaits.new(self, state["pendingInputs"])
     answered.ring
     return recover if state["status"] == "stalled"
-    update!(stalled_at: nil) if stalled_at
+    return end_stalled if quiet_too_long?(state)
     execution = Activity.from_snapshot(state, answered: answered)
     # An idle sidecar never saw the send that expired here; its last run
     # can't clear that failure. A later accepted send or frame can.
     execution = "error" if execution == "idle" && execution_status == "error" && self.failure == Failure::COMPUTER_HOLD_EXPIRED
     execution = "running" if retrying
     reset_computer_retries if execution == "idle"
-    settle(execution: execution)
+    # A run that ended unheard (its last sync and frame lost) has its reply
+    # taken first, so settling it answers that back; if the reply can't be
+    # had yet, it stays as it was for the next look.
+    return if execution == "idle" && execution != execution_status && !pull
+    settle(execution: execution, swept: true)
     clear_live(compacting: compacting?, compaction_failed: compaction_failed?, compaction_failure_reason: compaction_failure_reason) unless live_reply?
   end
 
@@ -486,37 +581,84 @@ class Conversation < ApplicationRecord
   # as a stop, and told to the person as any failed run is.
   def stop_for_monthly_ceiling
     update!(failure: Failure::MONTHLY_LIMIT)
-    settle(execution: "error")
+    settle(execution: "error", owed: false)
     nil
   end
 
-  # A send with no plan of her own to think on (Agent#can_think?), said as a
-  # stop in the thread, and, to a message by text or email, as her answer
-  # there: once, while the thread already stands stopped for it says nothing
-  # more. Each points her to Settings, Models (Workspaces::CredentialsController).
-  def stop_for_no_plan(submission)
-    said = failure == Failure::PLAN_NEEDED
-    update!(failure: Failure::PLAN_NEEDED)
-    settle(execution: "error")
-    AnswerBack.new(submission).say(**Failure.plan_needed(agent)) if submission.answer_back && !said
+  # A taken agent's send with no plan of its new owner's (Submission#deliver), told as the ceiling's is.
+  def stop_for_own_plan
+    update!(failure: Failure::TAKEN_PLAN_NEEDED)
+    settle(execution: "error", owed: false)
     nil
+  end
+
+  # Lent a sign-in at last (Workspace#deliver_held_for_plan): each send
+  # stopped for no plan, before the install's plan was lent by default, since
+  # the last one accepted goes now, in order, as a
+  # released computer's do (Computer#release!). A routine's goes as its run
+  # once more, saying when it was due (Routine#deliver_late); one gone, or not
+  # read, goes as it was. Once: what goes is accepted, and all before it is
+  # then before the last accepted.
+  def deliver_held_for_plan
+    return unless failure == Failure::PLAN_NEEDED
+    after = submissions.where.not(accepted_at: nil).maximum(:id) || 0
+    stopped = submissions.where(accepted_at: nil, waiting_for_computer: false).where(id: (after + 1)..).order(:id)
+    runs = stopped.filter_map { |submission| Routine.stopped_run(agent, submission.request_id)&.then { [ submission, *it ] } }
+    (stopped - runs.map(&:first)).each { ConversationDeliveryJob.perform_later(it) }
+    runs.group_by(&:second).each_value { |each_run| each_run.max_by(&:third).then { |_, routine, due| routine.deliver_late(due) } }
   end
 
   def recover
     update!(stalled_at: Time.current) unless stalled_at
     return settle(execution: "running") if stalled_at > STALL_LIMIT.ago
-    cancel(request_id: "stalled-#{id}-#{stalled_at.to_i}")
+    end_stalled
+  end
+
+  # stalled_at is "quiet since": while the sidecar says running, it runs from
+  # the first sweep that finds it so, and only a frame or an entry stops it
+  # (#heard_from_run); the snapshot saying running is no progress. Any other
+  # status stops it.
+  def quiet_too_long?(state)
+    if state["status"] == "running"
+      update!(stalled_at: Time.current) unless stalled_at
+      stalled_at <= QUIET_LIMIT.ago
+    else
+      update!(stalled_at: nil) if stalled_at
+      false
+    end
+  end
+
+  # Something came from the run: the silence clock starts over.
+  def heard_from_run = (update!(stalled_at: nil) if stalled_at)
+
+  # Ends a run that no longer moves and says why: the thread says it stopped
+  # making progress, and a text or an email is answered with the plain line (#settle).
+  # The stall is the run's fault, so what waits behind it keeps its turn.
+  # The install's alert list (ALERTS__EMAILS) is told, once a stall: the sweep
+  # that clears its stalled_at first tells it, so two sweeps at once can't.
+  def end_stalled
+    cancel(request_id: "stalled-#{id}-#{stalled_at.to_i}", preserve_queue: true)
+    first = self.class.where(id: id, stalled_at: stalled_at).update_all(stalled_at: nil) == 1
     update!(stalled_at: nil, failure: "stalled")
-    settle(execution: "error")
+    settle(execution: "error", swept: true)
     clear_live
+    DurableAssistants.config(:alerts, :emails, default: []).each { AlertMailer.stuck(self, to: it).deliver_later } if first
   end
 
   # Pulls now, in this request. A pull that fails is left to a job, which
-  # retries it; says whether this one succeeded.
+  # retries it; says whether this one succeeded. A sidecar that isn't there,
+  # as for a moment while a deploy restarts it, sent nothing: logged, not
+  # reported, since the job or the next ping pulls it (GlitchTip 2582). One
+  # still gone five minutes on is reported by the job (PollingOutage).
   def pull
     sync!
     true
-  rescue DurableAssistants::PiDurable::Client::Error
+  rescue DurableAssistants::PiDurable::Client::Unavailable => problem
+    Rails.logger.warn("Conversation #{id}: pull failed, the sidecar isn't there (#{problem.class}); ConversationSyncJob tries again")
+    ConversationSyncJob.perform_later(self)
+    false
+  rescue DurableAssistants::PiDurable::Client::Error => problem
+    Rails.error.report(problem, handled: true, context: { conversation_id: id })
     ConversationSyncJob.perform_later(self)
     false
   end
@@ -549,8 +691,14 @@ class Conversation < ApplicationRecord
   # sends the whole reply that often.
   #
   # A frame may carry the messages waiting for the agent to take them in; the
-  # list on the page is replaced whole.
-  def receive_frame(seq:, busy:, tail:, failure:, thinking: "", tools: [], usage: nil, compaction: nil, compaction_failed: nil, notes_file: nil, sent: nil, queued: nil)
+  # list on the page is replaced whole. A working one may carry its checklist
+  # (agent/steps.mjs), drawn above the reply until the run ends.
+  #
+  # `moved: false`: only the waiting list changed, which is no move of the run's, so the quiet clock keeps
+  # its start (and she waited 19 minutes behind a stuck run). Not said (nil), as from a sidecar from before, it is a move.
+  def receive_frame(seq:, busy:, tail:, failure:, thinking: "", tools: [], usage: nil, compaction: nil, compaction_failed: nil, notes_file: nil, sent: nil,
+                    queued: nil, steps: nil, moved: nil)
+    heard_from_run unless moved == false
     # One its computer stopped is tried again, and goes on working meanwhile (ComputerRetry).
     retrying = !busy && retrying_computer?(failure)
     # The run Rails ended as stalled (#recover) ends as aborted in the sidecar.
@@ -564,7 +712,7 @@ class Conversation < ApplicationRecord
         broadcast_render_to self, partial: "conversations/live_frame", locals: { conversation: self, seq: seq, sent: sent, tail: tail, thinking: thinking }
       else
         broadcast_replace_to self, target: dom_id(self, :live), partial: "conversations/live", attributes: { method: :morph },
-          locals: { conversation: self, seq: seq, tail: tail, thinking: thinking, working: true,
+          locals: { conversation: self, seq: seq, tail: tail, thinking: thinking, working: true, steps: steps,
                     compacting: compaction.present?, compaction_failed: compaction_failed.present?,
                     compaction_failure_reason: compaction_failed&.dig("reason") }
       end
@@ -593,8 +741,18 @@ class Conversation < ApplicationRecord
   # Most frames of a run change nothing here. Those take no lock: SQLite has
   # one writer at a time, and nine runs streaming would otherwise each wait
   # behind any long write for every frame (#121).
-  def settle(execution: nil)
-    return false if settled?(execution)
+  #
+  # `owed`: false for a send stopped before it reached the thread, which says
+  # its own words, if any, to its own sender: its run's failure is no answer
+  # owed to whoever wrote last in the thread.
+  # `swept`: settled by the sweep (#refresh_status!), not by the run's own frame (AnswerBack.owed).
+  def settle(execution: nil, owed: true, swept: false)
+    if settled?(execution)
+      # A run that fails, or a send stopped, where the thread already stood so (she writes again with no plan of her
+      # own) has nothing new to say, but the dots its sending put up still go (#broadcast_status).
+      ActiveRecord.after_all_transactions_commit { broadcast_status } if execution == "error"
+      return false
+    end
     was, ran = with_lock do
       # A run that code from before execution_status started shows only in `status`.
       before = [ shown_status, status == "running" && execution_status == "idle" ? "running" : execution_status ]
@@ -612,8 +770,10 @@ class Conversation < ApplicationRecord
       broadcast_status if changed
       if ended
         notify_reply
-        answer_back
+        answer_back(swept:)
       end
+      # At the cap on awake computers she says so in her own words (#tell_computers_full).
+      answer_back(failed: true, swept:) if failed && owed && failure != Conversation::Failure::COMPUTERS_BUSY
       notify_error if failed
     end
     changed
@@ -666,17 +826,31 @@ class Conversation < ApplicationRecord
     owners_message(before: before) || submissions.where(created_at: ..before).order(:id).last&.then { it if it.owners_reminder? }
   end
 
-  # Whether her owner started the turn running at `before`: by her own message (#owners_message).
-  def owner_started?(before:) = owners_message(before: before).present?
+  # A run on messages from her own people, who are answered on their channels,
+  # sends them its last words (Conversation::AnswerBack) for every message
+  # since her last answer, once to each address or number in reply to the
+  # latest from it; one `failed` or ended on an error sends the plain line
+  # that it couldn't finish. One that ended well saying nothing sends nothing.
+  # Someone outside is sent them only where all that is open is theirs (TheirsAlone).
+  def answer_back(failed: false, swept: false)
+    last_user = messages.where(role: "user").order(entry_id: :desc, id: :desc).first or return
+    turn = messages.where(role: "assistant").where("entry_id > ?", last_user.entry_id).order(entry_id: :desc, id: :desc)
+    errored = failed || turn.first&.error
+    reply = turn.find { it.answer? && it.content.present? } unless errored
+    return unless errored || reply
 
-  # A run that ended in words after a message from her own people, who are
-  # answered on its channel, sends those words back (Conversation::AnswerBack).
-  def answer_back
-    reply = messages.where(role: %w[ user assistant ]).order(entry_id: :desc, id: :desc).first
-    return unless reply&.answer?
-    asked = messages.where(role: "user", entry_id: ...reply.entry_id).order(entry_id: :desc, id: :desc).first&.request_id or return
-    submission = submissions.find_by(request_id: asked.delete_suffix(":held"))
-    AnswerBack.new(submission).deliver(reply) if submission&.answer_back
+    bound = reply ? reply.entry_id : last_user.entry_id + 1
+    before = messages.answers.where(entry_id: ...bound).maximum(:entry_id)
+    asked = messages.where(role: "user", entry_id: before&.succ...bound).pluck(:request_id).compact
+    submissions.where(request_id: asked.filter_map { Submission.first_sent(it) }).order(:id)
+      .filter_map { |sub| AnswerBack.owed(sub, swept:)&.then { |back| [ sub, back ] } }
+      .group_by { |_, back| back.values_at("via", "to") }
+      .each_value do |group|
+        *earlier, (latest, back) = group
+        answer = AnswerBack.new(latest, back, also: earlier.map(&:first))
+        next answer.held_back unless errored || AnswerBack.member?(workspace, back["to"]) || TheirsAlone.new(self, back.values_at("via", "to")).at?(reply)
+        errored ? answer.unfinished : answer.deliver(reply)
+      end
   end
 
   # A card on the agent's own call holds its step, and every steer waits with
@@ -690,8 +864,11 @@ class Conversation < ApplicationRecord
     invocations.awaiting_person.any? { !it.hands_back? && !it.asked_later? && !helpers.exists?(call_id: Invocation.line_call_id(it.call_id)) }
   end
 
+  # Where the thread stands, and with it, once no run goes, the typing dots taken away: the server's or the ones the
+  # page put up when a message was sent. The reply streamed so far stays until its message arrives (#clear_live),
+  # which a pull that failed can delay.
   def broadcast_status
-    broadcast_replace_to self, target: dom_id(self, :status), partial: "conversations/status", locals: { conversation: self }
+    broadcast_render_to self, partial: "conversations/status_change", locals: { conversation: self }
   end
 
   def broadcast_needs_you
@@ -774,8 +951,11 @@ class Conversation < ApplicationRecord
     broadcast_queued
   end
 
+  # Taken back, it is let go here too, never judged lost (#let_go_of_taken_in).
   def withdraw_queued(id)
-    queued_by_person?(id) && client.withdraw_queued(access, durable_id, id)["withdrawn"] == true
+    return false unless queued_by_person?(id) && client.withdraw_queued(access, durable_id, id)["withdrawn"] == true
+    submissions.where(compacted_at: nil).find { it.receipt.to_h["id"].to_s == id.to_s }&.compact!
+    true
   ensure
     broadcast_queued
   end
@@ -794,6 +974,12 @@ class Conversation < ApplicationRecord
   end
 
   private
+    # The page keeps its saved copy, and says so.
+    def said_saved
+      Turbo::StreamsChannel.broadcast_append_to self, target: "flash", partial: "layouts/flash",
+        locals: { messages: { alert: Failure.said(:saved, agent) } }
+    end
+
     # The sidecar names only the step it was refused (Sidecar::AccessesController); over the ceiling, that is why.
     def stopped_why(failure) = failure && agent.workspace.over_monthly_ceiling? ? Failure::MONTHLY_LIMIT : failure
 
@@ -805,24 +991,47 @@ class Conversation < ApplicationRecord
       (execution.nil? || execution == execution_status) && Activity.new(self).stored_status == status
     end
 
+    def remember_helpers
+      running = helpers.running.pluck(:id, :call_id)
+      @helpers_to_cancel = ([ access, durable_id, running ] if running.any?)
+    end
+
     # Best effort: one the sidecar can't be reached for runs on to its own
     # bound, but Rails refuses every tool call and report it sends.
     def cancel_helpers
-      helpers.running.each do |helper|
-        cancel_helper(helper.call_id)
+      return unless @helpers_to_cancel
+
+      target_access, target_durable_id, running = @helpers_to_cancel
+      @helpers_to_cancel = nil
+      running.each do |helper_id, call_id|
+        client.cancel_helper(target_access, target_durable_id, call_id)
       rescue DurableAssistants::PiDurable::Client::Error => error
-        Rails.logger.warn "Helper #{helper.id} not stopped: #{error.category}"
+        Rails.logger.error "Helper #{helper_id} not stopped: #{error.category}"
+        Rails.error.report(error, handled: true, context: { conversation_id: id, helper_id: helper_id })
       end
     end
 
     # Sends the sidecar queued keep their bodies while they wait there
-    # (Submission#deliver); once its list no longer has one, it was taken in.
+    # (Submission#deliver). Once its list no longer has one, it was taken in,
+    # its words here, or withdrawn with a run, never read (Submission#lost).
+    # Words not here yet are pulled once, after the snapshot that missed it,
+    # so one taken in meanwhile is found; a pull that fails judges nothing.
     # Not while the agent holds: a pause may yet hold one again (Holding#hold_queued).
     def let_go_of_taken_in
       return if holding_since
       waiting = queued.pluck("id")
-      submissions.where(compacted_at: nil).where.not(acknowledged_at: nil).each { it.compact! unless waiting.include?(it.receipt.to_h["id"].to_s) }
+      gone = submissions.where(compacted_at: nil, failed_at: nil).where.not(acknowledged_at: nil).reject { waiting.include?(it.receipt.to_h["id"].to_s) }
+      return if gone.empty?
+      said = said_request_ids
+      unless gone.all? { said.include?(Submission.first_sent(it.request_id)) }
+        sync!
+        said = said_request_ids
+      end
+      gone.each { said.include?(Submission.first_sent(it.request_id)) ? it.compact! : it.lost }
     end
+
+    # Only a person's or channel's input carries a send's own request id (agent/runtime.mjs, submit).
+    def said_request_ids = messages.where.not(request_id: nil).pluck(:request_id).map { Submission.first_sent(it) }.to_set
 
     # The newest reply that measured its context, or a summary since.
     def context_marker
@@ -868,6 +1077,19 @@ class Conversation < ApplicationRecord
       broadcast_status_line
     end
 
+    # An error turn has no words, so why it failed stays with it: its kind, as the run's failure is classed, and a short
+    # message, never shown to the owner. Kept in usage, the one place on a message for what its request reported, short
+    # of a column.
+    # What failed, as the sidecar found it (agent/runtime.mjs guardedModels): the provider's error type or the
+    # transport's code, its HTTP status and the model's route, so failed turns can be counted by them.
+    def failed_why(entry)
+      { "failure" => entry["failure"], "error" => entry["errorMessage"] }
+        .select { |_, words| words.is_a?(String) && words.present? }.transform_values { it.first(200) }
+        .merge({ "class" => (entry["errorClass"] if entry["errorClass"].is_a?(String) && entry["errorClass"].match?(/\A[\w.-]{1,64}\z/)),
+          "route" => (entry["route"] if entry["route"].is_a?(String) && entry["route"].match?(/\A[^\s\]]{1,200}\z/)),
+          "status" => (entry["errorStatus"] if entry["errorStatus"].is_a?(Integer) && entry["errorStatus"].between?(100, 599)) }.compact)
+    end
+
     def record_entry(entry)
       return unless entry.is_a?(Hash) && entry["id"].present? && entry["entryId"].is_a?(Integer)
       messages.create_or_find_by!(entry_key: entry["id"].to_s) do |message|
@@ -886,6 +1108,8 @@ class Conversation < ApplicationRecord
         end
         message.thinking = entry["thinking"].presence
         message.usage = Usage.from(entry["usage"])&.merge({ "model" => entry["model"] }.compact)
+        message.usage = message.usage.to_h.merge("finished" => true) if entry["finished"] == true
+        message.usage = message.usage.to_h.merge(failed_why(entry)).presence if message.error && message.role == "assistant"
         # When the request began (the sidecar's clock), which is when its cache was read.
         message.created_at = Time.zone.at(entry["at"] / 1000.0) if entry["at"].is_a?(Numeric)
         Array(entry["images"]).first(IMAGES_PER_MESSAGE).each_with_index { |image, index| attach_image(message, image, index) }
@@ -897,7 +1121,7 @@ class Conversation < ApplicationRecord
     # PostgreSQL reads them back in no set order. A send held while its agent was paused went again as a copy of its
     # own (Submission#held_copy).
     def attach_files(message)
-      sent = submissions.find_by(request_id: message.request_id.delete_suffix(":held")) if message.request_id
+      sent = submissions.find_by(request_id: Submission.first_sent(message.request_id)) if message.request_id
       message.files.attach(sent.files.attachments.order(:id).map(&:blob)) if sent&.files&.attached?
     end
 
@@ -908,7 +1132,8 @@ class Conversation < ApplicationRecord
       bytes = Base64.strict_decode64(image["data"])
       return if bytes.bytesize > IMAGE_BYTES
       message.images.attach(io: StringIO.new(bytes), filename: "image-#{message.entry_key}-#{index}.#{IMAGE_TYPES[type]}", content_type: type)
-    rescue ArgumentError
+    rescue ArgumentError => error
+      Rails.error.report(error, handled: true, context: { conversation_id: id })
       nil
     end
 

@@ -1,6 +1,7 @@
 require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/caldav_test_helper"
+require_relative "../test_helpers/voipms_test_helper"
 
 # A conversation's row, in the sidebar and in the agents page's list, says
 # what its newest waiting card asks in the card's own words, as the card, the
@@ -10,25 +11,29 @@ require_relative "../test_helpers/caldav_test_helper"
 class RowSaysCardTitleTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
   include CaldavTestHelper
+  include VoipmsTestHelper
 
   setup do
     install_sidecar_settings
+    install_voipms_settings
     install_caldav
     sign_in_via_ajent
     claim_username
     @user = User.find_by!(oidc_sub: "42") # tenancy-ok: the signed-in person
-    @user.agents.sole.update!(caldav_username: "agent-1", caldav_password: "app-password")
+    @user.agents.sole.update!(phone_number: "6475550123", asks_every_text: true)
     @conversation = create_conversation(@user.agents.sole)
-    arguments = { "at" => 1.week.from_now.strftime("%Y-%m-%dT%H:%M"), "prompt" => "Wake Jane." } # never a date that passes
-    payload = invocation_payload(@conversation, tool: "add_routine", arguments: arguments, call_id: "routine_1")
-    Invocation.receive(@conversation, task_id: payload[:taskId], call_id: payload[:callId], tool: "add_routine", arguments: arguments, digest: payload[:digest])
-    @routine = @conversation.invocations.find_by!(call_id: "routine_1")
-    assert @routine.awaiting_person?, "a routine waits for the person"
-    @title = Invocation::Card.new(@routine).title
-    assert_not_equal @routine.card_title, @title, "the card has a title of its own"
+    # A one-off routine asks nothing now; a text that asks every time has its own title.
+    arguments = { "to" => "4165550199", "body" => "Your parcel is here." }
+    payload = invocation_payload(@conversation, tool: "send_text", arguments: arguments, call_id: "text_1")
+    Invocation.receive(@conversation, task_id: payload[:taskId], call_id: payload[:callId], tool: "send_text", arguments: arguments, digest: payload[:digest])
+    @card = @conversation.invocations.find_by!(call_id: "text_1")
+    assert @card.awaiting_person?, "a text waits for the person"
+    @title = Invocation::Card.new(@card).title
+    assert_not_equal @card.card_title, @title, "the card has a title of its own"
   end
 
   teardown do
+    remove_voipms_settings
     remove_caldav
     remove_sidecar_settings
   end
@@ -52,6 +57,6 @@ class RowSaysCardTitleTest < ActionDispatch::IntegrationTest
       previews = css_select("##{ActionView::RecordIdentifier.dom_id(@conversation, :row)} .conversation-row__preview").map { it.text.squish }
       assert previews.any?, "the conversation has a row"
       assert_equal [ @title ], previews.uniq
-      assert previews.none? { it.include?(@routine.card_title) }, previews.inspect
+      assert previews.none? { it.include?(@card.card_title) }, previews.inspect
     end
 end

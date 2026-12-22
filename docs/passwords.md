@@ -23,11 +23,13 @@ requires a Sprite screen, including a screen retained beside an SSH computer.
 | Tool | What it does |
 |---|---|
 | `list_saved_sign_ins` | Names and sites of what is shared with the agents. Never a password. |
-| `sign_in_with_saved_password` | Fills one sign-in in the tab `visit_website` last opened, on the saved HTTPS origin only. It asks first unless the workspace owner allowed that exact sign-in for that agent and origin. The agent then presses the page's own button. The separate `security_question` step still matches the question to a saved answer and sends it. |
+| `sign_in_with_saved_password` | Fills one sign-in in the tab `visit_website` last opened, on the saved HTTPS origin only. It asks first unless the workspace approves everything or its owner allowed that exact sign-in for that agent and origin. The agent then presses the page's own button. The separate `security_question` step still matches the question to a saved answer and sends it. |
 | `ask_for_sign_in` | Asks the person for a sign-in the agents lack. A form on the person's own page of the thread takes the username and password and saves them to the vault; the agent learns only that it was saved. |
 | `ask_outside_for_sign_in` | Gets a one-time link for someone outside the install to type a sign-in straight into one empty entry (below, "From someone outside"). The person approves every one; the agent sends it on and learns only whether it was filled. |
 
-Install approval policies never skip these cards. On an ordinary saved-password card, the
+Approval policies never skip these cards, but for one: under **Approve everything** a
+saved password or saved key is used with no card. The fill
+checks again that the workspace still approves everything, and refuses if not. On an ordinary saved-password card, the
 current workspace owner, signed in with their own email the provider verified, can choose
 **Always allow [agent] to fill [saved sign-in] on [HTTPS origin]**.
 It covers one agent, one authenticated Passbolt account, one existing vault item
@@ -88,7 +90,7 @@ How a sign-in reaches the page:
    needs an update, not a visit in a different browser.
 4. On a current sidecar, Rails receives a short-lived check for that call and
    verifies fresh metadata for the bound item. Only then does Rails check for
-   an exact grant or ask the person. Whether granted or approved once, the
+   an exact grant or Approve everything, or ask the person. Whether granted, approved once or unasked, the
    sidecar checks the same tab, document and frames again before redemption.
    It calls `POST /agent/sign_ins` within five minutes of clearance. Rails
    fetches fresh non-secret metadata by the bound item ID. Only if it still
@@ -147,11 +149,15 @@ How a sign-in reaches the page:
    match (setting an API password from a saved entry, say). The agent names
    each box by CSS selector in `password_fields` (up to four, `sign_in` step
    only). Then the password goes into those boxes alone: no username, no
-   account. Each must be a password box a person can see and reach, in the
-   checked page or frame on the exact saved origin. If any selector points
-   to a text box, a hidden box or nothing, none is filled. The selectors
-   stay with the call; the password does not. The same approval and
-   preflight checks apply.
+   account. Each must be a visible `password`, `text`, `tel` or `number` box on
+   the exact saved origin: number boxes switch to `password` before filling,
+   `text`/`tel` fill only once shown as dots, which the fill puts back if the
+   page removes them. A page that shows the value (6+ chars, or 6+ digits as a
+   whole token) in its text or in another box a person can see, at once or
+   after blur and a 1 s settle, is cleared and refused. The selectors stay with the
+   call; the password does not. The same approval and
+   preflight checks apply. A refusal names each box and why, per frame
+   (by origin): missing, wrong type, read-only, hidden, or in another frame.
 6. The model reads which fields were filled on which page.
 
 **A sandboxed agent's own browser.** An install may map an agent to a
@@ -190,7 +196,7 @@ agent, an email or a chat (`SignInLink`, `Tool::AskOutsideForSignIn`).
    sign-in from a text or an email (the secure form).
 2. The agent names the entry. The person approves the exact call **every
    time**, never "Always", even where the install approves everything
-   (`APP__APPROVE_EVERYTHING`): the link lets a stranger write into the vault.
+   (`APP__APPROVALS=everything`): the link lets a stranger write into the vault.
 3. Rails checks the entry is shared with that agent and still empty, makes
    the link, and gives the agent only the link and when it expires. The
    agent sends it on. The link is in the call's result, as any result is,
@@ -245,9 +251,9 @@ key acts in someone's account. It needs the password manager, not a computer.
   optionally query parameters, a JSON body and extra headers (an API version,
   say). It cannot set `Authorization`, `Host`, `Cookie` or
   `Proxy-Authorization`, or name another host.
-- The first call with each key shows a card, even under **Approve everything**
-  or **Allow everything**. The person may answer **Always** for that key; a
-  call with another key asks again.
+- The first call with each key shows a card, even under **Allow everything**.
+  Under **Approve everything** it runs without one. The person may answer **Always** for that key; a call with another
+  key asks again.
 - Rails reads the entry as the calling agent, so only an entry shared with
   that agent works, and sends exactly one request with the key as
   `Authorization: Bearer <key>`. Redirects are not followed.
@@ -427,21 +433,21 @@ and key stay in the environment as before. The app refuses to run `passbolt` wit
 On the existing HTTP command path, a password read from Passbolt returns on
 the command's output, which the app does not log.
 
-`test/lib/passbolt_argv_test.rb` checks this against a real, throwaway
-Passbolt: it saves a marker with the real commands while it reads every
-process's arguments and every environment it can, and fails if the marker is
-there. It needs Docker for the server, so `bin/ci` skips it; its comment says
-how to run it.
+`test/lib/passbolt_process_boundary_test.rb` checks the Ruby-to-command boundary
+on every CI run using a stand-in `passbolt` / `passbolt-save` fixture that
+records its own `/proc/<pid>/cmdline`, `/proc/<pid>/environ` and standard input:
+`save`, `fill`, `sign_in` and `sign_ins` keep passwords off argv and restrict
+the child environment to the `unsetenv_others` allowlist. `passbolt-save`'s own
+Go tests (`passbolt-save/main_test.go`) verify against an `httptest` Passbolt
+server that `passbolt-save` encrypts and sends the password directly over HTTP
+with no child exec carrying it.
 
-The isolated HTTPS protocol test generates throwaway OpenPGP keys and uses
-a TLS server bound to loopback. Run it from `passbolt-save/` after installing
-the app's Ruby gems and the pinned Go toolchain:
+The isolated HTTPS protocol test (`passbolt-save/release-vault/product_reader_test.go`)
+generates throwaway OpenPGP keys and uses a TLS server bound to loopback,
+running unconditionally during `go test ./...` and the `Dockerfile` build:
 
 ```sh
-scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
-CGO_ENABLED=1 go build -mod=readonly -buildmode=c-shared -o "$scratch/reader.so" ./release-vault
-PASSBOLT_READER_PROOF_LIBRARY="$scratch/reader.so" go test -count=1 -run TestProductReaderRubyHTTPS ./release-vault
+env -C passbolt-save CGO_ENABLED=1 go test -count=1 ./release-vault
 ```
 
 This checks the read protocol without a real account or installation.

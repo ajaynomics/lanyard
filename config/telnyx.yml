@@ -1,0 +1,15 @@
+# Texts through Telnyx (docs/phone.md), beside voip.ms: the API key it sends
+# with, the public key Telnyx signs its events with (Mission Control, Keys &
+# Credentials), and the install's Telnyx numbers. Only
+# lib/durable_assistants/telnyx.rb reads them. Unset, nothing is sent through
+# Telnyx and no event verifies.
+shared:
+  api_key: <%= Rails.app.creds.option(:telnyx, :api_key) %>
+  public_key: <%= Rails.app.creds.option(:telnyx, :public_key) %>
+  # Telnyx numbers, ten digits or +1, comma-separated, as voip.ms's pool (config/voipms.yml):
+  # an agent on one texts through Telnyx, and a new self-serve agent takes a spare
+  # one before voip.ms's. Blank leaves every agent on voip.ms.
+  pool: <%= Array(Rails.app.creds.option(:telnyx, :pool)).join(",").split(",").map(&:strip).compact_blank.to_json %>
+  # The install's 10DLC campaign: each pool number's own messaging profile
+  # (telnyx:profiles) is checked to still be on it, and put back if not.
+  campaign_id: <%= Rails.app.creds.option(:telnyx, :campaign_id) %>

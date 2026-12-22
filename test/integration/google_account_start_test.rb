@@ -10,7 +10,7 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
   REFRESH = "synthetic-new-refresh"
   START = "/google_account_start"
   CALLBACK = "/connectors/callback"
-  SCOPE = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose"
+  SCOPE = "https://www.googleapis.com/auth/gmail.modify"
   PROFILE = "https://gmail.googleapis.com/gmail/v1/users/me/profile"
   TOKEN = "https://oauth2.googleapis.com/token"
   USER_INFO = "https://openidconnect.googleapis.com/v1/userinfo"
@@ -112,17 +112,22 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
     assert_not_requested :get, PROFILE
   end
 
-  test "in a self-serve workspace, Gmail and Calendar starts ask for the narrowed scopes, and Drive gets none" do
+  test "in a self-serve workspace, Gmail, Calendar and Drive starts ask for the narrowed scopes, and Chat gets none" do
     @owner.personal_workspace.update!(self_serve: true)
     @connector.update!(oauth_scope: McpServer.gallery_attributes(:gmail)[:oauth_scope])
     query = URI.decode_www_form(start(issue).query).to_h
-    assert_equal SCOPE, query.fetch("scope"), "an earlier Gmail asks again without gmail.modify"
+    assert_equal McpServer.gallery_attributes(:gmail)[:oauth_scope], query.fetch("scope"), "an earlier Gmail asks again at the gallery's Gmail value"
 
     @connector.update!(**McpServer.gallery_attributes(:calendar))
     query = URI.decode_www_form(start(issue).query).to_h
     assert_equal "#{McpServer.gallery_attributes(:calendar)[:oauth_scope]} openid email", query.fetch("scope")
 
     @connector.update!(**McpServer.gallery_attributes(:drive))
+    query = URI.decode_www_form(start(issue).query).to_h
+    assert_equal "https://www.googleapis.com/auth/drive openid email", query.fetch("scope")
+
+    @connector.assign_attributes(url: "https://chatmcp.googleapis.com/mcp/v1", oauth_scope: "https://www.googleapis.com/auth/chat.spaces.readonly")
+    @connector.save!(validate: false)
     post connector_google_account_start_path(@connector), params: { expected_email: EXPECTED }
     assert_response :not_found
   end
@@ -140,6 +145,13 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
     query = URI.decode_www_form(start(issue).query).to_h
     @visitor.get CALLBACK, params: { state: query.fetch("state"), error: "access_denied", error_description: "synthetic provider message" }
     assert_equal 422, @visitor.response.status
+    assert_not_includes @visitor.response.body, "synthetic provider message"
+    assert_equal original, @connector.reload.attributes
+
+    query = URI.decode_www_form(start(issue).query).to_h
+    @visitor.get CALLBACK, params: { state: query.fetch("state"), error: "admin_policy_enforced", error_description: "synthetic provider message" }
+    assert_equal 422, @visitor.response.status, "a Workspace that blocks the app gets the plain failed page"
+    assert_select Nokogiri::HTML(@visitor.response.body), "h1", "Google account not connected"
     assert_not_includes @visitor.response.body, "synthetic provider message"
     assert_equal original, @connector.reload.attributes
   end
@@ -160,6 +172,32 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
     assert_equal 410, @visitor.response.status
     assert_equal original, @connector.reload.attributes
     assert_not_requested :post, TOKEN
+  end
+
+  # Narrower than Rails' own Sec-Fetch-Site check (:header_only lets same-site through, and a missing header
+  # on plain HTTP): only a form on the app's own origin starts a Google sign-in, never a sibling subdomain's.
+  test "a same-site POST, or one with no Fetch Metadata, starts nothing" do
+    token = issue
+    [ { "Sec-Fetch-Site" => "same-site", "Origin" => "null" }, { "Origin" => "null" } ].each do |headers|
+      @visitor.post START, params: { start_token: token }, headers: headers
+      assert_equal 403, @visitor.response.status, headers.inspect
+    end
+    assert_equal "accounts.google.com", start(token).host, "the token is still unused"
+  end
+
+  # The start page's policy, directive by directive: only its own scripts, styles and fonts, its own preview fetch
+  # on the page alone, and a form that goes only to itself or Google.
+  test "the start page, its POST and its callback each send the page's Content-Security-Policy" do
+    base = { "default-src" => %w[ 'none' ], "script-src" => %w[ 'self' ], "style-src" => %w[ 'self' 'unsafe-inline' ],
+      "img-src" => %w[ 'self' ], "font-src" => %w[ 'self' ], "form-action" => %w[ 'self' https://accounts.google.com ], "base-uri" => %w[ 'none' ],
+      "frame-ancestors" => %w[ 'none' ] }
+    @visitor.get START
+    assert_equal base.merge("connect-src" => %w[ 'self' ]), directives(@visitor.response)
+    @visitor.post START, params: { start_token: issue, preview: "1" }, headers: FETCH.merge("Accept" => "text/plain")
+    assert_equal base, directives(@visitor.response)
+    callback("gstart.#{"a" * 43}") # well formed, so the route admits it, but issued to no one
+    assert_equal 410, @visitor.response.status
+    assert_equal base, directives(@visitor.response)
   end
 
   test "cross-site POST, a different browser, wrong host, and swapped codes cannot complete another start" do
@@ -239,6 +277,27 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
     assert_not_requested :post, TOKEN
   end
 
+  test "a Gmail start at the gallery's value asks for exactly gmail.modify, saves that grant, and refuses one Google narrowed" do
+    modify = McpServer.gallery_attributes(:gmail)[:oauth_scope]
+    assert_equal "https://www.googleapis.com/auth/gmail.modify", modify
+    @connector.update!(oauth_scope: modify)
+
+    query = URI.decode_www_form(start(issue).query).to_h
+    assert_equal modify, query.fetch("scope")
+    narrowed = exchange_stub(query, scope: "https://www.googleapis.com/auth/gmail.readonly")
+    callback(query.fetch("state"))
+    assert_equal 422, @visitor.response.status, "a grant narrower than asked is not saved"
+    assert_requested narrowed
+    assert_equal OLD, @connector.reload.oauth_tokens
+
+    query = URI.decode_www_form(start(issue).query).to_h
+    exchange_stub(query, scope: modify)
+    stub_request(:get, PROFILE).to_return(body: { emailAddress: EXPECTED }.to_json)
+    callback(query.fetch("state"))
+    assert_equal 200, @visitor.response.status
+    assert_equal [ ACCESS, modify ], @connector.reload.oauth_tokens.values_at("access_token", "scope")
+  end
+
   test "a different issuer, expanded scopes, or malformed profile cannot replace a grant" do
     state = URI.decode_www_form(start(issue).query).to_h.fetch("state")
     @visitor.get CALLBACK, params: { state: state, code: CODE, iss: "https://other.example" }
@@ -255,7 +314,13 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
     query = URI.decode_www_form(start(issue).query).to_h
     exchange_stub(query)
     stub_request(:get, PROFILE).to_return(status: 502, body: "malformed provider message")
-    callback(query.fetch("state"))
+    start_record = @connector.google_account_starts.order(:id).last
+    report = assert_error_reported(RuntimeError) { callback(query.fetch("state")) }
+    assert report.handled
+    assert_includes report.error.message, "DurableAssistants::Google::Error"
+    assert_equal({ google_account_start_id: start_record.id, mcp_server_id: @connector.id },
+      report.context.slice(:google_account_start_id, :mcp_server_id))
+    [ CODE, ACCESS, REFRESH, "malformed provider message" ].each { assert_not_includes report.inspect, it }
     assert_equal 422, @visitor.response.status
     assert_not_includes @visitor.response.body, "malformed provider message"
   end
@@ -338,6 +403,33 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
     assert_equal "/sign_in", URI(@visitor.response.location).path
   end
 
+  test "a validation error saving a grant reports without leaking tokens and refuses the callback" do
+    query = URI.decode_www_form(start(issue).query).to_h
+    exchange_stub(query)
+    profile_stub(EXPECTED)
+    start_record = @connector.google_account_starts.sole
+    McpServer::Authorization.alias_method :original_save_tokens_for_test, :save_tokens
+    McpServer::Authorization.define_method(:save_tokens) { |_tokens| raise ActiveRecord::RecordInvalid.new(McpServer.new) }
+
+    report = assert_error_reported(RuntimeError) do
+      callback(query.fetch("state"))
+    end
+
+    assert_equal 410, @visitor.response.status
+    assert report.handled
+    assert_includes report.error.message, "ActiveRecord::RecordInvalid"
+    assert_equal({ google_account_start_id: start_record.id, mcp_server_id: @connector.id },
+      report.context.except(:rails, :controller, :job))
+    assert_not_includes report.inspect, ACCESS
+    assert_not_includes report.inspect, REFRESH
+    assert_not_includes report.inspect, EXPECTED
+  ensure
+    if McpServer::Authorization.method_defined?(:original_save_tokens_for_test)
+      McpServer::Authorization.alias_method :save_tokens, :original_save_tokens_for_test
+      McpServer::Authorization.remove_method :original_save_tokens_for_test
+    end
+  end
+
   private
     def make_connector(name)
       @owner.personal_workspace.mcp_servers.create!(user: @owner, name: name, enabled: false,
@@ -347,6 +439,10 @@ class GoogleAccountStartTest < ActionDispatch::IntegrationTest
     end
 
     def outside_browser = open_session.tap { it.host! "localhost" }
+
+    def directives(response)
+      response.headers["Content-Security-Policy"].to_s.split(";").map(&:split).to_h { [ it.first, it.drop(1).sort ] }
+    end
 
     def issue(connector = @connector)
       post "/connectors/#{connector.id}/google_account_start", params: { expected_email: EXPECTED }

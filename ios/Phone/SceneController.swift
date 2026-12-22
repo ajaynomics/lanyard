@@ -34,6 +34,8 @@ final class SceneController: UIResponder {
     private var rebuildPending = false
     /// Whether the fresh tabs' first page has loaded or failed.
     private var firstVisit = FirstVisitWatch()
+    /// The error screen the watch put over a slow first page.
+    private var overdueError: OverdueError?
     private var signedOutObserver: NSObjectProtocol?
 }
 
@@ -122,14 +124,17 @@ extension SceneController: UIWindowSceneDelegate {
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(FirstVisitWatch.patience))
             guard let self, firstVisit.isOverdue(number, at: Date()), let tabs else { return }
-            firstVisit.settled()
+            self.firstVisit.overdue()
             let navigator = tabs.activeNavigator
             guard let page = navigator.rootViewController.topViewController as? (Visitable & UIViewController) else { return }
             sessionLog.error("first page neither loaded nor failed in \(FirstVisitWatch.patience)s: error screen")
-            page.presentError(.web(WebError(urlError: URLError(.timedOut)))) { [weak self, weak navigator, weak page] in
-                guard let page else { return }
-                navigator?.session.visit(page, reload: true)
-                self?.watchFirstVisit()
+            self.overdueError = OverdueError(showingOn: page) {
+                page.presentError(.web(WebError(urlError: URLError(.timedOut)))) { [weak self, weak navigator, weak page] in
+                    guard let page else { return }
+                    self?.overdueError = nil
+                    navigator?.session.visit(page, reload: true)
+                    self?.watchFirstVisit()
+                }
             }
         }
     }
@@ -182,6 +187,7 @@ extension SceneController: @preconcurrency NavigatorDelegate {
         // Signed out: the sign-in sheet over the page, whose error screen's
         // button asks again if the sheet is closed.
         firstVisit.settled()
+        overdueError = nil
         sessionLog.notice("page failed (\(error.statusCode.map(String.init) ?? "no status", privacy: .public)): error screen")
         if SessionGate.failed(statusCode: error.statusCode) == .askToSignIn { askToSignIn() }
         (visitable as? ErrorPresenter)?.presentError(error, retryHandler: retryHandler)
@@ -191,7 +197,7 @@ extension SceneController: @preconcurrency NavigatorDelegate {
     // visitableDidFailRequest: a 401 has by then started the wait, so a held
     // notice opens only on a page that loaded signed in.
     func requestDidFinish(at url: URL) {
-        firstVisit.settled()
+        finishFirstVisit()
         if gate.phase == .signedIn { PushRegistration.shared.router.pageLoaded() }
         Task { @MainActor in await WatchHandoff.shared.handOver() }
     }
@@ -240,12 +246,15 @@ extension SceneController: @preconcurrency NavigatorDelegate {
     /// cookies go here, the Watch forgets its token, and the tabs start afresh,
     /// whose first page's 401 opens the sign-in sheet.
     private func signedOut() {
-        sessionLog.notice("signed out from Settings: fresh tabs")
+        sessionLog.notice("signed out from Settings: provider, then fresh tabs")
         Task { @MainActor in
             await WebSession.forget()
             WatchHandoff.shared.signedOut()
             // The fresh tabs below start with no badge; the icon's goes here.
             try? await UNUserNotificationCenter.current().setBadgeCount(0)
+            // The provider's session is the sign-in sheet's; it ends there first, before
+            // the fresh tabs, whose 401 opens that sheet again to sign in.
+            await withCheckedContinuation { done in nativeSignIn.signOut { done.resume() } }
             showTabs()
         }
     }
@@ -254,4 +263,50 @@ extension SceneController: @preconcurrency NavigatorDelegate {
 private extension UIViewController {
     /// Where an alert can show: over whatever sheet is up.
     var topmost: UIViewController { presentedViewController?.topmost ?? self }
+}
+
+extension SceneController {
+    /// A page finished. The first page, loading after all once the watch gave
+    /// up on it, loses the error screen the watch put over it.
+    private func finishFirstVisit() {
+        guard firstVisit.gaveUp else { return firstVisit.settled() }
+        guard let overdue = overdueError, let page = overdue.page,
+              tabs?.activeNavigator.rootViewController.topViewController === page,
+              firstVisit.loaded() else { return }
+        overdueError = nil
+        overdue.remove()
+        sessionLog.notice("first page loaded after all: error screen gone")
+    }
+}
+
+/// The error screen the first-visit watch put over a slow page, so a page that
+/// loads after all can take it away. Hotwire Native adds the screen to the
+/// page, as a child controller and its view: whatever showing it added goes.
+@MainActor
+private struct OverdueError {
+    weak var page: UIViewController?
+    private let children: Set<ObjectIdentifier>
+    private let views: Set<ObjectIdentifier>
+
+    /// Shows the error over `page` (`present`), noting what that added.
+    init(showingOn page: UIViewController, present: () -> Void) {
+        let childrenBefore = Set(page.children.map { ObjectIdentifier($0) })
+        let viewsBefore = Set(page.view.subviews.map { ObjectIdentifier($0) })
+        present()
+        self.page = page
+        children = Set(page.children.map { ObjectIdentifier($0) }).subtracting(childrenBefore)
+        views = Set(page.view.subviews.map { ObjectIdentifier($0) }).subtracting(viewsBefore)
+    }
+
+    func remove() {
+        guard let page else { return }
+        for child in page.children where children.contains(ObjectIdentifier(child)) {
+            child.willMove(toParent: nil)
+            child.view.removeFromSuperview()
+            child.removeFromParent()
+        }
+        for view in page.view.subviews where views.contains(ObjectIdentifier(view)) {
+            view.removeFromSuperview()
+        }
+    }
 }

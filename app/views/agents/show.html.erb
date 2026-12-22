@@ -15,25 +15,30 @@
 <section class="ui-group" id="agent_identity">
   <ul class="ui-group__rows">
     <li class="ui-row">
-      <%= form_with model: @agent, id: "agent_rename", class: "ui-row__value", data: { controller: "autosave", action: "change->autosave#save" } do |form| %>
+      <%= form_with model: @agent, id: "agent_rename", class: "ui-row__form", data: { controller: "autosave", action: "change->autosave#save" } do |form| %>
         <%= form.label :name, class: "ui-row__label" %>
-        <%= form.text_field :name, maxlength: 200, required: true, class: "ui-row__input", autocomplete: "off",
-              aria: { invalid: (@agent.errors[:name].any? || nil), describedby: ("agent_name_error" if @agent.errors[:name].any?) } %>
-        <% if @agent.errors[:name].any? %><p class="field__error" id="agent_name_error"><%= @agent.errors.full_messages_for(:name).to_sentence %></p><% end %>
+        <span class="ui-row__value">
+          <%= form.text_field :name, maxlength: 200, required: true, class: "ui-row__input", autocomplete: "off",
+                aria: { invalid: (@agent.errors[:name].any? || nil), describedby: ("agent_name_error" if @agent.errors[:name].any?) } %>
+          <% if @agent.errors[:name].any? %><p class="field__error" id="agent_name_error"><%= @agent.errors.full_messages_for(:name).to_sentence %></p><% end %>
+        </span>
       <% end %>
     </li>
     <% if @agent.own_address %>
       <li class="ui-row">
         <% if @agent.owned_by?(Current.user) && !@agent.mail_primary? && !@agent.email_name_fixed? %>
-          <%= form_with model: @agent, url: agent_email_address_path(@agent), method: :patch, id: "agent_email_address", class: "ui-row__value" do |form| %>
+          <%= form_with model: @agent, url: agent_email_address_path(@agent), method: :patch, id: "agent_email_address", class: "ui-row__form" do |form| %>
             <%= form.label :email_name, "Email address", class: "ui-row__label" %>
-            <%# A refusal follows the field (config/initializers/field_errors.rb). -%>
-            <%= form.text_field :email_name, value: params.dig(:agent, :email_name) || @agent.email_name, required: true, maxlength: 64, class: "ui-row__input", autocomplete: "off" %>
-            <%# Its domain and Change stay together: on a phone, one line under the field (settings.css). -%>
-            <span class="agent-email__change">
-              <span>@<%= @agent.workspace.agents_mail_domain %></span>
-              <%= form.button "Change", class: "button", data: { variant: "outline", size: "sm",
-                    turbo_confirm: "Change #{@agent.name}'s address? #{@agent.email_address} stops taking new mail. Replies in threads it started from there still reach it." } %>
+            <span class="ui-row__value">
+              <%# A refusal follows the field (config/initializers/field_errors.rb). -%>
+              <%= form.text_field :email_name, value: params.dig(:agent, :email_name) || @agent.email_slug(@agent.email_name_in_database), required: true, maxlength: 64, class: "ui-row__input", autocomplete: "off" %>
+              <%# Its domain and Change stay together: on a phone, one line under the field (settings.css). -%>
+              <span class="agent-email__change">
+                <%# Its person's handle, fixed, where its address is under it (Agent#address_under_handle?). -%>
+                <span><%= @agent.address_suffix %>@<%= @agent.workspace.agents_mail_domain %></span>
+                <%= form.button "Change", class: "button", data: { variant: "outline", size: "sm",
+                      turbo_confirm: "Change #{@agent.name}'s address? #{@agent.email_address} stops taking new mail. Replies in threads it started from there still reach it." } %>
+              </span>
             </span>
           <% end %>
         <% else %>
@@ -56,6 +61,7 @@
 </section>
 
 <%= render "agents/workspace", agent: @agent %>
+<%= render "agents/assignment", agent: @agent %>
 
 <%# Paused, it runs no turn and holds what it is sent; resumed, it reads those in order (Agent::Pausable). -%>
 <section class="ui-group" id="agent_pause" aria-label="Pause">
@@ -101,7 +107,7 @@
   <% if self_serve %>
   <p class="ui-group__help">Her replies always arrive without a sound. Off stops her “Needs you” emails.</p>
   <% else %>
-  <p class="ui-group__help">Replies and errors always arrive quietly. Use default follows your <%= link_to "Notifications", settings_notifications_path %> settings. Off also stops <%= paperwork_look? ? "her" : "this agent’s" %> Needs you emails; <%= her %> cards still appear in the app.</p>
+  <p class="ui-group__help">Replies and errors always arrive quietly. Use default follows your <%= link_to "Notifications", settings_notifications_path %> settings. <%= paperwork_look? ? "Off also stops her notifications and Needs you emails to you. Her requests for your yes go to others who can answer them, or stay in Needs you if no one else can." : "Off also stops this assistant’s notifications and Needs you emails to you. Its requests for your yes go to others who can answer them, or stay in Needs you if no one else can." %></p>
   <% end %>
 </section>
 
@@ -152,25 +158,40 @@
       <p class="ui-group__help" id="agent_time_zone_help">She keeps your hours in this time zone.</p>
     </section>
   <% else %>
-  <% choices = ModelCatalog.choices(including: @agent.model, workspace: @agent.workspace, agent: @agent) %>
-  <% chosen = choices.find { it.id == @agent.model } || choices.first %>
+  <% catalog = ModelCatalog.new(@agent.workspace, @agent) %>
+  <% available = catalog.choices %>
   <section class="ui-group" aria-label="Model">
     <ul class="ui-group__rows">
-      <li class="ui-row">
-        <%= form.label :model, class: "ui-row__label" %>
-        <span class="ui-row__value">
-          <%= form.select :model, choices.map { |choice| [ choice.option_label, choice.id,
-                { data: { thinking_levels: choice.thinking_levels.map { [ Agent::THINKING_LEVEL_NAMES[it], it ] }.to_json } } ] },
-                {}, class: "ui-row__select", data: { thinking_levels_target: "model", action: "thinking-levels#offer" } %>
-        </span>
-      </li>
-      <li class="ui-row">
-        <%= form.label :thinking_level, "Thinking", class: "ui-row__label" %>
-        <span class="ui-row__value">
-          <%= form.select :thinking_level, options_for_select(chosen.thinking_levels.map { [ Agent::THINKING_LEVEL_NAMES[it], it ] }, chosen.level_for(@agent.thinking_level)),
-                {}, class: "ui-row__select", data: { thinking_levels_target: "level" } %>
-        </span>
-      </li>
+      <% if available.any? %>
+        <% choices = catalog.choices(including: @agent.model) %>
+        <% chosen = choices.find { it.id == @agent.model } || choices.first %>
+        <li class="ui-row">
+          <%= form.label :model, class: "ui-row__label" %>
+          <span class="ui-row__value">
+            <%= form.select :model, choices.map { |choice| [ choice.option_label, choice.id,
+                  { data: { thinking_levels: choice.thinking_levels.map { [ Agent::THINKING_LEVEL_NAMES[it], it ] }.to_json } } ] },
+                  {}, class: "ui-row__select", data: { thinking_levels_target: "model", action: "thinking-levels#offer" } %>
+          </span>
+        </li>
+        <li class="ui-row">
+          <%= form.label :thinking_level, "Thinking", class: "ui-row__label" %>
+          <span class="ui-row__value">
+            <%= form.select :thinking_level, options_for_select(chosen.thinking_levels.map { [ Agent::THINKING_LEVEL_NAMES[it], it ] }, chosen.level_for(@agent.thinking_level)),
+                  {}, class: "ui-row__select", data: { thinking_levels_target: "level" } %>
+          </span>
+        </li>
+      <% else %>
+        <li class="ui-row" id="agent_model_empty">
+          <span class="ui-row__label">Model</span>
+          <span class="ui-row__value">
+            <% if (setup_path = model_setup_path(@agent)) %>
+              <%= link_to "Connect a subscription, API key or gateway", setup_path %>
+            <% else %>
+              No model set up
+            <% end %>
+          </span>
+        </li>
+      <% end %>
       <% if (claude_routes = Agent.claude_routes | [ @agent.claude_route ].compact).any? %>
         <li class="ui-row">
           <%= form.label :claude_route, "Claude account", class: "ui-row__label" %>
@@ -184,7 +205,7 @@
         <span class="ui-row__value"><%= form.select :time_zone, time_zone_choices(@agent.time_zone), {}, class: "ui-row__select" %></span>
       </li>
     </ul>
-    <p class="ui-group__help" id="agent_claude_route_help">Thinking is how much the model thinks before it answers: more is slower and costs more.<% if claude_routes.any? %> Claude’s models go through the Claude account chosen here first, then the install’s others in order when it reaches its usage limit.<% end %><% if @agent.claude_route_dropped? %> <strong id="agent_claude_route_dropped"><%= @agent.claude_route %> is no longer one of this server’s Claude accounts, so its calls follow the install’s order.</strong><% end %> Each change applies from the next message.</p>
+    <p class="ui-group__help" id="agent_claude_route_help"><% if available.any? %>Thinking is how much the model thinks before it answers: more is slower and costs more.<% end %><% if claude_routes.any? %><%= " " if available.any? %>Claude’s models go through the Claude account chosen here first, then the install’s others in order when it reaches its usage limit.<% end %><% if @agent.claude_route_dropped? %> <strong id="agent_claude_route_dropped"><%= @agent.claude_route %> is no longer one of this server’s Claude accounts, so its calls follow the install’s order.</strong><% end %><%= " " if available.any? || claude_routes.any? %>Each change applies from the next message.</p>
   </section>
   <% end %>
 <% end %>

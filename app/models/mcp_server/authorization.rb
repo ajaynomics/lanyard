@@ -17,7 +17,7 @@ class McpServer::Authorization
   def provider(storage: self, http_client_customizer: method(:customize))
     MCP::Client::OAuth::Provider.new(
       client_metadata: McpServer.client_metadata.without(:client_uri, :logo_uri), client_id_metadata_document_url: McpServer.client_metadata_url,
-      scope: @server.oauth_scope, redirect_uri: McpServer.redirect_uri, redirect_handler: ->(_url) { }, storage:, http_client_customizer:)
+      scope: @signing_in ? @server.sign_in_scope : @server.oauth_scope, redirect_uri: McpServer.redirect_uri, redirect_handler: ->(_url) { }, storage:, http_client_customizer:)
   end
 
   # The gem's own connection for discovery, the code exchange and renewals:
@@ -25,26 +25,30 @@ class McpServer::Authorization
   # requests sent only to the host the vault entry is saved for.
   def customize(faraday)
     McpServer::Address.pin(faraday) if @server.pinned?
-    McpServer::VaultClient.new(@server).guard(faraday) if @server.vault_app?
+    McpServer::VaultClient.new(@server).guard(faraday) if @server.vault_app? || (@server.on_instance_app? && @server.gallery&.last&.dig(:vault_host))
   end
 
-  def tokens = @server.oauth_tokens
+  # Signing in starts as if there were none, so the server asks for a sign-in; the ones that work stay on the row
+  # until the new ones are saved (McpServer#sign_in_url).
+  def tokens = (@server.oauth_tokens unless @signing_in)
 
   # A fresh Gmail sign-in can replace the account even without signing out
   # first (an outside sign-in link). It cannot inherit a conversation grant.
-  def save_tokens(tokens, renewing: false)
+  # `signed_in_now`: from a sign-in just finished, which keeps the scope it asked for.
+  def save_tokens(tokens, renewing: false, signed_in_now: @signed_in_now)
     # A new direct Google sign-in is distinct even if the provider reuses its tokens.
     tokens = tokens.merge("_google_sign_in" => SecureRandom.uuid) if tokens && @server.google && !renewing
     @server.ordinary_oauth_write do
       @server.gmail_reply_grants.delete_all if tokens && !renewing && @server.conversation_id? && @server.google == :gmail
       # New tokens end any claim on the old refresh token (McpServer::Renewal); a connector never claimed has none to end.
-      @server.update!(oauth_tokens: token_attributes(tokens), refresh_claim: nil, refresh_claimed_at: nil)
+      @server.update!(oauth_tokens: token_attributes(tokens, signed_in_now:), refresh_claim: nil, refresh_claimed_at: nil,
+        **(tokens && @granted_scope ? { oauth_scope: @granted_scope } : {}))
     end
   end
 
-  def token_attributes(tokens)
+  def token_attributes(tokens, signed_in_now: false)
     tokens&.merge("expires_at" => (Time.current.to_i + tokens["expires_in"].to_i if tokens["expires_in"]),
-      "signed_in_at" => @server.oauth_tokens&.dig("signed_in_at") || Time.current.to_i)&.compact
+      "signed_in_at" => (Time.current.to_i if signed_in_now) || @server.oauth_tokens&.dig("signed_in_at") || Time.current.to_i)&.compact
   end
 
   # A registration made for another redirect address (APP__URL changed) is
@@ -53,20 +57,23 @@ class McpServer::Authorization
   # is read once for this sign-in or renewal, bound to the issuer kept for it.
   def client_information
     return (@vault_client ||= McpServer::VaultClient.new(@server).to_h).merge(@server.oauth_client.to_h.slice("issuer")) if @server.vault_app?
+    if @server.on_instance_app?
+      client = @server.instance_client or raise McpServer::Unreachable, "#{@server.name} uses this instance's #{@server.oauth_app} app, which isn't configured."
+      return client.merge(@server.oauth_client.to_h.slice("issuer"))
+    end
     info = @server.oauth_client
-    info = nil unless info && Array(info["redirect_uris"]).then { it.empty? || it.include?(McpServer.redirect_uri) }
-    info || @server.instance_client
+    info if info&.dig("client_id").present? && Array(info["redirect_uris"]).then { it.empty? || it.include?(McpServer.redirect_uri) }
   end
 
   # Of an app in the vault only the issuer it is bound to is kept, never its ID or secret.
   def save_client_information(info)
-    info = info&.slice("issuer").presence if @server.vault_app?
+    info = info&.slice("issuer").presence if @server.vault_app? || @server.on_instance_app?
     @server.ordinary_oauth_write { @server.update!(oauth_client: info) }
   end
 
   def save_pending_authorization(state, pending)
     raise McpServer::SignInNeeded, "#{@server} needs you to sign in again." unless @signing_in
-    @server.ordinary_oauth_write { @server.update!(oauth_state: state, oauth_pending: pending) }
+    @server.ordinary_oauth_write { @server.update!(oauth_state: state, oauth_pending: pending.merge({ "scope" => @server.sign_in_scope }.compact)) }
   end
 
   def pending_authorization(state)
@@ -79,6 +86,8 @@ class McpServer::Authorization
     cleared = @server.workspace.mcp_servers.where(id: @server.id, oauth_state: state).update_all(oauth_state: nil, oauth_pending: nil)
     @server.oauth_state = @server.oauth_pending = nil
     @server.clear_attribute_changes(%w[ oauth_state oauth_pending ])
-    pending if cleared == 1
+    return unless cleared == 1
+    @signed_in_now, @granted_scope = true, pending&.dig("scope")
+    pending
   end
 end

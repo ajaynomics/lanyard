@@ -22,6 +22,9 @@ class PaymentRequest < ApplicationRecord
   CARD_LASTS = 12.hours
   # How late a job may be before PaymentRequestSweepJob starts another.
   OVERDUE = 5.minutes
+  # How long to keep retrying Link close after expiry/card end before giving up.
+  CLOSE_FOR = 1.hour
+  UNCLOSED = "Couldn't confirm closure with Link; check your Link app."
   # Currencies without minor units, for showing an amount.
   WHOLE = %w[ bif clp djf gnf jpy kmf krw mga pyg rwf ugx vnd vuv xaf xof xpf ].freeze
 
@@ -77,8 +80,15 @@ class PaymentRequest < ApplicationRecord
     end
   rescue DurableAssistants::Link::Error => error
     Rails.logger.warn("Link, for payment request #{id}: #{error.message}")
-    return fail!("Link refused the request: #{error.message}", call: true) if requested?
-    expires_at&.past? || card_valid_until&.past? ? close!(:expired) : WATCH_EVERY
+    if requested?
+      Rails.error.report(error, handled: true, context: { payment_request_id: id, invocation_id: invocation_id, state: state })
+      return fail!("Link refused the request: #{error.message}", call: true)
+    end
+    return WATCH_EVERY unless expires_at&.past? || card_valid_until&.past?
+
+    close!(:expired).tap do |retry_after|
+      Rails.error.report(error, handled: true, context: { payment_request_id: id, invocation_id: invocation_id, state: state }) if retry_after.nil? && expired?
+    end
   end
 
   # The person takes it back: at Link first, so a card that might still be
@@ -97,7 +107,7 @@ class PaymentRequest < ApplicationRecord
 
   # What the browser types of a card handed over.
   def filled!(card)
-    update!(filled_at: Time.current, card_valid_until: (Time.zone.parse(card["valid_until"].to_s) rescue nil) || card_valid_until)
+    update!(filled_at: Time.current, card_valid_until: link_time(card["valid_until"]) || card_valid_until)
     { "number" => card.fetch("number"), "cvc" => card["cvc"], "exp_month" => card["exp_month"], "exp_year" => card["exp_year"],
       "name" => card.dig("billing_address", "name"), "postal_code" => card.dig("billing_address", "postal_code"), "site" => site }
   end
@@ -127,7 +137,7 @@ class PaymentRequest < ApplicationRecord
         invocation.settle_payment!(:approved)
         WATCH_EVERY
       when "denied" then settle!(:declined, call: :declined)
-      when "expired", "canceled" then close!(:expired)
+      when "expired", "canceled" then settle!(:expired, call: :expired)
       when "failed", "requires_action" then fail!(link_failure(answer), call: true)
       else expires_at.past? ? close!(:expired) : ASK_EVERY
       end
@@ -139,7 +149,8 @@ class PaymentRequest < ApplicationRecord
       outcome = answer.dig("payment_status_details", "outcome")
       if outcome == "success" || answer["status"] == "succeeded" then settle!(:paid)
       elsif outcome == "failure" || answer["status"] == "failed" then fail!(link_failure(answer, "The charge was declined"))
-      elsif card_valid_until.past? || answer["status"].in?(%w[ expired canceled ]) then close!(:expired)
+      elsif answer["status"].in?(%w[ expired canceled ]) then settle!(:expired, call: :expired)
+      elsif card_valid_until.past? then close!(:expired)
       else WATCH_EVERY
       end
     end
@@ -150,7 +161,11 @@ class PaymentRequest < ApplicationRecord
       with_lock { state == from.to_s && update!(changes) }
     end
 
-    def link_time(value) = (Time.zone.parse(value) if value.present?) rescue nil
+    def link_time(value)
+      Time.zone.parse(value) if value.present?
+    rescue ArgumentError, TypeError
+      nil
+    end
 
     def link_failure(answer, what = "Link refused it")
       details = answer["status_details"].to_h
@@ -160,19 +175,28 @@ class PaymentRequest < ApplicationRecord
       [ what, ("(#{code})" if code), (": #{message}" if message) ].compact.join(" ").sub(" :", ":")
     end
 
-    # The card is closed at Link, so nothing can charge it after this.
-    def close!(state, **changes)
+    # The card is closed at Link, so nothing can charge it after this. If Link
+    # cannot close it now, report it and keep trying until CLOSE_FOR past its
+    # own lifetime, then settle honestly so retries stop and the person is told.
+    def close!(state, call: (:expired if state == :expired), **changes)
       DurableAssistants::Link.cancel(token, link_id) if link_id
-      settle!(state, call: (:expired if state == :expired), **changes)
+      settle!(state, call: call, **changes)
     rescue DurableAssistants::Link::Error => error
       Rails.logger.warn("Link didn't close payment request #{id}'s card: #{error.message}")
-      settle!(state, call: (:expired if state == :expired), **changes)
+      Rails.error.report(error, handled: true, context: { payment_request_id: id, state: state.to_s })
+      if close_deadline.past?
+        notice = [ UNCLOSED, changes[:failure] ].compact.join(" ").truncate(250)
+        return settle!(:failed, call: notice, failure: notice)
+      end
+      WATCH_EVERY
+    end
+
+    def close_deadline
+      (card_valid_until || expires_at || created_at + CARD_LASTS) + CLOSE_FOR
     end
 
     def fail!(message, call: false)
-      close!(:failed, failure: message.truncate(250)).tap do
-        invocation.settle_payment!(:failed, message) if call && invocation.answerable?
-      end
+      close!(:failed, call: (message if call), failure: message.truncate(250))
     end
 
     # The new state, and the waiting call's answer when it is still waiting.
@@ -181,6 +205,7 @@ class PaymentRequest < ApplicationRecord
       case call
       when :declined then invocation.settle_payment!(:declined) if invocation.answerable?
       when :expired then invocation.settle_payment!(:failed, "The person didn't approve it in Link within 30 minutes, so nothing was paid.") if invocation.answerable?
+      when String then invocation.settle_payment!(:failed, call) if invocation.answerable?
       end
       nil
     end

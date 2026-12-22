@@ -29,18 +29,23 @@ module ExplainsUnconnectedStreamSources
     super
   rescue Capybara::ExpectationNotMet => error
     waited = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-    said = "#{error.message}\n#{stream_sources_report(waited)}"
-    # On SQLite the streams sometimes never connect at setup, in random tests: skipped here, not test by test.
-    skip "Quarantined on SQLite: the page's streams never connected (owner: core, docs/flaky-tests.md, SQLite Cable connecting).\n#{said}" if sqlite?
+    sources = stream_sources
+    said = "#{error.message}\n#{stream_sources_report(sources, waited)}"
     raise error.class, said, error.backtrace
   end
 
   private
-    def sqlite? = ActiveRecord::Base.connection_db_config.adapter.start_with?("sqlite")
+    def stream_sources
+      page.evaluate_script(SOURCES)
+    rescue Selenium::WebDriver::Error::WebDriverError => error
+      error
+    end
 
-    def stream_sources_report(waited)
+    def stream_sources_report(sources, waited)
+      return "The page's stream sources could not be read: #{sources.class}: #{sources.message.lines.first}" if sources.is_a?(Exception)
+
       page_age = page.evaluate_script("performance.now()") / 1000.0
-      lines = page.evaluate_script(SOURCES).map do |source|
+      lines = sources.map do |source|
         stream = Turbo::StreamsChannel.verified_stream_name(source["signedStreamName"]) || "an unverifiable stream"
         "- #{source["connected"] ? "connected" : "not connected"}: #{source["channel"]} #{stream.inspect}, " \
           "subscription #{source["subscription"]}, cable #{source["cable"]}"

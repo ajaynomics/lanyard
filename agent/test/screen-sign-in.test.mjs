@@ -16,7 +16,7 @@ const CDP = `http://127.0.0.1:9222${PREFIX}`;
 const SCRIPT = readFileSync(new URL('../guest/fill.mjs', import.meta.url), 'utf8').replace(/^import .*;$/gm, '');
 const text = reply => reply.output[0].text;
 
-function form(url = SITE, { opaque = false, loaderId = 'document-1' } = {}) {
+function form(url = SITE, { opaque = false, loaderId = 'document-1', boxes = [['username', 'text'], ['password', 'password']] } = {}) {
   // A box is typed into as the browser types: into the focused one, over what it held.
   const document = { querySelectorAll: () => inputs, activeElement: null };
   class HTMLInputElement {
@@ -28,17 +28,19 @@ function form(url = SITE, { opaque = false, loaderId = 'document-1' } = {}) {
     getBoundingClientRect() { return { width: 80, height: 20, right: 80, bottom: 20 }; }
     dispatchEvent() {}
   }
-  const inputs = [new HTMLInputElement('username', 'text'), new HTMLInputElement('password', 'password')];
-  const location = new URL(url);
+  const inputs = boxes.map(([name, type]) => new HTMLInputElement(name, type));
+  // A browser gives an extension's page its own origin, chrome-extension://<id>; Node's URL gives it none.
+  const location = url.startsWith('chrome-extension://') ? { href: url, protocol: 'chrome-extension:', origin: url.match(/^chrome-extension:\/\/[^/]+/)[0],
+    pathname: new URL(url).pathname } : new URL(url);
   const context = { location, origin: opaque ? 'null' : location.origin, document, HTMLInputElement,
     Event: class {}, getComputedStyle: () => ({}), scrollX: 0, scrollY: 0 };
   return { url, loaderId, context, insert: text => { if (document.activeElement) document.activeElement.typed = text; },
     values: () => inputs.map(input => input.typed) };
 }
 
-function fixture({ page = form(), marker = 'visit', authorizedTab = 'visit', screen = 'retained', result = {}, beforeSecret } = {}) {
+function fixture({ page = form(), marker = 'visit', authorizedTab = 'visit', screen = 'retained', result = {}, beforeSecret, args = {} } = {}) {
   const pages = { person: form(), visit: page, earlier: form() };
-  const commands = [], messages = [], requests = [], secretRequests = [], redemption = [], shell = [];
+  const commands = [], messages = [], requests = [], secretRequests = [], redemption = [], shell = [], stderr = [];
   const targetURL = id => `ws://${new URL(CDP).host}${PREFIX}/devtools/page/${id}`;
   let front = 'person';
   class FakeSocket extends EventTarget {
@@ -82,7 +84,7 @@ function fixture({ page = form(), marker = 'visit', authorizedTab = 'visit', scr
     const exited = new Error('exit');
     await runInNewContext(`(async () => { ${SCRIPT}\n })()`, {
       process: { env: { AGENT_CDP: CDP, AGENT_TAB: 'person', ...options.env }, argv: ['node', argv[1], ...argv.slice(2)],
-        stdout: { write: value => { if (exitCode === undefined) stdout += value; } }, stderr: { write() {} },
+        stdout: { write: value => { if (exitCode === undefined) stdout += value; } }, stderr: { write: value => { stderr.push(String(value)); } },
         exit(code) { exitCode ??= code; throw exited; } },
       readFile: async path => path.endsWith('/.visit-sign-in-tab') ? authorizedTab : marker ?? '',
       homedir: () => '/home/browser', join: (...parts) => parts.join('/'),
@@ -98,7 +100,7 @@ function fixture({ page = form(), marker = 'visit', authorizedTab = 'visit', scr
     if (stdout) options.onOutput(stdout, {}, { stream: 'stdout' });
     return { ok: true, value: { exitCode } };
   } };
-  const controls = { pages, messages, shell, requests, commands, secretRequests, redemption,
+  const controls = { pages, messages, shell, requests, commands, secretRequests, redemption, stderr,
     setMarker(id) { marker = id; }, front: () => front };
   const computer = screen === 'native' ? { provider: 'sprites' } : screen === 'none' ? { provider: 'ssh' } : { provider: 'ssh', retainedBrowser: true };
   const callbacks = railsCallbacks({ railsUrl: 'https://rails.invalid', railsToken: 'fictional-rails-token' }, async (url, request) => {
@@ -117,7 +119,7 @@ function fixture({ page = form(), marker = 'visit', authorizedTab = 'visit', scr
     description: 'Use a saved sign-in', parameters: { type: 'object' } }] }, {
     ...callbacks, retainedScreen: async () => screen === 'missing' ? undefined : env, invokeRetries: 0, invokeRetryMs: 1
   });
-  controls.run = () => extension.tools[0].execute({ name: 'Bank' }, {
+  controls.run = () => extension.tools[0].execute({ name: 'Bank', ...args }, {
     env: screen === 'native' ? env : { id: 'ssh:office', exec: (...args) => { shell.push(args); } },
     conversationId: 3, taskId: 7, callId: 'toolu_1', now: Date.now,
     snapshot: async () => ({ actorId: '1', workspaceId: '2', requests: {} }), commit: async () => {}
@@ -175,6 +177,25 @@ for (const [name, options] of Object.entries(denials)) test(`ordinary sign-in ma
   assert.deepEqual(f.shell, []);
   for (const page of Object.values(f.pages)) assert.deepEqual(page.values(), ['', '']);
 });
+
+// Named password boxes (password_fields) are checked against the exact saved
+// origin as the screen's own sign-in is, before the secret is read.
+const NAMED = { args: { password_fields: ['#password'] }, result: { passwordFields: ['#password'] } };
+test('named password boxes on the screen path read the secret on the exact saved origin', async () => {
+  const f = fixture(NAMED);
+  await f.run();
+  assert.equal(f.secretRequests.length, 1);
+  assert.deepEqual(f.redemption.map(each => each.screenCheck), ['exact-origin-v1']);
+});
+for (const name of ['subdomain on the same port', 'same host on a different port', 'same host and port without HTTPS'])
+  test(`named password boxes on the screen path make zero secret reads: ${name}`, async () => {
+    const f = fixture({ ...denials[name], ...NAMED });
+    const reply = await f.run();
+    assert.deepEqual(f.secretRequests, [], text(reply));
+    assert.equal(reply.isError, true, text(reply));
+    assert.deepEqual(f.shell, []);
+    for (const page of Object.values(f.pages)) assert.deepEqual(page.values(), ['', '']);
+  });
 
 for (const [name, change] of Object.entries({
   'visit marker moves': f => f.setMarker('earlier'),
@@ -240,4 +261,34 @@ test('ordinary sign-in never sends a fill when the vault metadata changes during
   assert.equal(f.commands.length, 1);
   assert.equal(f.messages.some(message => message.hasPassword), false);
   assert.deepEqual(f.pages.visit.values(), ['', '']);
+});
+
+// The vault's own browser extension (Passbolt's, by its Chrome Web Store id) keeps its passphrase box in its
+// own frame, on its own origin, inside the vault site's page. That frame alone is filled, and only in a page
+// on the saved origin itself.
+const VAULT_EXTENSION = 'chrome-extension://didegimhafipceonhjepacocaffmoppf';
+const PASSPHRASE = [['passphrase', 'password']];
+const vaultPage = (top, frame) => ({ ...form(top, { boxes: [] }), frame: form(frame, { boxes: PASSPHRASE }) });
+
+test('on the saved origin, the vault extension\'s own frame is filled, and the secret is never said', async () => {
+  const page = vaultPage(SITE, `${VAULT_EXTENSION}/data/passbolt-iframe-login.html`);
+  const f = fixture({ page });
+  const reply = await f.run();
+  assert.equal(reply.isError, undefined, text(reply));
+  assert.deepEqual(page.frame.values(), [SECRET.password]);
+  for (const said of [text(reply), JSON.stringify(f.commands.map(each => each.argv)), JSON.stringify(f.commands[0]), f.stderr.join('')])
+    assert.ok(!said.includes(SECRET.password));
+  assert.deepEqual(f.messages.filter(message => message.hasPassword).map(message => message.method), ['Input.insertText'], 'typed by the browser, once');
+});
+
+for (const [name, page] of Object.entries({
+  'another extension\'s frame on the saved origin': vaultPage(SITE, 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/box.html'),
+  'another site\'s frame on the saved origin': vaultPage(SITE, 'https://other.example.test/box'),
+  'the vault extension\'s frame in a page on another origin': vaultPage('https://elsewhere.example.test/', `${VAULT_EXTENSION}/box.html`)
+})) test(`a saved sign-in fills nothing in ${name}`, async () => {
+  const f = fixture({ page });
+  const reply = await f.run();
+  assert.equal(reply.isError, true, text(reply));
+  assert.deepEqual(page.frame.values(), ['']);
+  assert.equal(f.messages.some(message => message.hasPassword), false);
 });

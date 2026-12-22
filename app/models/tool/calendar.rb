@@ -30,8 +30,11 @@ module Tool::Calendar
     # A list from a server the agent only reads takes nothing: refused here,
     # before anything is read or sent, and again by the client (Caldav::ReadOnly).
     def writable!(list)
-      raise Tool::Refusal, DurableAssistants::Caldav::ReadOnly.refusal(list) if caldav.read_only?(list)
+      refusal = read_only_refusal(list)
+      raise Tool::Refusal, refusal if refusal
     end
+
+    def read_only_refusal(list) = (DurableAssistants::Caldav::ReadOnly.refusal(list) if caldav.read_only?(list))
     def zone = ActiveSupport::TimeZone[agent.time_zone] || ActiveSupport::TimeZone["UTC"]
 
     def moment(text)
@@ -136,8 +139,9 @@ module Tool::Calendar
       return true if created
       stored = (calendar.events + calendar.todos).find { it.uid.to_s == sent.uid.to_s && it.recurrence_id.nil? }
       stored.present? && [ stored.sequence.to_i, stored.last_modified.to_s ] == [ sent.sequence.to_i, sent.last_modified.to_s ]
-    rescue DurableAssistants::Caldav::Error => reread
-      return false if reread.status == 404
+    rescue DurableAssistants::Caldav::NotFound
+      false
+    rescue DurableAssistants::Caldav::Error
       raise Tool::Refusal, "#{error.message} Reading it back failed too, so it may or may not have happened; check before trying again.", cause: error
     end
 

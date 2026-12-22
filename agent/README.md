@@ -15,14 +15,14 @@ installs each definition once as extension `bot.<digest>` (the name predates the
 definition each conversation runs (in its own store, so a restart reinstalls
 them without asking Rails), and reconfigures a conversation from its next
 request when the digest changes. A definition must name an offered model, and
-its tools may not shadow the sidecar's own (`read`, `write`, `edit`, `bash`,
-`visit_website`, `codemode`, `subagent`, `web_search`). Conversations never see
+its tools may not shadow the sidecar's own (`read`, `write`, `edit`, `bash`, `bash_task`,
+`grep`, `find`, `visit_website`, `codemode`, `subagent`, `web_search`, `web_fetch`). Conversations never see
 another agent's tools.
 
 `capabilities` switches the sidecar's built-in abilities per agent: `codemode`
 (one script calls several tools), `subagents` (a helper conversation) and
-`web_search`. One table in `runtime.mjs` maps each to its extension; an agent gets
-only those it names. There is no way to load extension code of an agent's own.
+`web_search`, which also brings `web_fetch`. One table in `runtime.mjs` maps each to its
+extension; an agent gets only those it names. There is no way to load extension code of an agent's own.
 
 A helper (`subagent.mjs`) is a conversation the `subagent` call owns. Its
 creating commit copies the scope and the definition mapping and records the
@@ -31,7 +31,10 @@ Rails as the root's (`callId` `<helper call>/<own call>`), its model requests
 reserve the root's `maxRequests`, and it shares the root's computer folder.
 The doorbell searches the owned tree, so a person can answer a helper's
 question. The helper's running calls are copied into the call's details and
-appear in the root's frames.
+appear in the root's frames. While the helper's model is generating its line
+also beats every `limits.helperBeatMs` (default 60000), so the root's frames go
+on while it only thinks (never while it waits on a tool or a person): Rails ends a run that sends no frame or entry for 12
+minutes (`Conversation::QUIET_LIMIT`).
 
 Web search (`web-search.mjs`) ports `pi-web-search`'s requests: Anthropic
 Messages with `web_search_20250305` on `claude-haiku-5-5`, as Claude Code when
@@ -40,6 +43,12 @@ system block, and our billing block), and Codex Responses with `web_search` on
 the ChatGPT subscription. The token comes from the same credential reader as
 the chat's (`productionModels`), never the environment. A search reserves one
 of the run's `maxRequests` and reports its usage.
+
+Web fetch (`web-fetch.mjs`) reads one public page without a browser. It
+checks every DNS answer and redirect hop against
+private and reserved ranges, follows at most five redirects, stops after 30
+seconds and reads at most 2 MB. It reads HTML, text, Markdown, JSON and XML,
+and refuses images, PDFs and other binary files.
 
 Every tool in a definition is a forwarder: it POSTs the call to Rails
 (`/agent/invocations`, signed with the digest of the whole call) and returns
@@ -117,6 +126,11 @@ for the conversation. Responses are JSON and not cacheable.
   `user` and the request ID. A repeat with identical content appends nothing.
   Both return `200 {}`. Rails pulls the entry; no agent turn, tools, phone
   marker, or run notifications are started.
+- `/v1/conversations/:id/sent-texts` is the same for a text the app already
+  sent for the agent (`Conversation#record_sent_text`): `requestId` starts
+  `sent-text:`, and `author` is `{ sender }`, the agent's name, kept on the
+  entry. A repeat with other content or another sender is `409
+  request_conflict`. It sends nothing; a sent code's digits never reach it.
 
 Other responses are `400 invalid_json` for a malformed or non-object body,
 `401 unauthorized` for a missing/wrong bearer, `404 not_found` for an absent
@@ -178,21 +192,21 @@ across runs and restarts; the last frame adds the conversation's `usage`) and
 | unset or `none` (default) | No local computer | Production |
 | `trusted-local-single-tenant` | Offers a local computer: an agent whose definition asks for one gets the native coding tools in `<cwd>/conversations/<id>` | One trusted tenant on a local machine; the test fixtures |
 
-An agent gets `read`, `write`, `edit` and `bash` only when its definition names a
+An agent gets `read`, `write`, `edit`, `bash`, `grep` and `find` (and `bash_task` where it says `backgroundBash`) only when its definition names a
 computer the sidecar offers (`computers.mjs`). `SPRITES_TOKEN` with
 `SPRITES_IMAGE` offers Sprites, reached through `sprites-bridge.mjs` and, inside
 the Sprite, `sprite-relay.mjs` and the pi-env daemon; see `docs/agent.md`.
 
 Any other value fails readiness with `invalid_execution_mode`.
 
-`AGENT_SHELL_NETWORK=isolated` (or `shellNetwork` in the config file) runs every
+`AGENT_SHELL_NETWORK=isolated` (the `shellNetwork` option) runs every
 tool shell command in a fresh unprivileged user and network namespace
 (`unshare --user --map-current-user --net`). The shell then has no route off the
 host, not even to host loopback. Readiness fails with
 `shell_isolation_unavailable` when the kernel or container refuses user
 namespaces. This covers tool shells only.
 
-`shellTmpDir` (config file) sets the tool shell's `TMPDIR` and where truncated
+The `shellTmpDir` option sets the tool shell's `TMPDIR` and where truncated
 tool output is spilled. Unset, both use the host temporary directory. The sidecar's own Node process keeps
 the host network, which it needs for Rails and the model provider.
 
@@ -207,7 +221,7 @@ secrets.
 ## Listening
 
 The sidecar listens on `127.0.0.1:$PORT` (default 4397). Set `AGENT_SOCKET`
-(or `socketPath` in the config file) to an absolute path to listen on a Unix
+(the `socketPath` option) to an absolute path to listen on a Unix
 socket with mode 0600 instead, for a Rails container that shares the volume.
 A leftover socket file is replaced only by a sidecar that is ready, and so
 already owns the store; any other file at that path refuses to start.
@@ -240,9 +254,8 @@ Models seam, so the run stops without an answer. The conversation reports
 - **Turns, as in pi.** A turn has no time limit and no cap on its tool
   rounds: it runs until the model answers or the person stops it. A model
   request that sends nothing for `limits.requestIdleMs` (default 300000, pi's
-  provider idle timeout; `AGENT_REQUEST_IDLE_MS`) is given up, `request_timeout`;
-  a web search gets the same time. `limits.maxRequests` (default 300;
-  `AGENT_MAX_REQUESTS`) is a safety stop for an agent
+  provider idle timeout) is given up, `request_timeout`;
+  a web search gets the same time. `limits.maxRequests` (default 300) is a safety stop for an agent
   stuck in a loop, `request_limit`; it counts from the newest message the
   conversation received, so a steer or a follow-up starts it again. Messages
   queued behind a run that fails stay queued, as pi keeps them, and go in with
@@ -257,10 +270,11 @@ Models seam, so the run stops without an answer. The conversation reports
 - **Compaction.** Durable's automatic compaction is on: block to summarise
   at `min(180000, contextWindow - 16384)` tokens, start in the background
   32768 tokens earlier, keep about 20000 recent tokens verbatim. The 180,000
-  (`COMPACT_AT_TOKENS`, chosen for cost: `docs/agent.md`, "Summaries"; `AGENT_COMPACT_AT_TOKENS` or `compactAtTokens` in the
-  config file override it) becomes a per-model `reserveTokens` override for
-  every route with a larger window, computed at boot; `GET /v1/models` reports
-  each model's `compactAt`. `compaction` in the config file overrides
+  (`COMPACT_AT_TOKENS`, chosen for cost: `docs/agent.md`, "Summaries"; the `compactAtTokens` option
+  overrides all routes) becomes a per-model
+  `reserveTokens` override for every route with a larger window, computed at
+  boot; `GET /v1/models` reports each model's `compactAt`. The `compaction` option
+  overrides
   `enabled`, `reserveTokens`, `keepRecentTokens` or `backgroundTokens`.
   `POST /v1/conversations/:id/compactions` asks for one now. Summaries are
   model requests and count toward `maxRequests`. The snapshot still shows
@@ -268,8 +282,8 @@ Models seam, so the run stops without an answer. The conversation reports
 - **A refused summary.** A summary the model's provider refuses for safety
   (its raw stop reason: Anthropic's `refusal` or `sensitive`, OpenAI's
   `content_filter`, Google's `SAFETY` and kin, a Bedrock guardrail; never its
-  words) is asked once more of a fallback model: `summaryFallback` in the
-  config file (an offered route, or `false` for none), else the cheapest other
+  words) is asked once more of a fallback model: the `summaryFallback` option
+  (an offered route, or `false` for none), else the cheapest other
   offered route of the same provider whose window holds as much (another
   provider's only when none does). The summary then ends with a line naming
   the model that wrote it, and usage counts both requests under their models.
@@ -280,12 +294,30 @@ Models seam, so the run stops without an answer. The conversation reports
   still run. A summary that succeeds ends the back-off.
 - **Shell commands.** A `bash` call stops after `limits.bashTimeoutMs`
   (default 600000, 10 minutes; `BASH_DEFAULT_TIMEOUT_SECONDS` in
-  `bash-limit.mjs`) unless the model gives a `timeout`, which is cut to
-  60 minutes (`BASH_TIMEOUT_CAP_SECONDS`) rather than refused. At the limit
+  `bash-limit.mjs`). A `timeout` the model gives is cut to 10 minutes
+  (`BASH_TIMEOUT_CAP_SECONDS`, the default) rather than refused: longer work
+  runs in the background and is polled, under the run's 12-minute quiet limit
+  (`Conversation::QUIET_LIMIT`). An install's `bashTimeoutMs` above the cap
+  stops the sidecar at boot. At the limit
   the computer kills the command's whole process group (locally, and on a
   Sprite or over SSH through the pi-env daemon), so a pipeline and what it
   put in the background end too; the agent gets an error naming the limit,
   after the output so far. The tool's description says both numbers.
+- **Background commands.** `bash` with `background: true` returns at once
+  with a task id; `bash_task` lists the conversation's, shows one's state and
+  output tail, or kills it (`bash-tasks.mjs`). A task is its conversation's
+  alone: another conversation's id reads as no such task. It runs through the
+  same computer environment, stops after an hour (`BASH_TASK_SECONDS`), at the
+  person's Stop and when Rails ends a stalled run (both `cancel`), and when the
+  sidecar closes, each ending its whole process group. At most 4 run per
+  conversation and 8 per workspace, each keeping the last 32 K characters of
+  output (from a whole line; a longer single line is cut). Ended ones are kept
+  8 per conversation and 32 per workspace, the oldest going first. No bound is
+  the sidecar's, so one workspace never holds back or pushes out another's.
+  Only a definition with `backgroundBash: true` gets them, which Rails sends
+  outside self-serve workspaces (`Agent#background_bash?`); elsewhere `bash`
+  says nothing of them and refuses `background: true`. Helpers have
+  neither. The sidecar keeps them in memory: a crash forgets them.
 - **Progress persistence.** Streamed answers and tool output are stored within
   `limits.persistWithinMs` (default 100 ms; Durable's own default is 1000 ms),
   so a crash loses at most about that much streamed text.

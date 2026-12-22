@@ -33,7 +33,7 @@ export default class extends Controller {
   }
 
   busyElsewhere(target) {
-    if (document.querySelector("dialog[open]") || !this.inputTarget.checkVisibility()) return true
-    return target instanceof Element && !!target.closest("input, textarea, select, button, [contenteditable], dialog, [role=dialog]")
+    if (document.querySelector("dialog[open], [popover]:popover-open") || !this.inputTarget.checkVisibility()) return true
+    return target instanceof Element && !!target.closest("input, textarea, select, button, a, [contenteditable], dialog, [role=dialog]")
   }
 }

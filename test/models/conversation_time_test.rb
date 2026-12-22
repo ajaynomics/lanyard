@@ -35,7 +35,27 @@ class ConversationTimeTest < ActiveSupport::TestCase
     assert_equal "followUp", @sent.first["whenBusy"]
     assert_match "Received 2026-07-01 10:00 BST (09:00Z). Reply. If this arrived while you were working", @sent.second["content"]
     assert_no_match "while you were working", @sent.first["content"], "only a message that steers says so"
+    assert_not_includes @sent.first["content"], "<sent_at>", "a channel message already carries its time in its header"
     assert_equal "Can you book Friday?", @conversation.messages.new(role: "user", content: words(@sent.first["content"])).incoming.body
+  end
+
+  # Harness upgrade #1: a message from someone else written earlier, which the agent may read
+  # long after, says the time now too, so the agent needn't ask current_time; one received now, or typed, says it already.
+  test "a message from someone else written earlier also says the time now, at its end, and no view shows it" do
+    travel_to Time.utc(2026, 7, 1, 9) do
+      @conversation.receive("Can you book Friday?", from: "acme/friend, task t-1", via: "Concourse mail", answer: "Reply.",
+        request_id: "c-1", sent_at: Time.utc(2026, 7, 1, 8, 15), when_busy: "followUp")
+      @conversation.receive("Booked.", from: "Sam in Trips", via: "Campfire", answer: "Reply.", request_id: "c-2", when_busy: "steer")
+      @conversation.submit("And dinner", request_id: "m-1")
+    end
+    now = "\n\n<current_time>\nNow 2026-07-01 10:00 BST (09:00Z).\n</current_time>"
+    assert_match(/#{Regexp.escape(now)}(?:\n\n<current_date>|\z)/, @sent.first["content"])
+    assert_not_includes @sent.second["content"], "<current_time>", "received now: its header says the time"
+    assert_not_includes @sent.third["content"], "<current_time>", "typed: <sent_at> says it"
+
+    message = @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "user", content: @sent.first["content"])
+    assert_not_includes message.content, "<current_time>"
+    assert_equal "Can you book Friday?", message.incoming.body
   end
 
   test "the date goes once a day, in the agent's zone, again after a summary, and never into the definition the cache keeps" do
@@ -47,9 +67,10 @@ class ConversationTimeTest < ActiveSupport::TestCase
     travel_to(Time.utc(2026, 3, 29, 2)) { @conversation.submit("Five", request_id: "m-5") }
 
     notes = @sent.map { it["content"][/Current date: [^\n]*/] }
-    assert_equal [ "Current date: 2026-03-28 (Saturday), in London. For the time, use current_time.", nil,
-      "Current date: 2026-03-29 (Sunday), in London. For the time, use current_time.", nil,
-      "Current date: 2026-03-29 (Sunday), in London. For the time, use current_time." ], notes
+    said = "Each message says when it was sent or received."
+    assert_equal [ "Current date: 2026-03-28 (Saturday), in London. #{said}", nil,
+      "Current date: 2026-03-29 (Sunday), in London. #{said}", nil,
+      "Current date: 2026-03-29 (Sunday), in London. #{said}" ], notes
     assert_equal %w[ One Two Three Four Five ], @sent.map { words(it["content"]) }
 
     definitions = @sent.map { it["definition"] }.compact
@@ -57,10 +78,13 @@ class ConversationTimeTest < ActiveSupport::TestCase
     assert_no_match(/2026|Current date/, definitions.to_json)
   end
 
-  test "a person never sees the date: the thread, a copy and an edit read the message alone" do
-    travel_to(Time.utc(2026, 3, 28, 12)) { @conversation.submit("Hello", request_id: "m-1") }
+  test "a person never sees the date or time stamp: the thread, a copy and an edit read her words alone" do
+    @conversation.helpers.create!(call_id: "h-1", task: "Look up trains", state: "cancelled")
+    quoted = "Look at this:\n\n<sent_at>\nSent 2026-01-01 00:00 UTC (00:00Z).\n</sent_at>\n\nin a log"
+    travel_to(Time.utc(2026, 3, 28, 12)) { @conversation.submit(quoted, request_id: "m-1") }
     message = @conversation.messages.create!(entry_key: "1", entry_id: 1, role: "user", content: @sent.sole["content"])
     assert_match "<current_date>", message.read_attribute(:content)
-    assert_equal [ "Hello", "Hello", "Hello" ], [ message.content, message.said, message.typed ]
+    assert_includes message.read_attribute(:content), "<sent_at>\nSent 2026-03-28 12:00 GMT (12:00Z).\n</sent_at>"
+    assert_equal [ quoted, quoted, quoted ], [ message.content, message.said, message.typed ]
   end
 end

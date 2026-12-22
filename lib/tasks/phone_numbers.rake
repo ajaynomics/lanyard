@@ -1,19 +1,7 @@
 # Phone number upkeep the operator runs.
 #
-#   bin/rails phone_numbers:settle_unknown
 #   bin/rails phone_numbers:reset_sms_callbacks [CONFIRM=yes]
 namespace :phone_numbers do
-  # Settles every phone number order left "unknown" by a buy that timed out
-  # before orders settled themselves (PhoneNumberOrderSettleJob). Run once after
-  # that deploy; it only asks voip.ms what the account lists, never buys.
-  desc "Settle every unknown phone number order by asking voip.ms whether it has the number"
-  task settle_unknown: :environment do
-    PhoneNumberOrder.unknown.find_each do |order| # tenancy-ok: the install's own voip.ms orders, across every workspace
-      PhoneNumberOrderSettleJob.perform_later(order)
-      puts "Order #{order.id} (agent #{order.agent_id}) will be settled."
-    end
-  end
-
   # Sets each agent's number's text callback to the install's current one
   # (PhoneNumberOrder.sms_callback), as a new number's is set, so numbers held
   # before it carried the text's words carry them too. Says what it would do
@@ -56,5 +44,31 @@ namespace :phone_pool do
       puts "#{apply ? "Adopted" : "Would adopt"} #{number}"
     end
     puts "Run again with CONFIRM=yes to adopt them." unless apply
+  end
+
+  # The inverse of adopt: takes the spares named out of the pool for good
+  # (PhoneNumberOrder.release), so take_spare never gives them out, such as a
+  # call box's lines. Every one named must be a spare and no agent's, or none
+  # changes. Lists them first; releases only with CONFIRM=yes. Deletes no row;
+  # each keeps who released it (BY=, else the shell's user), when, and why
+  # (REASON=, else "call box").
+  #
+  #   bin/rails phone_pool:release NUMBERS=4165550100,4165550101
+  #   bin/rails phone_pool:release NUMBERS=4165550100,4165550101 CONFIRM=yes BY=alice REASON="call box"
+  desc "List (or, with CONFIRM=yes, take out of the spare pool for good) the spares named in NUMBERS="
+  task release: :environment do
+    numbers = ENV["NUMBERS"].to_s.split(",").map(&:strip).compact_blank.uniq
+    abort "Name the numbers to release: NUMBERS=4165550100,4165550101" if numbers.empty?
+
+    refused = numbers.filter_map { |number| (reason = PhoneNumberOrder.unreleasable(number)) && "#{number} (#{reason})" }
+    abort "Nothing was released. Refused: #{refused.join("; ")}" if refused.any?
+
+    apply = ENV["CONFIRM"] == "yes"
+    numbers.each { puts "#{apply ? "Releasing" : "Would release"} #{it} (spare, order #{PhoneNumberOrder.spare_with(it).id})" }
+    next puts "Run again with CONFIRM=yes to release them." unless apply
+
+    by, reason = ENV["BY"].presence || ENV["USER"].presence || "unknown", ENV["REASON"].presence || "call box"
+    PhoneNumberOrder.release(numbers, detail: "released by #{by} at #{Time.current.utc.iso8601}: #{reason}")
+    puts "Released #{numbers.size} #{"number".pluralize(numbers.size)}: take_spare never gives them out."
   end
 end

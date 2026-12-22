@@ -23,6 +23,8 @@ class AgentToolDeferralTest < ActiveSupport::TestCase
 
   test "an agent that wants 65 tools or more still answers, with the same tools every turn, and nothing out of reach" do
     install_sidecar_settings
+    install_caldav
+    @agent.update!(caldav_username: "agent-1", caldav_password: "app-password")
     sent = []
     # The sidecar still has 64 slots; Rails leaves it room to load more.
     stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return do |request|
@@ -59,24 +61,30 @@ class AgentToolDeferralTest < ActiveSupport::TestCase
     # them) is never looked up.
     core = @agent.own_tools.map(&:tool_name) & Tool::Catalog::CORE
     assert_includes core, "telegram_send"
+    assert_empty %w[ add_routine list_routines remove_routine ] - core, "its routines, past the limit too"
+    # Its declared tools fill every place but tool_search's: tool_search has no room to load
+    # a routine tool (agent/tool-search.mjs, room), so each must be declared.
+    assert_equal @agent.declared_tool_limit - @agent.lookup_sidecar_tool_names.size, sent.last["tools"].size, "no room left to load"
     assert_equal core.sort, (core & sent.last["tools"].pluck("name")).sort, "every core built-in stays declared past the limit"
     assert_empty core & looked_up
   ensure
     remove_sidecar_settings
     remove_fake_passbolt
+    remove_caldav
   end
 
   test "the core list is declared in every message, and the rarer built-ins are looked up" do
     names = @conversation.tools.map(&:tool_name)
 
-    assert_empty Tool::Catalog::CORE & %w[ change_yourself add_routine list_routines remove_routine make_agent join_concourse pay_by_card ]
+    assert_empty Tool::Catalog::CORE & %w[ change_yourself make_agent join_concourse pay_by_card ]
     assert_includes names, "current_time"
     assert_includes names, "write_document"
     assert_empty names & %w[ find_tools use_tool ], "tool_search finds the rest"
-    assert_empty names & %w[ change_yourself add_routine list_routines remove_routine ], "rare: looked up"
+    assert_empty names & %w[ change_yourself ], "rare: looked up"
+    assert_empty %w[ list_routines remove_routine ] - names, "its routines, set by task alarms on every agent: never looked up"
     assert_empty names - Tool::Catalog::CORE, "nothing else declared"
     assert_empty Tool::Catalog::CALENDAR.map(&:tool_name) - Tool::Catalog::CORE, "the agent's own calendar and tasks, used every day"
-    assert_empty %w[ change_yourself list_routines remove_routine ] - @conversation.definition[:lookup].pluck(:name),
+    assert_empty %w[ change_yourself ] - @conversation.definition[:lookup].pluck(:name),
       "tool_search and a script's searchTools() find them"
   end
 
@@ -84,8 +92,8 @@ class AgentToolDeferralTest < ActiveSupport::TestCase
     items = install_caldav
     @agent.update!(caldav_username: "agent-1", caldav_password: "app-password")
     routine = { "schedule" => "every weekday at 8am", "prompt" => "Brief me on the day." }
-    with_setting(:app, :approve_everything, true) do
-      assert_equal "waiting", receive("add_routine", routine)[:status], "asks even where the install approves everything"
+    with_setting(:app, :approvals, "allow") do
+      assert_equal "waiting", receive("add_routine", routine)[:status], "asks even where the install allows everything"
     end
     asked = @conversation.invocations.sole
     assert_equal :approval, asked.asks

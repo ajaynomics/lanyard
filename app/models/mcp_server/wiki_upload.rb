@@ -63,7 +63,8 @@ class McpServer::WikiUpload
       content = result["content"]
       item = content.first if content.is_a?(Array) && content.one?
       JSON.parse(item["text"]) if item.is_a?(Hash) && item["type"] == "text" && item["text"].is_a?(String)
-    rescue JSON::ParserError
+    rescue JSON::ParserError => error
+      Rails.error.report(error, handled: true, context: { mcp_server_id: @server.id })
       nil
     end
 

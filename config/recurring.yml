@@ -22,10 +22,6 @@ production: &schedule
   email_fetch:
     class: EmailFetchJob
     schedule: every minute
-  # Mail held before sending hours went, sent now (HeldEmail). Removed in the deploy after 0 held or sending.
-  held_email_sweep:
-    class: HeldEmailSweepJob
-    schedule: every minute
   # The install's connectors, for every person (McpServer.install_for).
   install_connectors:
     class: InstallConnectorsJob
@@ -58,13 +54,30 @@ production: &schedule
   document_purge:
     class: DocumentPurgeJob
     schedule: every day at 4:20am
+  # A deleted agent's placed calls, transcript and audio, 90 days after it went (OutboundCall::KEPT_AFTER_AGENT).
+  outbound_call_purge:
+    class: OutboundCallPurgeJob
+    schedule: every day at 4:30am
+  # Eligible Sprite images refreshed onto the current image, clear of the 02:30-04:00 PT backups (SpriteRefreshJob).
+  # Off until it is proved on two Sprites.
+  # sprite_refresh:
+  #   class: SpriteRefreshJob
+  #   schedule: every day at 4:30am America/Los_Angeles
   # Jobs that failed since the last look, reported to the error tracker (FailedJobsAlertJob).
   failed_jobs_alert:
     class: FailedJobsAlertJob
     schedule: every 10 minutes
+  # Deleted agents' conversations waiting more than a week for the sidecar's next start (agent/forget.mjs).
+  forgotten_conversations_check:
+    class: ForgottenConversationsCheckJob
+    schedule: every day at 9am
   # Each agent's routines that are due (Routine).
   routines:
     class: RoutineJob
+    schedule: every minute
+  # Her follow-ups while setting up is not done (Agent::Onboarding#nudge!).
+  onboarding_nudges:
+    class: OnboardingNudgeJob
     schedule: every minute
   # Alarms that have come due on each agent's own events and tasks, mailed to it (Agent::Alarm).
   alarms:
@@ -74,9 +87,5 @@ production: &schedule
   clio_token_refresh:
     class: ClioTokenRefreshJob
     schedule: every monday at 3am America/Toronto
-  # Message, note and Telegram bodies written as plaintext before, sealed 500 at a time (SealContentBodiesJob).
-  seal_content_bodies:
-    class: SealContentBodiesJob
-    schedule: every 10 minutes
 
 development: *schedule

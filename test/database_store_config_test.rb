@@ -15,6 +15,14 @@ class DatabaseStoreConfigTest < ActiveSupport::TestCase
     end
   end
 
+  test "with no RAILS_MAX_THREADS each PostgreSQL store has 16 connections, enough for the web's fibers" do
+    stores = %w[ primary cache queue cable ].to_h { |name| [ :"#{name}_url", "postgresql://unused.invalid/app_#{name}" ] }
+    previous = ENV.delete("RAILS_MAX_THREADS")
+    production_databases(stores.merge(adapter: "postgresql")).each_value { assert_equal 16, it.configuration_hash[:max_connections].to_i, it.name }
+  ensure
+    ENV["RAILS_MAX_THREADS"] = previous if previous
+  end
+
   test "without opting in the four SQLite stores keep their schema files and paths" do
     databases = production_databases({})
 

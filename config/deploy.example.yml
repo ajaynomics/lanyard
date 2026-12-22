@@ -55,6 +55,7 @@ servers:
         # starts with this prefix.
         PI_DURABLE__COMPUTERS: sprites
         PI_DURABLE__SPRITE_PREFIX: assistants
+        PI_DURABLE__COMPUTER_IMAGE: ghcr.io/ajaynomics/lanyard-agent:<commit>
       secret:
         - RAILS_MASTER_KEY
         - OIDC__CLIENT_ID
@@ -110,6 +111,7 @@ servers:
         PI_DURABLE__SIDECAR_URL: unix:///rails/storage/agent/sidecar.sock
         PI_DURABLE__COMPUTERS: sprites
         PI_DURABLE__SPRITE_PREFIX: assistants
+        PI_DURABLE__COMPUTER_IMAGE: ghcr.io/ajaynomics/lanyard-agent:<commit>
       secret:
         - RAILS_MASTER_KEY
         - OIDC__CLIENT_ID
@@ -142,6 +144,12 @@ servers:
     options:
       memory: 768m
       memory-swap: 768m
+      # This container's own wrapper, booted (waiting for the store or serving), not the sidecar's readiness: Kamal
+      # stops the old container only once the new one passes, and the old one holds the store until then.
+      health-cmd: /rails/bin/agent-booted
+      health-interval: 5s
+      health-timeout: 5s
+      health-retries: 3
     env:
       clear:
         OTEL_SERVICE_NAME: durable_assistants-agent
@@ -164,7 +172,7 @@ servers:
         # (Dockerfile.agent, published for each release), pinned by the same
         # commit as the Dockerfile's FROM.
         SPRITES_URL: https://sprites.example.com
-        SPRITES_IMAGE: ghcr.io/ajaynomics/lanyard-agent:<commit>
+        PI_DURABLE__COMPUTER_IMAGE: ghcr.io/ajaynomics/lanyard-agent:<commit>
       # bin/agent hands these to Node, and nothing else of the app's.
       secret:
         - PI_DURABLE__SIDECAR_TOKEN

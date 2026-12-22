@@ -37,8 +37,9 @@ export async function boundedJson(response, maxBytes = 16384) {
     const bytes = new Uint8Array(size); let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-  } catch {
+  } catch (error) {
     await reader.cancel().catch(() => undefined);
+    console.error(`oauth: invalid provider reply (${error?.name ?? 'Error'})`);
     throw Error('Invalid provider reply');
   } finally { reader.releaseLock(); }
 }
@@ -52,14 +53,17 @@ export function anthropicOAuthProtocol({ dispatch = globalThis.fetch, now = Date
         headers: { 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify({ ...body, client_id: ANTHROPIC_OAUTH.clientId }),
       });
-      if (!response.ok) { await response.body?.cancel().catch(() => undefined); throw Error(); }
+      if (!response.ok) { await response.body?.cancel().catch(() => undefined); throw Object.assign(Error('http_error'), { status: response.status }); }
       const value = await boundedJson(response);
       if (!value || !Number.isSafeInteger(value.expires_in) || value.expires_in < 61
         || value.expires_in > MAX_TOKEN_LIFETIME_MS / 1000
         || (value.token_type != null && String(value.token_type).toLowerCase() !== 'bearer')) throw Error();
       return validateSubscriptionCredential({ access: value.access_token, refresh: value.refresh_token,
         expires: now() + value.expires_in * 1000 }, now());
-    } catch { throw Error('OAuth outcome unconfirmed; reconnect required; no replay'); }
+    } catch (error) {
+      console.error(`anthropic-oauth: token exchange failed (${error?.name ?? 'Error'}${Number.isInteger(error?.status) ? ` HTTP ${error.status}` : ''})`);
+      throw Error('OAuth outcome unconfirmed; reconnect required; no replay');
+    }
   }
   return Object.freeze({
     authorize({ state, challenge }) {

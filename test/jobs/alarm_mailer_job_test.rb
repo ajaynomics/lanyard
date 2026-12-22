@@ -49,6 +49,19 @@ class AlarmMailerJobTest < ActiveJob::TestCase
     assert_match(/\A<alarm\.#{@agent.id}\.\h{32}@agents\.example>\z/, "<#{mail.message_id}>")
   end
 
+  # Its own server is events-only (docs/calendar.md, "Event-only collections"), which keeps no alarm:
+  # its alarms are on the install's account beside it, and the clock reads them there.
+  test "an agent whose own server is events-only has a one-off alarm on the install's account mailed, and that server is never asked" do
+    install_fake_passbolt(name: "Events sign-in", uri: "https://events.example.test")
+    @agent.create_calendar_server!(vault_entry: "Events sign-in", collection_urls: "https://events.example.test/calendars/work/\n")
+    caldav_put("tasks", "plumber", task_ics(summary: "Call the plumber", notes: "Ask about the tap"))
+
+    travel_to(ALARM + 30.seconds) { sweep }
+
+    assert_equal "Reminder: Call the plumber", mails.sole.subject
+    assert_not_requested :any, %r{\Ahttps://events\.example\.test}
+  end
+
   test "a task due with no alarm of its own is mailed at its due time, once, from the do-not-reply address" do
     caldav_put("tasks", "rent", task_ics(summary: "Pay the rent", notes: "Landlord's account", trigger: nil))
 
@@ -139,6 +152,47 @@ class AlarmMailerJobTest < ActiveJob::TestCase
     assert_match "Starts 2026-11-01 09:00 EST (14:00Z)", mails.sole.body.to_s
   end
 
+  test "the alarm read asks for the window's events as stored, not expanded by the server, and a later repeat still fires once" do
+    caldav_put("calendar", "standup", event_ics(summary: "Standup", start: ":20261116T193000Z", finish: ":20261116T200000Z", extra: "RRULE:FREQ=DAILY"))
+
+    travel_to(ALARM + 30.seconds) { sweep }
+    travel_to(ALARM + 90.seconds) { sweep }
+
+    assert_equal [ "Reminder: Standup" ], mails.map(&:subject)
+    assert_match "Starts 2026-11-19", mails.sole.body.to_s
+    assert_requested(:report, "#{CaldavTestHelper::URL}/agent-1/calendar/", at_least_times: 1) do |request|
+      request.body.include?("<C:time-range ") && !request.body.include?("<C:expand")
+    end
+    assert_not_requested(:report, "#{CaldavTestHelper::URL}/agent-1/calendar/") { it.body.include?("<C:expand") }
+  end
+
+  test "the alarm read asks the server for open tasks only, skipping completed history while keeping statusless and undated tasks" do
+    3.times { |n| caldav_put("tasks", "done-#{n}", task_ics(summary: "Finished #{n}", due: "20251119T193000Z", status: "COMPLETED", extra: "COMPLETED:20251119T200000Z")) }
+    caldav_put("tasks", "statusless", task_ics(summary: "No status", status: nil))
+    caldav_put("tasks", "undated", task_ics(summary: "No due date", due: nil, status: nil, extra: "CREATED:20260501T120000Z", trigger: "TRIGGER;VALUE=DATE-TIME:20261119T191500Z"))
+
+    returned = []
+    recording = ->(request, response) do
+      next unless request.method == :report && request.uri.path.end_with?("/tasks/")
+      returned.concat Nokogiri::XML(response.body).remove_namespaces!.xpath("//response/href").map { File.basename(it.text, ".ics") }
+    end
+    WebMock.after_request(&recording)
+    begin
+      travel_to(ALARM + 30.seconds) { sweep }
+    ensure
+      WebMock::CallbackRegistry.callbacks.reject! { it[:block] == recording }
+    end
+
+    assert_equal [ "Reminder: No due date", "Reminder: No status" ], mails.map(&:subject).sort
+    assert_equal %w[ statusless undated ], returned.sort, "completed tasks must be excluded by the CalDAV REPORT filter rather than returned on every run"
+    assert_requested(:report, "#{CaldavTestHelper::URL}/agent-1/tasks/", at_least_times: 1) do |request|
+      xml = Nokogiri::XML(request.body).remove_namespaces!
+      xml.at_xpath("//comp-filter[@name='VTODO']/prop-filter[@name='COMPLETED']/is-not-defined").present? &&
+        xml.at_xpath("//comp-filter[@name='VTODO']/time-range").nil? &&
+        xml.at_xpath("//comp-filter[@name='VTODO']/prop-filter[@name='STATUS']").nil?
+    end
+  end
+
   test "an all-day event's reminder counts from the start of its day where the agent is" do
     caldav_put("calendar", "birthday", event_ics(summary: "Robin's birthday", start: ";VALUE=DATE:20261120", finish: ";VALUE=DATE:20261121"))
     @agent.update!(alarms_read_until: Time.utc(2026, 11, 20, 4, 40))
@@ -172,6 +226,21 @@ class AlarmMailerJobTest < ActiveJob::TestCase
     assert_match "Starts 2026-11-26 16:30 EST", mails.sole.body.to_s
   end
 
+  test "an event on the last Friday of each month reminds on that Friday, not every Friday" do
+    # ice_cube 0.17 dropped BYSETPOS, so this repeated every Friday.
+    caldav_put("calendar", "payday", event_ics(summary: "Payday", start: ":20261127T193000Z", finish: ":20261127T200000Z",
+      extra: "RRULE:FREQ=MONTHLY;BYDAY=FR;BYSETPOS=-1"))
+    first_friday = Time.utc(2026, 12, 4, 19, 15)
+    @agent.update!(alarms_read_until: first_friday - 1.minute)
+
+    travel_to(first_friday + 30.seconds) { sweep }
+    assert_empty mails, "4 December is the month's first Friday"
+
+    @agent.update!(alarms_read_until: first_friday + 3.weeks - 1.minute)
+    travel_to(first_friday + 3.weeks + 30.seconds) { sweep }
+    assert_match "Starts 2026-12-25", mails.sole.body.to_s
+  end
+
   test "an alarm on a list only shared with its account, or on a task done or cancelled, is not mailed" do
     share_caldav_list("robin", title: "Robin's tasks", owner: "/robin/")
     caldav_put("robin", "school", task_ics(summary: "Robin's school run"))
@@ -203,6 +272,54 @@ class AlarmMailerJobTest < ActiveJob::TestCase
 
     assert_equal [ "#{@agent.email_name}@agents.example" ], mails.sole.to
     assert_equal ALARM - 1.day, refused.reload.alarms_read_until, "what it could not read is read next time"
+  end
+
+  test "one list the server is too slow to read holds back only its own alarms: another list's are mailed and its read point moves" do
+    caldav_put("calendar", "standup", event_ics(summary: "Standup", start: ":20261119T193000Z", finish: ":20261119T200000Z"))
+    caldav_put("tasks", "plumber", task_ics(summary: "Call the plumber"))
+    slow = stub_request(:report, "#{CaldavTestHelper::URL}/agent-1/calendar/").to_raise(Net::ReadTimeout)
+
+    travel_to(ALARM + 30.seconds) { assert_nothing_raised { sweep } }
+
+    assert_equal [ "Reminder: Call the plumber" ], mails.map(&:subject)
+    assert_equal ALARM + 30.seconds, @agent.reload.alarms_read_until
+    assert_equal({ "calendar" => (ALARM - 1.day).iso8601(6) }, @agent.alarm_lists_held, "the slow list is read again from where it stopped")
+
+    remove_request_stub(slow)
+    travel_to(ALARM + 90.seconds) { sweep }
+    travel_to(ALARM + 150.seconds) { sweep }
+
+    assert_equal [ "Reminder: Call the plumber", "Reminder: Standup" ], mails.map(&:subject), "once it answers, what it held back goes, once"
+    assert_empty @agent.reload.alarm_lists_held
+    assert_equal ALARM + 150.seconds, @agent.alarms_read_until
+  end
+
+  test "a list that times out is held before anything is mailed, so a send failing after another list's alarm went skips none of it" do
+    caldav_put("calendar", "standup", event_ics(summary: "Standup", start: ":20261119T192800Z", finish: ":20261119T195800Z")) # its alarm at ALARM - 2 minutes
+    caldav_put("tasks", "plumber", task_ics(summary: "Call the plumber"))
+    caldav_put("tasks", "bins", task_ics(summary: "Put the bins out", due: "20261119T193100Z"))
+    @agent.update!(alarms_read_until: ALARM - 5.minutes)
+    slow = stub_request(:report, "#{CaldavTestHelper::URL}/agent-1/calendar/").to_raise(Net::ReadTimeout)
+
+    travel_to(ALARM + 90.seconds) { with_mail_server_taking(1) { sweep } }
+    assert_equal [ "Reminder: Call the plumber" ], mails.map(&:subject), "the first went, the next send failed"
+    assert_equal ALARM, @agent.reload.alarms_read_until
+
+    remove_request_stub(slow)
+    travel_to(ALARM + 150.seconds) { sweep }
+
+    assert_equal [ "Reminder: Call the plumber", "Reminder: Standup", "Reminder: Put the bins out" ], mails.map(&:subject)
+  end
+
+  test "a list that answers again after the agent's read point moved on never moves the point back" do
+    caldav_put("calendar", "standup", event_ics(summary: "Standup", start: ":20261119T193000Z", finish: ":20261119T200000Z"))
+    caldav_put("tasks", "plumber", task_ics(summary: "Call the plumber", due: "20261119T212900Z"))
+    @agent.update!(alarms_read_until: ALARM + 1.hour, alarm_lists_held: { "calendar" => (ALARM - 1.minute).iso8601(6) })
+
+    travel_to(ALARM + 2.hours) { with_mail_server_taking(1) { sweep } }
+
+    assert_equal [ "1 missed reminder" ], mails.map(&:subject), "the held list's alarm went; the task's send failed"
+    assert_equal ALARM + 1.hour, @agent.reload.alarms_read_until, "not back to the held list's older alarm"
   end
 
   test "an absolute trigger and one before the start fire; a place's alarm and one long gone do not" do
@@ -298,7 +415,54 @@ class AlarmMailerJobTest < ActiveJob::TestCase
     assert_raises(ActiveRecord::RecordNotSaved) { AlarmMailerJob.perform_now(stale) }
   end
 
+  test "a sustained calendar failure past PollingOutage::FOR reports once" do
+    cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    @agent.update!(caldav_password: "wrong-password")
+
+    travel_to(ALARM + 30.seconds) do
+      assert_no_error_reported { AlarmMailerJob.perform_now(@agent) }
+    end
+
+    travel_to(ALARM + 30.seconds + PollingOutage::FOR) do
+      assert_error_reported(DurableAssistants::Caldav::Error) { AlarmMailerJob.perform_now(@agent.reload) }
+      assert_no_error_reported { AlarmMailerJob.perform_now(@agent.reload) }
+    end
+  ensure
+    Rails.cache = cache if cache
+  end
+
+  test "a per-list read failure is reported to Rails.error while holding only that list" do
+    caldav_put("calendar", "standup", event_ics(summary: "Standup", start: ":20261119T193000Z", finish: ":20261119T200000Z"))
+    caldav_put("tasks", "plumber", task_ics(summary: "Call the plumber"))
+    stub_request(:report, "#{CaldavTestHelper::URL}/agent-1/calendar/").to_raise(Net::ReadTimeout)
+
+    reported = capture_errors do
+      travel_to(ALARM + 30.seconds) { sweep }
+    end
+
+    assert_equal [ "Reminder: Call the plumber" ], mails.map(&:subject)
+    assert_equal 1, reported.size
+    entry = reported.sole
+    assert_kind_of DurableAssistants::Caldav::Error, entry[:error]
+    assert_equal true, entry[:handled]
+    assert_equal :error, entry[:severity]
+    assert_equal({ agent_id: @agent.id, list: "calendar" }, entry[:context].slice(:agent_id, :list))
+  end
+
   private
+    def capture_errors
+      reported = []
+      subscriber = Struct.new(:events) do
+        def report(error, handled:, severity:, context:, source: nil)
+          events << { error: error, handled: handled, severity: severity, context: context }
+        end
+      end.new(reported)
+      Rails.error.subscribe(subscriber)
+      yield
+      reported
+    ensure
+      Rails.error.unsubscribe(subscriber) if subscriber
+    end
     OWN_SERVER = "https://dav.mail.example.com".freeze
     OWN_HOME = "/dav/calendars/desk/".freeze
     READ_ONLY_HOME = "/dav/calendars/old/".freeze
@@ -357,9 +521,7 @@ class AlarmMailerJobTest < ActiveJob::TestCase
         BEGIN:VTODO
         UID:#{summary.parameterize}@durable-assistants
         SUMMARY:#{summary}
-        #{"DESCRIPTION:#{notes}\n" if notes}DUE:#{due}
-        #{"DTSTART:#{start}\n" if start}#{"#{attendees.join("\n")}\n" if attendees.any?}#{"#{extra}\n" if extra}STATUS:#{status}
-        #{alarm(summary, trigger) if trigger}
+        #{"DESCRIPTION:#{notes}\n" if notes}#{"DUE:#{due}\n" if due}#{"DTSTART:#{start}\n" if start}#{"#{attendees.join("\n")}\n" if attendees.any?}#{"#{extra}\n" if extra}#{"STATUS:#{status}\n" if status}#{alarm(summary, trigger) if trigger}
         END:VTODO
       ICS
     end

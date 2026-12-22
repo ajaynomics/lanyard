@@ -1,8 +1,10 @@
 require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
+require_relative "../test_helpers/voipms_test_helper"
 
 class WorkspaceTest < ActiveSupport::TestCase
   include AgentTestHelper
+  include VoipmsTestHelper
 
   test "a person's agents are in their personal workspace, which they own and which shows their name" do
     alice = create_user(name: "Alice")
@@ -118,5 +120,27 @@ class WorkspaceTest < ActiveSupport::TestCase
     team.name_concourse_home("", by: carol)
     assert_nil team.reload.concourse_home
     assert agent.reload.concourse_agents.none?(&:bridge?)
+  end
+
+  test "texts? is true when any agent has a number and a voip.ms account" do
+    alice = create_user(name: "Alice")
+    workspace = alice.personal_workspace
+    agent = alice.start_agent("Planner", email_name: "planner")
+
+    install_voipms_settings
+    assert_not workspace.texts?, "false when no agent has a phone number"
+    remove_voipms_settings
+
+    agent.update!(phone_number: "4165550199")
+    assert_not workspace.texts?, "false when no voip.ms account is configured"
+
+    install_voipms_settings
+    assert_predicate workspace, :texts?
+    remove_voipms_settings
+
+    workspace.update!(voipms_vault_entry: "workspace-voipms")
+    assert_predicate workspace, :texts?
+  ensure
+    remove_voipms_settings
   end
 end

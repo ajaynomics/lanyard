@@ -6,7 +6,7 @@
     <h1><%= connector_title @connector %></h1>
   </header>
   <section class="ui-group">
-    <p class="ui-group__help"><%= McpServer::SelfServe::UNAVAILABLE %> Its tools are offered to no agent.</p>
+    <p class="ui-group__help"><%= @connector.unavailable_chat? ? McpServer::CHAT_UNAVAILABLE : McpServer::SelfServe::UNAVAILABLE %> Its tools are offered to no agent.</p>
   </section>
   <% unless @connector.install %>
     <div class="page__actions">

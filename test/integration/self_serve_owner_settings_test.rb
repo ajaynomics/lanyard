@@ -124,8 +124,9 @@ class SelfServeOwnerSettingsTest < ActionDispatch::IntegrationTest
   # Rechecked on a live install: her assistant's page, opened from her card on home.
   test "a self-serve owner's assistant page: her drawing, back to Your office, the quiet-phone line and no signature switch" do
     @workspace.update!(self_serve: true)
+    @agent.user.update!(username: "owner")
     @agent.update!(name: "Jane")
-    with_setting(:app, :paperwork_look, true) { get agent_path(@agent) }
+    with_setting(:app, :paperwork_look, true) { get agent_page_path(@agent) }
 
     assert_select ".settings__header img[src='/brand/jane-avatar.svg']"
     assert_select ".settings__header .ui-avatar", count: 0

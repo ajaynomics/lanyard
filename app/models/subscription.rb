@@ -7,12 +7,19 @@ class Subscription
   include ProviderAccess
 
   # openai-chatgpt is ChatGPT borrowed from a lender, never signed in here.
-  PROVIDERS = { "anthropic" => "Claude", "openai-codex" => "ChatGPT", "openai-chatgpt" => "ChatGPT" }.freeze
-  SIGN_IN_PAGES = { "anthropic" => "https://claude.ai/oauth/authorize", "openai-codex" => "https://auth.openai.com/oauth/authorize" }.freeze
+  PROVIDERS = { "anthropic" => "Claude", "openai-codex" => "ChatGPT", "openai-chatgpt" => "ChatGPT",
+                "google-ai-ultra" => "Google AI Ultra plan" }.freeze
+  SIGN_IN_PAGES = { "anthropic" => "https://claude.ai/oauth/authorize", "openai-codex" => "https://auth.openai.com/oauth/authorize",
+                    "google-ai-ultra" => "https://accounts.google.com/o/oauth2/v2/auth" }.freeze
 
   # Where a sign-in ends when the owner pastes the address it ends on: the
-  # provider's own localhost callback, which a server can't receive.
-  CALLBACKS = { "openai-codex" => "http://localhost:1455/auth/callback" }.freeze
+  # provider's own localhost/loopback callback, which a server can't receive.
+  CALLBACKS = { "openai-codex" => "http://localhost:1455/auth/callback",
+                "google-ai-ultra" => "http://127.0.0.1:51121/oauth2callback" }.freeze
+  LOGIN_LABELS = { "google-ai-ultra" => "Sign in with Google (AI Ultra)" }.freeze
+  SIGNED_IN_LABELS = { "google-ai-ultra" => "Google AI Ultra plan connected" }.freeze
+  TERMS = { "google-ai-ultra" => { notice: "Requests on the Google AI Ultra plan follow Google's Unpaid Services terms: Google may log and review prompts and responses.",
+                                   label: "Unpaid Services terms", url: "https://ai.google.dev/gemini-api/terms#unpaid-services" }.freeze }.freeze
 
   # One row per service: ChatGPT's own sign-in or the borrowed one, whichever
   # this server has, and the first when it has neither.
@@ -33,7 +40,14 @@ class Subscription
     ModelCatalog.forget
   end
 
-  def name = "#{service} subscription"
+  def name = provider == "google-ai-ultra" ? service : "#{service} subscription"
+
+  def login_label = LOGIN_LABELS[provider] || "Connect #{service}"
+  def sign_in_link_label = LOGIN_LABELS[provider] || "Open #{service}'s sign-in page"
+
+  def signed_in_label = SIGNED_IN_LABELS[provider]
+
+  def terms = TERMS[provider]
 
   def connected? = @state&.dig("connected") == true
 
@@ -82,8 +96,8 @@ class Subscription
 
   def pending_expires_at = parse(pending&.dig("expiresAt"))
 
-  # ChatGPT's sign-in ends on its own localhost address, which a server can't
-  # receive, so the owner pastes that address; Claude's shows a code.
+  # ChatGPT's and Google AI Ultra's sign-ins end on a loopback address that a
+  # server can't receive, so the owner pastes that address; Claude's shows a code.
   def pastes_address? = CALLBACKS.key?(provider)
 
   def callback = CALLBACKS[provider]

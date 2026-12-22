@@ -55,6 +55,9 @@ class Dispatch < ApplicationRecord
   scope :waiting, -> { where(state: %w[ pending checking unknown check_before_resend ]) }
 
   after_commit -> { invocation.show }, on: :update, if: :saved_change_to_state?
+  # A person must say whether it went: asked by text too (ApprovalText::Went).
+  after_commit -> { invocation.workspace.members.each { ApprovalText.offer(invocation, it) } }, on: :update,
+    if: -> { saved_change_to_state? && needs_person_check? }
 
   # Looked at once the call should have ended, however it ended: a crash
   # mid-send leaves it pending, and the call lost.
@@ -102,7 +105,8 @@ class Dispatch < ApplicationRecord
   def require_provider_check = update!(state: :check_before_resend, settled_at: Time.current)
 
   # Asks the provider once, within the call, whether it went: confirmed if
-  # it is listed, and otherwise left to the checks.
+  # it is listed, and otherwise left to the checks. A lookup that fails is
+  # theirs too: they ask again, and report it only if they give up (#check).
   def look_up
     id = lookup.find_dispatched(self)
     confirm(id) if id
@@ -138,8 +142,12 @@ class Dispatch < ApplicationRecord
     end
   rescue Unaskable
     settle(:unknown, why: "#{words.provider} can't be asked whether it went")
-  rescue LookupFailed
-    created_at.before?(CHECK_FOR.ago) ? settle(:unknown, why: "#{words.provider} could not be asked for a day") : check_later
+  rescue LookupFailed => error
+    # Asked again until CHECK_FOR; reported once, as it settles unknown then (GlitchTip 2408, 2527 fired on each retry).
+    return check_later unless created_at.before?(CHECK_FOR.ago)
+
+    report_lookup_failed(error)
+    settle(:unknown, why: "#{words.provider} could not be asked for a day")
   end
 
   # The person checks the source named on the card before answering.
@@ -185,5 +193,10 @@ class Dispatch < ApplicationRecord
 
     def check_later
       DispatchCheckJob.set(wait: [ CHECK_AFTER * 2**checks, 1.hour ].min).perform_later(self)
+    end
+
+    def report_lookup_failed(error)
+      Rails.error.report(RuntimeError.new("Dispatch lookup failed (#{error.class.name})"),
+        handled: true, context: { dispatch_id: id, agent_id: agent.id })
     end
 end

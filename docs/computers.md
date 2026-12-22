@@ -10,7 +10,7 @@ providers: a new kind is a new branch in `Computer`, a new module beside
 
 | Duty | Sprites | SSH | Local |
 | --- | --- | --- | --- |
-| Make and remove | Made on first use, one per conversation; deleted with the agent (`ComputerRemovalJob`) | Nothing to make: the folder exists. Deleting the agent leaves the folder as it is | A folder under storage |
+| Make and remove | Made on first use, one per conversation; stopped, files kept, when its computer is turned off or switched away or its conversation archived (`ComputerStopJob`); deleted with the agent and when its owner is purged (`ComputerRemovalJob`), as is the screen Sprite an SSH computer keeps beside it (`Computer#keeps_screen_sprite?`) | Nothing to make: the folder exists. Deleting the agent leaves the folder as it is | A folder under storage |
 | Wake and report its state | Wakes on use; `state` says when a disk comes back from cold storage | Always there, or unreachable | Always there |
 | Run commands with live output; read and write files | pi-env's daemon, through the Sprite's relay | pi-env's daemon, over `ssh` | Node, here |
 | Keep its disk while asleep | Yes | It is a real disk | Yes |
@@ -83,8 +83,7 @@ files", below).
 - **What is recorded.** A computer records `PI_DURABLE__COMPUTER_IMAGE`, the
   image new Sprites are made from, when it is made (`Computer#image`).
   `bin/agent` hands the same setting to the sidecar as `SPRITES_IMAGE`, so set
-  it on the web, job and agent roles alike; an install that sets only
-  `SPRITES_IMAGE` still gets Sprites, but records nothing. A local computer
+  it on the web, job and agent roles alike. A local computer
   records none; an SSH one records it for the Sprite it keeps for its screen.
   One made before this, or with the setting blank, has none: unknown, so older.
 - **What it is a record of.** The agent's computer is a template: each
@@ -103,31 +102,12 @@ files", below).
   nothing, for every conversation. Run it after a remake of a kept Sprite. It
   prints how many it recorded, found nothing for, or could not ask, and is
   safe to run again.
-- **The floor.** `PI_DURABLE__COMPUTER_IMAGE_FLOOR` lists the lowest image a
-  computer may run, then any later ones, comma separated. Images are tagged
-  with their commit, which has no order the app can read, so an image is
-  below the floor when it is neither on that list nor the current image, or
-  is unknown. A computer is below it when any of its Sprites' known images
-  is; until one is known, when the image it was made with is. Blank, the
-  default, checks nothing.
-- **What happens.** Only while the computer has a Sprite (`Computer#screen?`),
-  its agent's next message carries, once: "This computer runs an older image.
-  Its next start brings the newer agent files, such as the new-tab fix. Kept
-  computers don't get them; ask the owner to remake those." It is the
-  model's, not the thread's. When the sidecar takes that message, the
-  workspace's owner is told, in the owner's terms: "Your agent's
-  computer was made from an older version and is missing some fixes, such as
-  reopening tabs after a restart. Remaking it brings it up to date, but files
-  and sign-ins on it are not kept." It comes as a notification, if
-  they allow error notices; `image_told_at` keeps it from being said again.
-  Nothing waits on it and nothing is remade: that needs the owner's yes and
-  an operator (`docs/agent.md`, "Holding a computer").
 - **Keeping one as it is.** A computer an operator marks `keep_image` is
-  never said to be older, to the agent or the owner; by name (b1 is agent 1's,
+  left on its current image by `Computer::SpriteRefresh`, and its guest files
+  are left as its image made them too (below); by name (b1 is agent 1's,
   `Computer.named_after`),
   `bin/rails runner '[1, 2].each { Computer.find_by!(name: Computer.named_after(it)).update!(keep_image: true) }'`
-  marks b1 and b2, and `false` clears it. Its guest files are left as
-  its image made them too (below).
+  marks b1 and b2, and `false` clears it.
 
 ## Guest files
 
@@ -142,12 +122,16 @@ at its next start, without a remake (`agent/guest-files.mjs`):
   `entrypoint.sh` 0755, the rest 0644. Nothing outside `/opt/agent`,
   `/etc/chromium/policies/managed` and `/etc/xdg/openbox` is ever written, and
   never the platform's ready file.
-- **When.** Only when the sidecar's wake starts or makes the Sprite, for a
-  run, a command connector, saved files, the screen, or a desktop action or
-  screen script on the conversation's own Sprite (which wakes it first, as it
-  may be what starts it again after it slept), before anything uses it. A
-  running Sprite is never touched, and nor is one whose computer is marked
-  `keep_image` (Rails says so in its definition and on the screen's request).
+- **When.** At every sidecar wake of the Sprite, running or not, for a run, a
+  command connector, saved files, the screen, or a desktop action or screen
+  script on the conversation's own Sprite, before anything uses it. So each
+  agent is brought up to date at its own next wake; nothing forces one. A wake
+  that finds a desktop action or screen script under way leaves them, and a
+  Sprite whose computer is marked `keep_image` is never touched (Rails says so
+  in its definition and on the screen's request).
+- **Restart.** Only when `server.js`, the relay (`sprite-relay.mjs`) or the
+  mask changed (`RESTART_FILES`): one stop and start within the wake, before
+  the turn. Any other file is read when next used, with no restart.
   A Sprite kept beside an SSH computer for its screen ("A screen beside
   SSH") is woken first the same way by its screen, desktop tool and screen
   scripts, by name and never made (the bridge's `wake --existing`), but only
@@ -227,8 +211,11 @@ group: on a Docker host that group is root.
 
 pi-env does the SSH (`agent/ssh-computers.mjs`): no prompts, no forwarding,
 strict host keys against the person's own `known_hosts` under a fixed alias,
-and its small daemon copied to the user's `~/.pi/mobile/tools/`, checked by its
-hash before every start. Connections are kept per keyring, user, host and port.
+and its small daemon copied to the user's `~/.local/share/pi/tools/`, checked by its
+hash before every start. The user must be able to write to `~/.local/share`;
+if not, connecting fails with an error naming the folder. A machine used
+before pi-env 1.10 keeps an old daemon in `~/.pi/mobile/tools/`: nothing uses
+it now, and it can be deleted. Connections are kept per keyring, user, host and port.
 Rails names a computer's keyring (`computers.ssh_keyring`, `Computer#ssh_keyring`);
 empty means the agent's own, `agent-<agent id>`. Each agent's key pair and
 trusted hosts live in `storage/agent/ssh/agents/agent-<agent id>/`, beside the
@@ -317,7 +304,14 @@ Sprite just woken, or restarted for its guest files or relay key, whether by
 its own call or by the wake before it, first waits, up to 20 seconds, for the
 browser's DevTools to answer, and otherwise fails with "The screen's browser
 did not start within 20 s" rather than visit nothing or capture a black
-screen. A check that could
+screen. DevTools answers once Chromium itself has: `cdp.mjs` holds its port
+from boot, and answers 503 until Chromium has answered on its pipe, and again
+after Chromium closes until the one it starts in its place has; the wait
+treats that 503 as not up yet. A retained screen's visit whose browser still
+does not answer (`visit.mjs` exits 3) tries once more, on the same screen,
+after that same wait, and never on a headless browser; if that fails too it
+says "The retained screen is unavailable. Its browser did not open the page"
+with why in brackets (the exit and the guest's own last line). A check that could
 not run at all (no node on the guest, say), or that never answered before its
 socket timed out, is never taken for an answer: it fails with "The screen's
 browser could not be checked". Only a relay that hangs up without a byte is
@@ -397,14 +391,22 @@ is run.
 
 ## boxd
 
-A third kind, not built: boxd's microVMs hibernate to disk and wake with
-their processes, run Docker inside, limit egress per machine, and can be
-self-hosted. Two questions come before any code, from its documentation and
-SDK alone: whether it boots this app's computer image (`Dockerfile.agent`) or
-needs a snapshot made from it, and whether its exec stream carries the
-daemon's stdin (otherwise the Sprite relay, on its public HTTPS port, behind
-the relay's secret). Its empty egress list means unrestricted, so "no
-internet" needs an address that goes nowhere.
+A boxd machine is an agent's own microVM on boxd, chosen per agent: an
+operator sets one agent's computer to "A boxd machine", and every other agent
+stays where it is. It is offered only where `PI_DURABLE__COMPUTERS` lists
+`boxd`; the sidecar's `BOXD_API_KEY` alone turns nothing on. It runs the
+agent's files, shell and browser (`visit_website`, `browser_upload`) through
+`agent/boxd-bridge.mjs`, made from the same image as a Sprite. Its owner can
+watch its screen, by `screen_link` or the screen page (`Computer#watchable?`),
+but no guest pass opens it, and no card or saved sign-in goes to it yet
+(`Computer#screen?`). It has no command connectors or nightly image refresh
+yet, and goes with its agent, as a Sprite does. A self-serve workspace is
+never offered it. Every boxd machine sleeps after 15 idle minutes: one made so,
+and one already there set so each time it is woken. Its own web address,
+`<machine>.<zone>`, needs a boxd sign-in, set once it is ready and on every
+wake; if that fails, the turn fails and the machine is kept. A machine made
+for a turn that misses its first start's 8 minutes is deleted, never one an
+earlier turn made.
 
 ## Named computer pilot (offline)
 

@@ -14,6 +14,7 @@ module ConcourseAgent::Pushable
     client.push_to(url, token: push_token)
   rescue DurableAssistants::Concourse::Client::Error => problem
     Rails.logger.warn("Concourse push for #{self} not registered: #{problem.message}")
+    Rails.error.report(problem, handled: true, context: { concourse_agent_id: id, agent_id: agent_id, error_class: problem.class.name })
     update!(push_token: nil)
   end
 
@@ -28,5 +29,6 @@ module ConcourseAgent::Pushable
     update!(push_token: nil)
   rescue DurableAssistants::Concourse::Client::Error => problem
     Rails.logger.warn("Concourse push for #{self} not removed: #{problem.message}")
+    Rails.error.report(problem, handled: true, context: { concourse_agent_id: id })
   end
 end

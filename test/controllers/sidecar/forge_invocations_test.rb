@@ -287,6 +287,25 @@ class Sidecar::ForgeInvocationsTest < ActionDispatch::IntegrationTest
     refused(call, active: false)
   end
 
+  # Admitted when it was recorded, the call meets the pause when its job
+  # runs: it fails as no longer available, and the bridge is never asked.
+  test "a call recorded before its agent was paused is no longer available when its job runs" do
+    enable_forge
+    call = payload
+    live(call)
+    post_call(call)
+    assert_equal "waiting", response.parsed_body.fetch("status")
+
+    @agent.pause
+    with_fake_forge_socket(SOCKET) do |socket|
+      InvocationCallJob.perform_now(invocation_for(call))
+      assert_empty socket.writes
+    end
+
+    assert invocation_for(call).failed?
+    assert_equal "forge is no longer available.", invocation_for(call).error
+  end
+
   test "a timeout or a bad echo is not retried and never exposes raw response text" do
     enable_forge
     replies = [ ->(_) { raise Timeout::Error, "Synthetic remote words" },
@@ -300,6 +319,40 @@ class Sidecar::ForgeInvocationsTest < ActionDispatch::IntegrationTest
         assert_not_includes invocation.attributes.to_json, "Synthetic remote words"
         InvocationCallJob.perform_now(invocation)
         assert_equal 1, socket.writes.size
+      end
+    end
+  end
+
+  test "bridge exceptions report cause class only to Rails.error without leaking exception text or secrets" do
+    enable_forge
+    call = payload(call_id: "loud-bridge-error")
+    reply = ->(_) { raise Timeout::Error, "Synthetic remote words secret-token-xyz" }
+    with_fake_forge_socket(SOCKET, reply:) do
+      reports = capture_error_reports(Tool::Forge::BridgeFailure) do
+        assert_equal UNKNOWN, run_call(call).dig("result", "error")
+      end
+      assert_equal 1, reports.size
+      report = reports.sole
+      assert report.handled
+      assert_equal "Timeout::Error", report.error.message
+      assert_nil report.error.cause
+      invocation = invocation_for(call)
+      assert_equal(
+        {
+          agent_id: @agent.id,
+          workspace_id: @team.id,
+          conversation_id: @conversation.id,
+          invocation_id: invocation.id,
+          task_id: invocation.task_id,
+          call_id: invocation.call_id,
+          error_class: "Timeout::Error"
+        },
+        report.context.except(:rails, :job)
+      )
+      [ report.error.message, report.context.except(:rails, :job).to_json ].each do |retained|
+        [ "Synthetic remote words", "secret-token-xyz", SOCKET, RAILS_TOKEN, SIDECAR_TOKEN ].each do |secret|
+          assert_not_includes retained, secret
+        end
       end
     end
   end

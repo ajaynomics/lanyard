@@ -175,11 +175,11 @@ class Tool::ReceivedTest < ActiveSupport::TestCase
   test "without received_since it is the time alone, and no agent has a tool more" do
     assert_equal %i[ now timeZone weekday ], use.keys
     assert_includes @conversation.tool("current_time").description, "received_since"
-    assert_equal 26, @agent.reload.own_tools.size,
+    assert_equal 29, @agent.reload.own_tools.size,
       "the starter on Concourse with email: 18 before #43, plus #36's check_helper and cancel_helper, #84's withdraw_question, " \
-      "#85's waiting_messages, #251's withdraw_card, and the canvas's list_documents and delete_document, and ask 15's link_to_connect and disconnect_connector, looked up; " \
+      "#85's waiting_messages, #251's withdraw_card, and the canvas's list_documents and delete_document, and ask 15's link_to_connect and disconnect_connector, save_skill and archive_skill, and change_settings, looked up; " \
       "no add_routine without a calendar of its own"
-    assert_equal 12 + @agent.sidecar_tool_names.size + @agent.lookup_sidecar_tool_names.size, @agent.tool_count,
+    assert_equal 14 + @agent.sidecar_tool_names.size + @agent.lookup_sidecar_tool_names.size, @agent.tool_count,
       "of them, those in Tool::Catalog::CORE (#116), and the sidecar's own, tool_search among them"
     assert_includes @conversation.reload.definition.fetch(:lookup).pluck(:name), "concourse_find"
     assert_not(Tool::Catalog::TOOLS.keys.any? { it.include?("receiv") })

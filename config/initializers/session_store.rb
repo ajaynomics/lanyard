@@ -8,3 +8,9 @@
 # the last visit, as a sign-in does (Session::LASTS). The key names the project.
 Rails.application.config.session_store :cookie_store,
   key: "_durable_assistants_session", expire_after: 30.days, secure: Rails.env.production?, httponly: true, same_site: :lax
+
+# Background fetches browsers make alongside navigations, and Hotwire Native's
+# empty navigation signals, never own the session or show a flash (WithoutSession).
+Rails.application.config.to_prepare do
+  [ Rails::PwaController, Rails::HealthController, Turbo::Native::NavigationController ].each { it.include WithoutSession }
+end

@@ -2,11 +2,12 @@ module DurableAssistants
   class Caldav
     class EventOnly
       class Collections
-        def initialize(agent, urls:, entry:)
-          @clients = urls.map { |collection| EventOnly.new(agent, collection:, entry:) }.index_by(&:list)
+        def initialize(agent, urls:, entry:, full_access: false)
+          @clients = urls.map { |collection| EventOnly.new(agent, collection:, entry:, full_access:) }.index_by(&:list)
         end
 
         def strict_reads! = @clients.each_value(&:strict_reads!)
+        def within(seconds) = dup.tap { it.instance_variable_set(:@clients, @clients.transform_values { |client| client.within(seconds) }) }
 
         def lists = @clients.values.flat_map(&:lists)
         def items(list, ...) = pinned(list).items(list, ...)
@@ -16,7 +17,7 @@ module DurableAssistants
 
         private
           def pinned(list)
-            @clients.fetch(list) { raise Error.new("That calendar is not in the owner's list.", status: 403) }
+            @clients.fetch(list) { raise Unlisted.new("That calendar is not in the owner's list.", status: 403) }
           end
       end
     end

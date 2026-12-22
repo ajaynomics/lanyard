@@ -14,6 +14,7 @@ class DispatchRetryTest < ActiveSupport::TestCase
     agent = owner.agents.sole
     agent.update!(phone_number: "6475550123")
     agent.permissions.create!(tool_name: "send_text", recipient: "", granted_by: owner)
+    member_contact!(agent.workspace, "4165550199")
     @conversation = create_conversation(agent)
   end
 

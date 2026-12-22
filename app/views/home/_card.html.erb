@@ -3,7 +3,8 @@
     until it has them (Conversation::Opening), and the office's wiki and CRM until it turns them on, to Connectors. A
     self-serve workspace has no office connectors. Jane has her drawing (public/brand); one renamed, her initial. Her
     name opens her own page. What of hers waits on the person (waiting, by agent id, in every workspace) shows once,
-    lower down, and links to Needs you, where they answer it. -%>
+    lower down, and links to Needs you, where they answer it. Under her face, her own opening line (Conversation::Opening),
+    until her thread begins, and a box that sends to her thread as its own box does, then opens it. -%>
 <%# locals: (agent:, waiting: {}) -%>
 <%= tag.section class: "home-card", id: dom_id(agent, :home) do %>
   <% workspace = agent.workspace %>
@@ -12,22 +13,36 @@
     <h2><%= link_to agent.name, agent_page_path(agent) %></h2>
   </div>
 
+  <% if (thread = agent.conversation) %>
+    <% if (line = Conversation::Opening.new(agent).own_greeting) && thread.messages.none? %>
+      <p class="home-card__opening"><%= line %></p>
+    <% end %>
+    <%= form_with url: conversation_submissions_path(thread), class: "home-card__ask", data: { turbo: false } do |form| %>
+      <%= hidden_field_tag :request_id, SecureRandom.uuid, id: nil %>
+      <%= form.text_area :content, rows: 2, required: true, placeholder: "Message #{agent}", aria: { label: "Message" },
+            autocapitalize: "sentences", id: dom_id(agent, :ask) %>
+      <%= form.button "Send", class: "button" %>
+    <% end %>
+  <% end %>
+
   <% if agent.phone_label %>
     <p class="home-card__reach"><span><%= agent.phone_label %></span> <%= link_to "Text her", "sms:+1#{agent.phone_number}", class: "button" %></p>
   <% else %>
     <p class="home-card__reach">No number yet</p>
   <% end %>
   <% if agent.email_address %>
-    <p class="home-card__reach"><span><%= agent.email_address %></span> <%= mail_to agent.email_address, "Email her", class: "button" %></p>
+    <%# One too long for a phone's line breaks after the @, not mid-word. -%>
+    <% name, domain = agent.email_address.split("@", 2) %>
+    <p class="home-card__reach"><span><%= name %>@<wbr><%= domain %></span> <%= mail_to agent.email_address, "Email her", class: "button" %></p>
   <% else %>
     <p class="home-card__reach">No email yet</p>
   <% end %>
   <%# A self-serve owner's words are the approved copy; the ordinary card's are placeholders. -%>
   <% if (count = waiting.fetch(agent.id, 0)).positive? %>
-    <%= link_to workspace.self_serve? ? "#{pluralize(count, "thing")} waiting for your yes" : "#{count} waiting for your OK", approvals_path, class: "home-card__waiting" %>
+    <%= link_to workspace.self_serve? ? "#{pluralize(count, "thing")} waiting for your yes" : "#{count} waiting for your yes", approvals_path, class: "home-card__waiting" %>
   <% end %>
 
-  <% connectors = workspace.mcp_servers.global.reject { it.install && workspace.self_serve? } %>
+  <% connectors = workspace.mcp_servers.select { it.conversation_id.nil? && !(it.install && workspace.self_serve?) } %>
   <% unconnected = (Conversation::Opening.new(agent).connect_offer || {}).keys.map(&:to_s) - connectors.map(&:name) %>
   <% office = workspace.self_serve? ? {} : workspace.install_entries.except(*connectors.filter_map(&:install)) %>
   <ul class="home-card__chips">
@@ -41,10 +56,16 @@
   </ul>
 
   <%# Read from her calendar server once shown, so the card never waits for it (Agents::CalendarsController); until then it says so. -%>
-  <section class="home-calendar">
+  <%# A fetch the browser can't finish says it didn't load, as the frame's own answer would (frame-failed). -%>
+  <section class="home-calendar" data-controller="frame-failed" data-action="turbo:fetch-request-error->frame-failed#show">
     <h3>Her calendar</h3>
-    <%= turbo_frame_tag dom_id(agent, :calendar), src: agent_calendar_path(agent), loading: :lazy do %>
-      <p class="home-calendar__none">Checking her calendar…</p>
+    <template data-frame-failed-target="failed"><%= render "agents/calendars/failed" %></template>
+    <%= turbo_frame_tag dom_id(agent, :calendar), src: agent_calendar_path(agent), loading: :lazy, data: { frame_failed_target: "frame" } do %>
+      <% if connect_google_calendar?(workspace) %>
+        <%= connect_google_calendar_line(workspace) %>
+      <% else %>
+        <p class="home-calendar__none">Checking her calendar…</p>
+      <% end %>
       <h4>Her reminders</h4>
       <p class="home-calendar__none">Checking her reminders…</p>
     <% end %>

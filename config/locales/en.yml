@@ -36,23 +36,44 @@ en:
       line: "Want another? Write to %{address} and we’ll sort it out."
       button: "Email support"
       subject: "Another assistant"
-  # A self-serve assistant with no plan of her own (Conversation::Failure::PLAN_NEEDED).
-  # The approved words: the thread's stop, the one text (plain GSM-7, no link) and the
-  # email, which links her Models page. %{first} is her owner's first name,
-  # %{name} the assistant's.
+  # A thread stopped for no plan of her own before the install's plan was lent
+  # by default (Conversation::Failure::PLAN_NEEDED): the approved words it still shows.
   own_plan:
     thread: "I work on your own Claude plan, so I can’t start until it’s connected. Connect it in Settings, then Models, and write to me again."
-    text: "Connect your Claude plan in Settings, then Models, so I can start."
-    subject: "Connect your Claude plan so I can start"
-    email: |-
-      Hi %{first},
-
-      I work on your own Claude plan, so I can’t start until it’s connected. Open Settings, then Models, and connect your Claude plan or paste a Claude API key:
-      %{link}
-
-      Then write to me again and I’ll get to work.
-
-      %{name}
+  # Why a run stopped, by its kind (Conversation::Failure.line), in the approved words: `status` for everyone, as the
+  # thread says it after "Stopped:", and `owner` or `member` for a notification's recipient where theirs differ.
+  # `_no_support`: where the install has no support address to name.
+  failure:
+    credential_missing:
+      status: "this model isn’t connected here. Write to %{support}."
+      status_no_support: "this model isn’t connected here. Ask whoever set up this site to connect it."
+    # A taken agent with no plan of its new owner's (Conversation#stop_for_own_plan), in her own words. Only a Claude
+    # plan can be added on the Models page yet (Workspaces::CredentialsController::OFFERED): another model keeps its line.
+    taken_plan_needed:
+      claude:
+        status: "I can’t work until a plan is added on the Models page: %{link} Only the owner can add one."
+        owner: "I can’t work until you add your own plan. Add it here: %{link}"
+        member: "I can’t work until the owner adds a plan. Only the owner can do that."
+      other:
+        status: "I can’t work until you add your own plan. Add your Claude subscription or API key: %{link}"
+    # The provider turned down the plan or key of her own she runs on (agent/runtime.mjs), after "Stopped: ".
+    # %{link}: the Models page of the one in use (Conversation::Failure.models_link).
+    own_credential_rejected:
+      status: "the provider turned down the plan or key this assistant uses, or it doesn’t cover this model. The owner can fix it on the Models page: %{link}"
+      owner: "your plan or key was turned down. Open the conversation to fix it."
+      member: "this assistant’s plan or key was turned down. Only the owner can fix it."
+  # The approved words when the sidecar refuses for good to give back a paused assistant's waiting
+  # messages (Conversation::Holding#hold_queued). %{name}: the assistant's name, else "your assistant".
+  holding:
+    pull_back_refused:
+      status: "Messages waiting for %{name} couldn’t be taken back. Write to %{support} for help."
+      status_no_support: "Messages waiting for %{name} couldn’t be taken back."
+  # The approved words on the connector card and the start pages when the Google app can't be read
+  # (GoogleAccountStart.unavailable_message).
+  google_account_start:
+    unavailable:
+      status: "Google sign-in links can’t be made right now. Try again later. If it still fails, write to %{support}."
+      status_no_support: "Google sign-in links can’t be made right now. Try again later."
   # Rails' own messages with an apostrophe, in the curly marks every screen uses (test/views/quote_marks_test.rb).
   errors:
     messages:

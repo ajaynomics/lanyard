@@ -20,6 +20,10 @@ class OfficeBackupTest < ActiveSupport::TestCase
     @stage = File.join(@sandbox, "stage")
     FileUtils.mkdir_p(File.join(@sandbox, "bin"))
     stub_docker
+    stub_date
+    SQLite3::Database.new(File.join(@sandbox, "campfire.sqlite3")) do |campfire|
+      campfire.execute_batch("CREATE TABLE messages (body text); INSERT INTO messages VALUES ('hi'), ('there')")
+    end
   end
 
   teardown { FileUtils.remove_entry(@sandbox) }
@@ -42,8 +46,10 @@ class OfficeBackupTest < ActiveSupport::TestCase
     assert_equal (FILES + %w[ SHA256SUMS LAST_STAGED_AT ]).sort, Dir.children(current).sort
     _sums, sums_error, verified = Open3.capture3("sha256sum", "--check", "--quiet", "SHA256SUMS", chdir: current)
     assert_predicate verified, :success?, sums_error
-    assert_equal "ok", `sqlite3 #{File.join(current, "campfire.sqlite3")} "PRAGMA integrity_check"`.strip
-    assert_equal "2", `sqlite3 #{File.join(current, "campfire.sqlite3")} "SELECT count(*) FROM messages"`.strip
+    SQLite3::Database.new(File.join(current, "campfire.sqlite3"), readonly: true) do |campfire|
+      assert_equal "ok", campfire.get_first_value("PRAGMA integrity_check")
+      assert_equal 2, campfire.get_first_value("SELECT count(*) FROM messages")
+    end
     assert_equal "gpg/serverkey_private.asc", `tar -tf #{File.join(current, "passbolt-keys.tar")}`.lines.map(&:strip).grep(/private/).sole
     containers = docker_log.map { it.split.last }.uniq
     assert containers.all? { it.start_with?("acme-") }, containers.inspect
@@ -52,8 +58,7 @@ class OfficeBackupTest < ActiveSupport::TestCase
 
   test "the newest two generations stay" do
     3.times do |run|
-      sleep 1.1 if run.positive? # a generation is named by the second
-      assert_predicate run_backup.last, :success?
+      assert_predicate run_backup("FAKE_EPOCH" => (1_700_000_000 + run).to_s).last, :success?
     end
 
     generations = Dir.glob(File.join(@stage, "generation-*")).map { File.basename(it) }.sort
@@ -132,8 +137,7 @@ class OfficeBackupTest < ActiveSupport::TestCase
             tar -C "$box/passbolt" -cf - gpg jwt ;;
           *pg_dump*) printf 'PGDMP' ;;
           "pg_restore --list") cat >/dev/null; printf ';\n;     Format: CUSTOM\n' ;;
-          *ruby*) rm -f "$box/campfire.sqlite3"
-                  sqlite3 "$box/campfire.sqlite3" "CREATE TABLE messages (body text); INSERT INTO messages VALUES ('hi'), ('there');" ;;
+          *ruby*) cp "$FAKE_SANDBOX/campfire.sqlite3" "$box/campfire.sqlite3" ;;
           "tar -C "*) mkdir -p "$box/files"; echo data >"$box/files/one"; tar -C "$box/files" -cf - . ;;
           "test -d "*) exit 0 ;;
           *"forgejo dump"*) mkdir -p "$box/forgejo"; touch "$box/forgejo/forgejo-db.sql" "$box/forgejo/app.ini"
@@ -143,5 +147,17 @@ class OfficeBackupTest < ActiveSupport::TestCase
         esac
       SH
       FileUtils.chmod(0o755, File.join(@sandbox, "bin", "docker"))
+    end
+
+    def stub_date
+      real_date = ENV.fetch("PATH").split(File::PATH_SEPARATOR).map { File.join(it, "date") }.find { File.executable?(it) }
+      File.write(File.join(@sandbox, "bin", "date"), <<~SH)
+        #!/usr/bin/env bash
+        if [ -n "${FAKE_EPOCH:-}" ]; then
+          exec "#{real_date}" -d "@$FAKE_EPOCH" "$@"
+        fi
+        exec "#{real_date}" "$@"
+      SH
+      FileUtils.chmod(0o755, File.join(@sandbox, "bin", "date"))
     end
 end

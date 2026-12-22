@@ -4,7 +4,9 @@
 #
 # What the server says about a tool is its claim, not ours: only a tool it marks
 # read-only runs at once; the MCP spec reads an unmarked tool as destructive, so
-# anything else asks the person first. Its results reach the model as data.
+# anything else asks the person first. This app's own listing (McpServer::Google)
+# also names the writes that ask nobody: the person's own changes, made or undone
+# at will. Its results reach the model as data.
 class Tool::Mcp
   NAME_LIMIT = 64
   # Bytes of a long answer's start the model reads with the call, as JSON;
@@ -58,8 +60,10 @@ class Tool::Mcp
     [ "#{server} described #{listing["name"]} with a schema that cannot be checked (#{error.class.name.demodulize})" ]
   end
 
-  def asks = read_only? ? nil : :approval
+  def asks = read_only? || unasked_write? ? nil : :approval
   def read_only? = listing.dig("annotations", "readOnlyHint") == true
+  # A connector set to ask before every write asks for these too (#asks_every_write?).
+  def unasked_write? = server.own_listing? && listing["asks"] == false && !asks_every_write?
 
   # A tool of this app's own listing may ask a person every time, even where the
   # install approves everything (McpServer::Google): what a server lists cannot.
@@ -126,17 +130,25 @@ class Tool::Mcp
       @tool = tool
     end
 
-    def asks = @tool.asks
+    # An event or share that asks nobody on its own still asks, every time, when this call reaches someone else.
+    def asks = @tool.asks || (:approval if even_approving_everything?)
     def even_approving_everything? = @tool.asks_every_time_for?(arguments)
     # A draft's id says nothing of what it holds, and the agent can change the
     # draft after the card is made, so the card shows the draft itself.
     # A call with files shows their names and sizes, bound to their bytes.
-    def previews? = attaching? || (@tool.server.google.present? && @tool.listing["name"] == "send_draft")
+    # A move's two ids say nothing of the file or of who will see it there, so its card shows both, as a delete's does.
+    def google_delete?
+      @tool.server.google.present? && @tool.listing["name"].in?(%w[ delete_draft trash_threads delete_event move_file ])
+    end
+
+    def previews? = attaching? || (@tool.server.google.present? && (@tool.listing["name"] == "send_draft" || google_delete?))
+    def preview_required? = previews? && !google_delete?
 
     def preview
       unless @tool.files_argument
         name = @tool.listing["name"]
-        return McpServer::Google.new(@tool.server, conversation: conversation, tool: name).preview(name, arguments)
+        zone = ActiveSupport::TimeZone[agent.time_zone] || ActiveSupport::TimeZone["UTC"]
+        return McpServer::Google.new(@tool.server, conversation: conversation, tool: name).preview(name, arguments, zone: zone)
       end
 
       found = attached_files
@@ -147,7 +159,15 @@ class Tool::Mcp
       arguments.slice("to", "cc", "bcc", "subject", "body").merge(files)
     end
 
+    def approval_title(_arguments)
+      return unless google_delete?
+      invocation.preview&.dig("title") || McpServer::Google.delete_fallback(@tool.listing["name"], arguments)["title"]
+    end
+
+    def self_serve_title(_arguments) = approval_title(_arguments)
+
     def details(values)
+      return invocation.preview&.dig("fields") || {} if google_delete?
       return unless @tool.wiki_upload? && invocation.preview
       values.slice("name", "content_type").merge(invocation.preview.slice("attachments"))
     end
@@ -165,15 +185,17 @@ class Tool::Mcp
     def contacts = @tool.server.google && @tool.listing["name"] == "send_message" ? arguments.values_at("to", "cc", "bcc").flatten.compact : []
 
     def refusal
-      drive_path_refusal || McpServer::Google.new(@tool.server).archive_refusal(@tool.listing["name"]) || super
+      drive_path_refusal || McpServer::Google.new(@tool.server).reconnect_refusal(@tool.listing["name"]) || super
     end
 
     def call(**arguments)
-      return upload_to_wiki(arguments) if @tool.wiki_upload?
+      raise Refusal, backoff.refusal if backoff.open?
+      return upload_to_wiki(arguments).tap { backoff.succeeded } if @tool.wiki_upload?
       arguments = with_files(arguments) if @tool.files_argument
       return send_mail_once(arguments) if McpServer::Google.new(@tool.server).sends_mail?(@tool.listing["name"])
       result = @tool.server.call_tool(@tool.listing["name"], arguments, conversation: conversation)
-      raise Refusal, "#{@tool.tool_name} failed: #{text_of(result["content"]).presence || 'no reason given'}".truncate(1_000) if result["isError"]
+      refuse_failed(result) if result["isError"]
+      backoff.succeeded
       receipt = McpServer::WikiUpdate.receipt(@tool.server, @tool.listing["name"], arguments[:editMode], result)
       return receipt if receipt
 
@@ -187,11 +209,22 @@ class Tool::Mcp
     # Only the person can sign in, so the agent is told to ask them rather than try again.
     rescue McpServer::SignInNeeded
       raise Refusal, "#{@tool.server} needs the person to sign in again, on its Connectors page. Tell them; don't retry until they have."
+    # Renewing is this app waiting on its own sign-in renewal, not the server failing.
     rescue McpServer::Unreachable => problem
+      backoff.failed unless problem.is_a?(McpServer::Renewing)
       raise Refusal, problem.message
     end
 
     private
+      def backoff = @backoff ||= McpServer::Backoff.new(@tool.server)
+
+      # The server's error, for the model to read; one that says it is limited or unavailable counts toward its rest.
+      def refuse_failed(result)
+        reason = text_of(result["content"])
+        backoff.failed if McpServer::Backoff.unavailable?(reason)
+        raise Refusal, "#{@tool.tool_name} failed: #{reason.presence || 'no reason given'}".truncate(1_000)
+      end
+
       def fit_answer(answer, result, arguments)
         return McpServer::WikiAttachment.new(@tool.server).mark(answer) if wiki_attachment?
         return answer if @tool.finds_file?(arguments)
@@ -211,7 +244,8 @@ class Tool::Mcp
 
         bytes = Base64.strict_decode64(data)
         bytes.bytesize <= Conversation::IMAGE_BYTES && Marcel::MimeType.for(StringIO.new(bytes)) == type
-      rescue ArgumentError
+      rescue ArgumentError => error
+        Rails.error.report(error, handled: true, context: { mcp_server_id: @tool.server.id })
         false
       end
 
@@ -224,7 +258,8 @@ class Tool::Mcp
           tool_name: @tool.tool_name, parts: parts, dispatch_recorder: invocation.gmail_reply_dispatch_recorder(@tool.server)) do |message_id|
           result = @tool.server.call_tool(@tool.listing["name"], arguments.merge(message_id: message_id, replying: invocation.gmail_replying),
             conversation: conversation)
-          raise Refusal, "#{@tool.tool_name} failed: #{text_of(result["content"]).presence || 'no reason given'}".truncate(1_000) if result["isError"]
+          refuse_failed(result) if result["isError"]
+          backoff.succeeded
           result["structuredContent"]
         rescue DurableAssistants::Google::Unanswered => problem
           raise Unanswered, problem.message

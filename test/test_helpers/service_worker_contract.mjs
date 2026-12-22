@@ -11,6 +11,7 @@ function worker({ windows = [], badge = true, fetch } = {}) {
   const handlers = {};
   const shown = [];
   const badges = [];
+  const errors = [];
   const self = {
     location: { origin: 'https://agents.example.com' },
     addEventListener: (type, handler) => { handlers[type] = handler; },
@@ -22,14 +23,14 @@ function worker({ windows = [], badge = true, fetch } = {}) {
     },
     navigator: badge ? { setAppBadge: async count => badges.push(count), clearAppBadge: async () => badges.push(0) } : {},
   };
-  const context = vm.createContext({ self, Response, URL, fetch });
+  const context = vm.createContext({ self, Response, URL, fetch, console: { error: (...args) => errors.push(args) } });
   vm.runInContext(source, context);
   const wait = (type, event) => { let done; handlers[type]({ ...event, waitUntil: promise => { done = promise; } }); return done; };
   const push = notice => wait('push', { data: notice === null ? null : { json: () => notice } });
   const pushData = data => wait('push', { data });
   const click = url => wait('notificationclick', { notification: { close: () => {}, data: { url } } });
   const navigate = request => { let answer; handlers.fetch({ request, respondWith: promise => { answer = promise; } }); return answer; };
-  return { push, pushData, click, navigate, shown, badges };
+  return { push, pushData, click, navigate, shown, badges, errors };
 }
 
 const reply = { kind: 'reply', title: 'Iris', body: 'The flights are booked.', url: '/conversations/7', tag: 'conversation-7', badge: 0 };
@@ -80,6 +81,7 @@ test('an empty, untitled or broken push still shows one, opening the app, and le
   assert.deepEqual(loud(sw), [ 'New activity', 'New activity', 'New activity' ]);
   assert.deepEqual(sw.shown.map(it => it.data.url), [ '/', '/', '/' ]);
   assert.deepEqual(sw.badges, []);
+  assert.equal(sw.errors.length, 1);
 });
 
 test('without the Badging API a notice still shows', async () => {

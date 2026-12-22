@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ajaynomics/durable-assistants/passbolt-save/vaultdial"
@@ -36,10 +38,7 @@ type productVault struct {
 }
 
 func (v productVault) call(req productCall) (any, error) {
-	// Rails names the hosts inside the install this HTTPS connection may reach.
-	wire := vaultdial.Transport(v.InternalHosts)
-	defer wire.CloseIdleConnections()
-	return v.callOver(req, wire)
+	return v.callOver(req, nil)
 }
 
 func (v productVault) callOver(req productCall, wire http.RoundTripper) (any, error) {
@@ -60,9 +59,17 @@ func (v productVault) callOver(req productCall, wire http.RoundTripper) (any, er
 		origin.Scheme != "https" || v.Key == "" || v.Passphrase == "" {
 		return nil, errProduct
 	}
+	if req.Operation != "screen-read" {
+		return productSessions.call(v, origin, req, wire)
+	}
+	if wire == nil {
+		owned := vaultdial.Transport(v.InternalHosts)
+		defer owned.CloseIdleConnections()
+		wire = owned
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	guard := productTransport{origin: origin, wire: wire, operation: req.Operation, id: req.ID}
+	guard := &productTransport{origin: origin, wire: wire, operation: req.Operation, id: req.ID}
 	guard.deadline, _ = ctx.Deadline()
 	client, err := api.NewClient(&http.Client{Transport: guard, Timeout: 30 * time.Second}, "SavedSignIns", v.Origin, v.Key, v.Passphrase)
 	if err != nil {
@@ -79,9 +86,13 @@ func (v productVault) callOver(req productCall, wire http.RoundTripper) (any, er
 	if !uuid.MatchString(user) || (req.ExpectedVaultUser != "" && req.ExpectedVaultUser != user) {
 		return nil, errProduct
 	}
+	return runProduct(ctx, client, req)
+}
+
+func runProduct(ctx context.Context, client *api.Client, req productCall) (any, error) {
 	metadataUser := ""
 	if req.IncludeVaultUser {
-		metadataUser = user
+		metadataUser = client.GetUserID()
 	}
 	switch req.Operation {
 	case "list":
@@ -241,10 +252,11 @@ type productTransport struct {
 	wire          http.RoundTripper
 	deadline      time.Time
 	operation, id string
+	expired       bool
 }
 
-func (t productTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.URL.Scheme != t.origin.Scheme || r.URL.Host != t.origin.Host || r.URL.User != nil || r.URL.RawPath != "" {
+func (t *productTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if t.operation == "" || r.URL.Scheme != t.origin.Scheme || r.URL.Host != t.origin.Host || r.URL.User != nil || r.URL.RawPath != "" {
 		return nil, errProduct
 	}
 	prefix := strings.TrimRight(path.Clean("/"+t.origin.Path), "/")
@@ -266,6 +278,10 @@ func (t productTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	defer resp.Body.Close()
 	challenge := r.Method == "POST" && rel == "auth/login.json" && resp.StatusCode == http.StatusUnauthorized && resp.Header.Get("X-GPGAuth-User-Auth-Token") != ""
+	if !challenge && resp.StatusCode == http.StatusUnauthorized && rel != "auth/login.json" {
+		t.expired = true
+		return nil, errProduct
+	}
 	if (!challenge && (resp.StatusCode < 200 || resp.StatusCode >= 300)) || resp.ContentLength > productLimit {
 		return nil, errProduct
 	}
@@ -298,7 +314,126 @@ func (t productTransport) allows(method, route string) bool {
 		}
 		return (t.operation == "read" || t.operation == "screen-read") && route == "/secrets/resource/"+t.id+".json"
 	case "POST":
-		return route == "/auth/login.json" || route == "/auth/logout.json"
+		return (route == "/auth/login.json" && (t.operation == "login" || t.operation == "screen-read")) ||
+			(route == "/auth/logout.json" && t.operation == "screen-read")
 	}
 	return false
+}
+
+// Bounded: installs have unbounded workspace/agent vault users.
+var productSessions = &sessionStore{byKey: map[[32]byte]*vaultSession{}, limit: 64}
+
+type sessionStore struct {
+	mu    sync.Mutex
+	byKey map[[32]byte]*vaultSession
+	seq   uint64
+	limit int
+}
+
+type vaultSession struct {
+	mu     sync.Mutex
+	client *api.Client
+	guard  *productTransport
+	owned  *http.Transport
+	used   uint64 // store.mu only
+}
+
+func (s *sessionStore) call(v productVault, origin *url.URL, req productCall, wire http.RoundTripper) (any, error) {
+	raw, err := json.Marshal([4]string{v.Origin, v.Key, v.Passphrase, v.InternalHosts})
+	if err != nil {
+		return nil, errProduct
+	}
+	key := sha256.Sum256(raw)
+	clear(raw)
+	s.mu.Lock()
+	sess := s.byKey[key]
+	if sess == nil {
+		sess = &vaultSession{}
+		s.byKey[key] = sess
+	}
+	s.seq++
+	sess.used = s.seq
+	s.mu.Unlock()
+	val, err, live := sess.call(v, origin, req, wire)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !live && s.byKey[key] == sess && sess.mu.TryLock() {
+		if sess.client == nil {
+			delete(s.byKey, key)
+		}
+		sess.mu.Unlock()
+	} else if live && s.limit > 0 && len(s.byKey) > s.limit {
+		oldest, victim := [32]byte{}, (*vaultSession)(nil)
+		for k, c := range s.byKey {
+			if k != key && (victim == nil || c.used < victim.used) {
+				oldest, victim = k, c
+			}
+		}
+		if victim != nil && victim.mu.TryLock() {
+			delete(s.byKey, oldest)
+			victim.reset()
+			victim.mu.Unlock()
+		}
+	}
+	return val, err
+}
+
+func (s *vaultSession) call(v productVault, origin *url.URL, req productCall, wire http.RoundTripper) (any, error, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	dl, _ := ctx.Deadline()
+	login := func() bool {
+		w := wire
+		if w == nil {
+			s.owned = vaultdial.Transport(v.InternalHosts)
+			w = s.owned
+		}
+		t := &productTransport{origin: origin, wire: w, operation: "login", deadline: dl}
+		c, err := api.NewClient(&http.Client{Transport: t, Timeout: 30 * time.Second}, "SavedSignIns", v.Origin, v.Key, v.Passphrase)
+		if err != nil || c.Login(ctx) != nil || !uuid.MatchString(c.GetUserID()) {
+			if c != nil {
+				c.ClearCache()
+			}
+			s.reset()
+			return false
+		}
+		t.operation, t.deadline, t.expired = "", time.Time{}, false
+		s.client, s.guard = c, t
+		return true
+	}
+	run := func() (any, bool, error) {
+		t := s.guard
+		t.operation, t.id, t.deadline, t.expired = req.Operation, req.ID, dl, false
+		defer func() { t.operation, t.id, t.deadline = "", "", time.Time{} }()
+		val, err := runProduct(ctx, s.client, req)
+		return val, t.expired, err
+	}
+	warm := s.client != nil
+	if !warm && !login() {
+		return nil, errProduct, false
+	}
+	val, expired, err := run()
+	if err == nil || !expired {
+		return val, err, true
+	}
+	s.reset()
+	if !warm || !login() {
+		return nil, errProduct, false
+	}
+	if val, expired, err = run(); err != nil && expired {
+		s.reset()
+	}
+	return val, err, s.client != nil
+}
+
+func (s *vaultSession) reset() {
+	if s.client != nil {
+		s.client.ClearCache()
+	}
+	if s.owned != nil {
+		s.owned.CloseIdleConnections()
+	}
+	s.client, s.guard, s.owned = nil, nil, nil
 }

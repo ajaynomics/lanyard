@@ -98,4 +98,19 @@ class Skill::GithubTest < ActiveSupport::TestCase
     assert_equal too_large, assert_raises(Skill::Folder::Invalid) { Skill::Github.parse("acme/huge@trip").fetch }.message
     assert_equal too_large, assert_raises(Skill::Folder::Invalid) { Skill::Github.parse("https://github.com/acme/huge/tree/main/skills/other").fetch }.message
   end
+
+  test "latest_sha resolves the pinned ref or HEAD and distinguishes a missing ref from a missing repository" do
+    stub_request(:get, "https://api.github.com/repos/acme/skills/commits/HEAD").to_return(body: SHA)
+    stub_request(:get, "https://api.github.com/repos/acme/skills/commits/release/v2").to_return(body: NEWER)
+    stub_request(:get, "https://api.github.com/repos/acme/skills/commits/missing").to_return(status: 404)
+    stub_github_missing("acme/nothing")
+    stub_request(:get, "https://api.github.com/repos/acme/nothing/commits/main").to_return(status: 404)
+
+    assert_equal SHA, Skill::Github.new(repo: "acme/skills").latest_sha
+    assert_equal NEWER, Skill::Github.new(repo: "acme/skills", ref: "release/v2").latest_sha
+    assert_equal "acme/skills has no branch, tag or commit called missing.",
+      assert_raises(Skill::Folder::Invalid) { Skill::Github.new(repo: "acme/skills", ref: "missing").latest_sha }.message
+    assert_equal "There is no public repository at github.com/acme/nothing.",
+      assert_raises(Skill::Folder::Invalid) { Skill::Github.new(repo: "acme/nothing", ref: "main").latest_sha }.message
+  end
 end

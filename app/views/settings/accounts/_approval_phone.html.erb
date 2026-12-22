@@ -6,7 +6,7 @@
 <%# Her section's only Your cell is its row's label: no heading, so it is named for a screen reader alone. -%>
 <%= tag.section class: "ui-group", id: "approval_phone", aria: self_serve ? { label: "Your cell" } : { labelledby: "approval_phone_title" } do %>
   <% unless self_serve %>
-    <h2 class="ui-group__title" id="approval_phone_title">Approvals by text</h2>
+    <h2 class="ui-group__title" id="approval_phone_title">Texts</h2>
   <% end %>
   <% if phone&.confirmed? %>
     <ul class="ui-group__rows">
@@ -41,13 +41,17 @@
           <%= form.label :number, "Your mobile number", class: "ui-row__label" %>
           <span class="ui-row__value"><%= form.telephone_field :number, value: nil, class: "ui-row__input", autocomplete: "tel", inputmode: "tel" %></span>
         </li>
+        <li class="ui-row">
+          <%= render "shared/texts_box", name: "text_consent", id: "approval_phone_text_consent", label_class: "ui-row__check", input_class: nil,
+                hint_class: "ui-group__help" %>
+        </li>
         <li class="ui-row"><%= form.submit "Text me a code", class: "button" %></li>
       </ul>
     <% end %>
   <% end %>
   <% if self_serve %>
-    <p class="ui-group__help">This is where <%= agent.name %> texts you. Text her back any time. Before she sends or shares anything for you, she asks first, unless you’ve told her to always go ahead.</p>
+    <p class="ui-group__help">Text <%= agent.name %> from this number any time. She checks with you before she sends or shares anything you didn’t ask for, unless you told her “Always” for that person. Payments always need your yes. Sign-ins need it too, unless you chose “Always allow” for that site.</p>
   <% else %>
-    <p class="ui-group__help">Where should I text you for approvals? <%= agent.name %> will only text when something needs your yes.</p>
+    <p class="ui-group__help">Text <%= agent.name %> from this number any time.</p>
   <% end %>
 <% end %>

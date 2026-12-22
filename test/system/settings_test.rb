@@ -40,7 +40,7 @@ class SettingsTest < ApplicationSystemTestCase
     click_on @agent.name
     assert_current_path agent_path(@agent)
     select "GPT 6.1 Sol · Subscription", from: "Model"
-    assert_selector "#settings_saved > span", text: "Saved", visible: :all, wait: 10 # a save, its redirect and the morph, under a loaded CI
+    assert_selector "#settings_saved > span", text: "Saved", visible: :all
     assert_equal "openai-codex/gpt-6.1-sol", @agent.reload.model
     assert_equal "openai-codex/gpt-6.1-sol", @agent.conversation.definition[:model]
     assert_no_button "Save"
@@ -102,7 +102,7 @@ class SettingsTest < ApplicationSystemTestCase
     click_on "wiki"
     assert_current_path connector_path(wiki)
     find("label", text: /\Asearch/).click
-    assert_selector "#settings_saved > span", text: "Saved", visible: :all, wait: 10 # a save, its redirect and the morph, under a loaded CI
+    assert_selector "#settings_saved > span", text: "Saved", visible: :all
     assert_selector "#connector_tool_search:not(:checked)"
     assert_equal [ "search" ], wiki.reload.disabled_tools
     assert_nil @conversation.tool("mcp__wiki__search")
@@ -185,6 +185,42 @@ class SettingsTest < ApplicationSystemTestCase
     click_on "Start"
     assert_selector ".chat__title", text: "Jordan Reyes, work"
     assert_equal "jordan", @agent.user.agents.order(:id).last.email_name
+  end
+
+  test "New agent shows an error in the address preview when the check fails" do
+    visit new_agent_path
+    wait_for_settled_turbo
+    name = find_field("Name") do |field|
+      field.evaluate_script(<<~JS)
+        !!window.Stimulus?.getControllerForElementAndIdentifier(
+          this.closest('[data-controller~="address-preview"]'), 'address-preview'
+        )
+      JS
+    end
+
+    page.execute_script(<<~JS, agents_address_path)
+      const target = arguments[0]
+      window.__addressOrigFetch = window.fetch.bind(window)
+      window.fetch = (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url
+        if (url?.includes(target)) return Promise.resolve(new Response("", { status: 500 }))
+        return window.__addressOrigFetch(input, init)
+      }
+    JS
+    name.fill_in(with: "Garden planner")
+    assert_selector "#agent_address_hint .field__error", text: "Couldn’t check that address just now. Try again in a moment."
+
+    page.execute_script(<<~JS, agents_address_path)
+      const target = arguments[0]
+      document.getElementById("agent_address_hint")?.remove()
+      window.fetch = (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url
+        if (url?.includes(target)) return Promise.reject(new TypeError("offline"))
+        return window.__addressOrigFetch(input, init)
+      }
+    JS
+    name.fill_in(with: "Travel planner")
+    assert_selector "#agent_address_hint .field__error", text: "Couldn’t check that address just now. Try again in a moment."
   end
 
   test "on a phone, the wallet's sign-in puts its buttons under the phrase, which stays on one line" do

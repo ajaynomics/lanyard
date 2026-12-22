@@ -51,7 +51,9 @@ class Push::Device < ApplicationRecord
       Push::Subscription::Delivery.new(:expired, response.reason)
     else
       # Neither the token nor the notice: only how Apple answered.
-      Rails.logger.warn("APNs push failed: #{response.status} (#{response.reason})")
+      message = "APNs push failed: #{response.status} (#{response.reason})"
+      Rails.logger.warn(message)
+      Rails.error.report(RuntimeError.new(message), handled: true, context: { environment: environment, status: response.status, reason: response.reason })
       Push::Subscription::Delivery.new(:failed, response.reason || "HTTP #{response.status}")
     end
   end

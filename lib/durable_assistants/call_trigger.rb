@@ -36,7 +36,10 @@ module DurableAssistants
     def self.token(file = DurableAssistants.config(:voice, :call_trigger_token_file))
       token = File.read(file.to_s, 1_024)&.chomp
       token if TOKEN.match?(token.to_s)
-    rescue SystemCallError, IOError
+    rescue Errno::ENOENT
+      nil
+    rescue SystemCallError, IOError => error
+      Rails.error.report(RuntimeError.new("Voice call trigger token file could not be read (#{error.class.name})"), handled: true)
       nil
     end
 
@@ -46,7 +49,7 @@ module DurableAssistants
       uri = URI(url)
       request = Net::HTTP::Post.new(uri, "Authorization" => "Bearer #{token}", "Content-Type" => "application/json")
       request.body = { number: number, **details }.to_json
-      response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https",
+      response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: uri.scheme == "https",
         open_timeout: OPEN_TIMEOUT, read_timeout: READ_TIMEOUT, max_retries: 0) { it.request(request) }
       Answer.new(status: response.code.to_i, transcript: response["Transcript"] != "none")
     rescue *NOT_SENT => problem

@@ -1,9 +1,7 @@
 <%# Her calendar on home's card (Agent::Agenda): her next events, then her open reminders, each saying when it has none, or that it didn't load. -%>
 <%= turbo_frame_tag dom_id(@agent, :calendar) do %>
   <% if @failed %>
-    <p class="home-calendar__none">Her calendar didn’t load. Refresh to try again.</p>
-    <h4>Her reminders</h4>
-    <p class="home-calendar__none">Her reminders didn’t load. Refresh to try again.</p>
+    <%= render "agents/calendars/failed" %>
   <% elsif @agenda.nil? %>
     <p class="home-calendar__none">Her calendar isn’t set up yet.</p>
     <h4>Her reminders</h4>
@@ -15,6 +13,8 @@
           <li><strong><%= event.title %></strong> <span><%= event.when %></span></li>
         <% end %>
       </ul>
+    <% elsif connect_google_calendar?(@agent.workspace) %>
+      <%= connect_google_calendar_line(@agent.workspace) %>
     <% else %>
       <p class="home-calendar__none">No events coming up.</p>
     <% end %>
@@ -27,6 +27,9 @@
       </ul>
     <% else %>
       <p class="home-calendar__none">No open reminders.</p>
+    <% end %>
+    <% if @agenda.missed_lists.positive? %>
+      <p class="home-calendar__none">Couldn’t reach <%= pluralize(@agenda.missed_lists, "list") %>; it tries again in a few minutes.</p>
     <% end %>
   <% end %>
 <% end %>

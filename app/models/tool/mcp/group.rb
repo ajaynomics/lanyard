@@ -51,7 +51,8 @@ class Tool::Mcp::Group
     members.find { it.server.name == name }
   end
 
-  def asks = members.first.asks
+  # It asks where any account's own tool does (one set to ask before every write, say); each call asks as its account's.
+  def asks = (:approval if members.any?(&:asks))
   def asks_with_guests? = members.first.asks_with_guests?
   def asks_outside? = members.first.asks_outside?
   # Any account set to ask before every write (Tool::Mcp#asks_every_write?): each call still asks as its own account's.

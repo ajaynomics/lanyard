@@ -283,9 +283,10 @@ class WikiFilesTest < ActionDispatch::IntegrationTest
     def with_streams(*replies, connect_delays: [])
       connections = []
       reader = McpServer::WikiAttachment.new(@alice.personal_workspace.mcp_servers.new(name: "wiki", install: "wiki", url: WIKI, token: "wiki-key"))
-      start = lambda do |host, port, **options, &block|
+      start = lambda do |host, port, proxy, **options, &block|
         assert_equal "example-wiki", host
         assert_equal 3000, port
+        assert_nil proxy, "an http_proxy in the environment is never followed"
         reply = replies.shift or flunk "unexpected extra connection"
         http = StreamingHttp.new(reply)
         options.except(:use_ssl).each { |name, value| http.public_send("#{name}=", value) }

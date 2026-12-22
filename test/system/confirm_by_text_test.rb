@@ -37,7 +37,7 @@ class ConfirmByTextSystemTest < ApplicationSystemTestCase
     assert_selector "h1", text: "Robin just texted you a code."
     assert_text "Didn’t get our text? From your mobile, text #{@phone.code_to_text} to Robin at (416) 555-0100."
     assert_selector "strong", text: @phone.code_to_text, count: 1
-    assert_text "This is a different code from ours. Once it arrives, this screen moves on by itself."
+    assert_text "Send it as it is. Once it arrives, this screen moves on by itself and there’s nothing to type."
     assert_equal 1, page.html.scan(@phone.code_to_text).size, "the screen's code, once"
     refute_includes page.html, @phone.code, "never the code we texted"
     assert_equal 0, page.evaluate_script("document.documentElement.scrollWidth - document.documentElement.clientWidth"), "no sideways scroll"
@@ -45,7 +45,7 @@ class ConfirmByTextSystemTest < ApplicationSystemTestCase
     # As voip.ms lists it by its id (ApprovalTextReplyJob): only a text read back confirms.
     TextReceiveJob.perform_now(1, read_back: true, from: CELL, to: NUMBER, body: @phone.code_to_text, at: Time.current)
 
-    assert_selector "h1", text: "Check your phone and your email."
+    assert_selector "h1", text: "Check your email."
     assert @phone.reload.confirmed?
   end
 end

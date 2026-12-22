@@ -19,7 +19,7 @@ module Agents
         return render_inbox_error
       end
 
-      connector = Current.workspace.mcp_servers.find(fields[:mcp_server_id])
+      connector = Current.workspace.mcp_servers.not_held.find(fields[:mcp_server_id])
       raise ActiveRecord::RecordNotFound unless Agent::GmailInbox.supports?(connector)
       @gmail_inbox.mcp_server = connector unless @gmail_inbox.persisted?
       @requested_mailbox = fields[:mailbox]

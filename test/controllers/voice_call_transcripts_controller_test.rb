@@ -24,6 +24,13 @@ class VoiceCallTranscriptsControllerTest < ActionDispatch::IntegrationTest
     @token_file.unlink
   end
 
+  test "a transcript the bridge sends with recording null, having written no WAV, is kept with no recording" do
+    assert_enqueued_jobs(1, only: OutboundCallReportJob) { post_transcript({ lines: LINES, recording: nil }) }
+    assert_response :no_content
+    assert_equal LINES, @call.reload.transcript
+    assert_nil @call.recording
+  end
+
   test "the gateway's transcript, with the trigger's bearer, is kept on its call and goes to the thread" do
     assert_enqueued_jobs(1, only: OutboundCallReportJob) { post_transcript({ lines: LINES, recording: "calls/abc.wav" }) }
     assert_response :no_content
@@ -33,15 +40,66 @@ class VoiceCallTranscriptsControllerTest < ActionDispatch::IntegrationTest
 
     post_transcript({ lines: LINES })
     assert_response :no_content
+    post_transcript({ lines: LINES, transcription_failed: true })
+    assert_response :conflict
     post_transcript({ lines: LINES.first(1) })
     assert_response :conflict
     assert_equal LINES, @call.reload.transcript
+    assert_nil @call.failure
+  end
+
+  test "a transcript with transcription_failed marks the call incomplete without failing it, and repeat posts must match" do
+    assert_enqueued_jobs(1, only: OutboundCallReportJob) { post_transcript({ lines: LINES, recording: "calls/abc.wav", transcription_failed: true }) }
+    assert_response :no_content
+
+    @call.reload
+    assert_not @call.failed?
+    assert @call.transcription_failed?
+    assert_equal OutboundCall::TRANSCRIPTION_FAILED, @call.failure
+
+    post_transcript({ lines: LINES, transcription_failed: true })
+    assert_response :no_content
+    post_transcript({ lines: LINES })
+    assert_response :conflict
+    post_transcript({ lines: LINES, transcription_failed: false })
+    assert_response :conflict
+    assert_equal OutboundCall::TRANSCRIPTION_FAILED, @call.reload.failure
   end
 
   test "an answered call's transcript without the other side is kept, and the call failed" do
     post_transcript({ lines: LINES.first(1) })
     assert_response :no_content
     assert_equal OutboundCall::NO_OTHER_SIDE, @call.reload.failure
+  end
+
+  # the voice bridge sends voicemail_left: true once it left our opener on voicemail; a bridge that
+  # never sends it is told as before.
+  test "a transcript with voicemail_left true and none of the other side's words is a message left, not a failure" do
+    assert_enqueued_jobs(1, only: OutboundCallReportJob) { post_transcript({ lines: LINES.first(1), recording: "calls/vm.wav", voicemail_left: true }) }
+    assert_response :no_content
+
+    @call.reload
+    assert_not @call.failed?
+    assert @call.voicemail_left?
+    post_transcript({ lines: LINES.first(1), voicemail_left: true })
+    assert_response :no_content
+    post_transcript({ lines: LINES.first(1) })
+    assert_response :conflict
+  end
+
+  test "voicemail_left false is the call as before: none of the other side's words failed it" do
+    post_transcript({ lines: LINES.first(1), voicemail_left: false })
+    assert_response :no_content
+    assert_equal OutboundCall::NO_OTHER_SIDE, @call.reload.failure
+    assert @call.failed?
+  end
+
+  test "a voicemail_left that isn't true or false records nothing" do
+    [ "true", "false", 1, 0, "yes", [ true ] ].each do |value|
+      post_transcript({ lines: LINES.first(1), voicemail_left: value })
+      assert_response :unprocessable_content, value.inspect
+    end
+    assert_nil @call.reload.ended_at
   end
 
   test "a wrong or missing bearer, a call it doesn't name, or lines that aren't a transcript record nothing" do
@@ -56,7 +114,9 @@ class VoiceCallTranscriptsControllerTest < ActionDispatch::IntegrationTest
 
     post_transcript({ lines: LINES }, key: "not-a-call")
     assert_response :not_found
-    [ { lines: "Caller: hi" }, { lines: [ { at: 0, speaker: "caller", words: "hi" } ] }, { lines: LINES, recording: "calls/a b.wav" } ].each do |body|
+    [ { lines: "Caller: hi" }, { lines: [ { at: 0, speaker: "caller", words: "hi" } ] },
+      { lines: LINES, recording: "calls/a b.wav" }, { lines: LINES, transcription_failed: "yes" },
+      { lines: LINES, transcription_failed: 1 } ].each do |body|
       post_transcript(body)
       assert_response :unprocessable_content, body.inspect
     end
@@ -87,6 +147,15 @@ class VoiceCallTranscriptsControllerTest < ActionDispatch::IntegrationTest
     assert_equal 403, reach.("GET", "/voice/calls/#{@call.key}/transcript")
     assert_equal 403, reach.("POST", "/voice/calls/#{@call.key}/transcript/more", { lines: LINES })
     assert_equal 403, reach.("POST", "/voice/webhooks", {})
+  end
+
+  # A deleted agent's call is kept, for 90 days, as it was when the agent went; nothing more comes in for it.
+  test "a deleted agent's call takes no transcript, as if there were no call, and keeps what it had" do
+    @conversation.agent.destroy!
+    assert_no_enqueued_jobs(only: OutboundCallReportJob) { post_transcript({ lines: LINES }) }
+    assert_response :not_found
+    assert OutboundCall.exists?(@call.id), "kept" # tenancy-ok: the test checks the call itself
+    assert_nil @call.reload.transcript
   end
 
   private

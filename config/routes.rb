@@ -12,11 +12,14 @@ Rails.application.routes.draw do
       to: redirect(status: 302) { |_params, request| "#{DurableAssistants.config(:app, :url).to_s.delete_suffix("/")}#{request.fullpath}" }
   end
 
-  # The install's own site, where it has one (config/routes/site.rb): its pages, prices, Terms and Privacy.
-  # Its home page comes before root, as it answers "/" for someone signed out.
-  draw(:site) if Rails.root.join("config/routes/site.rb").exist?
-  # The phone app's first tab starts at "/" (PathConfiguration::TABS, and every build before it): there, still the list.
+  # The phone app's first tab starts at "/" (PathConfiguration::TABS, and every build before it): there, still the list,
+  # signed out too, so it gets 401 and opens its sign-in sheet instead of the site's home page.
   get "/", to: "conversations#index", as: nil, constraints: ->(request) { request.user_agent.to_s.match?(/(Turbo|Hotwire) Native/) }
+  # What crawlers may fetch, and whether the site may be indexed (APP__INDEXABLE_SITE).
+  get "robots.txt", to: "robots#show", format: false, defaults: { format: :text }, as: :robots
+  # The install's own site (config/routes/site.rb): its pages, prices, Terms and Privacy.
+  # Its home page comes after the phone app's root and before web root, as it answers "/" for a signed-out browser.
+  draw(:site)
   # Anyone else signed in: their assistants, a card each. Their threads are /conversations.
   root "home#show"
 
@@ -28,6 +31,7 @@ Rails.application.routes.draw do
   delete "sign_out", to: "sessions#destroy", as: :sign_out
   # The phone app's sign-in: begun in its browser sheet, finished in its web view (NativeSignIn).
   resource :native_sign_in, only: %i[ new create ]
+  resource :native_sign_out, only: %i[ new show ]
   # The person's username: claimed on the way in from sign-in, changed later from Settings (You).
   resource :username, only: %i[ edit update ]
   resource :mobile, only: %i[ edit update ]
@@ -57,6 +61,7 @@ Rails.application.routes.draw do
   namespace :workspaces do
     resource :overview, only: :show
   end
+
   resources :workspaces, only: %i[ index show new create edit update destroy ] do
     # Its connectors and helpers, from its group's menu in the agents list: the address says whose they are.
     resources :connectors, only: :index
@@ -105,7 +110,9 @@ Rails.application.routes.draw do
         resource :acceptance, only: :create, module: :proposals
       end
       # Its own model sign-ins and keys (Credential), used before the install's, for its owner alone.
-      resources :credentials, only: %i[ index create destroy ]
+      resources :credentials, only: %i[ index create destroy ] do
+        post :refresh, on: :member
+      end
       # Its owner's export of its assistants' data (Workspace::Exportable), for her alone.
       resource :export, only: :create
     end
@@ -114,7 +121,15 @@ Rails.application.routes.draw do
   # For the install's admins only: every workspace's agents, newest first, and
   # one's thread and status, read-only, each opening recorded (Agent::AdminView).
   namespace :admin do
-    resources :agents, only: %i[ index show ]
+    resources :agents, only: %i[ index show ] do
+      # An admin opens one with a reason in the body (Admin::Agents::ViewsController).
+      resources :views, only: %i[ create show ], module: :agents
+    end
+    # Who an access list turned away (WaitlistEntry).
+    resource :waitlist, only: :show
+    resources :waitlist_entries, only: [] do
+      resource :admission, only: :create, module: :waitlist_entries
+    end
   end
 
   resource :settings, only: :show
@@ -170,6 +185,10 @@ Rails.application.routes.draw do
       resource :calendar, only: :show
       # Moved to another of the person's workspaces, by its workspace's owner (Agent::Movable).
       resource :move, only: %i[ new create ]
+      # Its owner assigns it to one person (Agent::Assignable).
+      resource :assignment, only: %i[ create destroy ]
+      # The person it is assigned to makes it theirs (Agent::Assignable#take).
+      resource :ownership, only: :create
       resource :reporting, only: %i[ edit update ], controller: :reporting
       resource :instructions, only: %i[ show update ]
       resources :instruction_revisions, only: :index, controller: "/instruction_restorations" do
@@ -178,7 +197,9 @@ Rails.application.routes.draw do
       # One switch per tool, for this agent alone, by the name it declares.
       resources :tools, only: %i[ index update ], param: :name, constraints: { name: %r{[^/]+} }, format: false
       # Its own model sign-ins and keys (Credential), used before its workspace's, for its workspace's owner alone.
-      resources :credentials, only: %i[ index create destroy ]
+      resources :credentials, only: %i[ index create destroy ] do
+        post :refresh, on: :member
+      end
       # One of the person's connectors, core for this agent or looked up, by its id.
       resources :core_connectors, only: :update
       # A skill is a folder: uploaded, or installed from GitHub and pinned to
@@ -253,8 +274,8 @@ Rails.application.routes.draw do
     # A message held while the agent is paused, dropped.
     resources :held_messages, only: :destroy, module: "conversations"
     resources :cancellations, only: :create
-    # A person's Cancel for a helper working in the background, and their words for it.
-    resources :helpers, only: :destroy, module: "conversations" do
+    # A helper's own thread, Cancel while it works, and a person's words for it.
+    resources :helpers, only: %i[ show destroy ], module: "conversations" do
       resources :messages, only: :create, module: "helpers"
     end
     # A workflow's run as its line in the thread draws it, which the thread fetches when a broadcast says it
@@ -290,15 +311,18 @@ Rails.application.routes.draw do
         resource :restoration, only: :create
       end
     end
-    resources :invocations, only: [], module: "conversations/invocations" do
-      resource :approval, only: %i[ show create ]
-      resource :answer, only: :create
-      resource :location_request, only: %i[ create update destroy ]
-      resource :sign_in, only: :create
-      # Taking a payment back, before or after Link approved it (PaymentRequest#cancel!).
-      resource :payment, only: :destroy
-      # A person saying whether a text still unknown went (Dispatch#close).
-      resource :dispatch, only: :update
+    # A tool call's card in the thread, which an open page fetches when a broadcast says it changed (Invocation#show).
+    resources :invocations, only: :show, module: "conversations" do
+      scope module: "invocations" do
+        resource :approval, only: %i[ show create ]
+        resource :answer, only: :create
+        resource :location_request, only: %i[ create update destroy ]
+        resource :sign_in, only: :create
+        # Taking a payment back, before or after Link approved it (PaymentRequest#cancel!).
+        resource :payment, only: :destroy
+        # A person saying whether a text still unknown went (Dispatch#close).
+        resource :dispatch, only: :update
+      end
     end
   end
 
@@ -316,9 +340,6 @@ Rails.application.routes.draw do
       resource :client_secret_setup, only: :create
       resource :google_account_start, only: :create
       resources :gmail_reply_grants, only: %i[ create destroy ]
-      # Google's Picker on a Drive connector: its sign-in for the browser, and the files picked in it.
-      resource :picker, only: :create
-      resources :picked_files, only: :create
       # One switch per tool, for every agent, by the name the server lists it under.
       resources :tools, only: :update, param: :name, constraints: { name: %r{[^/]+} }, format: false
     end
@@ -356,10 +377,18 @@ Rails.application.routes.draw do
   post "telegram/:id", to: "telegram_webhooks#create", as: :telegram_webhook
   # voip.ms's SMS URL callback, a GET.
   get "sms/:token", to: "text_webhooks#create", as: :text_webhook
+  # Telnyx's signed text events.
+  post "telnyx/texts", to: "telnyx_texts#create", format: false
   # An agent's read-only calendar, for a phone to subscribe to: the link's token is the whole claim.
   get "calendars/:token.ics", to: "calendar_feeds#show", as: :calendar_feed, format: false
   # The voice gateway posts a placed call's transcript here, with the call trigger's bearer.
   post "voice/calls/:key/transcript", to: "voice_call_transcripts#create", as: :voice_call_transcript, format: false
+  # Its audio, from the bridge, once (VoiceCallRecordingsController); played back by its workspace's owner alone.
+  post "voice/calls/:key/recording", to: "voice_call_recordings#create", as: :voice_call_recording, format: false
+  resources :outbound_calls, only: [] do
+    resource :recording, only: :show, module: :outbound_calls, format: false
+    resource :player, only: :show, module: :outbound_calls, format: false
+  end
   post "concourse/:id/push", to: "concourse_pushes#create", as: :concourse_push
   post "voice/webhooks", to: "voice_webhooks#create", format: false
 
@@ -373,12 +402,15 @@ Rails.application.routes.draw do
     resources :files, only: :create
     resources :uploads, only: :create
     resources :helpers, only: :create
-    resources :held_posts, only: :create
     resources :sprite_images, only: :create
+    resources :errors, only: :create
   end
 
   # Reveal health status on /up that returns 200 if the app boots with no exceptions, otherwise 500.
   get "up" => "rails/health#show", as: :rails_health_check
+  resources :pages, path: "p", only: :show, param: :token do
+    post :responses, on: :member, action: :respond
+  end
   # An export's link, signed for its workspace's owner for a day: its page, and its Download.
   resources :exports, only: :show do
     resource :download, only: :create, module: :exports
@@ -388,7 +420,7 @@ Rails.application.routes.draw do
   resources :screen_passes, only: %i[ show destroy ], param: :token
   post "screen_passes/:token", to: "screen_passes#claim", as: nil
   # A link to a conversation's screen its agent sent its owner, for them signed in (Tool::ScreenLink),
-  # at /s/ to be short enough to text. A route, so no username can be "s" (TenantUsername).
+  # at /s/ to be short enough to text. A route, so no username can be "s" (User#username_clear_of_routes).
   resources :screen_links, path: "s", only: :show, param: :token
 
   # A one-time link for someone outside to fill one empty saved sign-in,

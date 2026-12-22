@@ -66,9 +66,9 @@ class ConnectorEvalsTest < ActionDispatch::IntegrationTest
   end
 
   test "drive: search_files finds a file" do
-    stub_google "#{DRIVE}/files", files: [ { id: "f1", name: "Budget", mimeType: "application/vnd.google-apps.document" } ]
+    stub_google "#{DRIVE}/files", files: [ { id: "f1", name: "Party plan", mimeType: "application/vnd.google-apps.document" } ]
 
-    assert_equal [ [ "f1", "Budget" ] ], read(google(:drive), "search_files", query: "name contains 'Budget'")["files"].map { it.values_at("file_id", "name") }
+    assert_equal [ [ "f1", "Party plan" ] ], read(google(:drive), "search_files", query: "party")["files"].map { it.values_at("file_id", "name") }
   end
 
   test "clio: search_matters finds a matter" do
@@ -91,7 +91,7 @@ class ConnectorEvalsTest < ActionDispatch::IntegrationTest
   end
 
   private
-    # A self-serve owner connects Google's three only (McpServer::SelfServe::CONNECTS); one connected before keeps working.
+    # A self-serve owner connects Gmail and Google Calendar only (McpServer::SelfServe::CONNECTS); one connected before keeps working.
     def connected_before_self_serve
       workspace = @user.personal_workspace
       workspace.update!(self_serve: false)

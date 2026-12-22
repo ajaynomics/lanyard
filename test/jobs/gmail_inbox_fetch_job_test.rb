@@ -83,6 +83,35 @@ class GmailInboxFetchJobTest < ActiveJob::TestCase
     assert_empty inbox.receipts
   end
 
+  test "a message Gmail sends without its text, empty or garbled, is not copied and the read stays where it was" do
+    inbox = create_inbox(history_id: "101")
+    profile
+    history("101", ids: [ "g1" ], cursor: "110")
+    [ {}, { raw: "" }, { raw: "not*base64" } ].each do |answer|
+      stub_request(:get, "#{GMAIL}/messages/g1").with(query: { format: "raw" }).to_return(body: answer.to_json)
+
+      assert_nothing_raised { poll(inbox) }
+
+      assert_equal "101", inbox.reload.history_id
+      assert_empty @submissions
+      assert_empty inbox.receipts
+    end
+  end
+
+  test "a message Gmail gives no labels is copied, and an odd message id stays one path segment" do
+    inbox = create_inbox(history_id: "101")
+    profile
+    history("101", ids: [ "g/1" ], cursor: "110")
+    raw = [ "From: Sender <sender@example.net>", "To: #{MAILBOX}", "Message-ID: <one@example.net>", "Subject: Updates", "", "The plans." ].join("\r\n")
+    stub_request(:get, "#{GMAIL}/messages/g%2F1").with(query: { format: "raw" })
+      .to_return(body: { raw: Base64.urlsafe_encode64(raw, padding: false) }.to_json)
+
+    poll(inbox)
+
+    assert_equal "110", inbox.reload.history_id
+    assert_equal [ "email:#{@agent.id}:one@example.net" ], @submissions.pluck("requestId")
+  end
+
   test "a message from the watched mailbox is not copied even without a sent label" do
     mailbox = "desk@example.net"
     inbox = create_inbox(mailbox: mailbox, history_id: "101")
@@ -125,9 +154,12 @@ class GmailInboxFetchJobTest < ActiveJob::TestCase
 
     poll(@agent.reload.gmail_inbox)
     assert_equal "110", inbox.reload.history_id
-    assert_equal 2, @submissions.size
+    assert_equal 1, @submissions.size, "existing unfinished submission is owned by the sweep"
     assert_requested first, times: 1
     assert_requested second, times: 2
+
+    ConversationRecoveryJob.perform_now
+    assert_equal 2, @submissions.size
   end
 
   test "a restart after accepting mail but before its Gmail receipt uses the existing request id" do
@@ -247,7 +279,138 @@ class GmailInboxFetchJobTest < ActiveJob::TestCase
     assert_requested refresh, times: 1
   end
 
+  test "a sustained Gmail outage past PollingOutage::FOR reports once" do
+    cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [], signedIn: [] }.to_json)
+    inbox = create_inbox(history_id: "101")
+    profile(status: 503)
+
+    freeze_time do
+      assert_no_error_reported { poll(inbox) }
+      travel(PollingOutage::FOR)
+      assert_error_reported(DurableAssistants::Google::Error) { poll(inbox.reload) }
+      assert_no_error_reported { poll(inbox.reload) }
+    end
+  ensure
+    Rails.cache = cache if cache
+  end
+
+  test "expired history is reported to Rails.error while resetting to the profile baseline" do
+    inbox = create_inbox(history_id: "101")
+    profile(history: "119")
+    history("101", status: 404, error: "private message subject")
+
+    reported = capture_errors { poll(inbox) }
+
+    assert_equal "119", inbox.reload.history_id
+    assert_equal 1, reported.size
+    entry = reported.sole
+    assert_kind_of DurableAssistants::Google::GmailInbox::ExpiredHistory, entry[:error]
+    assert_equal true, entry[:handled]
+    assert_equal :warning, entry[:severity]
+    assert_equal({ gmail_inbox_id: inbox.id, agent_id: @agent.id }, entry[:context].slice(:gmail_inbox_id, :agent_id))
+  end
+
+  # A page token Gmail gives again would be followed forever. The second ask for
+  # that page raises in the stub, so a loop fails here rather than hangs.
+  test "a history page token Gmail gives again stops the read, is reported, and the read stays where it was" do
+    inbox = create_inbox(history_id: "101")
+    profile
+    history("101", ids: %w[ g1 ], cursor: "109", next_page: "more")
+    again = history("101", ids: [], cursor: "110", page: "more", next_page: "more").then.to_raise(RuntimeError.new("asked again for the same page"))
+    stub_message("g1", rfc_id: "one@example.net")
+
+    reported = capture_errors { poll(inbox) }
+
+    assert_requested again, times: 1
+    # As "non-transient delivery refusal…" below: delivering g1 reports the sidecar's own handled errors too; this
+    # counts only the read's.
+    repeated = reported.select { it[:error].is_a?(Agent::GmailInbox::Source::RepeatedPageToken) }
+    assert_equal 1, repeated.size, reported.map { it[:error].class }.inspect
+    assert_equal :error, repeated.sole[:severity]
+    assert_equal "101", inbox.reload.history_id, "read again from where it was; what was copied has its receipt"
+    assert_equal [ "email:#{@agent.id}:one@example.net" ], @submissions.pluck("requestId")
+  end
+
+  test "non-transient delivery refusal is reported to Rails.error" do
+    inbox = create_inbox(history_id: "101")
+    profile
+    history("101", ids: %w[ refused ], cursor: "110")
+    stub_message("refused", rfc_id: "refused@example.net")
+    stub_request(:post, "#{SIDECAR}/v1/conversations/#{@conversation.durable_id}/submissions")
+      .to_return(status: 422, body: { error: "images_unsupported" }.to_json)
+
+    reported = capture_errors { poll(inbox) }
+
+    matches = reported.select { it[:error].is_a?(Conversation::ImagesRefused) }
+    assert_equal 1, matches.size
+    entry = matches.sole
+    assert_equal true, entry[:handled]
+    assert_equal :error, entry[:severity]
+    assert_equal({ gmail_inbox_id: inbox.id, agent_id: @agent.id }, entry[:context].slice(:gmail_inbox_id, :agent_id))
+  end
+
+  test "repeated per-poll delivery refusal reports once until history advances, logs recovery, and reports again on a new failure" do
+    cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [], signedIn: [] }.to_json)
+    inbox = create_inbox(history_id: "101")
+    profile
+    refusing_history = history("101", ids: %w[ refused ], cursor: "110")
+    stub_message("refused", rfc_id: "refused@example.net")
+    refusing = stub_request(:post, "#{SIDECAR}/v1/conversations/#{@conversation.durable_id}/submissions")
+      .to_return(status: 422, body: { error: "images_unsupported" }.to_json)
+
+    t0 = Time.utc(2026, 12, 12, 18, 0, 0)
+    travel_to(t0) do
+      assert_error_reported(Conversation::ImagesRefused) { poll(inbox) }
+      assert_no_error_reported { poll(inbox.reload) }
+    end
+
+    remove_request_stub(refusing_history)
+    remove_request_stub(refusing)
+    history("101", ids: [], cursor: "111")
+    travel_to(t0 + 2.minutes) do
+      log = capture_log { assert_no_error_reported { poll(inbox.reload) } }
+      assert_match(/polling_outage\/gmail_inbox_read\/#{inbox.id}: recovered/, log)
+    end
+    assert_equal "111", inbox.reload.history_id
+
+    history("111", ids: %w[ refused2 ], cursor: "112")
+    stub_message("refused2", rfc_id: "refused2@example.net")
+    stub_request(:post, "#{SIDECAR}/v1/conversations/#{@conversation.durable_id}/submissions")
+      .to_return(status: 422, body: { error: "images_unsupported" }.to_json)
+    travel_to(t0 + 4.minutes) do
+      assert_error_reported(Conversation::ImagesRefused) { poll(inbox.reload) }
+    end
+  ensure
+    Rails.cache = cache if cache
+  end
+
   private
+    def capture_errors
+      reported = []
+      subscriber = Struct.new(:events) do
+        def report(error, handled:, severity:, context:, source: nil)
+          events << { error: error, handled: handled, severity: severity, context: context }
+        end
+      end.new(reported)
+      Rails.error.subscribe(subscriber)
+      yield
+      reported
+    ensure
+      Rails.error.unsubscribe(subscriber) if subscriber
+    end
+
+    def capture_log
+      output = StringIO.new
+      logger = ActiveSupport::Logger.new(output)
+      Rails.logger.broadcast_to(logger)
+      yield
+      output.string
+    ensure
+      Rails.logger.stop_broadcasting_to(logger)
+    end
+
     def create_connector
       @agent.workspace.mcp_servers.create!(name: "gmail", user: @owner, url: CONNECTOR, oauth_scope: READ_SCOPE,
         oauth_tokens: { "access_token" => "old-token", "refresh_token" => "synthetic-renewal" })

@@ -5,8 +5,7 @@ module Agents
     # for anyone else it is not there.
     class SizesController < ApplicationController
       include AgentSettings
-      # Not found for a self-serve owner (SettingsHelper#agent_sections).
-      before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
+      hidden_in_self_serve
       before_action { head :not_found unless @agent.owned_by?(Current.user) && @agent.computer&.sprites? }
 
       def update

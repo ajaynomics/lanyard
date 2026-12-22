@@ -1,0 +1,9 @@
+<% content_for :lang, "fr-CA" %>
+<% content_for :title, "Conditions d’utilisation" %>
+<%# The Terms in French, kept as markdown in its APP__LEGAL_DIR/terms.fr-CA.md; the whole page is lang="fr-CA". -%>
+
+<% content_for :signed_out_header, render("header", switch: link_to("Read in English", terms_path, lang: "en", hreflang: "en", class: "button", data: { variant: "ghost", size: "sm" })) %>
+
+<article class="page">
+  <%= legal_page("terms.fr-CA.md") %>
+</article>

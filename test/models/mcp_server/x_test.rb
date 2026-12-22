@@ -24,7 +24,7 @@ class McpServer::XTest < ActiveSupport::TestCase
     "consumer_secret" => "kAcSOqF21Fu85e7zjz7ZN2U4ZRhfV3WpwPAoE3Z7kBw", # gitleaks:allow
     "access_token" => "370773112-GmHxMAgYyLbNEtIKZeRNFsMKPR9EyMZeS9weJAEb", # gitleaks:allow
     "access_secret" => "LswwdoUaIvS8ltyTt5jkRh4J50vUPVVHtR2YPi5kE", # gitleaks:allow
-    "nonce" => "kYjzVBB8Y0ZFabxSWbWovY3uYSQ2pTgmZeNu2VS4cg" # gitleaks:allow
+    "nonce" => "kYjzVBB8Y0ZFabxSWbWovY3uYSQ2pTgmZeNu2VS4cg"
   }.freeze
 
   test "the signature and Authorization header match X's published example" do
@@ -33,7 +33,7 @@ class McpServer::XTest < ActiveSupport::TestCase
     header = McpServer::X.authorization(:post, "https://api.x.com/1.1/statuses/update.json", EXAMPLE, params,
       nonce: EXAMPLE["nonce"], timestamp: 1318622958)
 
-    expected = { "oauth_consumer_key" => EXAMPLE["consumer_key"], "oauth_nonce" => EXAMPLE["nonce"], "oauth_signature" => "Ls93hJiZbQ3akF3HF3x1Bz8%2FzU4%3D",
+    expected = { "oauth_consumer_key" => EXAMPLE["consumer_key"], "oauth_nonce" => EXAMPLE["nonce"], "oauth_signature" => "Ls93hJiZbQ3akF3HF3x1Bz8%2FzU4%3D", # gitleaks:allow
       "oauth_signature_method" => "HMAC-SHA1", "oauth_timestamp" => "1318622958", "oauth_token" => EXAMPLE["access_token"], "oauth_version" => "1.0" }
     assert_equal "OAuth " + expected.map { |name, value| %(#{name}="#{value}") }.join(", "), header
   end
@@ -47,7 +47,7 @@ class McpServer::XTest < ActiveSupport::TestCase
     assert_not tools.key?("delete_post")
 
     conversation = @agent.conversation
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       post = receive(conversation, "mcp__x__create_post", { "text" => "Tuesday." }, "c1")
       assert post.awaiting_person?, "a post shows its approval card"
       assert_empty post.always_choices, "and offers no Always"
@@ -110,6 +110,34 @@ class McpServer::XTest < ActiveSupport::TestCase
     assert_no_match Regexp.union(KEYS.values), log.string
   ensure
     Rails.logger.stop_broadcasting_to(capture) if capture
+  end
+
+  test "an invalid JSON token reports its error class without quoting the token and fails validation" do
+    bad = @agent.user.mcp_servers.build(name: "x_bad", url: API, token: "not-json-secret-key-999")
+    report = assert_error_reported(RuntimeError) { assert_not bad.valid? }
+
+    assert_match "needs X’s four values", bad.errors.full_messages.to_sentence
+    assert report.handled
+    assert_includes report.error.message, "JSON::ParserError"
+    assert_not_includes report.inspect, "secret-key-999"
+  end
+
+  test "an unexpected JSON.parse failure propagates instead of failing X token validation" do
+    server = @agent.user.mcp_servers.build(name: "x_bug", url: API, token: "trigger-bug")
+    singleton = JSON.singleton_class
+    singleton.alias_method :original_parse_for_test, :parse
+    original = singleton.instance_method(:original_parse_for_test)
+    singleton.define_method(:parse) do |source, **opts|
+      raise NoMethodError, "unexpected parse failure" if source == "trigger-bug"
+      original.bind_call(self, source, **opts)
+    end
+
+    assert_raises(NoMethodError) { server.valid? }
+  ensure
+    if singleton.method_defined?(:original_parse_for_test)
+      singleton.alias_method :parse, :original_parse_for_test
+      singleton.remove_method :original_parse_for_test
+    end
   end
 
   private

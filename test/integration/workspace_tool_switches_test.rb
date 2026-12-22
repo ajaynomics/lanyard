@@ -57,20 +57,6 @@ class WorkspaceToolSwitchesTest < ActionDispatch::IntegrationTest
     assert receive(@agents.first, "send_email", EMAIL, "unlocked").running?
   end
 
-  test "install lists apply to every workspace even when workspace and agent switches are unset" do
-    with_setting(:app, :disabled_tools, %w[ current_time list_documents ]) do
-      with_setting(:app, :asks_every, %w[ send_text send_email ]) do
-        [ @agents.first, @other ].each do |agent|
-          assert_tool_off agent, "current_time", true
-          assert_tool_off agent, "list_documents", true
-          grant = grant_email(agent)
-          assert receive(agent, "send_email", EMAIL, "install").awaiting_person?
-          assert_equal grant.id, agent.permissions.sole.id
-        end
-      end
-    end
-  end
-
   test "a workspace asks for Concourse replies under the Concourse send switch" do
     @workspace.update!(asks_every: [ "concourse_send" ])
     reply = Tool::ConcourseReply.new(@agents.first.conversation.invocations.build(tool_name: "concourse_reply"))
@@ -128,39 +114,6 @@ class WorkspaceToolSwitchesTest < ActionDispatch::IntegrationTest
     assert_redirected_to agent_permissions_path(agent)
     assert_match "set for Orchard", flash[:alert]
     assert agent.reload.asks_every_email?
-  end
-
-  test "install locks workspace and agent switches without saving local copies" do
-    agent = @agents.first
-    with_setting(:app, :disabled_tools, [ "send_email" ]) do
-      with_setting(:app, :asks_every, [ "send_email" ]) do
-        get workspace_path(@workspace)
-        assert_select "#workspace_disabled_send_email[checked][disabled]"
-        assert_select "#workspace_asks_every_send_email[checked][disabled]"
-        assert_select "#tool_switches .ui-row__note", text: "Set for this install", count: 2
-
-        patch switch_path, params: { tool: "send_email", setting: "disabled_tools", on: "0" }
-        assert_redirected_to workspace_path(@workspace)
-        assert_match "set for this install", flash[:alert]
-        assert_empty @workspace.reload.disabled_tools
-
-        patch agent_tool_path(agent, "send_email"), params: { on: "1" }
-        assert_match "set for this install", flash[:alert]
-        patch agent_tool_path(agent, "send_email"), params: { on: "0" }
-        assert_match "set for this install", flash[:alert]
-        assert_empty agent.reload.disabled_tools
-        patch agent_path(agent), params: { agent: { asks_every_email: "0" } }
-        assert_match "set for this install", flash[:alert]
-        assert_not agent.reload.asks_every_email?
-      end
-    end
-
-    get agent_tools_path(agent)
-    assert_select "#tool_send_email[checked]:not([disabled])"
-    patch agent_tool_path(agent, "send_email"), params: { on: "0" }
-    assert_equal [ "send_email" ], agent.reload.disabled_tools
-    assert_tool_off agent, "send_email", true
-    assert_tool_off @agents.last, "send_email", false
   end
 
   private

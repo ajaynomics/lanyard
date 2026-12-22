@@ -60,6 +60,62 @@ class PassboltEntryIdTest < ActiveSupport::TestCase
     assert_nil Rails.cache.read(key)
   end
 
+  test "a failed https sign_in_by_name with a cached id reports once" do
+    Rails.cache.write(key, "stale-id")
+    Rails.application.config.x.passbolt[:url] = "https://vault.example.test"
+    original_exchange = DurableAssistants::Passbolt::Native.method(:exchange)
+    DurableAssistants::Passbolt::Native.define_singleton_method(:exchange) { |_| raise Fiddle::DLError.new("vault-canary") }
+
+    reports = capture_error_reports(DurableAssistants::Passbolt::Error) do
+      assert_raises(DurableAssistants::Passbolt::Error) { DurableAssistants::Passbolt.sign_in_by_name(@agent, "Bank") }
+    end
+
+    assert_equal 1, reports.size
+    assert_equal({ operation: "list", error_class: "Fiddle::DLError" }, reports.sole.context.except(:rails, :job))
+    assert_nil Rails.cache.read(key)
+  ensure
+    DurableAssistants::Passbolt::Native.define_singleton_method(:exchange, original_exchange)
+    DurableAssistants::Passbolt::Native.private_class_method(:exchange)
+  end
+
+  test "a stale cached id that recovers on https sign_in_by_name reports nothing" do
+    Rails.cache.write(key, "gone-id")
+    Rails.application.config.x.passbolt[:url] = "https://vault.example.test"
+    original_exchange = DurableAssistants::Passbolt::Native.method(:exchange)
+    answers = @passbolt_answers
+    DurableAssistants::Passbolt::Native.define_singleton_method(:exchange) do |input|
+      request = JSON.parse(input)
+      raise Fiddle::DLError.new("stale-id") if request["operation"] == "read" && request["id"] == "gone-id"
+      answers.fetch(request["operation"])
+    end
+
+    entry = nil
+    assert_no_error_reported do
+      entry = DurableAssistants::Passbolt.sign_in_by_name(@agent, "Bank")
+    end
+
+    assert_equal PASSWORD, entry.password
+    assert_equal "7f0c", Rails.cache.read(key)
+  ensure
+    DurableAssistants::Passbolt::Native.define_singleton_method(:exchange, original_exchange)
+    DurableAssistants::Passbolt::Native.private_class_method(:exchange)
+  end
+
+  test "a direct https sign_in failure reports by default" do
+    Rails.application.config.x.passbolt[:url] = "https://vault.example.test"
+    original_exchange = DurableAssistants::Passbolt::Native.method(:exchange)
+    DurableAssistants::Passbolt::Native.define_singleton_method(:exchange) { |_| raise Fiddle::DLError.new("vault-canary") }
+
+    report = assert_error_reported(DurableAssistants::Passbolt::Error) do
+      assert_raises(DurableAssistants::Passbolt::Error) { DurableAssistants::Passbolt.sign_in(@agent, "7f0c") }
+    end
+
+    assert_equal({ operation: "read", error_class: "Fiddle::DLError" }, report.context.except(:rails, :job))
+  ensure
+    DurableAssistants::Passbolt::Native.define_singleton_method(:exchange, original_exchange)
+    DurableAssistants::Passbolt::Native.private_class_method(:exchange)
+  end
+
   private
     def key = [ "vault-entry-id", "Agent", @agent.id, "bank" ]
 

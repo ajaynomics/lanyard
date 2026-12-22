@@ -1,3 +1,5 @@
 <% content_for :title, "Link expired" %>
 <h1>Link expired</h1>
-<p>This link has expired. Text <%= @connect&.agent&.name || "your assistant" %> for a new one.</p>
+<%# Text her only where she texts (Agent#texts?); else ask her, by email or here. -%>
+<% agent = @connect&.agent %>
+<p>This link has expired. <%= agent&.texts? ? "Text" : "Ask" %> <%= agent&.name || "your assistant" %> for a new one.</p>

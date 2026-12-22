@@ -7,6 +7,11 @@ class Message < ApplicationRecord
   include PromptCache
 
   SHOWN = %w[ user assistant toolResult summary ].freeze
+  # The agent's checklist (agent/steps.mjs): its calls show only in the live view, as the checklist.
+  STEPS_TOOL = "update_steps".freeze
+  # The masked code text (ApprovalPhoneCodeJob) is the agent's to read, so it knows a code went;
+  # the person has the code itself, so no view shows it.
+  AGENTS_ONLY = "sent-text:approval-code:".freeze
   # How the sidecar writes a reply's tool call into its words (entryView).
   TOOL_MARKER = /\[tool: [\w-]+\]/
 
@@ -20,7 +25,7 @@ class Message < ApplicationRecord
   # Other files the person sent with it (Conversation::Attachments), in their original names.
   has_many_attached :files
 
-  scope :shown, -> { where(role: SHOWN).order(:entry_id, :id) }
+  scope :shown, -> { where(role: SHOWN).where("messages.request_id IS NULL OR messages.request_id NOT LIKE ?", "#{AGENTS_ONLY}%").order(:entry_id, :id) }
   # A peer's message over Concourse (Conversation.received). Marked when saved,
   # so it is still found once its words are encrypted; a row from before the
   # mark is read from its words.
@@ -57,18 +62,29 @@ class Message < ApplicationRecord
   # A helper the agent started in the background works from the call's result, before it first reports.
   after_create_commit :helper_started, if: -> { role == "toolResult" && tool_name == "subagent" && !error }
   after_create_commit :broadcast_appended, if: :shown?
+  after_create_commit :refresh_admin_views, if: :shown?
   # The lists' rows show the newest words (Conversation.with_preview), wherever the thread is open or not.
   after_create_commit -> { conversation.heard(self) }, if: -> { role.in?(%w[ user assistant ]) && content.to_s.gsub(TOOL_MARKER, "").strip.present? }
 
+  # The message a summary shows above, given the shown messages before it in order: the person's message that starts
+  # the finished turn it was recorded after. The sidecar records a summary once the reply it was made during is done,
+  # so by entry it comes after that reply, and drawn there the thread would end on it. Nil when the turn before it isn't
+  # finished (its last reply called a tool), so the summary stays where it was recorded.
+  def self.summary_anchor_in(earlier)
+    turn = earlier.reject { it.role == "toolResult" }
+    reply = turn.last
+    turn.reverse_each.find { it.role == "user" } if reply&.role == "assistant" && reply.tool_calls.blank?
+  end
+
   # Markdown as the words it shows, on one line: a reply's opening for a notice.
   def self.plain_text(markdown)
-    Nokogiri::HTML5.fragment(Commonmarker.to_html(markdown.to_s)).text.squish
+    Nokogiri::HTML5.fragment(Markdown.to_html(markdown.to_s)).text.squish
   end
 
   # Markdown as a text: the words it shows, a line for each paragraph, list
   # item and break, a list's numbers and bullets ("- ") kept, the markup gone.
   def self.text_body(markdown)
-    html = Nokogiri::HTML5.fragment(Commonmarker.to_html(markdown.to_s))
+    html = Nokogiri::HTML5.fragment(Markdown.to_html(markdown.to_s))
     html.css("ol").each do |list|
       start = (list["start"] || 1).to_i
       list.css("> li").each_with_index { |item, index| item.prepend_child(Nokogiri::XML::Text.new("#{start + index}. ", html.document)) }
@@ -82,11 +98,12 @@ class Message < ApplicationRecord
   # A summary takes the thread's date with what it summarizes: the next message tells it again.
   after_create -> { conversation.update!(dated_on: nil) }, if: -> { role == "summary" }
 
-  # The thread's date (Conversation#date_note) is the model's alone: no view, copy or edit shows it.
+  # The thread's date (Conversation#date_note), a typed message's time
+  # (Conversation.typed_at) and the time now (Conversation.now_at) are the model's alone: no view, copy or edit shows them.
   def content = self.class.without_notices(super)
-  def self.without_notices(text) = text&.delete_suffix(Computer::OLDER_IMAGE_NOTICE)&.sub(Conversation::DATE_NOTE, "")&.sub(WORKFLOWS_CANCELLED, "")&.sub(HELPERS_CANCELLED, "")
+  def self.without_notices(text) = text&.delete_suffix(Computer::OLDER_IMAGE_NOTICE)&.sub(Conversation::DATE_NOTE, "")&.sub(Conversation::TYPED_AT, "")&.sub(Conversation::NOW_AT, "")&.sub(WORKFLOWS_CANCELLED, "")&.sub(HELPERS_CANCELLED, "")
 
-  def shown? = SHOWN.include?(role)
+  def shown? = SHOWN.include?(role) && !request_id.to_s.start_with?(AGENTS_ONLY)
   def from_person? = role == "user" && (spoken? ? author_id.present? : !incoming)
 
   # Who said an entry's message, as Rails' copy keeps it.
@@ -129,14 +146,19 @@ class Message < ApplicationRecord
     # A peer agent, a helper and Campfire's bots (agents among them) write Markdown; an email or a text is plain words.
     def markdown? = channel.in?(%w[ Concourse Campfire Helper Workflow ])
   end
-  CHANNELS = { "Concourse mail" => "Concourse", "Email" => "Email", "Text" => "Text", "Campfire" => "Campfire", "Telegram" => "Telegram", "Routine" => "Routine", "Task alarm" => "Task alarm", "Phone call" => "Phone call", "Helper" => "Helper", "Workflow" => "Workflow", "Approval" => "Approval", "Question" => "Question", Workspace::AgentSetup::HANDOFF_CHANNEL => "Manager" }.freeze
+  CHANNELS = { "Concourse mail" => "Concourse", "Email" => "Email", "Text" => "Text", "Campfire" => "Campfire", "Telegram" => "Telegram", "Routine" => "Routine", "Task alarm" => "Task alarm", "Phone call" => "Phone call", "Helper" => "Helper", "Workflow" => "Workflow", "Approval" => "Approval", "Question" => "Question", "Page" => "Page", Workspace::AgentSetup::HANDOFF_CHANNEL => "Manager" }.freeze
   # A routine, which the person set up, comes in trusted; so does her own mail, verified as hers, which says so (ReceivedMail::OWNERS_OWN).
   RECEIVED_TRUSTED = /\A\[(Routine|Email) from ([^\n]+?)\. [^\n]*\]\n\n(.*)\z/m
   RECEIVED_UNTRUSTED = /\A\[(#{CHANNELS.keys.map { Regexp.escape(it) }.join("|")}) from ([^\n]+)\.#{Regexp.escape(Conversation::UNTRUSTED)} [^\n]*\]\n\n(.*)\z/m
 
+  # A text the app sent for the agent (Conversation#record_sent_text): its own, under its name, by its request id alone.
+  SENT_TEXT = /\A\[Text you sent to [^\n]+\]\n\n(.*)\z/m
+
   def incoming
     return unless role == "user" && !(spoken? && author_id)
-    if (match = content.to_s.match(RECEIVED_UNTRUSTED))
+    if request_id.to_s.start_with?("sent-text:") && (match = content.to_s.match(SENT_TEXT))
+      Incoming.new(sender: sender.presence || conversation.agent.name, channel: "Text", body: match[1], trusted: true)
+    elsif (match = content.to_s.match(RECEIVED_UNTRUSTED))
       via, from, body = match.captures
       Incoming.new(sender: sender_of(via, from), channel: CHANNELS[via], body: body, trusted: false)
     elsif (match = content.to_s.match(RECEIVED_TRUSTED)) && !match[0].include?(Conversation::UNTRUSTED) &&
@@ -144,6 +166,24 @@ class Message < ApplicationRecord
       via, from, body = match.captures
       Incoming.new(sender: sender_of(via, from), channel: CHANNELS[via], body: body, trusted: true)
     end
+  end
+
+  # Reports on the Approval channel, in a self-serve owner's words (%s is the
+  # agent's name), keyed by what each is about (SignInLinkReportJob, Invocation,
+  # DispatchReportJob, AnswerBackReportJob, AnswerHeldBackJob, McpServerRefreshJob).
+  OWNER_REPORTS = {
+    /\Athe sign-in link you asked for\z/ => "%s’s sign-in link",
+    /\Athe card you stopped waiting on\z/ => "%s stopped waiting",
+    /\Aa message you sent earlier\z/ => "%s’s earlier message",
+    /\Ayour answer texted back\z/ => "%s’s reply by text",
+    /\Ayour answer held back\z/ => "%s’s reply not sent",
+    /\Athe connect link you sent\z/ => "%s’s connection link"
+  }.freeze
+
+  # The chip a self-serve owner reads for one of those reports, or nil.
+  def owner_report(name)
+    via, from = content.to_s.match(RECEIVED_UNTRUSTED)&.captures
+    OWNER_REPORTS.find { |pattern, _| pattern.match?(from.to_s) }&.last&.then { format(it, name) } if via == "Approval"
   end
 
   # The agent's replies that made the call with this id.
@@ -193,8 +233,15 @@ class Message < ApplicationRecord
   end
 
 
-  # A finished reply, not one that called tools whose results come after it.
-  def answer? = role == "assistant" && tool_calls.empty?
+  # A finished reply, not one that called tools whose results come after it, nor an error said in her place.
+  def answer? = role == "assistant" && tool_calls.empty? && !error
+
+  # Her answer said to its end, as the sidecar marks it (agent/runtime.mjs entryView). One with no mark may have been
+  # stopped or cut off, or was saved before there were marks, so it counts as unfinished; so does one with no words.
+  def finished_answer? = ended_properly? && content.present?
+
+  # The same, words or none: a routine with nothing to say ends with none.
+  def ended_properly? = answer? && usage.to_h["finished"] == true
 
   # The ledger row behind a tool result, when the tool was one of the agent's.
   def invocation
@@ -216,6 +263,11 @@ class Message < ApplicationRecord
 
     def skill_match = (@skill_match ||= [ said.match(SKILL_BLOCK) ]).first
 
+    # An admin with its thread open (Agent::AdminView.lasting) sees it grow.
+    def refresh_admin_views
+      broadcast_refresh_to conversation, :admin if Agent::AdminView.lasting.exists?(agent_id: conversation.agent_id) # tenancy-ok: one agent's openings
+    end
+
     def broadcast_appended
       # A tool result shows in its call's place: a ledger row shows its own, and
       # a sidecar tool's (a computer's bash, a code mode script) fills in its
@@ -226,7 +278,11 @@ class Message < ApplicationRecord
         return
       end
 
-      broadcast_append_to conversation, target: "messages", partial: "messages/message", locals: { message: self }
+      if (anchor = summary_anchor)
+        broadcast_before_to conversation, target: ActionView::RecordIdentifier.dom_id(anchor), partial: "messages/message", locals: { message: self }
+      else
+        broadcast_append_to conversation, target: "messages", partial: "messages/message", locals: { message: self }
+      end
       # A call reaches Rails as soon as the reply that made it commits, often
       # before the reply is pulled here, so its card may have gone out while
       # the reply was not on the page, or just after the reply was drawn
@@ -241,10 +297,18 @@ class Message < ApplicationRecord
       end
     end
 
+    # Where a summary goes in live, as Conversation::Page draws it: above the finished turn it was recorded after.
+    def summary_anchor
+      return unless role == "summary"
+      turn_start = conversation.messages.where(role: "user", entry_id: ...entry_id).maximum(:entry_id) or return
+      Message.summary_anchor_in(conversation.messages.shown.where(entry_id: turn_start...entry_id).to_a)
+    end
+
     def fill_in(call)
       # Above any frame sent before it, so a late frame cannot bring the live output back.
       Turbo::StreamsChannel.broadcast_replace_to conversation, target: Invocation.dom_target(call["id"]), attributes: { method: :morph },
-        partial: "messages/tool_call", locals: { call: call, result: self, invocations: conversation.invocations.index_by(&:call_id),
+        partial: "messages/tool_call", locals: { call: call, result: self,
+          invocations: conversation.invocations.includes(:approval, :answer, :dispatch).for_call_roots(call["id"]).index_by(&:call_id),
           seq: (Time.current.to_f * 1000).to_i }
     end
 

@@ -9,6 +9,7 @@
 namespace :routines do
   desc "Move every routine row onto its agent's own task list; a dry run that counts them unless CONFIRM=1"
   task move_to_calendar: :environment do
+    failed = 0
     Routine.includes(:agent).order(:agent_id, :id).group_by(&:agent).each do |agent, routines| # tenancy-ok: the operator moves every agent's
       if ENV["CONFIRM"] == "1"
         refused, kept = [], []
@@ -21,6 +22,7 @@ namespace :routines do
         end
         why = (refused + kept).uniq
         puts "Agent #{agent.id}: moved #{routines.size - refused.size - kept.size}, kept #{kept.size}, refused #{refused.size}#{": #{why.join("; ")}" if why.any?}"
+        failed += refused.size + kept.size
       else
         refusals = routines.filter_map(&:refusal)
         puts "Agent #{agent.id}: #{routines.size} #{"routine".pluralize(routines.size)} (#{routines.count(&:once?)} once, " \
@@ -28,5 +30,6 @@ namespace :routines do
           "#{": #{refusals.uniq.join("; ")}" if refusals.any?} (CONFIRM=1 moves them)"
       end
     end
+    abort "#{failed} #{"routine".pluralize(failed)} did not move" if failed.positive?
   end
 end

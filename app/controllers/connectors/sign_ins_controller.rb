@@ -2,7 +2,7 @@
 class Connectors::SignInsController < ApplicationController
   include ConnectorPages
 
-  before_action { @connector = find_in_workspace(:connectors, params[:connector_id]) }
+  before_action { @connector = find_active_connector(params[:connector_id]) }
 
   def create
     raise ActiveRecord::RecordNotFound if @connector.gmail_grant?
@@ -20,6 +20,6 @@ class Connectors::SignInsController < ApplicationController
         "Signed out of #{@connector}. Its tools are gone until you sign in again."
       end
     end
-    redirect_to connector_page(@connector), notice: notice
+    redirect_to connector_page(@connector), notice: notice, status: :see_other
   end
 end

@@ -29,13 +29,13 @@ module Agent::MailAccount::SentFolder
     raise Unreadable, problem_in_words(problem)
   end
 
-  # The mail has gone whatever happens here: a copy not filed fails nothing,
-  # or the agent, told it failed, would send it again. So anything at all is
-  # logged, by its kind alone, never the server's words or the message.
+  # The mail has gone, so any failure filing it in Sent only logs and reports
+  # by class alone rather than telling the agent the send failed.
   def file_in_sent(raw)
     return unless reads_sent?
     DurableAssistants::Email.file_sent(imap_mailbox, raw) or not_filed("no Sent folder")
   rescue StandardError => problem
+    Rails.error.report(RuntimeError.new("Mail account could not file sent message (#{problem.class.name})"), handled: true, context: { mail_account_id: id })
     not_filed(problem.class.name)
   end
 

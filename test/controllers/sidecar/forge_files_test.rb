@@ -1,8 +1,14 @@
 require "test_helper"
+require "async"
+require "async/queue"
+require "protocol/rack"
+require "protocol/http/body/readable"
 require_relative "../../test_helpers/agent_test_helper"
 
 class Sidecar::ForgeFilesTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
+
+  BOUND = 10
 
   setup do
     install_sidecar_settings
@@ -90,12 +96,14 @@ class Sidecar::ForgeFilesTest < ActionDispatch::IntegrationTest
       ForgeFiles::Session.start(@call, :push, bytes.bytesize, Digest::SHA256.hexdigest(bytes)) do |session|
         headers = forge_headers("push", session.id)
         [ bytes.chop, bytes + "x", "x" * bytes.bytesize ].each do |bad|
-          assert_equal 422, raw_upload(headers, Input.new(bad), bytes.bytesize)
+          assert_no_error_reported { assert_equal 422, raw_upload(headers, Input.new(bad), bytes.bytesize) }
           assert_raises(Errno::ENOENT) { session.open }
         end
         interrupted = Input.new(bytes)
         def interrupted.read(*) = raise(EOFError)
-        assert_equal 422, raw_upload(headers, interrupted, bytes.bytesize)
+        report = assert_error_reported(RuntimeError) { assert_equal 422, raw_upload(headers, interrupted, bytes.bytesize) }
+        assert report.handled
+        assert_includes report.error.message, "EOFError"
         assert_raises(Errno::ENOENT) { session.open }
         too_large = Input.new(bytes)
         assert_equal 413, raw_upload(headers, too_large, ForgeFiles::MAX_BYTES + 1)
@@ -142,6 +150,162 @@ class Sidecar::ForgeFilesTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "forge stage download and stream IO errors report before failing the transfer" do
+    io = Object.new
+    io.define_singleton_method(:read) { |*| raise Errno::EIO, "disk read failed" }
+    io.define_singleton_method(:close) { nil }
+    stream = Sidecar::ForgeFileCallbacks::Stream.new(io)
+
+    stream_report = assert_error_reported(RuntimeError) do
+      raised = assert_raises(IOError) { stream.each { |_| } }
+      assert_equal "forge_file_transfer_failed", raised.message
+      assert_nil raised.cause
+    end
+    assert_not stream_report.handled
+    assert_includes stream_report.error.message, "Errno::EIO"
+
+    bytes = "stage bytes"
+    with_binding do
+      ForgeFiles::Session.start(@call, :stage, bytes.bytesize, Digest::SHA256.hexdigest(bytes)) do |session|
+        singleton = ForgeFiles::Session.singleton_class
+        singleton.alias_method :original_find_for_test, :find
+        original = singleton.instance_method(:original_find_for_test)
+        singleton.define_method(:find) do |invocation, id, mode|
+          found = original.bind_call(self, invocation, id, mode)
+          found.define_singleton_method(:open) { raise IOError, "stage open failed" }
+          found
+        end
+
+        download_report = assert_error_reported(RuntimeError) do
+          post "/agent/files", headers: forge_headers("stage", session.id)
+          assert_response :unprocessable_content
+        end
+        assert download_report.handled
+        assert_includes download_report.error.message, "IOError"
+      ensure
+        if singleton.method_defined?(:original_find_for_test)
+          singleton.alias_method :find, :original_find_for_test
+          singleton.remove_method :original_find_for_test
+        end
+      end
+    end
+  end
+
+  test "a stalled forge upload times out under the async scheduler, reports, and exposes no file" do
+    bytes = "binary\x00".b
+    with_binding do
+      ForgeFiles::Session.start(@call, :push, bytes.bytesize, Digest::SHA256.hexdigest(bytes)) do |session|
+        entered = false
+        stalled_body = Class.new(Protocol::HTTP::Body::Readable) do
+          def initialize(on_enter) = (@on_enter, @queue = on_enter, Async::Queue.new)
+
+          def read
+            @on_enter.call
+            Async::Task.current.with_timeout(BOUND) { @queue.pop }
+          rescue Async::TimeoutError
+            raise Minitest::Assertion, "#{BOUND}s timeout waiting for stalled forge upload timeout"
+          end
+        end.new(-> { entered = true })
+        input = Protocol::Rack::Input.new(stalled_body)
+        seen_durations = []
+        report = nil
+        status = nil
+
+        Sync do
+          scheduler = Fiber.scheduler
+          scheduler.define_singleton_method(:timeout_after) do |duration, exception, message, &block|
+            seen_durations << duration
+            super(0, exception, message, &block)
+          end
+          report = assert_error_reported(RuntimeError) do
+            status = raw_upload(forge_headers("push", session.id), input, bytes.bytesize)
+          end
+        end
+
+        assert entered, "expected stalled upload body read to be entered"
+        assert_equal 422, status
+        assert_equal 1, seen_durations.size, "only the stalled read is timed"
+        assert_operator seen_durations.sole, :>, 0
+        assert_operator seen_durations.sole, :<=, Sidecar::ForgeFileCallbacks::UPLOAD_WITHIN
+        assert report.handled
+        assert_includes report.error.message, "Timeout::Error"
+        assert_raises(Errno::ENOENT) { session.open }
+      end
+    end
+  end
+
+  test "the upload's deadline bounds only its reads: a slow binding check after a whole body is not cut off, and the file is stored" do
+    bytes = "binary\x00".b
+    with_fake_monotonic_clock do |advance, now|
+      with_binding do
+        ForgeFiles::Session.start(@call, :push, bytes.bytesize, Digest::SHA256.hexdigest(bytes)) do |session|
+          seen_durations = []
+          status = nil
+          Sync do
+            scheduler = Fiber.scheduler
+            scheduler.define_singleton_method(:timeout_after) do |duration, exception, message, &block|
+              seen_durations << duration
+              expires_at = now.call + duration
+              result = super(duration, exception, message, &block)
+              raise exception, message if now.call >= expires_at
+              result
+            end
+            singleton = ForgeFiles::Binding.singleton_class
+            singleton.alias_method :original_check_for_test, :check!
+            singleton.define_method(:check!) do |invocation|
+              advance.call(Sidecar::ForgeFileCallbacks::UPLOAD_WITHIN + 10)
+              original_check_for_test(invocation)
+            end
+            assert_no_error_reported { status = raw_upload(forge_headers("push", session.id), Input.new(bytes), bytes.bytesize) }
+          ensure
+            singleton.alias_method :check!, :original_check_for_test
+            singleton.remove_method :original_check_for_test
+          end
+
+          assert_equal 204, status
+          assert_equal [ Sidecar::ForgeFileCallbacks::UPLOAD_WITHIN.to_f ] * 2, seen_durations
+          assert_equal bytes, session.open(&:read)
+        end
+      end
+    end
+  end
+
+  test "a body dripped in slowly is cut off when the upload's time is up in all, though no one read is slow" do
+    bytes = "binary\x00".b
+    with_fake_monotonic_clock do |advance, _|
+      dripped = Class.new(Input) do
+        define_method(:read) do |size = nil, buffer = nil|
+          advance.call(20.0)
+          super(1, buffer)
+        end
+      end
+      with_binding do
+        ForgeFiles::Session.start(@call, :push, bytes.bytesize, Digest::SHA256.hexdigest(bytes)) do |session|
+          input = dripped.new(bytes)
+          status = nil
+          report = Sync { assert_error_reported(RuntimeError) { status = raw_upload(forge_headers("push", session.id), input, bytes.bytesize) } }
+
+          assert_equal 422, status
+          assert_equal 3, input.reads, "cut off once the fake clock reached UPLOAD_WITHIN"
+          assert_includes report.error.message, "Timeout::Error"
+          assert_raises(Errno::ENOENT) { session.open }
+        end
+      end
+    end
+  end
+
+  test "an upload whose time is already up reads nothing and times out" do
+    bytes = "binary\x00".b
+    with_binding do
+      ForgeFiles::Session.start(@call, :push, bytes.bytesize, Digest::SHA256.hexdigest(bytes)) do |session|
+        input = Input.new(bytes)
+        assert_raises(Timeout::Error) { session.store(input, within: 0) { flunk "checked a body never read" } }
+        assert_equal 0, input.reads
+        assert_raises(Errno::ENOENT) { session.open }
+      end
+    end
+  end
+
   class Input < StringIO
     attr_reader :reads
     def initialize(bytes)
@@ -171,6 +335,22 @@ class Sidecar::ForgeFilesTest < ActionDispatch::IntegrationTest
         "CONTENT_LENGTH" => size.to_s, "rack.input" => input))
       response[2].close if response[2].respond_to?(:close)
       response[0]
+    end
+
+    def with_fake_monotonic_clock(start = 100.0)
+      clock_mutex = Mutex.new
+      now = start
+      original_clock = Process.method(:clock_gettime)
+      Process.define_singleton_method(:clock_gettime) do |clock_id, unit = :float_second|
+        if clock_id == Process::CLOCK_MONOTONIC && unit == :float_second
+          clock_mutex.synchronize { now }
+        else
+          original_clock.call(clock_id, unit)
+        end
+      end
+      yield(->(delta) { clock_mutex.synchronize { now += delta } }, -> { clock_mutex.synchronize { now } })
+    ensure
+      Process.define_singleton_method(:clock_gettime, original_clock) if original_clock
     end
 
     def with_binding(agent = @conversation.agent)

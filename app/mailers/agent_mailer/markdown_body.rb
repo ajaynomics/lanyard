@@ -2,7 +2,7 @@ class AgentMailer::MarkdownBody
   TAGS = %w[ p br strong ol ul li a table thead tbody tr th td ].freeze
 
   def self.render(text)
-    html = Commonmarker.to_html(text, options: {
+    html = Markdown.to_html(text, options: {
       render: { unsafe: false, escaped_char_spans: false },
       extension: { table: true, autolink: true, strikethrough: false, tasklist: false, header_ids: nil, shortcodes: false }
     }, plugins: {})

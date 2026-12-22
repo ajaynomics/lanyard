@@ -11,12 +11,13 @@ module DurableAssistants
   # a response body or an exception message that could repeat one.
   module Bluebubbles
     CHATS = "/api/v1/chat/query"
+    CHAT_NEW = "/api/v1/chat/new"
     MESSAGES = "/api/v1/message/query"
     CONTACTS = "/api/v1/contact"
     SEND = "/api/v1/message/text"
     ATTACHMENT = "/api/v1/attachment/%s"
     DOWNLOAD = "/api/v1/attachment/%s/download"
-    PATHS = [ CHATS, MESSAGES, CONTACTS, SEND, ATTACHMENT, DOWNLOAD ].freeze
+    PATHS = [ CHATS, CHAT_NEW, MESSAGES, CONTACTS, SEND, ATTACHMENT, DOWNLOAD ].freeze
     # An attachment's GUID as Messages makes it: a UUID, after "at_<n>_" for
     # one sent from the Mac. Only such a GUID goes into a path, never a file's.
     ATTACHMENT_GUID = /\A(at_\d+_)?\h{8}-\h{4}-\h{4}-\h{4}-\h{12}\z/
@@ -33,6 +34,7 @@ module DurableAssistants
     class Unknown < Error; end
     # A send Messages refused before anything went: the chat couldn't be found.
     class NotSent < Error; end
+    class PrivateApiOff < NotSent; end
 
     # AppleScript's errors from finding the chat, which come before Messages
     # sends anything. BlueBubbles 1.9.9 (server/api/apple/actions.ts) tries the
@@ -96,7 +98,7 @@ module DurableAssistants
     def self.attachment_file(guid)
       uri = url(DOWNLOAD, guid: guid)
       file = Tempfile.new("bluebubbles", binmode: true)
-      Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: TIMEOUT, read_timeout: FILE_TIMEOUT) do |http|
+      Net::HTTP.start(uri.host, uri.port, nil, use_ssl: uri.scheme == "https", open_timeout: TIMEOUT, read_timeout: FILE_TIMEOUT) do |http|
         http.request(Net::HTTP::Get.new(uri)) do |response|
           raise Error, "BlueBubbles answered HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
           response.read_body { file.write(it) }
@@ -118,6 +120,16 @@ module DurableAssistants
       raise Unknown, "BlueBubbles didn't confirm the message" unless message.is_a?(Hash) && message["guid"].present?
       raise Error, "iMessage refused it (error #{message["error"]})" if message["error"].to_i.nonzero?
       { guid: message["guid"], delivered: message["isDelivered"] == true }
+    end
+
+    # Start a 1:1 chat via AppleScript without Private API (chatInterface.ts:220-333).
+    def self.create_chat(handle, text, service: "iMessage")
+      raise ArgumentError, "unsupported service #{service}" unless %w[ iMessage SMS ].include?(service)
+      data = request(CHAT_NEW, { addresses: [ handle ], message: text, method: "apple-script", service: service, tempGuid: "agent-#{SecureRandom.uuid}" }, sending: true)["data"]
+      msg = Array(data.is_a?(Hash) ? data["messages"] : nil).first
+      raise Unknown, "BlueBubbles didn't confirm the message" unless msg.is_a?(Hash) && msg["guid"].present?
+      raise Error, "iMessage refused it (error #{msg["error"]})" if msg["error"].to_i.nonzero?
+      { chat_guid: data["guid"].presence, guid: msg["guid"], delivered: msg["isDelivered"] == true }
     end
 
     # The chat's name and people as last listed, for the person approving a
@@ -192,14 +204,20 @@ module DurableAssistants
     private_class_method :url
 
     def self.request(path, body = nil, sending: false, guid: nil)
-      raise ArgumentError, "only a send may send" if (path == SEND) != sending
+      raise ArgumentError, "only a send may send" if [ SEND, CHAT_NEW ].include?(path) != sending
       uri = url(path, guid: guid)
       http = body ? Net::HTTP::Post.new(uri, "Content-Type" => "application/json") : Net::HTTP::Get.new(uri)
       http.body = body.to_json if body
       timeout = sending ? SEND_TIMEOUT : TIMEOUT
-      response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: TIMEOUT, read_timeout: timeout) { it.request(http) }
-      answer = JSON.parse(response.body) rescue nil
+      response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: uri.scheme == "https", open_timeout: TIMEOUT, read_timeout: timeout) { it.request(http) }
+      answer = begin
+        JSON.parse(response.body.to_s)
+      rescue JSON::ParserError
+        Rails.error.report(JSON::ParserError.new("BlueBubbles response is not valid JSON"), handled: true)
+        nil
+      end
       return answer if response.is_a?(Net::HTTPSuccess) && answer.is_a?(Hash)
+      raise PrivateApiOff, "BlueBubbles Private API is not enabled or connected on this Mac" if sending && answer.is_a?(Hash) && [ answer.dig("error", "message"), answer["message"] ].any? { it.is_a?(String) && it.match?(/private api/i) }
       raise NotSent, unsent(answer) if sending && unsent(answer)
       # A refused send may still have gone: BlueBubbles answers 500 when it
       # sent but didn't see the message land.

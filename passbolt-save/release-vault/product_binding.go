@@ -7,6 +7,11 @@ import (
 	"unsafe"
 )
 
+type productRequest struct {
+	productVault
+	productCall
+}
+
 //export ProductVaultRead
 func ProductVaultRead(input *C.char, size C.int, output *C.char, capacity C.int) (written C.int) {
 	if input == nil || size <= 0 || size > productLimit || output == nil || capacity != productLimit {
@@ -20,10 +25,7 @@ func ProductVaultRead(input *C.char, size C.int, output *C.char, capacity C.int)
 			written = -1
 		}
 	}()
-	var request struct {
-		productVault
-		productCall
-	}
+	var request productRequest
 	if err := json.Unmarshal(in, &request); err != nil {
 		return -1
 	}

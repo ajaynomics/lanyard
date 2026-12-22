@@ -77,7 +77,8 @@ module ConversationsHelper
   end
 
   def preview_of(text, empty: nil)
-    text = text.to_s.sub(Message::DOCUMENT_CHANGES, "")
+    # A text the app sent, without the note before it: a row has no request id to read it by (Message#incoming).
+    text = text.to_s.sub(Message::DOCUMENT_CHANGES, "").then { it[Message::SENT_TEXT, 1] || it }
     if (incoming = Message.new(role: "user", content: text).incoming)
       text = incoming.trusted ? incoming.body : [ incoming.sender, incoming.body ].compact.join(": ")
     elsif (skill = text.match(Message::SKILL_BLOCK))

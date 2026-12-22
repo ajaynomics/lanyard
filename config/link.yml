@@ -8,4 +8,4 @@
 shared:
   client_id: <%= Rails.app.creds.option(:link, :client_id).to_json %>
   client_name: <%= Rails.app.creds.option(:link, :client_name).to_json %>
-  test_mode: <%= Rails.app.creds.option(:link, :test_mode).to_s == "true" %>
+  test_mode: <%= DurableAssistants.bool_setting("LINK__TEST_MODE", Rails.app.creds.option(:link, :test_mode)) %>

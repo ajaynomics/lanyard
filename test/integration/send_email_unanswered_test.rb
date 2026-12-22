@@ -1,5 +1,6 @@
 require "test_helper"
 require "net/imap"
+require "socket"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/email_test_helper"
 require_relative "../test_helpers/passbolt_test_helper"
@@ -28,12 +29,14 @@ class SendEmailUnansweredTest < ActiveSupport::TestCase
   class HangingServer
     cattr_accessor :taken, default: []
     cattr_accessor :on_take
+    # What the open connection raises once the message is on its way.
+    cattr_accessor :problem, default: Net::ReadTimeout
     def initialize(*) = nil
 
     def deliver!(mail)
       on_take&.call(mail)
       taken << mail
-      raise Net::ReadTimeout
+      raise problem
     end
   end
 
@@ -66,7 +69,7 @@ class SendEmailUnansweredTest < ActiveSupport::TestCase
     install_sidecar_settings
     install_email_settings
     install_fake_passbolt(name: "Agent mailbox", uri: SMTP)
-    HangingServer.taken, HangingServer.on_take = [], nil
+    HangingServer.taken, HangingServer.on_take, HangingServer.problem = [], nil, Net::ReadTimeout
     ActionMailer::Base.add_delivery_method :hanging, HangingServer
     AgentMailer.delivery_method = :hanging
     @opened = opened = []
@@ -192,8 +195,33 @@ class SendEmailUnansweredTest < ActiveSupport::TestCase
   # Its mailbox's server takes the connection and never answers: the look
   # in Sent gives up within its time limits, as "couldn't ask", so the call
   # still ends, unknown, and the background check asks again. Never "not
-  # sent": silence says nothing about the mail.
-  HungImapTestHelper::STOPS.each do |stop|
+  # sent": silence says nothing about the mail. The before_tls open timeout is
+  # driven through a faked Socket.tcp ETIMEDOUT with no sleeps (#764).
+  test "its mailbox's server takes the connection and never answers (before_tls): the call gives up at its limits, couldn't ask, never not sent" do
+    Net::IMAP.define_singleton_method(:new, @original_new)
+    original_tcp = Socket.method(:tcp)
+    timeouts = []
+    Socket.define_singleton_method(:tcp) do |host, port, *rest, **options|
+      if host == IMAP
+        timeouts << options[:connect_timeout]
+        raise Errno::ETIMEDOUT
+      end
+      original_tcp.call(host, port, *rest, **options)
+    end
+
+    outcome = run_call("c1", MAIL)
+    failed = assert_raises(Dispatch::LookupFailed) { Tool::SendEmail.find_dispatched(@conversation.invocations.find_by!(call_id: "c1").dispatch) }
+
+    assert_equal [ DurableAssistants::Email::OPEN_TIMEOUT, DurableAssistants::Email::OPEN_TIMEOUT ], timeouts
+    assert_match(/\ACould not reach #{IMAP} on port \d+ \(OpenTimeout\)\.\z/, failed.message)
+    assert_equal [ "alice@example.com" ], outcome[:result][:unknown]
+    assert_match(/Don't send it again: it is being checked/, outcome[:result][:note])
+    assert_equal "checking", dispatch("c1")[:state]
+  ensure
+    Socket.define_singleton_method(:tcp, original_tcp) if original_tcp
+  end
+
+  (HungImapTestHelper::STOPS - [ :before_tls ]).each do |stop|
     test "its mailbox's server takes the connection and never answers (#{stop}): the call gives up at its limits, couldn't ask, never not sent" do
       outcome, failed = against_hung_imap(IMAP, stop, original_new: @original_new) do |server|
         @account.update!(imap_port: server.port)
@@ -205,6 +233,25 @@ class SendEmailUnansweredTest < ActiveSupport::TestCase
       assert_equal [ "alice@example.com" ], outcome[:result][:unknown]
       assert_match(/Don't send it again: it is being checked/, outcome[:result][:note])
       assert_equal "checking", dispatch("c1")[:state]
+    end
+  end
+
+  # A connection that times out in the kernel (ETIMEDOUT) or whose TLS breaks
+  # after the message was on its way may have delivered it, as a read timeout may.
+  { "timed out" => Errno::ETIMEDOUT, "broken TLS" => OpenSSL::SSL::SSLError }.each do |what, problem|
+    test "the open connection fails (#{what}) after the server took the message: it is looked for, and the agent's retry sends nothing" do
+      HangingServer.problem = problem
+      outcome = run_call("c1", MAIL)
+
+      taken = HangingServer.taken.sole
+      assert_not outcome[:isError], outcome.inspect
+      assert_equal({ sent: [ "alice@example.com" ], messageId: taken.message_id }, outcome[:result], "sent, not failed")
+      assert_equal [ "sent", taken.message_id ], dispatch("c1").values_at(:state, :provider_id)
+
+      retry_outcome = run_call("c2", MAIL)
+      assert retry_outcome[:isError]
+      assert_match(/so it wasn't sent again/, retry_outcome[:result][:error])
+      assert_equal 1, HangingServer.taken.size, "sent once"
     end
   end
 

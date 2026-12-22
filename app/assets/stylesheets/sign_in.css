@@ -4,10 +4,15 @@
    and ink with a green way in, light only. Loaded only here, on the prices and on Privacy, so it costs an agent's thread nothing
    (FirstLoadBudgetTest). The paperwork's faces, self-hosted from app/assets/fonts with their OFL texts, download only
    where these pages use them. */
-@font-face { font-family: "Redaction"; src: url("redaction-bold.woff2") format("woff2"); font-weight: 700; font-display: swap; }
-@font-face { font-family: "Atkinson Hyperlegible Next"; src: url("atkinson-hyperlegible-next-var.woff2") format("woff2"); font-weight: 200 800; font-display: swap; }
 
 @layer app {
+  .sign-in {
+    display: grid; justify-items: center; gap: 1rem; text-align: center;
+    max-width: 22rem; margin: 18vh auto 0; padding: 0 1rem;
+    & form, & .button { width: 100%; }
+  }
+  .sign-in__mark { border-radius: var(--radius-lg); }
+
   :root:not(.paperwork) body:has(.sign-in--door) { background: oklch(0.2 0.02 255); color: oklch(0.97 0 0); }
   .sign-in--door {
     & h1 { font-size: var(--text-3xl, 2rem); }

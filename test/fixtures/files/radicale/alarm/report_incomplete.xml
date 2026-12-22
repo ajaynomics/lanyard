@@ -1,0 +1,32 @@
+<?xml version='1.0' encoding='utf-8'?>
+<multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><response><href>/agent-avery/tasks/statusless.ics</href><propstat><prop><getetag>"dc4c114aa7014ee7a9027f4f6ac97b2df0bafeae9e7a0258fbdb3376315c38af"</getetag><C:calendar-data>BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//durable-assistants//EN
+BEGIN:VTODO
+DTSTAMP:20261211T230146Z
+DUE:20261119T193000Z
+SUMMARY:No status
+UID:statusless@example.test
+BEGIN:VALARM
+ACTION:DISPLAY
+DESCRIPTION:No status
+TRIGGER;RELATED=END:-PT15M
+END:VALARM
+END:VTODO
+END:VCALENDAR
+</C:calendar-data></prop><status>HTTP/1.1 200 OK</status></propstat></response><response><href>/agent-avery/tasks/undated.ics</href><propstat><prop><getetag>"ccdf2533a9cf86859c61255ba8276e1461174812862b16d980ce830a0d03320b"</getetag><C:calendar-data>BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//durable-assistants//EN
+BEGIN:VTODO
+CREATED:20260501T120000Z
+DTSTAMP:20261211T230146Z
+SUMMARY:No due date
+UID:undated@example.test
+BEGIN:VALARM
+ACTION:DISPLAY
+DESCRIPTION:No due date
+TRIGGER;VALUE=DATE-TIME:20261119T191500Z
+END:VALARM
+END:VTODO
+END:VCALENDAR
+</C:calendar-data></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>

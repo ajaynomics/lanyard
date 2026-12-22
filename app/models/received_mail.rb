@@ -37,20 +37,29 @@ class ReceivedMail
   def deliver_to(agent, addressed = [], named: false)
     routed_from, agent = agent, (named && !texter ? agent : routed(agent))
     request_id = "email:#{agent.id}:#{message_id}"
-    # A retry may follow a crash after preparing or handing off the message.
-    # Reuse the same envelope, without applying its calendar answer twice.
-    if gmail? && (previous = agent.conversation.submissions.find_by(request_id: request_id))
-      return previous.deliver_incoming unless previous.acknowledged_at
-      return
-    end
+    # Already received (from another box, folder, or retry): the sweep (ConversationRecoveryJob) sends
+    # one never taken and acknowledges one taken, so it is never sent or answered twice.
+    return if agent.conversation.submissions.exists?(request_id: request_id)
     agent.conversation.receive(text(addressed, files.listing(agent, request_id), routed_from: (routed_from unless routed_from == agent),
         blind: blind_copy_to([ routed_from, *addressed ]), answered: answered(agent)),
       **(texter ? as_text(agent) : as_email(agent)), **urgency(agent), sent_at: mail.date&.to_time, request_id: request_id,
       answer_back: answer_back(agent), owners_own: owners_authenticated?(agent))
-  rescue DurableAssistants::PiDurable::Client::Error, Conversation::Mismatch, Conversation::ImagesRefused, Conversation::Submission::Refused => problem
+  rescue Conversation::Submission::Conflict => conflict
+    # The sidecar holds this request id with other words: it may well have the mail
+    # already, from before Rails kept its send (Lanyard, GlitchTip 2544). Never
+    # delivered, so never marked so: reported, and raised for its caller to fail.
+    # Its send is given up at once, as the sweep would, telling its sender nothing.
+    agent.conversation.submissions.find_by(request_id: request_id)&.conflicted
+    Rails.error.report(conflict, handled: false, severity: :error, context: { agent_id: agent.id })
+    raise
+  rescue DurableAssistants::PiDurable::Client::Error, Conversation::Mismatch, Conversation::ImagesRefused,
+      Conversation::Submission::TooLarge => problem
     raise if gmail?
     # One agent that cannot take it now must not hold up the rest.
     Rails.logger.warn("Email not delivered to agent #{agent.id}: #{problem.class.name}")
+    # A transient sidecar error after the submission is saved belongs to the sweep (ConversationRecoveryJob).
+    return if problem.is_a?(DurableAssistants::PiDurable::Client::Error) && agent.conversation.submissions.exists?(request_id: request_id)
+    Rails.error.report(problem, handled: true, severity: :error, context: { agent_id: agent.id })
   end
 
   private
@@ -73,14 +82,25 @@ class ReceivedMail
       (Array(mail.to) + Array(mail.cc)).map(&:downcase).excluding(own).any? { it.split("@", 2).last.in?(domains) }
     end
 
+    CALENDAR_ANSWER_ERRORS = [
+      DurableAssistants::Passbolt::Error,
+      Mail::Field::ParseError,
+      IOError,
+      SystemCallError,
+      Timeout::Error,
+      SocketError,
+      OpenSSL::SSL::SSLError
+    ].freeze
+
     # A guest answering one of the agent's own invitations (CalendarReply,
     # #261): the answer goes on the event, and what happened is said above the
     # message. A message that only looks like one, or that comes from anyone
     # but the guest, changes nothing and is shown all the same.
     def answered(agent)
       CalendarReply.in(mail)&.apply(agent, source: @source)
-    rescue StandardError => problem
+    rescue *CALENDAR_ANSWER_ERRORS => problem
       Rails.logger.warn("Calendar answer not applied for agent #{agent.id}: #{problem.class.name}")
+      Rails.error.report(problem, handled: true, severity: :warning, context: { agent_id: agent.id })
       nil
     end
 
@@ -185,13 +205,7 @@ class ReceivedMail
       "#{"In #{found_in.join(", ")}:\n" if found_in}Subject: #{mail.subject}\nDate: #{mail.date}\n#{recipients(blind)}#{sent_to}#{"#{answered}\n" if answered}#{listing}\n#{body.to_s.strip}"
     end
 
-    def body_text
-      @body_text ||= if mail.multipart? then mail.text_part&.decoded.presence || html_text(mail.html_part&.decoded)
-      elsif ReceivedMail::Files.file?(mail) then nil
-      elsif mail.mime_type == "text/html" then html_text(mail.decoded)
-      else mail.decoded
-      end
-    end
+    def body_text = @body_text ||= ReceivedMail::Text.of(mail)
 
     # Who else it went to and where a reply goes, so the agent copies no one
     # twice. A header the message lacks is left out.
@@ -214,14 +228,4 @@ class ReceivedMail
     end
 
     def files = @files ||= ReceivedMail::Files.new(mail)
-
-    # The words a person sees: no head, style or script, a line for each break
-    # and a blank one after each block, entities read.
-    def html_text(html)
-      page = Nokogiri::HTML(html.to_s)
-      page.css("head, style, script").remove
-      page.css("br").each { it.replace("\n") }
-      page.css("p, div, li, tr, h1, h2, h3, h4, h5, h6, blockquote").each { it.add_next_sibling("\n\n") }
-      page.text.gsub(/[ \t]+\n/, "\n").gsub(/\n{3,}/, "\n\n").strip
-    end
 end

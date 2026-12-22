@@ -11,7 +11,6 @@ class Workspace::DeletableTest < ActiveSupport::TestCase
     @membership = @workspace.memberships.sole
     @confirmation = @workspace.deletion_confirmation(by: @owner, verified_email: @owner.email)
     assert @confirmation
-    assert_predicate @workspace, :deletable?
   end
 
   test "an agent and its archived conversation still count" do
@@ -83,10 +82,9 @@ class Workspace::DeletableTest < ActiveSupport::TestCase
     assert Workspace::ApprovalChange.save_workspace_policy(@workspace, { approval_policy: "" }, by: @owner, email: @owner.email)
     assert_nil @workspace.reload.approval_policy
     assert_equal 2, @workspace.approval_changes.count
-    assert_predicate @workspace, :deletable?, "approval history alone should not make a workspace non-empty"
 
     @confirmation = @workspace.deletion_confirmation(by: @owner, verified_email: @owner.email)
-    assert @confirmation
+    assert @confirmation, "approval history alone should not make a workspace non-empty"
     assert destroy
     assert_not @owner.workspaces.exists?(@workspace.id)
     assert_not @owner.memberships.exists?(@membership.id)
@@ -204,7 +202,7 @@ class Workspace::DeletableTest < ActiveSupport::TestCase
 
     def assert_refused(*records)
       states = records.map { it.reload.attributes }
-      refute_predicate @workspace.reload, :deletable?
+      assert_nil @workspace.reload.deletion_confirmation(by: @owner, verified_email: @owner.email)
       refute destroy
       assert_equal @membership, @workspace.reload.memberships.find(@membership.id)
       assert_equal states, records.map { it.reload.attributes }

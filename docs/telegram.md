@@ -81,9 +81,8 @@ deleted.
 
 A direct message, or a group's post that mentions or answers the bot (above),
 also reaches the thread as from its sender in its chat: "Maya Reyes in
-Weekend plans", or "Sam in a direct message", with its text or caption (any
-password in it masked, as in a text or a mail; the kept copy above is as
-it came), and the chat's id to answer with. Telegram's update id makes it
+Weekend plans", or "Sam in a direct message", with its text or caption,
+whole, as a text or a mail is, and the chat's id to answer with. Telegram's update id makes it
 arrive once, however often Telegram posts it. Alone or in a group, a message goes by the
 one rule for every channel (`docs/agent.md`, "The inbox: one rule for every channel"): from the agent's
 own person, known by the name Telegram shows, it goes in at the agent's next
@@ -94,9 +93,11 @@ files (someone joined, a title changed) says nothing and is not stored.
 ### Files
 
 A photo, document, audio, video, voice note or sticker is listed with its
-name, type, size and file id ("Attached, not yet saved"); of a photo, only its
-largest size. Nothing is fetched unasked. `telegram_file` saves one on the
-agent's computer, in `~/files`, the way an iMessage attachment is
+name, type, size and short handle (`tg-<message>-<index>`, "Attached, not yet
+saved"); raw file ids stay in `TelegramMessage#files` so masking never touches
+what the agent sees. Of a photo, only its largest size. Nothing is fetched
+unasked. `telegram_file` resolves the handle for this bot alone and saves it on
+the agent's computer, in `~/files`, the way an iMessage attachment is
 (`Tool::ImessageAttachment`): the call says what it is, and the sidecar
 fetches the bytes from Telegram once more (`agent/files.mjs`), streamed
 through a temporary file. Telegram's Bot API serves files up to 20 MB; a file
@@ -131,7 +132,7 @@ tool count.
 `telegram_send` takes a chat's id and the text (up to 4,096 characters, as one
 message). The person approves every send, with the chat's name and the exact
 words, even where the install allows or approves everything
-(`APP__APPROVALS=allow`, `APP__APPROVE_EVERYTHING`), unless they answered
+(`APP__APPROVALS=allow` or `everything`), unless they answered
 **Always for this chat** on an earlier card. That covers that one chat only,
 and is listed and removable on the agent's Permissions page and under its
 Telegram setting; there is no

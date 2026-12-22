@@ -20,7 +20,11 @@ class Workspace::Import::Table
       new("agents", Agent, references: { "user_id" => "users", "mail_to_agent_id" => "agents", "parent_id" => "agents" }, set: { "workspace_id" => ->(_, run) { run.workspace.id } }),
       new("agent_revisions", Agent::Revision, references: AGENT,
         drop: %w[ invocation_id approval_id instruction_workspace_id restored_by_id restored_from_id ].index_with { "instruction provenance was scoped to the other install" }),
-      new("notes", Note, references: AGENT),
+      new("memory_lines", MemoryLine, references: AGENT, only: MemoryLine::CURRENT, passed: "a later line holds its key"),
+      # Copies from before 20261215 hold notes without memory_lines: map them
+      # into memory_lines rather than writing to the legacy notes table.
+      new("notes", MemoryLine, references: AGENT, set: { "kind" => "note" },
+        superseded_by: "memory_lines", passed: "carried in memory_lines"),
       new("prompts", Prompt, references: AGENT),
       new("skills", Skill, references: AGENT),
       new("skill_bundled_files", Skill::BundledFile, references: { "skill_id" => "skills" }),
@@ -95,13 +99,23 @@ class Workspace::Import::Table
 
   attr_reader :name, :model, :references
 
-  def initialize(name, model, references: {}, set: {}, drop: {}, before: {}, leave: nil)
-    @name, @model, @references, @set, @drop, @before, @leave = name, model, references, set, drop, before, leave
+  # only: the rows that come, as SQL; the rest stay, said as passed.
+  # superseded_by: another source table that already carries these rows; when
+  # the copy has it, every row of this table stays behind with `passed`.
+  def initialize(name, model, references: {}, set: {}, drop: {}, before: {}, leave: nil, only: nil, superseded_by: nil, passed: nil)
+    @name, @model, @references, @set, @drop, @before, @leave, @only, @superseded_by, @passed =
+      name, model, references, set, drop, before, leave, only, superseded_by, passed
   end
 
   def copy(run)
     run.ids(name)
-    run.source.each(name) { copy_row(it, run) }
+    if @superseded_by && run.source.table?(@superseded_by)
+      count = run.source.count(name)
+      run.leave(name, @passed, count) if count.positive?
+      return
+    end
+    coming = run.source.ids(name, @only) if @only
+    run.source.each(name) { coming.nil? || coming.include?(it["id"]) ? copy_row(it, run) : run.leave(name, @passed) }
   end
 
   # Whether a row comes for the owner (the copy's id of them), rather than staying in the copy.
@@ -194,7 +208,7 @@ class Workspace::Import::Table
     def insert(values)
       connection = model.connection
       quoted = values.map { |column, value| connection.quote(value_for_sql(column, value)) }
-      connection.insert("INSERT INTO #{connection.quote_table_name(name)} (#{values.keys.map { connection.quote_column_name(it) }.join(", ")}) VALUES (#{quoted.join(", ")})")
+      connection.insert("INSERT INTO #{connection.quote_table_name(model.table_name)} (#{values.keys.map { connection.quote_column_name(it) }.join(", ")}) VALUES (#{quoted.join(", ")})")
     end
 
     def value_for_sql(column, value)

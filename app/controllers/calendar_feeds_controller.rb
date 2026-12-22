@@ -18,18 +18,19 @@ class CalendarFeedsController < ActionController::API
     return head :not_found unless agent
 
     response.set_header("Cache-Control", "private, max-age=300")
-    render plain: feed(agent.own_caldav).to_ical, content_type: "text/calendar"
+    render plain: feed(agent.own_caldav, agent_id: agent.id).to_ical, content_type: "text/calendar"
   end
 
   private
-    def feed(caldav)
+    def feed(caldav, agent_id:)
       Icalendar::Calendar.new.tap do |calendar|
         lists = caldav ? caldav.lists.select { it[:own] } : []
         lists.each do |list|
           events(caldav, list[:list]).each { calendar.add_event(it) } if list[:kinds].include?("events")
           reminders(caldav, list[:list]).each { calendar.add_event(it) } if list[:kinds].include?("tasks")
         end
-      rescue DurableAssistants::Caldav::Error
+      rescue DurableAssistants::Caldav::Error => error
+        Rails.error.report(RuntimeError.new("Calendar feed read failed (#{error.class.name})"), handled: true, context: { agent_id: agent_id })
         calendar.events.clear
       end
     end

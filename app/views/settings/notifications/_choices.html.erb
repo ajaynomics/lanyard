@@ -1,0 +1,10 @@
+<%# The three notification category switches, shared by web and native notification settings. -%>
+<%# locals: (disabled: false) -%>
+<ul class="ui-group__rows">
+  <% { push_messages: [ "Messages", "An agent finished a reply while you were away." ],
+       push_needs_you: [ "Needs you", "An agent is waiting for your approval, an answer or a sign-in." ],
+       push_errors: [ "Errors", "An agent stopped because something went wrong." ] }.each do |choice, (label, detail)| %>
+    <%= render "settings/switch_row", id: choice, url: settings_notifications_path, on: Current.user.public_send(choice),
+          param: "user[#{choice}]", label: label, detail: detail, disabled: disabled %>
+  <% end %>
+</ul>

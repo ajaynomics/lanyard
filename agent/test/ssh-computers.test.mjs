@@ -14,56 +14,7 @@ import { createServer } from '../server.mjs';
 import { eventually, privateDir } from './processes.mjs';
 import { railsStandIn, definition } from './rails-stand-in.mjs';
 import { scriptedProvider, fauxAssistantMessage as message, fauxToolCall as call } from './scripted-provider.mjs';
-
-// A stand-in for `ssh`, run as pi-env runs it: the options, then `-- host`,
-// then the command. It plays the machine's host key against the known-hosts
-// file pi-env names, as OpenSSH does, and runs the command here, in the
-// machine's stand-in home. Once the machine has an authorized_keys file, it
-// lets in only the keys there, as sshd does. Everything else (pi-env's detection, the daemon's
-// upload and hash check, the daemon itself) is real.
-async function standIn(t, initialKey) {
-  const root = await privateDir('omakase-ssh-');
-  const home = join(root, 'home'); await mkdir(home);
-  const hostKey = () => {
-    const file = join(root, `host-${Math.random().toString(36).slice(2)}`);
-    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', file]);
-    return readFileSync(`${file}.pub`, "utf8").split(' ').slice(0, 2).join(' ');
-  };
-  const program = join(root, 'ssh');
-  await writeFile(program, `#!/usr/bin/env bash
-args=("$@")
-# As OpenSSH does, everything after the host is the command, joined by spaces.
-for ((i=0;i<\${#args[@]};i++)); do [ "\${args[i]}" = -- ] && { host="\${args[i+1]}"; command="\${args[*]:i+2}"; break; }; done
-for a in "\${args[@]}"; do case "$a" in
-  UserKnownHostsFile=*) known="\${a#*=}"; known="\${known//\\"/}" ;; StrictHostKeyChecking=*) strict="\${a#*=}" ;; HostKeyAlias=*) alias="\${a#*=}" ;;
-  IdentityFile=*) identity="\${a#*=}"; identity="\${identity//\\"/}" ;;
-esac; done
-echo "$host as $(for ((i=0;i<\${#args[@]};i++)); do [ "\${args[i]}" = -l ] && echo "\${args[i+1]}"; done)" >> "${root}/destinations"
-port=$(for ((i=0;i<\${#args[@]};i++)); do [ "\${args[i]}" = -p ] && echo "\${args[i+1]}"; done)
-echo "$host $port $alias $strict" >> "${root}/endpoints"
-present=$(awk -v a="$alias" '$1==a {print $2" "$3}' "$known" 2>/dev/null)
-key=$(cat "${root}/host-key")
-if [ -z "$present" ]; then
-  if [ "$strict" = accept-new ]; then echo "$alias $key" >> "$known"; else echo "Host key verification failed." >&2; exit 255; fi
-elif [ "$present" != "$key" ]; then echo "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!" >&2; exit 255; fi
-if [ -f "${root}/authorized_keys" ] && ! grep -qxF "$(cut -d' ' -f1,2 "$identity.pub")" "${root}/authorized_keys"; then
-  echo "jordan@$host: Permission denied (publickey)." >&2; exit 255; fi
-# A machine may name its own PATH, to have a program or not.
-[ -f "${root}/path" ] && PATH=$(cat "${root}/path")
-cd "${home}" && HOME="${home}" exec sh -c "$command"
-`, { mode: 0o755 });
-  const machine = { root, home, program, dir: join(root, 'sidecar-ssh'),
-    async presents(key) { await writeFile(join(root, 'host-key'), key); },
-    async authorizes(key) { await writeFile(join(root, 'authorized_keys'), `${key.split(' ').slice(0, 2).join(' ')}\n`, { flag: 'a' }); },
-    fingerprint(key) {
-      const file = join(root, 'fp.pub'); writeFileSync(file, `${key}\n`);
-      return execFileSync('ssh-keygen', ['-lf', file], { encoding: 'utf8' }).split(/\s+/)[1];
-    },
-    destinations: async () => (await readFile(join(root, 'destinations'), 'utf8')).trim().split('\n'),
-    hostKey };
-  await machine.presents(initialKey ?? hostKey());
-  return machine;
-}
+import { standIn } from './ssh-stand-in.mjs';
 
 test('SSH endpoint discovery, pins and commands stay separate when only the port changes', { timeout: 15000 }, async t => {
   // Encoded fictional public bytes; no SSH keys are generated.
@@ -229,7 +180,7 @@ test('an agent whose definition names a folder over SSH works there, and its com
     ...scriptedProvider([message(call('bash', { command: 'pwd > where.txt' }), { stopReason: 'toolUse' }), message('done')]),
     authorize: async scope => ({ ...scope, allowed: true, cwd }), invoke: railsStandIn().invoke, onComputerLog: () => {} });
   t.after(() => runtime.close());
-  assert.deepEqual({ ...runtime.offered }, { local: false, sprites: false, ssh: true });
+  assert.deepEqual({ ...runtime.offered }, { local: false, sprites: false, boxd: false, ssh: true });
   const where = { host: 'homeserver', user: 'jordan', keyring: 'person-1' };
   const { fingerprints } = await runtime.sshHost(where);
   await runtime.trustSshHost(where, fingerprints);
@@ -457,7 +408,7 @@ test('each file a tool saves goes to the configured SSH computer\'s folder', asy
       result, { env }, ctx)).output[0].text);
     const saved = answer.found_files?.[0].saved ?? answer.saved;
     assert.match(saved ?? answer.note, new RegExp(`^${folder}/files/[0-9a-f]{10}/`));
-    assert.deepEqual(await readFile(saved), BYTES);
+    assert.ok((await readFile(saved)).equals(BYTES), 'the saved bytes differ');
   });
 });
 
@@ -506,4 +457,42 @@ for (const reader of [true, false]) test(`a PDF saved on a configured SSH comput
   const words = '--- page 1 ---\nStatement for March\n\n--- page 2 ---\nScanned total 42';
   assert.deepEqual([answer.text, answer.pages, answer.read_by_ocr, answer.full_text], [words, 2, [2], `${answer.saved}.txt`]);
   assert.equal(await readFile(answer.full_text, 'utf8'), words);
+});
+
+test('sshComputers hostKey and publicKey fail loudly with onLog on non-missing file errors', async t => {
+  const machine = await standIn(t);
+  const logs = [];
+  const computers = sshComputers({ dir: machine.dir, ssh: machine.program, onLog: line => logs.push(line) });
+  t.after(() => computers.close());
+
+  const ring1 = join(machine.dir, 'agents', 'agent-1');
+  await mkdir(join(ring1, 'known_hosts'), { recursive: true });
+  await assert.rejects(computers.hostKey({ host: 'homeserver', user: 'jordan', folder: machine.home, keyring: 'agent-1' }),
+    error => error.code === 'EISDIR');
+  assert.match(logs.join(''), /ssh agent-1 hostKey lookup failed/);
+
+  const ring2 = join(machine.dir, 'agents', 'agent-2');
+  await mkdir(ring2, { recursive: true });
+  symlinkSync(join(ring2, 'id_ed25519'), join(ring2, 'id_ed25519'));
+  await assert.rejects(computers.publicKey('agent-2'), error => error.code === 'ELOOP');
+  assert.match(logs.join(''), /ssh agent-2 identity check failed/);
+});
+
+// pi-env 1.10 puts its daemon in ~/.local/share/pi/tools, not ~/.pi/mobile/tools.
+// A user who can't make that folder gets an error naming it, not a silent hang.
+// A plain file stands in the way, which stops root too (the suite may run as root).
+test("a machine where ~/.local/share can't hold the daemon refuses with an error naming the folder", async t => {
+  const machine = await standIn(t);
+  const computers = sshComputers({ dir: machine.dir, ssh: machine.program });
+  t.after(() => computers.close());
+  const where = { host: 'homeserver', user: 'jordan', folder: machine.home, keyring: 'agent-1' };
+  await machine.authorizes(await computers.publicKey('agent-1'));
+  await computers.trust(where, (await computers.hostKey(where)).fingerprints);
+  const share = join(machine.home, '.local', 'share');
+  await mkdir(dirname(share), { recursive: true });
+  await writeFile(share, '');
+
+  const refused = await (await computers.env(where)).exec('echo hi', {}, ctx);
+  assert.equal(refused.ok, false, 'the daemon has nowhere to go');
+  assert.match(refused.error.message, new RegExp(`${share.replaceAll('/', '\\/')}.*Not a directory`));
 });

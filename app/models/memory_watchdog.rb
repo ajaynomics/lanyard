@@ -68,6 +68,7 @@ class MemoryWatchdog
       end
     rescue StandardError => error
       Rails.logger.error("Memory watchdog stopped (#{error.class.name})")
+      Rails.error.report(error, handled: true)
     end
 
     # What the kernel counts as this process's, in MB; nil where there is no /proc.

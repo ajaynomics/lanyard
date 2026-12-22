@@ -43,12 +43,37 @@ class MailIdlerTest < ActiveJob::TestCase
     def idle(timeout, &handler)
       @mutex.synchronize do
         @idles << timeout
+        @idling.broadcast
         raise refuse_idle if refuse_idle
         @handler, @done = handler, false
         @idling.broadcast
         over = Time.current + timeout
         @idling.wait(@mutex, [ over - Time.current, 0 ].max) until @done || Time.current >= over
         @handler = nil
+      end
+    end
+
+    def wait_for_idles(at_least, within: PATIENCE)
+      @mutex.synchronize do
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + within
+        until @idles.size >= at_least
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          break if remaining <= 0
+          @idling.wait(@mutex, remaining)
+        end
+        @idles.size >= at_least
+      end
+    end
+
+    def wait_for_handler(within: PATIENCE)
+      @mutex.synchronize do
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + within
+        until @handler
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          break if remaining <= 0
+          @idling.wait(@mutex, remaining)
+        end
+        !@handler.nil?
       end
     end
 
@@ -59,7 +84,12 @@ class MailIdlerTest < ActiveJob::TestCase
     def announce(uid, raw, at: Time.current)
       @mutex.synchronize do
         @messages[uid] = [ raw, at ]
-        @idling.wait(@mutex, PATIENCE) until @handler
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + PATIENCE
+        until @handler
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          raise "FakeBox#announce waited #{PATIENCE}s for IDLE handler" if remaining <= 0
+          @idling.wait(@mutex, remaining)
+        end
         @handler.call(Net::IMAP::UntaggedResponse.new("EXISTS", @messages.size, nil))
         @idles.size
       end
@@ -95,6 +125,7 @@ class MailIdlerTest < ActiveJob::TestCase
     @original_new = Net::IMAP.method(:new)
     @original_cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
     @boxes = Hash.new { |boxes, host| boxes[host] = FakeBox.new }
+    @watch_mutex, @watch_changed = Mutex.new, ConditionVariable.new
     boxes = @boxes
     Net::IMAP.define_singleton_method(:new) { |host, **| boxes[host] }
 
@@ -162,11 +193,11 @@ class MailIdlerTest < ActiveJob::TestCase
     box = @boxes["imap.agents.example"]
     box.refuse_idle = Net::IMAP::Error.new("connection closed")
     watch(backoff: 0.05)
-    wait_until("the watcher to try again") { box.idles.size >= 2 }
+    assert_idled(box, 2, "the watcher to try again")
 
     box.refuse_idle = nil
     perform_enqueued_jobs do
-      wait_until("the watcher to hold the connection again") { box.idles.size >= 3 }
+      assert_idled(box, 3, "the watcher to hold the connection again")
       assert_equal "email:#{@travel.id}:back@example.com", land(box, 4, raw(to: "travel@agents.example", id: "back@example.com"))
     end
     assert_operator box.logins.size, :>=, 2, "it signed in again rather than sitting on a dead connection"
@@ -175,7 +206,7 @@ class MailIdlerTest < ActiveJob::TestCase
   test "one connection asks for IDLE again before the server's own timeout, under the RFC's half hour" do
     box = @boxes["imap.agents.example"]
     watch(idle_for: 0.05)
-    wait_until("a second IDLE on the same connection") { box.idles.size >= 2 }
+    assert_idled(box, 2, "a second IDLE on the same connection")
 
     assert_equal 1, box.logins.size, "it held one connection rather than making a new one"
     assert_operator MailIdler::Watch::IDLE_FOR, :<, 29.minutes, "RFC 2177 asks for IDLE again at least every 29 minutes"
@@ -189,11 +220,11 @@ class MailIdlerTest < ActiveJob::TestCase
 
     account = @travel.create_mail_account!(address: "desk@mail.example.com", smtp_host: SMTP, imap_host: IMAP,
       vault_entry: "Agent mailbox", inbox_validity: 7, inbox_last_uid: 2, inbox_read_at: 1.hour.ago)
-    wait_until("the new box to be watched") { @idler.watching.include?("account:#{account.id}") }
-    wait_until("the account's own server to be asked to hold the connection") { @boxes[IMAP].idled? }
+    wait_for_watching("the new box to be watched") { @idler.watching.include?("account:#{account.id}") }
+    assert_idled(@boxes[IMAP], 1, "the account's own server to be asked to hold the connection")
 
     account.destroy!
-    wait_until("the box taken away to be let go") { @idler.watching == [ "install" ] }
+    wait_for_watching("the box taken away to be let go") { @idler.watching == [ "install" ] }
   end
 
   test "the minute's read goes on, so a server without IDLE is no more than a minute behind" do
@@ -208,11 +239,172 @@ class MailIdlerTest < ActiveJob::TestCase
     end
   end
 
+  test "a failure reading watched boxes reaches Rails.error and the idler keeps running" do
+    original_watched = MailIdler::Box.method(:watched)
+    passes = Queue.new
+    calls = 0
+    MailIdler::Box.define_singleton_method(:watched) do
+      calls += 1
+      return [ Object.new ] if calls == 1
+      passes << calls
+      []
+    end
+
+    reported = []
+    subscriber = Struct.new(:events) do
+      def report(error, handled:, severity:, context:, source: nil)
+        events << { error: error, handled: handled, severity: severity, context: context }
+      end
+    end.new(reported)
+
+    Rails.error.subscribe(subscriber)
+    @idler = MailIdler.new(refresh: 0.01)
+    @running = Thread.new { @idler.run }
+    assert passes.pop(timeout: PATIENCE), "expected second refresh pass after first failed"
+    @idler.stop
+    @running.join(PATIENCE)
+
+    entry = reported.find { it[:handled] && it[:context][:component] == "mail_idler" }
+    assert entry, "expected MailIdler#run failure to be reported to Rails.error with component context"
+    assert_kind_of NoMethodError, entry[:error]
+    assert_equal :error, entry[:severity]
+  ensure
+    Rails.error.unsubscribe(subscriber) if subscriber
+    MailIdler::Box.define_singleton_method(:watched, original_watched) if original_watched
+  end
+
+  test "an unexpected failure while watching a box reaches Rails.error" do
+    box = @boxes["imap.agents.example"]
+    box.refuse_idle = RuntimeError.new("unexpected watch error")
+
+    events = Queue.new
+    subscriber = Struct.new(:queue) do
+      def report(error, handled:, severity:, context:, source: nil)
+        queue << { error: error, handled: handled, severity: severity, context: context }
+      end
+    end.new(events)
+
+    Rails.error.subscribe(subscriber)
+    watch(backoff: 0.01)
+    entry = events.pop(timeout: PATIENCE)
+    @idler.stop
+    @running.join(PATIENCE)
+
+    assert entry, "expected watch error to be reported to Rails.error"
+    assert_kind_of RuntimeError, entry[:error]
+    assert_equal true, entry[:handled]
+    assert_equal :error, entry[:severity]
+    assert_equal({ component: "mail_idler", box: "install" }, entry[:context].slice(:component, :box))
+  ensure
+    Rails.error.unsubscribe(subscriber) if subscriber
+  end
+
+  test "waiting for IDLE fails loudly when no wakeup arrives, and wakes on a refused IDLE" do
+    box = FakeBox.new
+    error = assert_raises(Minitest::Assertion) do
+      assert_idled(box, 2, "a missed wakeup", within: 0.05)
+    end
+    assert_match(/waited 0\.05 seconds for a missed wakeup/, error.message)
+
+    box.refuse_idle = Net::IMAP::Error.new("connection closed")
+    waiter = Thread.new { box.wait_for_idles(1, within: PATIENCE) }
+    assert_raises(Net::IMAP::Error) { box.idle(1) }
+    assert waiter.value, "expected a refused IDLE to signal waiters immediately"
+  end
+
+  test "repeated MailIdler refresh failures report once per outage, log recovery, and report again after recovery" do
+    saved, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    original_watched = MailIdler::Box.method(:watched)
+    done = Queue.new
+    calls = 0
+    MailIdler::Box.define_singleton_method(:watched) do
+      calls += 1
+      return [ Object.new ] if calls <= 2 || calls == 4
+      done << calls if calls >= 5
+      []
+    end
+
+    reported = []
+    subscriber = Struct.new(:events) do
+      def report(error, handled:, severity:, context:, source: nil)
+        events << { error: error, handled: handled, severity: severity, context: context }
+      end
+    end.new(reported)
+
+    Rails.error.subscribe(subscriber)
+    log = capture_log do
+      @idler = MailIdler.new(refresh: 0.01)
+      @running = Thread.new { @idler.run }
+      assert done.pop(timeout: PATIENCE), "expected fifth refresh pass after recovery and second outage"
+      @idler.stop
+      @running.join(PATIENCE)
+    end
+
+    matches = reported.select { it[:error].is_a?(NoMethodError) && it[:context][:component] == "mail_idler" }
+    assert_equal 2, matches.size, "expected 1 report for passes 1-2 and 1 after pass-3 recovery, got #{matches.size}"
+    assert_match(/polling_outage\/mail_idler: recovered/, log)
+  ensure
+    Rails.error.unsubscribe(subscriber) if subscriber
+    MailIdler::Box.define_singleton_method(:watched, original_watched) if original_watched
+    Rails.cache = saved
+  end
+
+  test "repeated MailIdler::Watch failures report once per outage, log recovery, and report again after recovery" do
+    saved, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+    box = @boxes["imap.agents.example"]
+    box.refuse_idle = RuntimeError.new("unexpected watch error")
+
+    events = Queue.new
+    subscriber = Struct.new(:queue) do
+      def report(error, handled:, severity:, context:, source: nil)
+        queue << { error: error, handled: handled, severity: severity, context: context }
+      end
+    end.new(events)
+
+    Rails.error.subscribe(subscriber)
+    log = capture_log do
+      watch(backoff: 0.01)
+      assert events.pop(timeout: PATIENCE)
+      assert_idled(box, 2, "second failed watch attempt while outage lasts")
+      assert_empty events
+
+      box.refuse_idle = nil
+      assert box.wait_for_handler, "expected watch recovery hold to enter IDLE"
+      box.refuse_idle = RuntimeError.new("unexpected watch error again")
+      box.idle_done
+      assert events.pop(timeout: PATIENCE)
+      @idler.stop
+      @running.join(PATIENCE)
+    end
+
+    assert_match(/polling_outage\/mail_idler_watch\/install: recovered/, log)
+  ensure
+    Rails.error.unsubscribe(subscriber) if subscriber
+    Rails.cache = saved
+  end
+
   private
+    def capture_log
+      output = StringIO.new
+      logger = ActiveSupport::Logger.new(output)
+      Rails.logger.broadcast_to(logger)
+      yield
+      output.string
+    ensure
+      Rails.logger.stop_broadcasting_to(logger)
+    end
     def watch(**settings)
       @idler = MailIdler.new(**settings)
+      mutex, changed = @watch_mutex, @watch_changed
+      @idler.singleton_class.prepend(Module.new do
+        define_method(:refresh) do
+          super()
+        ensure
+          mutex.synchronize { changed.broadcast }
+        end
+      end)
       @running = Thread.new { @idler.run }
-      wait_until("the first box to be watched") { @idler.watching.any? }
+      wait_for_watching("the first box to be watched") { @idler.watching.any? }
       @idler
     end
 
@@ -224,15 +416,27 @@ class MailIdlerTest < ActiveJob::TestCase
     def land(box, uid, message)
       asked = box.announce(uid, message)
       submission = @submissions.pop(timeout: PATIENCE)
-      wait_until("the watcher to finish delivering and wait again") { box.idles.size > asked }
+      assert submission, "no submission within #{PATIENCE}s"
+      assert_idled(box, asked + 1, "the watcher to finish delivering and wait again")
       assert_requested :get, %r{\A#{SIDECAR}/v1/conversations/c-thread/entries}, times: 1
-      submission&.fetch("requestId")
+      submission.fetch("requestId")
     end
 
-    def wait_until(what, within: PATIENCE)
-      deadline = Time.current + within
-      sleep 0.01 until yield || Time.current > deadline
-      assert yield, "waited #{within} seconds for #{what}"
+    def assert_idled(box, count, what, within: PATIENCE)
+      assert box.wait_for_idles(count, within:), "waited #{within} seconds for #{what}"
+    end
+
+    def wait_for_watching(what, within: PATIENCE)
+      met = false
+      @watch_mutex.synchronize do
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + within
+        until (met = yield)
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          break if remaining <= 0
+          @watch_changed.wait(@watch_mutex, remaining)
+        end
+      end
+      assert met, "waited #{within} seconds for #{what}"
     end
 
     def raw(from: "Maya <maya@example.com>", to: "travel@agents.example", id: "m@example.com", subject: "Lisbon", body: "Friday?")

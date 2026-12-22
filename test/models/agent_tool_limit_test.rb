@@ -44,8 +44,8 @@ class AgentToolLimitTest < ActiveSupport::TestCase
   # The sidecar adds its abilities' tools (agent/own-tools.json), and the
   # model sees them beside the declared ones: the limit is on what it sees.
   test "the sidecar's own tools count: an agent with a connector of the limit's tools is held to the limit the model sees" do
-    own = %w[ codemode subagent message_helper web_search tool_search ]
-    assert_equal %w[ codemode subagents web_search ], @agent.capabilities
+    own = %w[ codemode subagent message_helper web_search web_fetch update_steps tool_search ]
+    assert_equal %w[ codemode subagents web_search steps ], @agent.capabilities
     connector("alpha", Agent::TOOL_LIMIT - @agent.tools([]).size)
 
     definition = @agent.reload.conversation.definition
@@ -56,7 +56,44 @@ class AgentToolLimitTest < ActiveSupport::TestCase
 
   test "a computer's tools count too" do
     @agent.create_computer!(provider: "local", state: "on")
-    assert_equal %w[ codemode subagent message_helper web_search read write edit bash visit_website ], @agent.reload.sidecar_tool_names
+    assert_equal %w[ codemode subagent message_helper web_search web_fetch update_steps read write edit bash grep find visit_website bash_task ], @agent.reload.sidecar_tool_names
+    assert_equal true, @agent.conversation.definition[:backgroundBash]
+  end
+
+  # Background commands are off for a self-serve workspace (agent/bash-tasks.mjs).
+  test "a self-serve workspace's computer has no background commands: no bash_task, and the definition doesn't ask for them" do
+    @agent.workspace.update!(self_serve: true)
+    @agent.create_computer!(provider: "sprites", state: "on")
+    assert_includes @agent.reload.sidecar_tool_names, "bash", "the computer is on"
+    assert_not_includes @agent.sidecar_tool_names, "bash_task"
+    assert_not @agent.conversation.definition.key?(:backgroundBash)
+
+    @agent.workspace.update!(self_serve: false)
+    assert_includes @agent.reload.sidecar_tool_names, "bash_task", "the same Sprite outside self-serve"
+    assert_equal true, @agent.conversation.definition[:backgroundBash]
+  end
+
+  test "without a computer there are no background commands" do
+    assert_not @agent.conversation.definition.key?(:backgroundBash)
+  end
+
+  # Its tool calls run at once (agent/runtime.mjs TOOL_EXECUTION), with or without a computer;
+  # with codemode enabled it is also told to use Promise.all(...) for independent calls.
+  test "every agent is told to make independent calls together, and codemode agents are nudged to use Promise.all" do
+    line = "When tool calls don't depend on each other (reading several files, searching, fetching multiple issues or messages), make them together in one turn: they run at once."
+    codemode_line = "Inside a codemode script, run independent tool calls concurrently with Promise.all(...) rather than awaiting them one by one."
+
+    assert_includes @agent.definition([])[:instructions], line
+    assert_includes @agent.definition([])[:instructions], codemode_line
+
+    @agent.update!(capabilities: @agent.capabilities - [ "codemode" ])
+    assert_includes @agent.reload.definition([])[:instructions], line
+    assert_not_includes @agent.definition([])[:instructions], codemode_line
+
+    @agent.create_computer!(provider: "local", state: "on")
+    assert_includes @agent.reload.definition([])[:instructions], line
+    @agent.computer.update!(state: "off")
+    assert_includes @agent.reload.definition([])[:instructions], line
   end
 
   test "even a computer agent with overfilled core connectors declares fewer than 60 tools" do

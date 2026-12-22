@@ -16,9 +16,9 @@ import { join } from 'node:path';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
 import { visitWebsite } from '../browser.mjs';
 import { fillSignIn } from '../sign-in.mjs';
-import { screen as realScreen, pause, text } from './real-browser.mjs';
+import { screen as realScreen, text } from './real-browser.mjs';
 
-const PASSWORD = 'correct-horse-battery-staple-7731'; // gitleaks:allow (a made-up test password)
+const PASSWORD = 'example-test-pass';
 const CALL = { actorId: '1', workspaceId: '2', conversationId: '3', taskId: 7, callId: 'toolu_1', tool: 'sign_in_with_saved_password', arguments: { name: 'Portal' } };
 
 async function screen(t) {
@@ -38,10 +38,8 @@ test('the agent\'s tab crashed: visit_website replaces it, and the sign-in fills
   const browser = await screen(t);
   const [tab] = await browser.pages();
   await writeFile(join(browser.home, '.visit-tab'), tab.id);
-  await browser.call(tab, 'Page.navigate', { url: `https://login.example.com:${browser.port}/paint/0000ff` });
-  await pause(500);
-  await browser.call(tab, 'Page.crash');
-  await pause(500);
+  await browser.navigate(tab, `https://login.example.com:${browser.port}/paint/0000ff`);
+  await browser.crash(tab);
 
   const visited = await browser.visit(`https://login.example.com:${browser.port}/`);
   assert.match(text(visited), /Title: Sign in to login\.example\.com/);
@@ -80,8 +78,7 @@ test('after visit_website and the fill, the tab in front of the screen\'s one wi
   const browser = await screen(t);
   const [person] = await browser.pages();
   const earlier = `https://person.example.com:${browser.port}/paint/00ff00`;
-  await browser.call(person, 'Page.navigate', { url: earlier });
-  await pause(500);
+  await browser.navigate(person, earlier);
 
   const visited = await browser.visit(`https://login.example.com:${browser.port}/sign-in`);
   assert.equal(visited.isError, undefined, text(visited));
@@ -124,12 +121,14 @@ test('visit_website reuses its own tab on the same site, opens a new one for ano
   assert.equal(tabs.find(tab => tab.id === person.id).url, 'about:blank', 'the person\'s tab is never navigated');
 
   // A tab a site opened is never the visit's, even on the visit's site.
-  await browser.call(tabs.find(tab => tab.id === login), 'Runtime.evaluate', { expression: 'window.open("/paint/00ffff")', userGesture: true });
-  await pause(1000);
+  await browser.waitForTarget(
+    info => info.type === 'page' && info.url === paint('login.example.com', '00ffff'),
+    () => browser.call(tabs.find(tab => tab.id === login), 'Runtime.evaluate', { expression: 'window.open("/paint/00ffff")', userGesture: true })
+  );
   const opened = (await browser.pages()).find(tab => tab.url === paint('login.example.com', '00ffff'));
   assert.ok(opened, 'the site opened a tab');
-  await browser.call(tabs.find(tab => tab.id === login), 'Page.crash');
-  await pause(500);
+  await browser.loaded(opened);
+  await browser.crash(tabs.find(tab => tab.id === login));
   assert.match(text(await browser.visit(paint('login.example.com', 'ff00ff'))), /Title: ff00ff/);
   assert.notEqual(await browser.visitTab(), opened.id);
   assert.equal((await browser.pages()).find(tab => tab.id === opened.id).url, paint('login.example.com', '00ffff'), 'the site\'s tab keeps its page');
@@ -141,15 +140,12 @@ test('visit_website reuses its own tab on the same site, opens a new one for ano
 test('an older Sprite\'s visit window, behind the person\'s, is closed and the page opens as a tab in front of the person\'s window', async t => {
   const browser = await screen(t);
   const [person] = await browser.pages();
-  await browser.call(person, 'Page.navigate', { url: `https://person.example.com:${browser.port}/paint/00ff00` });
-  await pause(500);
+  await browser.navigate(person, `https://person.example.com:${browser.port}/paint/00ff00`);
   const version = { webSocketDebuggerUrl: (await (await fetch(`${browser.cdp}/json/version`)).json()).webSocketDebuggerUrl };
   const old = (await browser.call(version, 'Target.createTarget', { url: 'about:blank#visit_website', newWindow: true, background: true }))?.result?.targetId;
   assert.ok(old, 'the old visit window opened');
-  await browser.call((await browser.pages()).find(tab => tab.id === old), 'Page.navigate', { url: `https://old.example.com:${browser.port}/paint/0000ff` });
-  await pause(500);
-  await fetch(`${browser.cdp}/json/activate/${person.id}`);
-  await pause(500);
+  await browser.navigate((await browser.pages()).find(tab => tab.id === old), `https://old.example.com:${browser.port}/paint/0000ff`);
+  await browser.activate(person);
   assert.equal(new Set((await browser.windows()).values()).size, 2, 'set-up: two windows');
   await writeFile(join(browser.home, '.visit-tab'), old);
 

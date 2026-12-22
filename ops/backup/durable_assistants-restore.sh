@@ -18,8 +18,8 @@
 # are a database that will not open, tables that are gone, or a file the record
 # points at and the backup does not have.
 #
-# To put a snapshot live: stop both Kamal roles, copy the verified files over
-# storage/ on the <service>_storage volume together, and boot again.
+# To put a snapshot live: ops/backup/README.md, "Putting a backup live". Never
+# copy a database over one that still has its -wal file beside it.
 set -euo pipefail
 umask 077
 

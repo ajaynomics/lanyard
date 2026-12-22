@@ -18,16 +18,31 @@ class WorkspaceExportsTest < ActionDispatch::IntegrationTest
     sign_in_via_ajent(subject: "sub-marco", email: "operator@example.com", name: "Marco")
   end
 
-  test "the owner asks for her export on the workspace's page, and is told it is on its way" do
+  # A toast goes in seconds, away from the button. What she asked for is
+  # said beside it, and stays until she leaves the page.
+  test "the owner asks for her export on the workspace's page, and is told beside the button that it will be emailed to her" do
     get workspace_path(@workspace)
     assert_select "#export button", text: "Export your data"
 
-    assert_enqueued_with(job: WorkspaceExportJob, args: [ @workspace ]) do
-      post workspace_export_path(@workspace)
+    with_setting(:mail, :smtp_address, "smtp.example.com") do
+      assert_enqueued_with(job: WorkspaceExportJob, args: [ @workspace ]) do
+        post workspace_export_path(@workspace)
+      end
     end
     assert_redirected_to workspace_path(@workspace)
     follow_redirect!
-    assert_select ".flash", text: /on its way/
+    assert_select "#export [role=status]", text: "We'll email it to you. Its link will be here too, for 24 hours."
+    assert_select ".flash", count: 0, message: "said once, beside the button, not again as a toast"
+
+    get workspace_path(@workspace)
+    assert_select "#export [role=status]", count: 0, message: "said once, for the export she just asked for"
+  end
+
+  test "where the install sends no mail, she is told its link will be here, not that it will be emailed" do
+    with_setting(:mail, :smtp_address, nil) { post workspace_export_path(@workspace) }
+    follow_redirect!
+
+    assert_select "#export [role=status]", text: "Its link will be here when it's made, for 24 hours. Reload this page in a minute."
   end
 
   test "once it is made, her page links to it, and the link's Download downloads the zip" do

@@ -39,6 +39,7 @@ module DkimTestHelper
       Array(records[name.to_s]).map { Resolv::DNS::Resource::IN::TXT.new(it) }
     end
     @resolv_new ||= Resolv::DNS.method(:new)
+    @resolv_open ||= Resolv::DNS.method(:open)
     Resolv::DNS.define_singleton_method(:new) { |*| resolver }
     Resolv::DNS.define_singleton_method(:open) { |*, &block| block ? block.call(resolver) : resolver }
   end
@@ -46,8 +47,8 @@ module DkimTestHelper
   def restore_dns
     return unless @resolv_new
     Resolv::DNS.define_singleton_method(:new, @resolv_new)
-    Resolv::DNS.singleton_class.remove_method(:open)
-    @resolv_new = nil
+    Resolv::DNS.define_singleton_method(:open, @resolv_open)
+    @resolv_new = @resolv_open = nil
   end
 
   private

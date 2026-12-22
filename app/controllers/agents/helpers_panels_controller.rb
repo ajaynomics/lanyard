@@ -4,8 +4,7 @@ module Agents
   # (ListedInHelpersPanel).
   class HelpersPanelsController < ApplicationController
     include AgentSettings, Refetched
-    # Not found for a self-serve owner (SettingsHelper#agent_sections).
-    before_action { raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve? }
+    hidden_in_self_serve
 
     def show
       return head :not_acceptable unless request.format.turbo_stream?

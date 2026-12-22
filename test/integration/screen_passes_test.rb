@@ -47,20 +47,40 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
 
   test "the owner's screen page says when a link closes in the agent's zone, named in words" do
     @agent.update!(time_zone: "Eastern Time (US & Canada)")
-    share
-    get conversation_screen_path(@conversation)
+    travel_to Time.utc(2026, 12, 8, 12, 50) do
+      share
+      get conversation_screen_path(@conversation)
+      assert_select ".screen-share", text: /A link is open until 8 am Eastern time\. It hasn’t been opened yet\./
+      assert_select ".screen-share", text: /\bE[SD]?T\b/, count: 0
+    end
 
-    assert_select ".screen-share", text: /open until \d{1,2}:\d{2} [AP]M Eastern time, not opened yet/
-    assert_select ".screen-share", text: /\bE[SD]?T\b/, count: 0
+    @conversation.screen_passes.delete_all
+    travel_to Time.utc(2026, 12, 8, 2, 0) do
+      link = share
+      as_visitor { open_link link }
+      get conversation_screen_path(@conversation)
+      assert_select ".screen-share", text: /A link is open until 9:10 pm Eastern time\. It was opened on a device\./
+    end
   end
 
   test "the visitor's screen page says when the link closes in the agent's zone, named in words" do
     @agent.update!(time_zone: "Eastern Time (US & Canada)")
-    link = share
-    as_visitor do
-      open_link link
-      assert_select ".screen-share--visitor", text: /shared this screen with you until \d{1,2}:\d{2} [AP]M Eastern time\./
-      assert_select ".screen-share--visitor", text: /\bE[SD]?T\b/, count: 0
+    travel_to Time.utc(2026, 12, 8, 12, 50) do
+      link = share
+      as_visitor do
+        open_link link
+        assert_select ".screen-share--visitor p", text: "#{@owner.name} shared this screen with you until 8 am Eastern time. Tap Keyboard, then type into the field on the screen. Press Done when you’ve finished."
+        assert_select ".screen-share--visitor", text: /\bE[SD]?T\b/, count: 0
+      end
+    end
+
+    @conversation.screen_passes.delete_all
+    travel_to Time.utc(2026, 12, 8, 2, 0) do
+      link = share
+      as_visitor do
+        open_link link
+        assert_select ".screen-share--visitor p", text: "#{@owner.name} shared this screen with you until 9:10 pm Eastern time. Tap Keyboard, then type into the field on the screen. Press Done when you’ve finished."
+      end
     end
   end
 
@@ -138,30 +158,38 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
     as_visitor do
       post URI(link).path
       assert_response :gone
-      assert_link_over
+      assert_link_elsewhere
       get link
       assert_response :gone
-      assert_link_over
+      assert_link_elsewhere
       get link, headers: UPGRADE
       assert_response :not_found
     end
     assert_equal 0, @reached.size
   end
 
-  test "after ten minutes it is over: the page and its websocket are refused" do
+  # Its page answers 200, so a carrier's reviewer who opens a filed sample link sees a page, not an error
+  # its websocket and button are still refused.
+  test "after ten minutes it is over: the page says the link has ended, and its websocket and button are refused" do
     link = share
     as_visitor do
       open_link link
       travel 10.minutes + 1.second
       get link
-      assert_response :gone
+      assert_response :success
       assert_link_over
       get link, headers: UPGRADE
       assert_response :not_found
     end
     as_visitor do
       get link
+      assert_response :success
+      assert_link_over
+      head link
+      assert_response :success, "a link checker's HEAD, as its GET"
+      post URI(link).path
       assert_response :gone
+      assert_link_over
     end
     assert_empty @reached
   end
@@ -173,8 +201,10 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
     assert_redirected_to conversation_screen_path(@conversation)
     as_visitor do
       get first
-      assert_response :gone
+      assert_response :success
       assert_link_over
+      head first
+      assert_response :success, "a link checker's HEAD, as its GET"
     end
 
     second = share
@@ -184,7 +214,8 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
       assert_response :success
       assert_match "Thanks", response.body
       get second
-      assert_response :gone
+      assert_response :success
+      assert_link_over
       get second, headers: UPGRADE
       assert_response :not_found
     end
@@ -228,13 +259,71 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
     assert_empty @reached
   end
 
-  test "an unknown or malformed link is not found, and the address is limited to 30 a minute" do
+  # As an ended link's page: the filed sample link is one no pass has (Telnyx::CampaignPayload::SAMPLE_TOKEN).
+  # Its websocket, button and Done are still not found.
+  test "an unknown or malformed link's page says the link has ended, the rest is not found, and the address is limited to 30 a minute" do
     as_visitor do
-      get "/screen_passes/#{"x" * 40}"
+      [ "x" * 40, "nope" ].each do |token|
+        get "/screen_passes/#{token}"
+        assert_response :success
+        assert_link_over
+        assert_not_includes response.body, token
+      end
+      head "/screen_passes/#{"x" * 40}"
+      assert_response :success, "a link checker's HEAD, as its GET"
+      get "/screen_passes/#{"x" * 40}", headers: UPGRADE
       assert_response :not_found
-      29.times { get "/screen_passes/nope" }
+      post "/screen_passes/#{"x" * 40}"
+      assert_response :not_found
+      delete "/screen_passes/#{"x" * 40}"
+      assert_response :not_found
+      24.times { get "/screen_passes/nope" }
       get "/screen_passes/nope"
       assert_response :too_many_requests
+    end
+  end
+
+  test "an expired link and an unknown one get the same page, in the approved words, with the install's name and support address" do
+    link = share
+    with_setting(:app, :name, "Acorn") do
+      with_setting(:app, :support_address, "support@acn.test") do
+        travel 10.minutes + 1.second do
+          [ link, "/screen_passes/#{"x" * 40}" ].each do |address|
+            as_visitor do
+              get address
+              assert_response :success
+              assert_select "title", "This screen link has ended · Acorn"
+              assert_select "h1", "This screen link has ended"
+              assert_select ".screen-share--visitor p", "Screen links from an Acorn assistant work for 10 minutes. Ask the assistant for a new one. Help: support@acn.test"
+            end
+          end
+        end
+      end
+    end
+  end
+
+  test "the ended page's 10 minutes is how long a link lasts" do
+    as_visitor do
+      get "/screen_passes/nope"
+      assert_select "p", /work for #{Regexp.escape(ScreenPass::LASTS.inspect)}\./
+      assert_equal "10 minutes", ScreenPass::LASTS.inspect
+    end
+  end
+
+  test "a live link from another device is unchanged by the ended page: its button, then its screen" do
+    link = share
+    as_visitor do
+      get link
+      assert_response :success
+      assert_select "h1", "See Assistant’s screen live"
+      assert_select "h1", { text: "This screen link has ended", count: 0 }
+      post URI(link).path
+      assert_redirected_to URI(link).path
+      follow_redirect!
+      assert_response :success
+      assert_select "[data-controller=screen] [data-screen-target=display]"
+      get link, headers: UPGRADE
+      assert_equal [ @conversation.id ], @reached
     end
   end
 
@@ -285,8 +374,19 @@ class ScreenPassesTest < ActionDispatch::IntegrationTest
       follow_redirect!
     end
 
-    # Every way a link is over reads the same, and offers a visitor nothing.
+    # Every way a link is over, or never was, reads the same, and offers a visitor nothing: no name, no
+    # screen, no button.
     def assert_link_over
+      assert_select "title", "This screen link has ended · #{DurableAssistants.config(:app, :name)}"
+      assert_select "h1", "This screen link has ended"
+      assert_select "p", /\AScreen links from an? #{Regexp.escape(DurableAssistants.config(:app, :name))} assistant work for 10 minutes\. Ask the assistant for a new one\. Help: #{Regexp.escape(DurableAssistants.config(:app, :support_address))}\z/
+      assert_select "[data-controller=screen], form, button", count: 0
+      assert_select "a", { text: /Message/, count: 0 }, "a visitor is offered nothing"
+      [ @agent.name, @owner.name, @conversation.title ].compact_blank.each { assert_no_match(/\b#{Regexp.escape(it)}\b/, response.body) }
+    end
+
+    # A link another device opened: refused, as it was.
+    def assert_link_elsewhere
       assert_select "title", "Link expired · #{DurableAssistants.config(:app, :name)}"
       assert_select "h1", "This link no longer works."
       assert_select "p", "Each link works for 10 minutes, on the first device that opens it. Ask #{@agent.name} for a new one."

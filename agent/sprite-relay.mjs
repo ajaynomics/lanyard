@@ -20,7 +20,7 @@
 // relay has it, then passes the connection, without the secret, to the
 // spawner that runs as `browser` (agent/guest/spawner.mjs, script-only),
 // which runs one of the screen's scripts (visit.mjs, fill.mjs, pay.mjs,
-// answer.mjs, upload.mjs) against the screen's DevTools, which `agent` cannot reach (#60).
+// answer.mjs, upload.mjs, forget.mjs) against the screen's DevTools, which `agent` cannot reach (#60).
 // A sign-in or card in its entry so never passes through a process of the
 // agent's. A relay made before it closes the connection unanswered.
 //
@@ -35,9 +35,24 @@ import { request } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 
 // It reads what anyone on the network sends; never as root.
-// SPRITE_TEST_AS_ROOT: the sidecar's tests, when CI runs them as root; the
-// entrypoint's fixed environment (env -i) never carries it onto a Sprite.
-if (process.getuid?.() === 0 && process.env.SPRITE_TEST_AS_ROOT !== '1') { console.error('sprite-relay: refusing to run as root'); process.exit(1); }
+// Its arguments are the sidecar's tests' alone; agent/guest/entrypoint.sh
+// passes none, and no setting in the environment stands in for one.
+//   --allow-root         when CI runs the tests as root (agent/test/sprites-stand-in.mjs)
+//   --screen-port <n>    websockify's port, a stand-in's
+//   --desk-port <n>      the desktop control server's port, a stand-in's
+const VALUED = ['--screen-port', '--desk-port'];
+const flags = {};
+const argv = process.argv.slice(2);
+for (let index = 0; index < argv.length; index++) {
+  const flag = argv[index];
+  if (flag !== '--allow-root' && !VALUED.includes(flag)) { console.error(`sprite-relay: unknown argument ${flag}`); process.exit(1); }
+  if (Object.hasOwn(flags, flag)) { console.error(`sprite-relay: ${flag} is given twice`); process.exit(1); }
+  if (flag === '--allow-root') { flags[flag] = true; continue; }
+  const value = argv[++index] ?? '';
+  if (!/^[1-9][0-9]{0,4}$/.test(value) || Number(value) > 65535) { console.error(`sprite-relay: ${flag} needs a port`); process.exit(1); }
+  flags[flag] = Number(value);
+}
+if (process.getuid?.() === 0 && !flags['--allow-root']) { console.error('sprite-relay: refusing to run as root'); process.exit(1); }
 const secret = Buffer.from(process.env.SPRITE_RELAY_SECRET ?? '');
 const deskToken = process.env.PI_DESKTOP_TOKEN ?? '';
 const spawner = process.env.SPRITE_SPAWN_SOCKET || '/run/spawn/agent.sock';
@@ -45,8 +60,8 @@ const browser = process.env.SPRITE_BROWSER_SOCKET || '/run/browser-spawn/browser
 const MAX_HELLO = 512;
 const MAX_ACTION = 64 * 1024;
 // websockify, in front of the screen's VNC server, and the desktop control server.
-const SCREEN_PORT = Number(process.env.SPRITE_SCREEN_PORT || 6080);
-const DESK_PORT = Number(process.env.SPRITE_DESK_PORT || 8090);
+const SCREEN_PORT = flags['--screen-port'] ?? 6080;
+const DESK_PORT = flags['--desk-port'] ?? 8090;
 
 if (secret.length < 32) { console.error('sprite-relay: SPRITE_RELAY_SECRET is not set'); process.exit(1); }
 

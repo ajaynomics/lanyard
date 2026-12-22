@@ -3,8 +3,8 @@ require_relative "../../test_helpers/agent_test_helper"
 
 # Release journey 1: an owner opens Settings → Models,
 # pastes her own Claude plan token, saves it, and her assistant's next message
-# thinks on her plan; before it, she may not think at all (own plan
-# required). The owner is self-serve; every name, number and
+# thinks on her plan; before it, she thinks on the install's plan, lent with no
+# key of hers (Agent#basic_plan?). The owner is self-serve; every name, number and
 # token here is made up.
 class ReleaseSubscriptionsTest < ApplicationSystemTestCase
   include AgentTestHelper
@@ -36,8 +36,10 @@ class ReleaseSubscriptionsTest < ApplicationSystemTestCase
     OmniAuth.config.mock_auth[:ajent] = nil
   end
 
-  test "an owner pastes her own Claude plan token on Settings → Models, and her assistant's next message thinks on her plan" do
-    assert_equal({ "allowed" => false }, sidecar_answer, "before she saves one, her assistant may not think: no plan of her own, none lent")
+  test "an owner on the install's plan pastes her own Claude plan token on Settings → Models, and her assistant's next message thinks on her plan" do
+    lent = sidecar_answer
+    assert lent["allowed"], "before she saves one, her assistant thinks on the install's plan: #{lent}"
+    assert_nil lent["modelCredential"], "on the install's plan, no key of hers"
 
     visit settings_path
     within(".settings__nav") { click_link "Models" }
@@ -46,7 +48,7 @@ class ReleaseSubscriptionsTest < ApplicationSystemTestCase
     fill_in "Token or key", with: HER_PLAN
     click_on "Save"
 
-    assert_text "Saved. Your assistants use your Claude sign-in from their next message."
+    assert_text "Saved. Your Claude plan now runs Claude models for your office, from the next message. An assistant with its own Claude plan, key or gateway keeps that."
     within("#credentials") { assert_text "ends in q7r8" }
     assert_no_text HER_PLAN
 

@@ -23,9 +23,22 @@ export default class extends Controller {
     document.removeEventListener("visibilitychange", this.read)
   }
 
-  read() {
+  async read() {
     if (!this.unseen || document.visibilityState !== "visible") return
-    this.unseen = false
-    fetch(this.urlValue, { method: "POST", headers: { "X-CSRF-Token": document.querySelector("meta[name=csrf-token]")?.content } })
+    if (this.reading) return (this.queued = true)
+    this.reading = true
+    try {
+      const response = await fetch(this.urlValue, { method: "POST", headers: { "X-CSRF-Token": document.querySelector("meta[name=csrf-token]")?.content } })
+      if (response.ok) this.unseen = false
+      else console.error("Reading failed:", response.status)
+    } catch {
+      console.error("Reading failed: network error")
+    } finally {
+      this.reading = false
+      if (this.queued && this.element.isConnected) {
+        this.queued = false
+        this.read()
+      }
+    }
   }
 }

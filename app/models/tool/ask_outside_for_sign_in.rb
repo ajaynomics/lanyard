@@ -10,6 +10,7 @@
 # never overwritten. With no entry by that name and its site given, the link
 # makes a new one, as ask_for_sign_in's form does (Ask #5, secure forms).
 class Tool::AskOutsideForSignIn < Tool
+  include Tool::VaultUse
   description "Get a one-time link for someone outside (a client, their lawyer), or the person by text or email, to type a sign-in " \
     "straight into the password manager, so it never passes through you or a chat. The form also takes security questions " \
     "with their answers, and files (a requisition, a card's photo). Name an entry shared with you that has no password yet, " \

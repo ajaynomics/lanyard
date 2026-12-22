@@ -104,7 +104,8 @@ class McpServer::Renewal
       settle(refresh_claim: nil, refresh_claimed_at: nil, oauth_tokens: @authorization.token_attributes(@renewed))
     rescue MCP::Client::OAuth::Flow::InvalidGrantError
       raise McpServer::SignInNeeded, "#{@server.name} needs you to sign in again." if digest(@server.reload.oauth_tokens) == @claim
-    rescue MCP::Client::OAuth::Flow::AuthorizationError, Faraday::Error
+    rescue MCP::Client::OAuth::Flow::AuthorizationError, Faraday::Error => error
+      Rails.error.report(RuntimeError.new("MCP connector #{@server.id} token renewal failed (#{error.class.name})"), handled: true, context: { mcp_server_id: @server.id })
       @sent ? settle(refresh_claimed_at: nil) : settle(refresh_claim: nil, refresh_claimed_at: nil)
     rescue McpServer::Unreachable
       # The app's vault is read before anything is sent, so the token is unspent.

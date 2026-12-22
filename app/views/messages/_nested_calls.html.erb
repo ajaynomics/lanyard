@@ -1,0 +1,14 @@
+<%# Nested calls under a codemode script or helper, collapsing consecutive plain calls into one summary row. -%>
+<%# locals: (line_id:, kept: [], nested: [], invocations: {}, seq: 0) -%>
+<% entries = Message::ToolCallGroup.for_nested(kept:, nested:, invocations:, label_for: ->(name, arguments) { tool_label(name, arguments) }) %>
+<div id="<%= Invocation.dom_target(line_id) %>_calls" class="tool-call__calls">
+  <% entries.each do |entry| %>
+    <% if entry.is_a?(Message::ToolCallGroup::Group) %>
+      <%= render "messages/tool_call_group", group: entry, seq: seq %>
+    <% elsif entry.kind == :invocation %>
+      <%= render "invocations/invocation", invocation: entry.payload %>
+    <% else %>
+      <%= render "messages/live_tool_call", tool: entry.payload, seq: seq %>
+    <% end %>
+  <% end %>
+</div>

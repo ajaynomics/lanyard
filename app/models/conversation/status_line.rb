@@ -25,7 +25,7 @@ class Conversation::StatusLine
   def subscription? = ModelCatalog::SOURCES[agent.running_model.to_s.split("/").first] == "Subscription"
   # The thread's own spend and its background helpers', which run apart from it.
   def cost
-    costs = [ totals["cost"], *conversation.helpers.filter_map { it.usage&.dig("cost") } ].compact
+    costs = [ totals["cost"], *conversation.helpers.where.not(usage: nil).pluck(:usage).filter_map { it["cost"] } ].compact
     costs.sum if costs.any?
   end
 
@@ -71,8 +71,6 @@ class Conversation::StatusLine
 
   # Open Concourse tasks across the agent's thread and its branches.
   def open_tasks = agent.current_peer_tasks.open
-
-  def attention? = nearly_full? || concourse_trouble?
 
   private
     def totals = conversation.usage.to_h

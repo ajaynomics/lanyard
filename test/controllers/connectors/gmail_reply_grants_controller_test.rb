@@ -77,6 +77,26 @@ class Connectors::GmailReplyGrantsControllerTest < ActionDispatch::IntegrationTe
     assert_empty @connector.gmail_reply_grants
   end
 
+  test "a reply grant raced in after validation redirects with an alert, not an error" do
+    sign_in_as(@owner)
+    connector, agent = @connector, @agent
+    raced = false
+    claim = -> do
+      next if raced
+      raced = true
+      GmailReplyGrant.create!(mcp_server: connector, agent: agent, address: "racer@example.net")
+    end
+    GmailReplyGrant.after_validation claim
+    add_grant(address: "pat@example.net")
+
+    assert_redirected_to connector_path(@connector)
+    assert_response :see_other
+    assert_equal "That agent already has a reply grant on this connector.", flash[:alert]
+    assert_empty @connector.reload.gmail_reply_grants
+  ensure
+    GmailReplyGrant.skip_callback :validation, :after, claim
+  end
+
   private
     def sign_in_as(user)
       sign_in_via_ajent(subject: user.oidc_sub, email: user.email, name: user.name)

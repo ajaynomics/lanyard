@@ -42,11 +42,77 @@ class SelfServeHowToReachHerTest < ActionDispatch::IntegrationTest
     assert_select "#phone_calendar h2", text: "Add to your phone"
   end
 
+  test "a self-serve owner's How to reach her subtitle lists only the sections shown" do
+    @workspace.update!(self_serve: true)
+    remove_voipms_settings
+
+    get agent_channels_path(@agent)
+
+    assert_response :success
+    assert_select "p.muted", text: "Her email address and calendar."
+  end
+
+  test "a self-serve How to reach her omits the subtitle when none of its sections are shown" do
+    @workspace.update!(self_serve: true)
+    remove_email_settings
+    remove_voipms_settings
+    sam = create_user(name: "Sam Rivera", email: "sam@example.com")
+    @workspace.memberships.create!(user: sam, role: "member")
+    with_setting(:access, :emails, [ sam.email ]) do
+      sign_in_via_ajent(subject: sam.oidc_sub, email: sam.email, name: sam.name)
+      get agent_channels_path(@agent)
+    end
+
+    assert_response :success
+    assert_select "p.muted", count: 0
+  end
+
+  test "an agent on a Telnyx pool number, with no voip.ms on the install, keeps her number and How to reach her" do
+    @workspace.update!(self_serve: true)
+    remove_email_settings
+    remove_voipms_settings
+    sam = create_user(name: "Sam Rivera", email: "sam@example.com")
+    @workspace.memberships.create!(user: sam, role: "member")
+    with_setting(:telnyx, :api_key, "SyntheticTelnyxKeyForTests") do
+      with_setting(:telnyx, :pool, [ "6475550123" ]) do
+        assert @agent.texts?, "she texts from her Telnyx number"
+        with_setting(:access, :emails, [ sam.email ]) do
+          sign_in_via_ajent(subject: sam.oidc_sub, email: sam.email, name: sam.name)
+          # Concourse alone would open Channels (SettingsHelper#channels?): off, so the phone decides.
+          with_setting(:concourse, :origin, nil) { get agent_channels_path(@agent) }
+        end
+      end
+    end
+
+    assert_response :success
+    assert_select "p.muted", text: "Her phone number."
+    assert_select "#phone_number", /\(647\) 555-0123/
+    assert_select ".settings__empty", count: 0
+  end
+
+  test "with no carrier, neither the install's nor a Telnyx key, her number and How to reach her stay hidden" do
+    @workspace.update!(self_serve: true)
+    remove_email_settings
+    remove_voipms_settings
+    sam = create_user(name: "Sam Rivera", email: "sam@example.com")
+    @workspace.memberships.create!(user: sam, role: "member")
+    with_setting(:telnyx, :pool, [ "6475550123" ]) do
+      with_setting(:access, :emails, [ sam.email ]) do
+        sign_in_via_ajent(subject: sam.oidc_sub, email: sam.email, name: sam.name)
+        with_setting(:concourse, :origin, nil) { get agent_channels_path(@agent) }
+      end
+    end
+
+    assert_response :success
+    assert_select "#phone_number", count: 0
+    assert_select ".settings__empty", text: /This install has no channels set up/
+  end
+
   test "a self-serve owner's email line in the approved words, with no Always Bcc" do
     @workspace.update!(self_serve: true)
     get agent_channels_path(@agent)
 
-    assert_select "section[aria-labelledby=channel_email] .ui-group__help", text: "Mail to this address reaches her. Her replies to you don’t need your OK. Other mail she sends waits for it, unless you told her “Always” for that person."
+    assert_select "section[aria-labelledby=channel_email] .ui-group__help", text: "Mail to this address reaches her. Her replies to you don’t need your yes. Other mail she sends waits for it, unless you told her “Always” for that person."
     assert_no_match(/Bcc/, response.body)
     assert_select "#sending_hours", count: 0
   end

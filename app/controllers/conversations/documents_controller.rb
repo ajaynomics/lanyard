@@ -26,7 +26,7 @@ class Conversations::DocumentsController < ApplicationController
       @document.save!
       @document.revise(@body, by: "person")
     end
-    redirect_to conversation_document_path(@conversation, @document), status: :see_other
+    refresh_or_redirect_to conversation_document_path(@conversation, @document), status: :see_other
   rescue ActiveRecord::RecordInvalid => invalid
     @problem = invalid.record.errors.full_messages.to_sentence
     render :new, status: :unprocessable_entity

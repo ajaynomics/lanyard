@@ -1,4 +1,5 @@
 import { Controller } from "@hotwired/stimulus"
+import { fill } from "controllers/composer_controller"
 
 // The list under "/" in the composer: the built-in commands, the agent's saved
 // prompts and skills, and after "/model " or "/thinking " their choices.
@@ -80,12 +81,10 @@ export default class extends Controller {
     if (!option) return
     const { kind, name, command } = option.dataset
     const text = kind === "argument" ? `/${command} ${name} ` : `/${name} `
-    this.inputTarget.value = text
+    // The list follows: "/model " offers the models next.
+    fill(this.inputTarget, text)
     this.inputTarget.focus()
     this.inputTarget.setSelectionRange(text.length, text.length)
-    // The box resizes and keeps its draft, and the list follows: "/model "
-    // offers the models next.
-    this.inputTarget.dispatchEvent(new Event("input", { bubbles: true }))
   }
 
   get isOpen() {

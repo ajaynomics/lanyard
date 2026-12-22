@@ -200,8 +200,7 @@ with `place_call` (below) makes no voice-call row and is not listened to.
   `session.closed` (`DurableAssistants::Live.attach`). The same connection
   sends an answer if the call used `ask_agent`.
   After a transient refusal or early closure, it reattaches once to the same
-  session without answering again. An initial HTTP 400 gets that one extra
-  attempt after 250 ms; a second refusal stops. It keeps captured text, drops
+  session without answering again. It keeps captured text, drops
   replayed fragments, and marks the result potentially incomplete.
 - **Diagnostics.** The webhook logs the fixed caller decision stage, never
   caller identity header values. The job logs when the sideband opens,
@@ -250,11 +249,47 @@ captures only; it does not clean old summaries or history.
 
 ### Calling out
 
-The bound agent gains `place_call` (looked up) once two more settings are
-set: `VOICE__CALL_TRIGGER_URL`, the gateway's call trigger on its private
-address; and `VOICE__CALL_TRIGGER_TOKEN_FILE`, the path of a read-only file
-holding its bearer (mounted into the job container, never an environment
-variable or credential). No other agent has it.
+An agent with a voip.ms number of its own, on the install's voip.ms account,
+gains `place_call` (looked up)
+once two more settings are set: `VOICE__CALL_TRIGGER_URL`, the gateway's call
+trigger on its private address; and `VOICE__CALL_TRIGGER_TOKEN_FILE`, the
+path of a read-only file holding its bearer (mounted into the job container,
+never an environment variable or credential). A call goes out from that
+number, as `line` (`1` and its ten digits), and the call keeps it
+(`OutboundCall#from_number`). An agent with no number, a Telnyx one (no
+voice trunk yet), or one in a workspace on a voip.ms account of its own (the
+gateway dials on the install's account alone) has no `place_call` and makes no call; none falls back to
+its workspace's line (`Workspace#phone_line`) or another agent's number. A
+client workspace's agents never have it.
+
+A self-serve workspace's agents have it on the same terms, with
+three limits:
+- A new number counts against `APP__SELF_SERVE_DAILY_NEW_RECIPIENTS`, as a text does.
+- Each assistant has `Tool::PlaceCall::MONTHLY_MINUTES` (120) a UTC month. Each call
+  is granted what is left, at most `Tool::PlaceCall::CALL_SECONDS` (1,200, the trigger's
+  own limit), in seconds, sent to the trigger as `max_seconds` and kept
+  on the call (`OutboundCall#max_seconds`); the bridge hangs up at it. A call under
+  way holds its whole grant, under the workspace's lock, so calls at once never share
+  minutes. Its billed length replaces the grant when its transcript comes, and a call that
+  dialled nothing gives it back. With nothing left, a call is refused with
+  `Conversation::Failure.monthly_limit` until the 1st.
+- It counts toward `APP__SELF_SERVE_MONTHLY_COST_CENTS` at cost
+  (`OutboundCall#cost_cents`): `outbound_rates` in `config/voice.yml`, by the dialled
+  number's country (`OutboundCall.country`: US or Canada), in 6-second steps
+  (`OutboundCall#billed_seconds`). There is no default rate: a call to any other
+  country, a US territory or another +1 country included, is refused
+  (`Tool::PlaceCall::NoRate`).
+
+The ceiling counts a call's cost once its transcript arrives.
+
+One call at a time goes out through the install's single call slot, whichever
+agent's number it is from. While a call is under way
+in any workspace (`OutboundCall.under_way`: not ended, and placed within
+`OutboundCall::WAIT`, an hour), another is refused before anything is
+reserved or rung (`Tool::PlaceCall::LineBusy`), naming nothing of that call.
+A call's transcript ends it; one lost without ending holds the slot only
+until `WAIT`. The check takes no lock: two calls asked for at the same moment
+are left to the gateway's cap on calls at once, which answers 409.
 
 The bearer is read from its file at each call, one trailing newline
 stripped, so a rotation needs no restart. A missing, empty or unreadable
@@ -276,24 +311,96 @@ or named in an error or result.
 - **One request, never again.** A call runs in the job role
   (`InvocationCallJob`, queue `calls`), never inside a web request: one
   `POST` to the trigger with the bearer and the number's digits as a JSON
-  body (`{"number":"442071838750"}`, the `+` dropped), waiting up to 5 s
+  body (`{"number":"442071838750","line":"16135550100",…}`, the `+` dropped), waiting up to 5 s
   to connect and 45 s for the answer. Its result in the thread is
-  `carrier_answered` (202: the carrier answered; that alone shows neither
-  that the person heard the agent nor two-way sound), `uncertain` (409: busy,
+  `connected` (202: the phone system connected the call, which its own
+  answering channel also does; no carrier reports a pickup, so it shows
+  neither that anyone came on the line nor two-way sound), `uncertain` (409: busy,
   closed, or it rang and nobody answered; 504, its phone system lost after
   the dial was asked for; any status the trigger doesn't document; or the
   request cut off or timed out after sending: the phone may have rung), or
   `failed` (401, a refused token; 503, its phone system unreachable before
   the dial was asked for; 400, 404, 405 or 413, the trigger's own refusals;
-  or no connection: nothing was dialled). The codes are the trigger's own
+  or no connection: nothing was dialled). A 403 (`Refused: do_not_dial`) is
+  a number the gateway never dials: the tool refuses with "That number is on
+  the do-not-call list. Don't try it again." (`Tool::PlaceCall::DoNotDial`),
+  and the call, not dialled, gives its minutes back. The codes are the trigger's own
   status table; a trigger from before that table gives 503 after a dial too,
   so run one that has it. A 2xx with the header `Transcript: none` means
   the gateway hands the call to the voice agent live; no transcript follows.
+  A transcript with none of the other side's words means the call failed, unless
+  the bridge sends `voicemail_left: true` (a JSON boolean; anything else is
+  422). That is the call's result: the thread is told the agent left its message
+  on voicemail and that whether anyone has heard it is unknown
+  (`OutboundCall::VOICEMAIL_LEFT`). With the other side's words, it is told as
+  any call is.
   None is retried, by its job or the ledger. A job lost mid-call ends, past `Invocation::RUN_LIMIT`, as a call
   that may or may not have happened.
 - The trigger's address is private by design, so it is not checked as a
   connector's address is. The tool call is the record of each call; no
   voice-call row is made, as those hold OpenAI's inbound offers.
+
+## Headless delivery
+
+An owner who never opens the app can have every turn's final words reach
+her (`Delivery`). Set `delivery` to `headless` on an agent, its workspace or
+the workspace's owner, or install-wide with `APP__DELIVERY`; the nearest set
+wins (agent, then workspace, then owner, then install), and unset changes
+nothing. Headless, a turn with no one to answer (her own alarm or a
+routine) sends its final words to the owner by text to her confirmed phone,
+else by email (`Conversation::AnswerBack.headless`), titled with its first
+sentence, cut at a word to 60 characters, or "A note from" and her name
+where that sentence has fewer than three words; never "Re:". It never goes past an
+answer back's refusals: a phone that texted STOP gets email instead, and an
+agent set to ask before every send sends nothing unasked. A turn she started
+by text or email is answered on that channel, as always, and words she typed
+in the app are answered in the app.
+
+## Texts through Telnyx
+
+Beside voip.ms, an agent can text from a Telnyx number. Set
+`TELNYX__API_KEY` to the key texts are sent with, `TELNYX__PUBLIC_KEY` to the
+key Telnyx signs events with (Keys & Credentials, Public Key), and
+`TELNYX__POOL` to the install's Telnyx numbers, comma-separated, as
+`VOIPMS__POOL`, and `TELNYX__CAMPAIGN_ID` to the install's 10DLC campaign.
+
+Each pool number gets a messaging profile of its own, so a STOP to one number
+blocks that number alone, not every number on a shared profile. Run
+`bin/rails telnyx:profiles` (a dry run; `CONFIRM=yes` makes them) when a
+number joins the pool, before an agent texts from it. For each number without
+one it makes a profile (`Telnyx.give_profile`): AI opt-out detection off, so
+only the filed words block; its webhook at `https://APP/telnyx/texts`; the
+stop and start replies for Canada and the US
+(`Agent::IncomingText::TELNYX_RULES`), and no HELP rule, so HELP stays the
+app's. It moves the number onto it, checks the number is still on
+`TELNYX__CAMPAIGN_ID`, and puts it back if not. The profile is kept on a
+`TelnyxNumber` row, with the number, not the agent: whoever takes the number
+next keeps its opt-outs. A number Telnyx refused is said, the rest are still
+tried, and the run then fails, naming it; a profile already made for it is
+named, to delete before a rerun.
+
+An agent whose number is in `TELNYX__POOL` sends every text through Telnyx
+(`Agent#carrier`); any other number stays on voip.ms. A new self-serve agent
+takes an unused Telnyx number before one from `VOIPMS__POOL`; with
+`TELNYX__POOL` blank it takes voip.ms's, as before. Only a Telnyx number with
+its `TelnyxNumber` row is given to an agent, at sign-up, at the card, by hand
+or on a team's Channels page (`Agent.number_ready?`): one still on the shared
+profile has no webhook, so its texts, a STOP among them, would reach no one. A Telnyx number given by hand gets no voip.ms routing or
+callback. Ordering still buys only voip.ms numbers. Telnyx's id for each text
+is kept, and a send whose answer was lost is looked up by that id; one Telnyx
+gave no id for can't be looked up, so a person says whether it went.
+
+Only an event Telnyx's key signed within five minutes is read; anything else
+gets 401. That signature stands for voip.ms's read back: a text to an agent's
+number answers an approval text (`YES 1234`, `NO`) and confirms a phone by
+its code as a voip.ms text does. Telnyx answers the opt-out and opt-in
+words itself, blocks or unblocks the sender, and marks the event
+(`autoresponse_type` STOP or START): the app sends nothing for them and only
+records the stop or start, by that mark alone, never by the words (see **STOP
+stops her** below). A HELP, INFO or AIDE word is still answered by the app, as
+from voip.ms, and reaches no thread; anything else reaches the agent's thread.
+A text from outside `+1`, or with no id, is dropped:
+its number is never cut to ten digits.
 
 ## Setting it up
 
@@ -317,9 +424,14 @@ or named in an error or result.
    instead: a text that isn't an answer to an approval text reaches the
    agent's thread from whoever sent it (`Agent::IncomingText`), named when
    it comes from a workspace member's confirmed approval phone
-   (`ApprovalPhone`), untrusted either way, and with any password in it
-   masked (`docs/agent.md`, "Secret-shaped values in results"). Only a reply
+   (`ApprovalPhone`), untrusted either way, and whole, a code or a password
+   in it too (`docs/agent.md`, "Nothing in a result is masked"). Only a reply
    with the approval text's code, from that confirmed phone, allows anything.
+   A carrier may hand one text over twice under two ids (voip.ms did, a
+   second apart): the same words from the same number to the same agent
+   within ten seconds (`ReceivedText::COPY_WINDOW`), with no text of hers to
+   that number between, are one text, taken once and answered once, on
+   voip.ms and Telnyx alike; a retry of one id is one text by its id, as before.
    A cell confirmed by two people in the same workspace names neither: a text
    from it reaches their assistant as from that number, not from either
    person, and its YES approves nothing. Use one route or the other: with
@@ -337,7 +449,11 @@ or named in an error or result.
 
 For new agents in self-serve workspaces, the install can set `VOIPMS__POOL`
 to an ordered, comma-separated list of ten-digit North American numbers it
-already owns. The first number no agent in the install has is assigned. Blank
+already owns. The first number no agent in the install has is assigned, but
+only once the agent's person is ready for one (a mobile given and, with the
+sign-up card, the card signed): at the card for a starter, as it is made for
+a later agent. A sign-in alone holds none. The pool comes before a spare or
+a purchase. Blank
 leaves automatic assignment off; an empty or exhausted pool does not stop
 agent creation. Other workspaces still assign numbers by hand.
 
@@ -356,7 +472,7 @@ before clearing or deleting it if it should not go to another agent.
   does. Answering "Always" lets the agent text that number unasked from then
   on, or anyone, as the person chooses; Permissions on the agent's page lists
   and removes them. A workspace that approves everything (its own policy,
-  or `APP__APPROVE_EVERYTHING` as the install's default, docs/permissions.md)
+  or `APP__APPROVALS=everything` as the install's default, docs/permissions.md)
   skips this card, so a text, even one answering a forged text, goes out
   unasked.
 - **At most 20 in any 24 hours** (`Tool::SendText::DAILY_LIMIT`). Past that
@@ -368,29 +484,26 @@ before clearing or deleting it if it should not go to another agent.
   non-breaking space go as their plain forms (' " - ... and a space,
   `Voipms::PLAIN`), so one of them never pushes a text past one SMS. Live, a
   90-character answer with one curly apostrophe went as two texts, 31 + 58.
-- **A text arrives whole as one text** while it fits one SMS: up to 160 GSM-7
-  characters, or 70 with anything else (an emoji, a non-Latin letter), her
-  reply or any other text (`Voipms.sms?`). On Dec 6 13:18:56Z part 1 of a
-  two-part approval ask was taken by voip.ms and never reached a carrier
-  phone; only "2/2" arrived.
-- A longer text, up to 2,048, goes as standalone SMS of at most 70
-  characters each (her reply: each part filled to one SMS), split between sentences,
-  then between words, never at a line's end, with no "1/2" numbering; a
-  word longer than 70 (a link) goes alone (`Voipms.parts`). All its parts go
-  from the one call that sends it, in order, five seconds apart
-  (`Voipms.send_text`), and an approval's ask to the same agent's people
-  waits until an answer back has gone (`AnswerBackJob` and `ApprovalTextJob`
-  share a concurrency limit). A 10-line answer once went as ten texts, split
-  at each line, with an ask among them; the phone got three.
-  Nothing goes as MMS: in December 2026 a 187-character MMS never arrived, a
-  200-character answer sent as four numbered 70-character parts reached the
-  phone as two, and voip.ms dropped numbered 160-character parts. A long
-  text's id is its last part's, looked up by that part, and each part voip.ms
-  takes is logged with its number and voip.ms's id ("voipms sent part 1/2
-  id=…"), never its words; a later part that
-  fails leaves it unconfirmed, and no part goes after it. An answer back
-  voip.ms refuses (a JSON status: nothing went) is sent again, that part
-  alone, up to three tries; a part it took, or may have, never is.
+- **A text arrives whole as one text**: while it fits one SMS (up to 160
+  GSM-7 characters, or 70 with anything outside GSM-7 such as an emoji or
+  non-Latin letter; `Voipms.sms?`), it goes via `sendSMS`. Longer texts, up
+  to 2,048 characters (`Voipms::TEXT_LIMIT`), go whole as a single MMS on the
+  same number via `sendMMS` (`Voipms.send_text`), rather than splitting into
+  multiple SMS parts. History: in December 2026 a 187-character MMS never
+  arrived; live proof of HA12 is a real MMS over 160 characters reaching a
+  phone from a Lanyard agent's number.
+- When a single send passes multiple distinct items in an array (such as an
+  approval's ask followed by its screen link, or `AnswerBack`'s screen line and
+  link), each item goes whole as SMS or MMS in order, five seconds apart
+  (`Voipms::PART_GAP`), and an approval's ask to the same agent's people waits
+  until an answer back has gone (`AnswerBackJob` and `ApprovalTextJob` share a
+  concurrency limit).
+- An item's id is looked up via `getSMS` when it fits one SMS or `getMMS` past
+  that (`Voipms.sent_id`), and each item voip.ms takes is logged with its
+  index and voip.ms's id ("voipms sent part 1/2 id=…"), never its words; a
+  later item that fails leaves the send unconfirmed, and nothing goes after it.
+  An answer back voip.ms refuses (a JSON status: nothing went) is sent again,
+  that item alone, up to three tries; an item it took, or may have, never is.
 - **The workspace's rules.** A text from a number the workspace routes to
   another of its agents reaches that agent instead, and a member who named
   one agent as their only contact is texted by no other (`docs/contacts.md`).
@@ -402,13 +515,53 @@ before clearing or deleting it if it should not go to another agent.
   answer back, approval text or welcome goes to it. It gets
   one confirmation, in the word's language, and reaches no thread. START or
   UNSTOP from that number, read the same way, turns texts back on, confirmed
-  in English then French. HELP, INFO or AIDE, from any number and read the
+  in English then French. On a Telnyx number Telnyx answers these words
+  itself, by its messaging profile's rules, and blocks or unblocks the sender;
+  the app sends nothing for them and records the stop or start only where
+  Telnyx marked the text (`autoresponse_type`), for that one agent (or the
+  spare). A word Telnyx didn't mark is an ordinary text there. Its rules must
+  include ARRET and the filed texts before an agent texts from a Telnyx number,
+  or ARRET gets no answer. HELP, INFO or AIDE, from any number and read the
   same way, gets one text naming the agent and the support address
   (`Agent::IncomingText::HELPED`), each time, even from a stopped number,
-  and reaches no thread. The numbers are
+  and reaches no thread. EXPORT or EXPORTER from the owner's confirmed cell
+  starts her export ([export](export.md)). The numbers are
   kept on the agent (`agents.texts_stopped`). voip.ms keeps no opt-out list
-  on a plain number, so this is the only one. A code the person asks for on
+  on a plain number, so there this is the only one. A code the person asks for on
   the web still goes.
+
+## Cards by text
+
+Card texts are off by default, every kind: a card stays in the app and by
+email. Each person chooses in Settings, Notifications, "If none of my devices get notifications":
+App only, Then text me or Then email me (`users.when_missed`). Ticking the
+texting box for her cell, at sign-up, on /mobile or in Settings, picks Then
+text me (`ApprovalPhone#text_cards_on`); texts still need that box ticked
+(`ApprovalPhone#textable?`). `agents.texts_approvals` is no longer read.
+Either choice sends a card on only where no device of hers gets it
+(`Push.reaches?`), or the agent is headless (`Delivery.sends_on?`): with a device, an agent that isn't headless keeps every card in
+the app.
+An agent with a number texts a card waiting on a person on Then text me with a confirmed phone (`ApprovalPhone`)
+from its number, on the install's voip.ms account (`ApprovalText`), as well
+as showing it in the app. A deliberate `send_text` is not a card text.
+
+- **A small approval** goes as "Allow Robin to send text? Reply YES 1234 or
+  NO.", one SMS. YES needs the code; NO never does. It lasts thirty minutes.
+- **A question** (`ask_person`) goes whole, its options numbered: "Robin
+  asks: Which day? 1 Monday, 2 Tuesday. Reply with a number, or in words."
+  A number picks that option, numbers pick several where several may be
+  chosen, and any other words are the answer itself. It has no code, since
+  an answer allows nothing, and lasts as long as the question does. Three
+  numbers that pick nothing close it by text; it stays open in the app.
+- **Whether a message went**, once its provider can't say and a person
+  must (`Dispatch`, still unknown or to check before a resend): "Did Robin's
+  text to 4165550199 go? Check the phone or voip.ms's message log, then
+  reply WENT or DIDN'T." Either says what the card's own buttons say (DIDN'T
+  also reads "did not go"). Its texts answer for a day; the card stays on the web.
+- A reply answers the newest card texted to that person by that agent; a
+  YES with a code, the newest approval; WENT or DIDN'T, the newest message
+  asked about. A card answers once: later texts, and any text once it has
+  closed, reach the agent's thread.
 
 ## When voip.ms is slow to answer
 
@@ -531,26 +684,6 @@ agent looks them up when needed.
   voicemail-email change needs an assigned mailbox. Nothing is changed if
   either requested replacement fails these checks.
 
-## Greeting adapter
-
-There is no user-facing greeting command. The adapter can look up one recording
-by ID and return only its ID and name. To create one, it takes the approved
-SHA-256 and the bytes already in memory, verifies the digest, and sends those
-same bytes as Base64 without an existing ID. It never replaces a recording.
-
-Changing one mailbox's unavailable greeting requires the expected current
-recording ID. The adapter reads the mailbox first, refuses incomplete or masked
-settings, and carries the other writable settings forward in memory. It does
-not change the mailbox email, PIN, transcription, or routing. A lost response
-does not trigger another write; check the provider state before acting again.
-
-On a JSON refusal, the adapter reports the HTTP code and the status VoIP.ms
-returned, if it is a short lowercase code. A code that could echo the API
-username or password (its letters contain theirs, or theirs contain its) is
-shown only when it is on a fixed list from the open-source VoIP.ms client.
-Anything else is `unrecognised status`; no response body or other field is
-quoted.
-
 ## The account's password
 
 voip.ms has no narrower key: the API password can read every message and
@@ -559,18 +692,18 @@ change or cancel the account's numbers. So:
 - Only `lib/durable_assistants/voipms.rb` holds it, from the install or its
   workspace's vault entry. The connector allows `sendSMS` and `sendMMS`,
   `getSMS` and `getMMS` to find uncertain sends, `getDIDsInfo` and
-  `getVoicemails` to read number settings, `setSMS` and `setVoicemail` for the
-  guarded changes above, and `getRecordings` and `setRecording` for the greeting
-  adapter. Its private recording read accepts `getRecordingFile` for one
-  recording ID. No route, tool, or caller exposes the audio or uses that read.
+  `getVoicemails` to read number settings, and `setSMS` and `setVoicemail` for
+  the guarded changes above.
 - The API password and mailbox PIN go only in multipart POST bodies sent to
   voip.ms, never in URLs, logs, tool results, approval cards or the sidecar.
 - voip.ms takes API calls from the allowed address alone, so the password is
   no use from anywhere else.
 - Failure messages use one safe shape for every request. A provider refusal
-  shows its HTTP code and the status code VoIP.ms returned, unless that code
-  could echo the API credentials (see above); then it reports `unrecognised status`. Connection, sending and response
+  shows its HTTP code and the status code VoIP.ms returned, if it is a short
+  lowercase code; a code that could echo the API username or password is shown
+  only when it is on the fixed list from the open-source VoIP.ms client, and
+  anything else is `unrecognised status`. Connection, sending and response
   timeouts are distinguished. No provider body, raw exception, phone number,
   vault entry name or credential is repeated in an error. A text that might
   have gone can be looked up, never sent again automatically. For an uncertain
-  settings or greeting write, read back before trying again.
+  settings write, read back before trying again.

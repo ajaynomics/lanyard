@@ -34,6 +34,26 @@ class Agents::PhoneNumbersControllerTest < ActionDispatch::IntegrationTest
     assert_nil @agent.reload.phone_number
   end
 
+  # The one rule Agent::PhonePool keeps (ajent-to #105): a Telnyx pool number with no
+  # messaging profile of its own has no webhook, so no agent has it, set here or taken.
+  test "a Telnyx pool number is given here only once it has its own messaging profile; any other number as before" do
+    install_voipms_settings
+    with_setting(:telnyx, :pool, [ "6475550123" ]) do
+      patch agent_phone_number_path(@agent), params: { agent: { phone_number: "647-555-0123" } }
+      assert_redirected_to agent_channels_path(@agent)
+      assert_nil @agent.reload.phone_number
+      follow_redirect!
+      assert_select ".flash, [role=alert]", "Phone number isn’t set up for texts yet: it has no Telnyx messaging profile of its own"
+
+      patch agent_phone_number_path(@agent), params: { agent: { phone_number: "647-555-0199" } }
+      assert_equal "6475550199", @agent.reload.phone_number, "a number outside the Telnyx pool saves as before"
+
+      TelnyxNumber.create!(number: "6475550123", messaging_profile_id: "profile-6475550123")
+      patch agent_phone_number_path(@agent), params: { agent: { phone_number: "647-555-0123" } }
+      assert_equal "6475550123", @agent.reload.phone_number
+    end
+  end
+
   test "without voip.ms there is no number to give" do
     get agent_channels_path(@agent)
     assert_select "#phone_number", count: 0

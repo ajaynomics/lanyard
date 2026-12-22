@@ -45,7 +45,8 @@ class Skill < ApplicationRecord
   # computer names itself as its location.
   def invocation(arguments = nil, computer: nil)
     block = if on_computer?(computer)
-      %(<skill name="#{name}" location="#{location}/#{Folder::MARKDOWN}">\nReferences are relative to #{location}. ) +
+      where = location(computer)
+      %(<skill name="#{name}" location="#{where}/#{Folder::MARKDOWN}">\nReferences are relative to #{where}. ) +
         %(Call read_skill with #{name} first to put its files there.\n\n#{body.strip}\n</skill>)
     else
       %(<skill name="#{name}" location="skill:#{name}">\n#{body.strip}\n</skill>)

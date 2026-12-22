@@ -142,11 +142,6 @@ workspace turns one on only with a key of its own (below), so a person who is
 not the install's owner never reaches, through their own workspace, what the
 install's key reaches.
 
-`APP__CRM=false` takes the CRM out of the office's connectors for the whole
-install (`McpServer.crm?`): it shows on no page, its pages are not found, and
-no agent has its tools. A workspace that had turned it on loses it on the next
-run of `InstallConnectorsJob`, as when its entry goes.
-
 Any member switches one off on its page; only the workspace's owner or the
 install's switches it back on. The install never switches one back on by
 itself. One in a workspace that may not use the shared key and has none of

@@ -41,6 +41,96 @@ class LinkedCalendarTest < ActionDispatch::IntegrationTest
     assert_not_includes passbolt_calls, "get resource"
   end
 
+  test "with LinkedCalendar alone (no CalendarServer), the agent lists, creates and moves an event through the CalDAV fake" do
+    server = "https://caldav.example.test"
+    household, school = "/100001/calendars/household/", "/100001/calendars/school/"
+    install_fake_passbolt(name: "Household calendar", uri: server)
+    @agent.update!(linked_calendar_server: server, linked_calendar: "#{household}\n#{school}", linked_calendar_entry: "Household calendar")
+
+    assert_empty @agent.calendar_servers
+    assert_nil @agent.caldav_username
+    assert_not @agent.own_calendar?
+    assert @agent.linked_calendar?
+    assert @agent.calendar?
+
+    offered = @conversation.definition[:tools].pluck(:name)
+    %w[ calendar_lists calendar_find calendar_save_event calendar_save_task calendar_delete ].each do |name|
+      assert_includes offered, name, "LinkedCalendar alone offers #{name}"
+    end
+
+    stores = { household => [ {}, "Household" ], school => [ {}, "School" ] }
+    requests = []
+    stub_request(:any, /\A#{Regexp.escape(server)}/).to_return do |request|
+      path = request.uri.path
+      requests << { method: request.method, path:, if_match: request.headers["If-Match"], if_none_match: request.headers["If-None-Match"] }
+      next { status: 401 } unless request.headers["Authorization"] == "Basic #{Base64.strict_encode64("maya:#{KEY}")}"
+      at, (items, name) = stores.find { |prefix, _| path.start_with?(prefix) }
+      next { status: 404 } unless at
+      id = path.delete_prefix(at).delete_suffix(".ics") if path != at
+      case [ request.method, path == at ]
+      when [ :propfind, true ] then multistatus([ collection(at, name, "VEVENT") ])
+      when [ :report, true ] then multistatus(items.map { |key, (etag, ics)| item("#{at}#{key}.ics", etag, ics) })
+      when [ :get, false ]
+        items[id] ? { status: 200, body: items[id].last, headers: { "ETag" => items[id].first } } : { status: 404 }
+      when [ :put, false ]
+        if items.key?(id)
+          next { status: 412 } unless request.headers["If-Match"] == items[id].first
+          items[id] = [ %("etag-#{items[id].first.delete('"')}-2"), request.body ]
+          { status: 204 }
+        else
+          next { status: 412 } unless request.headers["If-None-Match"] == "*"
+          items[id] = [ %("etag-1"), request.body ]
+          { status: 201 }
+        end
+      else { status: 405 }
+      end
+    end
+
+    lists = call_tool("calendar_lists", {}, "lc-list")["result"]["lists"]
+    assert_equal %w[ household school ], lists.pluck("list")
+    assert_equal [ false, false ], lists.pluck("own")
+
+    created = call_tool("calendar_save_event", { "list" => "household", "title" => "Piano lesson",
+      "start" => "2026-11-20T16:00", "end" => "2026-11-20T17:00", "location" => "Studio B" }, "lc-create")["result"]["saved"]
+    assert_equal "household", created["list"]
+    assert_equal "Piano lesson", created["title"]
+    assert_equal "2026-11-20T16:00:00-05:00", created["start"]
+    assert_equal "2026-11-20T17:00:00-05:00", created["end"]
+
+    stored_created = Icalendar::Calendar.parse(stores[household].first.fetch(created["id"]).last).first.events.sole
+    assert_equal "Piano lesson", stored_created.summary.to_s
+    assert_equal "Studio B", stored_created.location.to_s
+    assert_equal 0, stored_created.sequence.to_i
+
+    before_move = call_tool("calendar_find", { "kind" => "events", "from" => "2026-11-20", "to" => "2026-11-21" }, "lc-find-1")["result"]["events"]
+    assert_equal [ [ "household", created["id"], "Piano lesson", "2026-11-20T16:00:00-05:00" ] ],
+      before_move.map { it.values_at("list", "id", "title", "start") }
+
+    moved = call_tool("calendar_save_event", { "list" => "household", "id" => created["id"],
+      "start" => "2026-11-21T10:30", "end" => "2026-11-21T11:30" }, "lc-move")["result"]["saved"]
+    assert_equal "Piano lesson", moved["title"]
+    assert_equal "Studio B", moved["location"]
+    assert_equal "2026-11-21T10:30:00-05:00", moved["start"]
+    assert_equal "2026-11-21T11:30:00-05:00", moved["end"]
+
+    stored_moved = Icalendar::Calendar.parse(stores[household].first.fetch(created["id"]).last).first.events.sole
+    assert_equal "Piano lesson", stored_moved.summary.to_s
+    assert_equal "Studio B", stored_moved.location.to_s
+    assert_equal 1, stored_moved.sequence.to_i
+    assert_equal "20261121T103000", stored_moved.dtstart.strftime("%Y%m%dT%H%M%S")
+    assert_equal "20261121T113000", stored_moved.dtend.strftime("%Y%m%dT%H%M%S")
+
+    on_old_day = call_tool("calendar_find", { "kind" => "events", "from" => "2026-11-20T00:00", "to" => "2026-11-20T23:59" }, "lc-find-2")["result"]["events"]
+    assert_empty on_old_day
+    on_new_day = call_tool("calendar_find", { "kind" => "events", "from" => "2026-11-21T00:00", "to" => "2026-11-21T23:59" }, "lc-find-3")["result"]["events"]
+    assert_equal [ [ "household", created["id"], "Piano lesson", "2026-11-21T10:30:00-05:00", "2026-11-21T11:30:00-05:00", "Studio B" ] ],
+      on_new_day.map { it.values_at("list", "id", "title", "start", "end", "location") }
+
+    puts_sent = requests.select { it[:method] == :put }
+    assert_equal [ "*", '"etag-1"' ], [ puts_sent.first[:if_none_match], puts_sent.last[:if_match] ]
+    assert requests.all? { it[:path].start_with?(household, school) }, requests.inspect
+  end
+
   test "the tools see it as one more list, and read and write in it" do
     install_caldav(username: "agent-1", password: "app-password")
     @agent.update!(caldav_username: "agent-1", caldav_password: "app-password")
@@ -152,6 +242,10 @@ class LinkedCalendarTest < ActionDispatch::IntegrationTest
   private
     def call_tool(tool, arguments, call_id)
       post_call = -> { post "/agent/invocations", params: invocation_payload(@conversation, tool:, arguments:, call_id:), headers: rails_bearer, as: :json }
+      post_call.call
+      perform_enqueued_jobs(only: InvocationCallJob)
+      # A delete asks every time: the person allows it, and it runs.
+      approve_if_waiting(@conversation, call_id)
       post_call.call
       perform_enqueued_jobs(only: InvocationCallJob)
       post_call.call

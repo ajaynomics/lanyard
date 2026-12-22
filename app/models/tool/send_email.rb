@@ -53,6 +53,18 @@ class Tool::SendEmail < Tool
   # A reply to a member who mailed it, in their thread and to them alone,
   # goes unasked (Conversation#member_reply?), as its answer back does; so
   # does a self-serve owner's own turn's first mail to her alone (#to_self_serve_owner?).
+  # An agent set to ask before email that leaves the team asks about mail to anyone outside its workspace's members, even where
+  # the install approves everything or someone said Always to every email.
+  # An Always for each outside recipient lets it go by the usual rules
+  # (Agent#allows?), and its card offers only that Always.
+  def leaves_team? = agent.asks_external_email? && ungranted_outside_recipients.any?
+  def always? = !leaves_team? && super
+  def even_approving_everything? = leaves_team? || super
+
+  def approval_note(_arguments)
+    "#{agent} is set to ask before email that leaves the team, so this asks." if leaves_team?
+  end
+
   def asks = to_self_serve_owner? || conversation.member_reply?("Email", recipients, in_reply_to: arguments["in_reply_to"]) ? nil : super
 
   # The card shows the message with its files' names and sizes, and the
@@ -70,10 +82,14 @@ class Tool::SendEmail < Tool
   # own would only wait on her owner's card or come back to her, so it is refused before anyone is asked.
   TO_ITSELF_IN_ITS_OWN_TURN = "Alarm turns don't email yourself; answer in one line".freeze
 
+  # A body whose first non-blank line is a shell error (e.g. a failed command substituted as the body) is refused before sending.
+  SHELL_ERROR = /\A[a-z0-9_.\/-]+: (?:(?:\d+|line \d+): )?(?:(?:can't|cannot) open\b|[^\n]*(?i:No such file or directory|command not found))/
+
   # A reply sent as a new email, out of its thread: refused before anyone is
   # asked (Invocation#begin_work).
   def refusal
     return unknown_sender if unknown_sender
+    return unsendable_body if unsendable_body
     return TO_ITSELF_IN_ITS_OWN_TURN if to_itself_in_its_own_turn?
     return if arguments["in_reply_to"] || arguments["new_thread"]
     earlier = Tool::SendEmail::EarlierMail.new(agent, arguments).message_id or return
@@ -107,18 +123,6 @@ class Tool::SendEmail < Tool
       provider: "the Sent folder of the account it went from", log: "the Sent folder for its Message-ID, or ask the recipient")
   end
 
-  # Mail held before sending hours went, as it was allowed (HeldEmail#send_now).
-  # Removed in the deploy after 0 held or sending.
-  def send_held
-    raise Tool::Refusal, "#{agent.name} can't send email any more." unless permitted?
-    raise Tool::Refusal, contact_refusal if contact_refusal
-    refuse_unsendable
-    found = attached_files
-    raise Tool::Refusal, "#{missing(found)} is no longer with it." if missing(found)
-    Workspace::OutboundContact.reserve(agent.workspace, recipients)
-    deliver(found)
-  end
-
   private
     def attaching_arguments = arguments
 
@@ -130,6 +134,11 @@ class Tool::SendEmail < Tool
     # (Conversation#owners_turn), the run's first mail, to her current sign-in address alone,
     # the same but for case. Mail her assistant starts on its own, a second one, its own address,
     # her+x@, a look-alike or an address she has left, asks.
+    def ungranted_outside_recipients
+      granted = agent.permissions.where(tool_name: permission_name).pluck(:recipient)
+      recipients.reject { granted.include?(it) || agent.workspace.member_contact?(it) }
+    end
+
     def to_self_serve_owner?
       return false unless agent.workspace.self_serve? && recipients == [ agent.workspace.owner&.email.to_s.downcase ]
       turn = conversation.owners_turn(before: invocation.created_at || Time.current) or return false
@@ -146,6 +155,15 @@ class Tool::SendEmail < Tool
       "Nothing was sent: #{sender} is not an address you send from. You send from #{agent.sending_addresses.to_sentence}."
     end
 
+    def unsendable_body
+      body = arguments["body"].to_s
+      if body.blank?
+        "Nothing was sent: the email body is blank. Write the message body and send again."
+      elsif body.lstrip.match?(SHELL_ERROR)
+        "Nothing was sent: the email body starts with a shell error instead of a message. Rewrite the body and send again."
+      end
+    end
+
     def deliver(found, message_id: nil)
       AgentMailer.message_from(agent, to: arguments["to"], cc: arguments["cc"].to_a, bcc: arguments["bcc"].to_a, subject: arguments["subject"], body: arguments["body"],
         in_reply_to: arguments["in_reply_to"], files: found.map { [ it.name, it.file.download ] }, message_id: message_id, from: sender,
@@ -153,6 +171,8 @@ class Tool::SendEmail < Tool
         .tap { invocation.uploads.destroy_all }
     rescue *Tool::SendsMailOnce::MAY_HAVE_GONE => problem
       raise Unanswered, problem.class.name
+    rescue Net::SMTPFatalError => error
+      raise Tool::Refusal, smtp_refusal(error)
     rescue Agent::MailAccount::SignInError => error
       cannot_sign_in(error)
     rescue Agent::MailAccount::ReadOnly => error
@@ -164,6 +184,7 @@ class Tool::SendEmail < Tool
     # here: checked before anything is held or sent, and again in AgentMailer.
     def refuse_unsendable
       raise Tool::Refusal, unknown_sender if unknown_sender
+      raise Tool::Refusal, unsendable_body if unsendable_body
       account = agent.mail_account
       account&.refuse_sending!
       account&.refuse_unusable!

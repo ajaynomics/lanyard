@@ -28,19 +28,40 @@ import { createServer } from 'node:net';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { readFileSync, rmSync } from 'node:fs';
 
 // It reads what the agent sends; never as root.
-// SPRITE_TEST_AS_ROOT: the sidecar's tests, when CI runs them as root; the
-// entrypoint's fixed environment (env -i) never carries it onto a Sprite.
-if (process.getuid?.() === 0 && process.env.SPRITE_TEST_AS_ROOT !== '1') { console.error('spawner: refusing to run as root'); process.exit(1); }
+// Its arguments are the sidecar's tests' alone; agent/guest/entrypoint.sh
+// passes none, and no setting in the environment stands in for one.
+//   --allow-root       when CI runs the tests as root (agent/test/sprites-stand-in.mjs)
+//   --pi-env <path>    the daemon it starts, a stand-in's
+//   --cdp-port <n>     DevTools' port (cdp.mjs), a stand-in browser's
+//   --shared <dir>     the folder upload.mjs takes files from
+const VALUED = ['--pi-env', '--cdp-port', '--shared'];
+const flags = {};
+const argv = process.argv.slice(2);
+for (let index = 0; index < argv.length; index++) {
+  const flag = argv[index];
+  if (flag !== '--allow-root' && !VALUED.includes(flag)) { console.error(`spawner: unknown argument ${flag}`); process.exit(1); }
+  if (Object.hasOwn(flags, flag)) { console.error(`spawner: ${flag} is given twice`); process.exit(1); }
+  if (flag === '--allow-root') { flags[flag] = true; continue; }
+  const value = argv[++index] ?? '';
+  const port = flag === '--cdp-port';
+  if (port ? !(/^[1-9][0-9]{0,4}$/.test(value) && Number(value) <= 65535) : !/^\/[^\0]*$/.test(value)) {
+    console.error(`spawner: ${flag} needs ${port ? 'a port' : 'an absolute path'}`); process.exit(1);
+  }
+  flags[flag] = value;
+}
+if (process.getuid?.() === 0 && !flags['--allow-root']) { console.error('spawner: refusing to run as root'); process.exit(1); }
 const socketPath = process.env.SPRITE_SPAWN_SOCKET || '/run/spawn/agent.sock';
-const daemon = process.env.PI_ENV_DAEMON || '/usr/local/bin/pi-env';
+const daemon = flags['--pi-env'] ?? '/usr/local/bin/pi-env';
 const home = process.env.HOME || homedir();
 const user = process.env.USER || 'agent';
 const scripts = process.env.SPRITE_SPAWN_SCRIPTS ? process.env.SPRITE_SPAWN_SCRIPTS.split(':') : null;
-const cdpPort = Number(process.env.SPRITE_CDP_PORT || 9222);
+const cdpPort = Number(flags['--cdp-port'] ?? 9222);
+// The one folder the browser and the agent share (entrypoint.sh, SHARED).
+const shared = flags['--shared'] ?? '/home/agent/browser-files';
 const cdpToken = process.env.SPRITE_CDP_TOKEN ?? '';
 const childEnv = Object.freeze({
   HOME: home, USER: user, LOGNAME: user, SHELL: '/bin/sh',
@@ -67,6 +88,9 @@ function cdpHeld() {
 function scripted(entry) {
   const [script, ...args] = Array.isArray(entry.args) ? entry.args.map(String) : [];
   if (entry.command !== 'node' || !scripts.includes(script)) return null;
+  // upload.mjs takes files only from the folder named here, always passed and
+  // never the caller's: a caller's argument to it is refused.
+  if (basename(script) === 'upload.mjs') { if (args.length) return null; args.push('--shared', shared); }
   const env = Object.fromEntries(Object.entries(entry.env ?? {}).filter(([name]) => /^AGENT_[A-Z_]+$/.test(name) && name !== 'AGENT_CDP')
     .map(([name, value]) => [name, String(value)]));
   // Not held: no script runs, and the caller hears what a script says

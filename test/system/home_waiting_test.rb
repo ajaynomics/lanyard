@@ -2,7 +2,7 @@ require "application_system_test_case"
 require_relative "../test_helpers/agent_test_helper"
 
 # A walk-through: a card waiting on the person shows on her home card
-# as "1 waiting for your OK", a tap from Needs you, where they answer it.
+# as "1 waiting for your yes", a tap from Needs you, where they answer it.
 # With nothing waiting, no line. At a phone's width and a laptop's.
 class HomeWaitingTest < ApplicationSystemTestCase
   include AgentTestHelper
@@ -33,15 +33,15 @@ class HomeWaitingTest < ApplicationSystemTestCase
   end
 
   [ [ 390, 844 ], [ 1280, 900 ] ].each do |width, height|
-    test "her home card says 1 waiting for your OK and opens Needs you; answered, the line goes, at #{width}" do
+    test "her home card says 1 waiting for your yes and opens Needs you; answered, the line goes, at #{width}" do
       page.current_window.resize_to(width, height)
       visit root_path
-      within("##{dom_id(@agent, :home)}") { assert_no_text "waiting for your OK" }
+      within("##{dom_id(@agent, :home)}") { assert_no_text "waiting for your yes" }
 
       card = @conversation.invocations.create!(task_id: "7", call_id: "toolu_tea", tool_name: "ask_person",
         arguments: { "question" => "Tea?" }, digest: "tea", state: "awaiting_person", expires_at: 1.day.from_now)
       visit root_path
-      within("##{dom_id(@agent, :home)}") { click_link "1 waiting for your OK" }
+      within("##{dom_id(@agent, :home)}") { click_link "1 waiting for your yes" }
 
       assert_current_path approvals_path
       assert_selector "##{dom_id(card, :waiting)}"
@@ -49,7 +49,7 @@ class HomeWaitingTest < ApplicationSystemTestCase
       card.update!(state: "denied")
       visit root_path
       assert_selector "##{dom_id(@agent, :home)} h2", text: @agent.name
-      within("##{dom_id(@agent, :home)}") { assert_no_text "waiting for your OK" }
+      within("##{dom_id(@agent, :home)}") { assert_no_text "waiting for your yes" }
     ensure
       page.current_window.resize_to(1400, 1400)
     end

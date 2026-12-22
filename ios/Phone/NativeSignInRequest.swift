@@ -14,6 +14,11 @@ struct NativeSignInRequest: Sendable, Equatable {
     static let redeemPath = "/native_sign_in"
     /// The host of the app's own address the sheet comes back to.
     static let returnHost = "signed-in"
+    /// Where the sheet goes once the app has signed out, to end the
+    /// provider's session too, which is the sheet's (NativeSignIn.signOut).
+    static let signOutPath = "/native_sign_out/new"
+    /// The host of the app's own address the sheet comes back to from there.
+    static let signedOutHost = "signed-out"
 
     let verifier: String
 
@@ -48,6 +53,16 @@ struct NativeSignInRequest: Sendable, Equatable {
             URLQueryItem(name: "code_challenge_method", value: "S256")
         ]
         return components.url!
+    }
+
+    /// What the sign-out sheet opens.
+    static func signOutURL(base: URL) -> URL {
+        base.appending(path: String(signOutPath.dropFirst()))
+    }
+
+    /// Whether the sheet came back to the app's own address from signing out.
+    static func isSignedOut(_ callback: URL, scheme: String) -> Bool {
+        callback.scheme?.lowercased() == scheme.lowercased() && callback.host() == signedOutHost
     }
 
     /// The one-time code from the address the sheet came back to, if that is

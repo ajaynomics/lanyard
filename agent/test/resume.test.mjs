@@ -107,7 +107,7 @@ test('a summary the agent worked after, one made while idle, or one before its f
   await eventually(async () => (await summaries()) > before);
   before = await summaries();
   // Long messages: each run's first request is summarised before it is sent.
-  for (let n = 0; n < 6; n++) assert.equal((await f.run(`more-${n}`, `${n} `.repeat(500))).status, 'done');
+  for (let n = 0; n < 6; n++) assert.equal((await f.run(`more-${n}`, `${n} `.repeat(1000))).status, 'done');
   assert.ok((await summaries()) > before + 1, 'summarised before a reply to a message');
   assert.equal(f.requests.filter(messages => /carry on/i.test(textOf(messages.at(-1)))).length, 0);
 });

@@ -1,8 +1,7 @@
 # For the install's admins: every workspace's agents, newest first, the last
 # week's mail that named none (AgentsMailbox), by date, to and from only, and
-# one's thread and status, read-only. The thread shows only once the admin
-# says why, and each opening is recorded (Agent::AdminView). To anyone else
-# none of it exists.
+# one's page, where the admin says why before its thread shows
+# (Admin::Agents::ViewsController). To anyone else none of it exists.
 class Admin::AgentsController < ApplicationController
   layout "settings"
 
@@ -16,12 +15,6 @@ class Admin::AgentsController < ApplicationController
   end
 
   def show
-    @viewed = Agent.find(params[:id]) # tenancy-ok: the install's admins look across every workspace, each opening recorded
-    if params[:reason].present?
-      Agent::AdminView.create!(agent: @viewed, user: Current.user, email: Current.email, reason: params[:reason])
-      @conversation = @viewed.conversation
-      @messages = @conversation ? @conversation.messages.shown.reverse_order.limit(SHOWN_MESSAGES).to_a.reverse : []
-      @views = Agent::AdminView.where(agent: @viewed).order(id: :desc).limit(20) # tenancy-ok: reached through the agent above
-    end
+    @viewed = Agent.find(params[:id]) # tenancy-ok: the install's admins look across every workspace; the thread shows only once opened
   end
 end

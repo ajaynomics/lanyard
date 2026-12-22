@@ -122,11 +122,19 @@ class Agents::Computers::HostKeysControllerTest < ActionDispatch::IntegrationTes
     stub_request(:get, "#{SIDECAR}/v1/computers/ssh/host?host=homeserver&keyring=#{@keyring}&user=jordan")
       .to_return(body: { trusted: false, fingerprints: [ FINGERPRINT ] }.to_json)
     get agent_computer_host_key_path(@agent)
-    post agent_computer_host_key_path(@agent), params: { fingerprints: [ FINGERPRINT ], key_confirmation: key_confirmation }
+    trust_report = assert_error_reported(RuntimeError) do
+      post agent_computer_host_key_path(@agent), params: { fingerprints: [ FINGERPRINT ], key_confirmation: key_confirmation }
+    end
+    assert trust_report.handled
+    assert_includes trust_report.error.message, "DurableAssistants::PiDurable::Client::Error"
+    assert_equal({ agent_id: @agent.id, status: 409 }, trust_report.context.slice(:agent_id, :status))
     assert_match(/not the one you saw\. Nothing was trusted/, flash[:alert])
 
     stub_request(:get, "#{SIDECAR}/v1/computers/ssh/host?host=homeserver&keyring=#{@keyring}&user=jordan").to_return(status: 502, body: { error: "host_unreachable" }.to_json)
-    get agent_computer_host_key_path(@agent)
+    fetch_report = assert_error_reported(RuntimeError) { get agent_computer_host_key_path(@agent) }
+    assert fetch_report.handled
+    assert_includes fetch_report.error.message, "DurableAssistants::PiDurable::Client::Error"
+    assert_equal({ agent_id: @agent.id, status: 502 }, fetch_report.context.slice(:agent_id, :status))
     assert_select "turbo-frame#ssh_host_key", /homeserver could not be reached from the app’s machine/
   end
 

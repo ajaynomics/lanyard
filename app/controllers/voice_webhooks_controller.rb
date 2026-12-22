@@ -43,6 +43,7 @@ class VoiceWebhooksController < ActionController::API
       DurableAssistants::Live.reject(config.api_key, session_id) if config.api_key.present? && !recorded
     rescue DurableAssistants::Live::Error => error
       Rails.logger.warn("Voice session not rejected: #{error.message}")
+      Rails.error.report(error, handled: true)
     ensure
       head status
     end

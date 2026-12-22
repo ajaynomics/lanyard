@@ -272,7 +272,7 @@ module DurableAssistants
             message["Sec-Fetch-Site"] = "same-origin"
             message.set_form_data(form)
           end
-          response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: uri.scheme == "https", open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(message) }
+          response = Net::HTTP.start(uri.host, uri.port, nil, use_ssl: uri.scheme == "https", max_retries: 0, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(message) }
           Array(response.get_fields("set-cookie")).each { |cookie| name, value = cookie.split(";").first.split("=", 2); @cookies[name] = value }
           refused_session!(path, response)
           response

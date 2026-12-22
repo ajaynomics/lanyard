@@ -170,7 +170,8 @@ export async function transferForgeFile(callbacks, call, { env, signal }) {
   try {
     await (call.forge.mode === 'stage' ? stage : push)(callbacks, call, env, deadline);
     return { transferred: true };
-  } catch {
+  } catch (error) {
+    console.error(`forge-files: ${call.forge.mode} failed: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
     throw new ApiError(422, 'forge_file_transfer_failed');
   }
 }

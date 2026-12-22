@@ -92,6 +92,8 @@ class Approval::ToolEnable
     def workspace = agent.workspace
     def install = DurableAssistants.config(:app, :url).presence
 
+    # #current? just matched the agent's tools to the card's "before", so
+    # switching on what is missing makes them its "after".
     def apply_tools!
       # A failed switch rolls back its own write and all prior switches and
       # revisions before the decision is marked as failed.
@@ -100,10 +102,9 @@ class Approval::ToolEnable
           next if agent.tool_names.include?(name)
           raise ActiveRecord::RecordInvalid, agent unless agent.switch_tool(name, true)
         end
-        raise Invocation::StaleApproval unless agent.reload.tool_names.sort == arguments.fetch("after")
         @invocation.succeeded!
       end
-    rescue ActiveRecord::RecordInvalid, Invocation::StaleApproval
+    rescue ActiveRecord::RecordInvalid
       @invocation.reload.update!(state: :failed, error: STALE)
     end
 

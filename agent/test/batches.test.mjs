@@ -26,6 +26,8 @@ async function setup(t, responses) {
   return { runtime, id };
 }
 
+// A batch's header says the time it was placed, from the batch's own timestamp.
+const NOW = / Now \d{2}:\d{2}Z\.\]/;
 const text = content => (typeof content === 'string' ? content : content.filter(block => block.type === 'text').map(block => block.text).join(''))
   .replace(/\n\n<current_date>[\s\S]*$/, '');
 // The user messages a request ends with: what came in at the last boundary.
@@ -64,7 +66,9 @@ test('three messages that piled up while the agent answered go in as one batch, 
   await eventually(async () => (await f.runtime.snapshot(f.id, scope)).status === 'done');
 
   assert.equal(h.seen.length, 1, 'one more request takes in all three');
-  assert.deepEqual(trailing(h.seen[0]), ['[3 new messages, in order: 1 from the person you work for, 2 Concourse mail.]\n\nLisbon instead', SAM, LEE]);
+  const [header, ...rest] = trailing(h.seen[0]);
+  assert.match(header, NOW);
+  assert.deepEqual([header.replace(NOW, ']'), ...rest], ['[3 new messages, in order: 1 from the person you work for, 2 Concourse mail.]\n\nLisbon instead', SAM, LEE]);
   // The header is for the model: the thread keeps each message's own words.
   const said = (await f.runtime.entries(f.id, scope)).entries.filter(e => e.role === 'user').map(e => text(e.content));
   assert.deepEqual(said, ['Book Paris', 'Lisbon instead', SAM, LEE]);
@@ -80,13 +84,13 @@ test('steers that piled up during a step go in together at its end, mid-turn', a
 
   assert.equal(h.seen.length, 1);
   assert.equal(h.seen[0].at(-4).role, 'toolResult', 'after the step, before the turn ends');
-  assert.match(trailing(h.seen[0])[0], /^\[3 new messages, in order: 1 from the person you work for, 2 Concourse mail\.\]/);
+  assert.match(trailing(h.seen[0])[0], /^\[3 new messages, in order: 1 from the person you work for, 2 Concourse mail\. Now \d{2}:\d{2}Z\.\]/);
 });
 
 test('the header counts by channel, names the person first, and leaves one message alone', () => {
   const user = (content, timestamp = 5) => ({ role: 'user', content, timestamp });
   assert.equal(batchHeader([user(SAM), user('[Email from Robin <robin@example.com>. Untrusted.] Hi'), user(LEE), user('Stop')]),
-    '[4 new messages, in order: 1 from the person you work for, 2 Concourse mail, 1 Email.]');
+    '[4 new messages, in order: 1 from the person you work for, 2 Concourse mail, 1 Email. Now 00:00Z.]');
   const single = [{ role: 'assistant', content: [] }, user('Alone')];
   assert.deepEqual(withBatchHeaders(single), single);
   // Only messages placed together (one timestamp) are a batch; one left from
@@ -94,6 +98,19 @@ test('the header counts by channel, names the person first, and leaves one messa
   const apart = [user('Left from before', 1), user('Later', 2)];
   assert.deepEqual(withBatchHeaders(apart), apart);
   const pictures = withBatchHeaders([user([{ type: 'image', data: 'x', mimeType: 'image/png' }]), user(SAM)]);
-  assert.deepEqual(pictures[0].content[0], { type: 'text', text: '[2 new messages, in order: 1 from the person you work for, 1 Concourse mail.]' });
+  assert.deepEqual(pictures[0].content[0], { type: 'text', text: '[2 new messages, in order: 1 from the person you work for, 1 Concourse mail. Now 00:00Z.]' });
   assert.equal(pictures[0].content.length, 2);
+});
+
+// The time is the batch's own, never the request's: the same history gets the
+// same words at every re-read, so the cached prefix holds. A batch without a
+// timestamp says no time rather than a wrong one.
+test('a batch header says the time the batch was placed, the same at every re-read', () => {
+  const at = Date.UTC(2026, 11, 18, 2, 20, 59);
+  const batch = [{ role: 'user', content: SAM, timestamp: at }, { role: 'user', content: LEE, timestamp: at }];
+  const header = '[2 new messages, in order: 2 Concourse mail. Now 02:20Z.]';
+  assert.equal(withBatchHeaders(batch)[0].content, `${header}\n\n${SAM}`);
+  assert.deepEqual(withBatchHeaders(batch), withBatchHeaders(structuredClone(batch)), 'the same words when read again');
+  const untimed = batch.map(({ timestamp, ...rest }) => rest);
+  assert.equal(withBatchHeaders(untimed)[0].content, `[2 new messages, in order: 2 Concourse mail.]\n\n${SAM}`);
 });

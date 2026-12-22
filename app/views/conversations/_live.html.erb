@@ -6,13 +6,23 @@
     compacting: earlier messages are being summarized, in a run or asked for.
     compaction_failed: the newest summary failed; it says so until one succeeds.
     compaction_failure_reason: why, when the sidecar could say (Conversation::Failure.compaction_text).
+    steps: the working run's checklist (agent/steps.mjs), its titles masked as a report is; gone with the run.
     While a card waits on the person (Invocation.waiting_on_person) the card comes first: nothing here, never the setup line. -%>
-<%# locals: (conversation:, seq: 0, tail: "", thinking: "", working: false, compacting: false, compaction_failed: false, compaction_failure_reason: nil) -%>
+<%# locals: (conversation:, seq: 0, tail: "", thinking: "", working: false, compacting: false, compaction_failed: false, compaction_failure_reason: nil, steps: nil) -%>
 <div id="<%= dom_id(conversation, :live) %>" class="chat__live" data-seq="<%= seq %>">
+  <% if steps.present? %>
+    <ol class="chat__steps" aria-label="<%= conversation.agent.name %>’s steps">
+      <% steps.each do |step| %>
+        <li data-status="<%= step["status"] %>"><span class="visually-hidden"><%= Conversation::STEP_STATUSES[step["status"]] %>: </span><%= step["title"] %></li>
+      <% end %>
+    </ol>
+  <% end %>
   <% if tail.present? || thinking.present? %>
     <%= render "ui/message", align: :start, role: "assistant", avatar: conversation.agent, data: { streaming: true } do %>
       <% if thinking.present? %>
-        <%= render("ui/reasoning", streaming: tail.blank?) { render "conversations/live_text", conversation: conversation, part: :thinking, text: thinking, seq: seq } %>
+        <%# Its words are work (Show assistant work); with them hidden, Thinking… still says it is at it. -%>
+        <%= render("ui/reasoning", streaming: tail.blank?, work: true) { render "conversations/live_text", conversation: conversation, part: :thinking, text: thinking, seq: seq } %>
+        <%= tag.span(render("ui/shimmer", text: "Thinking…"), class: "work-off") if tail.blank? %>
       <% end %>
       <%= render("ui/bubble") { render "conversations/live_text", conversation: conversation, part: :reply, text: tail, seq: seq } if tail.present? %>
     <% end %>

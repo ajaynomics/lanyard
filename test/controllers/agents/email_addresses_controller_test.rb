@@ -33,20 +33,32 @@ class Agents::EmailAddressesControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "no agent takes a name the install keeps for an agent that approves everything, and the named agent keeps its own" do
-    with_mail do
-      with_setting(:app, :owner_approval_agents, [ "bea" ]) do
-        patch agent_email_address_path(@agent), params: { agent: { email_name: "Bea" } }
-        assert_response :unprocessable_entity
-        assert_select "#agent_email_address .field__error", text: "Email address is kept for an agent the install names to approve everything", count: 1
-        assert_equal "assistant", @agent.reload.email_name
+  # In a self-serve workspace the field is the agent's own part, with its
+  # person's .handle@ fixed beside it (Agent#address_under_handle?), so its name alone can't be saved.
+  test "in a self-serve workspace the owner edits the agent's own part beside a fixed .handle@, and its name alone is never saved" do
+    @owner.update!(username: "maya")
+    @agent.workspace.update!(self_serve: true)
+    @agent.update!(email_name: "assistant.maya")
 
-        named = @owner.start_agent("Kit")
-        named.update_columns(email_name: "bea") # named before the install listed it
-        assert named.update(name: "Bea", title: "Answers mail"), "the named agent stays editable"
-        patch agent_email_address_path(@agent), params: { agent: { email_name: "avery" } }
+    with_mail do
+      get agent_page_path(@agent) # with a username, its settings live under it (AgentsController#show)
+      assert_select "#agent_email_address input[name='agent[email_name]'][value=assistant]"
+      assert_select "#agent_email_address .agent-email__change", text: /\.maya@agents\.example/
+
+      %w[ support jane ].each do |bare|
+        patch agent_email_address_path(@agent), params: { agent: { email_name: bare } }
         assert_response :see_other
+        assert_equal "#{bare}.maya", @agent.reload.email_name
+        assert_equal "#{bare}.maya@agents.example", @agent.email_address
       end
+      patch agent_email_address_path(@agent), params: { agent: { email_name: "Avery.maya@" } }
+      assert_equal "avery.maya", @agent.reload.email_name, "the handle typed again is not doubled"
+
+      patch agent_email_address_path(@agent), params: { agent: { email_name: "two words" } }
+      assert_response :unprocessable_entity
+      assert_select "#agent_email_address input[name='agent[email_name]'][value='two words'][aria-invalid=true]"
+      assert_select "#agent_email_address .field__error", /may have only lowercase letters/
+      assert_equal "avery.maya", @agent.reload.email_name
     end
   end
 

@@ -33,7 +33,7 @@ class Tool::FileUnderTest < ActiveSupport::TestCase
     starters = Dir[Rails.root.join("config/agents/*/agent.yml")].flat_map { YAML.safe_load_file(it).fetch("tools") }
     assert_not_includes starters, "file_under"
     assert_not_includes @alice.start_agent("Fresh").tool_names, "file_under"
-    assert_not @conversation.declares?("file_under"), "looked up, so it costs no declared tool"
+    assert_not_includes @conversation.tools.map(&:tool_name), "file_under", "looked up, so it costs no declared tool"
     assert @conversation.tool("file_under")
     assert_match "before doing the work", tool.description
   end

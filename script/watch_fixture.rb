@@ -22,8 +22,8 @@ agent = person.agents.find_by(name: "Watch fixture") ||
     model: STAND_IN, thinking_level: "low", time_zone: "UTC", tool_names: %w[ forget_note remember_note list_notes ], capabilities: [])
 person.agents.where.not(model: STAND_IN).find_each { it.update_columns(model: STAND_IN) }
 
-agent.notes.remember("parking-spot", "Level 2, bay 14 (made up).")
-agent.notes.remember("old-wifi", "Not a real network.")
+agent.memory_lines.remember("parking-spot", "Level 2, bay 14 (made up).")
+agent.memory_lines.remember("old-wifi", "Not a real network.")
 
 conversation = agent.conversation
 conversation.invocations.where(task_id: TASK).destroy_all

@@ -10,5 +10,5 @@
   <% end %>
 <% end %>
 <% page.messages.each do |message| %>
-  <%= render "messages/message", message: message, invocations: page.invocations, results: page.results, placed: page.placed %>
+  <%= render "messages/message", message: message, invocations: page.invocations, results: page.results, placed: page.placed, helpers: page.helpers %>
 <% end %>

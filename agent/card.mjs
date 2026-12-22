@@ -20,7 +20,10 @@ async function onScreen(env, mode, values, context) {
     const ran = await env.onScreen(['node', PAY, mode], { timeout: 40, env: values,
       onOutput: (text, _ctx, info) => { if (info?.stream !== 'stderr' && answer.length < MAX_ANSWER) answer += text; } }, context);
     return ran?.ok && ran.value?.exitCode === 0 ? JSON.parse(answer) : null;
-  } catch { return null; }
+  } catch (error) {
+    console.error(`card: pay helper ${mode} failed (${error?.name ?? 'Error'})`);
+    return null;
+  }
 }
 
 export async function fillCard(card, call, result, { env }, context) {
@@ -41,7 +44,8 @@ export async function fillCard(card, call, result, { env }, context) {
   try {
     secret = await card({ actorId: call.actorId, workspaceId: call.workspaceId, conversationId: call.conversationId,
       taskId: call.taskId, callId: call.callId }, context.abortSignal);
-  } catch {
+  } catch (error) {
+    console.error(`card: redeem failed (${error?.name ?? 'Error'}${Number.isInteger(error?.status) ? ` HTTP ${error.status}` : ''})`);
     return refused('The card could not be fetched, or was already typed in once. Ask to pay again; the person approves it again.');
   }
   if (typeof secret?.site !== 'string' || secret.site.toLowerCase().replace(/\.$/, '') !== site || typeof secret.number !== 'string' || !secret.number)

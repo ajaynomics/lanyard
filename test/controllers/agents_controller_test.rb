@@ -13,13 +13,39 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
 
   # What the sidecar's GET /v1/models answers: pi-ai's facts per model, and the
   # subscriptions signed in now.
-  def stub_catalogue(*models, signed_in: %w[ openai-codex ])
+  def stub_catalogue(*models, signed_in: %w[ anthropic anthropic-api openai-codex ])
     stub_request(:get, "#{SIDECAR}/v1/models").with(headers: { "Authorization" => "Bearer #{SIDECAR_TOKEN}" })
       .to_return(body: { models: models, signedIn: signed_in }.to_json)
   end
 
   SOL = { id: "openai-codex/gpt-6.1-sol", name: "GPT-6.1 Sol", thinkingLevels: %w[ low medium high ] }.freeze
   SONNET = { id: "anthropic/claude-sonnet-5-5", name: "Claude Sonnet 5.5", thinkingLevels: %w[ low medium high ] }.freeze
+
+  # New agent's address field is the agent's own part, with its person's .handle@
+  # fixed beside it, where its address is under the handle (Agent#address_under_handle?); its name alone is never saved.
+  test "in a self-serve workspace New agent shows the fixed .handle@ and saves the address under it" do
+    owner = @agent.user.tap { it.update!(username: "maya") }
+    owner.personal_workspace.update!(self_serve: true)
+    with_setting(:app, :self_serve_agent_limit, 5) do
+      with_setting(:mail, :domain, "agents.example") { with_setting(:mail, :smtp_address, "smtp.agents.example") { new_agent_under_handle(owner) } }
+    end
+  end
+
+  def new_agent_under_handle(owner)
+    get new_agent_path
+    assert_select ".address-field__domain", text: ".maya@agents.example"
+
+    %w[ support jane ].each do |bare|
+      post agents_path, params: { agent: { name: "#{bare.capitalize} desk", email_name: bare } }
+      assert_response :see_other
+      assert_equal "#{bare}.maya", owner.agents.find_by!(name: "#{bare.capitalize} desk").email_name
+    end
+
+    post agents_path, params: { agent: { name: "Bad desk", email_name: "two words" } }
+    assert_response :unprocessable_entity
+    assert_select "input[name='agent[email_name]'][value='two words']"
+    assert_select ".field__error", /may have only lowercase letters/
+  end
 
   test "a name makes a new agent from the starter and opens its thread" do
     get new_agent_path
@@ -282,15 +308,23 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
     assert_select "#agent_claude_route_dropped", /retired is no longer one of this server’s Claude accounts/
   end
 
-  test "with the sidecar unreachable, every allowed model is offered with every level, but ChatGPT's, which can't be known signed in" do
+  test "with the sidecar unreachable, only models with a local setup are offered with every level, and sidecar-managed providers are hidden" do
     stub_request(:get, "#{SIDECAR}/v1/models").to_return(status: 503, body: { error: "not_ready" }.to_json)
     get agent_path(@agent)
 
     assert_response :success
-    assert_select "select[name='agent[model]'] option", Agent.models_for(@agent.workspace).grep_v(%r{\Aopenai-(codex|chatgpt)/}).size
+    assert_select "select[name='agent[model]'] option", 1, "only local/stand-in needs no setup"
+    assert_select "select[name='agent[model]'] option[value='local/stand-in']"
     assert_select "select[name='agent[model]'] option[value^='gateway/']", 0, "not a client workspace (AiGateway)"
+    assert_select "select[name='agent[model]'] option[value^='anthropic/']", 0
     assert_select "select[name='agent[model]'] option[value^='openai-codex/']", 0
     assert_select "select[name='agent[model]'] option[value^='openai-chatgpt/']", 0
+
+    @agent.workspace.credentials.create!(kind: "claude_sub", name: "Claude sign-in",
+      secret: { "key" => "sk-ant-oat01-#{"a" * 40}" })
+    get agent_path(@agent)
+
+    assert_response :success
     assert_select "select[name='agent[model]'] option[value='anthropic/claude-sonnet-5-5']", "Claude Sonnet 5.5 · Subscription", "named in words, not by its route"
     assert_select "select[name='agent[thinking_level]'] option", Agent::THINKING_LEVELS.size
   end
@@ -304,10 +338,16 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
 
   test "abilities are switched in the agent's Tools, each with a plain sentence" do
     get agent_tools_path(@agent)
-    assert_select "input[type=checkbox][role=switch][name=on][checked]", 3 + @agent.tool_names.size + Tool::Catalog::CANVAS.size
+    assert_select "input[type=checkbox][role=switch][name=on][checked]", 4 + @agent.tool_names.size + Tool::Catalog::CANVAS.size
     assert_select "label", text: /Helpers\s*Hands a self-contained piece of work/
+    assert_select "label", text: /Checklist\s*Shows a short checklist of its steps while it works\./
 
-    %w[ codemode subagents ].each { patch agent_tool_path(@agent, it), params: { on: "0" } }
+    patch agent_tool_path(@agent, "steps"), params: { on: "0" }
+    assert_equal %w[ codemode subagents web_search ], @agent.reload.capabilities
+    patch agent_tool_path(@agent, "steps"), params: { on: "1" }
+    assert_equal %w[ codemode subagents web_search steps ], @agent.reload.capabilities
+
+    %w[ codemode subagents steps ].each { patch agent_tool_path(@agent, it), params: { on: "0" } }
     assert_redirected_to agent_tools_path(@agent)
     assert_equal %w[ web_search ], @agent.reload.capabilities
 
@@ -380,7 +420,7 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "ChatGPT's models are offered only once its subscription is signed in, in the menus and to /model" do
-    stub_catalogue(SONNET, SOL, signed_in: [])
+    stub_catalogue(SONNET, SOL, signed_in: %w[ anthropic ])
     conversation = create_conversation(@agent)
     with_setting(:pi_durable, :models, [ SONNET[:id], SOL[:id] ]) do
       get agent_path(@agent)
@@ -408,7 +448,7 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
 
   test "a borrowed ChatGPT sign-in's models are offered only while the loan works, as the subscription's" do
     borrowed = { id: "openai-chatgpt/gpt-6.1-sol", name: "GPT-6.1 Sol", thinkingLevels: %w[ low medium high ] }
-    stub_catalogue(SONNET, borrowed, signed_in: [])
+    stub_catalogue(SONNET, borrowed, signed_in: %w[ anthropic ])
     conversation = create_conversation(@agent)
     with_setting(:pi_durable, :models, [ SONNET[:id], borrowed[:id] ]) do
       get agent_path(@agent)
@@ -416,11 +456,11 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
       get conversation_path(conversation)
       assert_select "#command_menu li[data-command=model][data-name='#{borrowed[:id]}']", 0
 
-      stub_catalogue(SONNET, borrowed, signed_in: %w[ openai-codex ])
+      stub_catalogue(SONNET, borrowed, signed_in: %w[ anthropic openai-codex ])
       get agent_path(@agent)
       assert_select "select[name='agent[model]'] option[value='#{borrowed[:id]}']", 0, "the Codex sign-in is not the borrowed one"
 
-      stub_catalogue(SONNET, borrowed, signed_in: %w[ openai-chatgpt ])
+      stub_catalogue(SONNET, borrowed, signed_in: %w[ anthropic openai-chatgpt ])
       get agent_path(@agent)
       assert_select "select[name='agent[model]'] option[value='#{borrowed[:id]}']", "GPT-6.1 Sol · Subscription"
       patch agent_path(@agent), params: { command: "model", agent: { model: "sol" } }, headers: { "Referer" => conversation_url(conversation) }
@@ -430,7 +470,7 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "an agent already on a ChatGPT model keeps it while nobody is signed in, and saving its settings doesn't change it" do
-    stub_catalogue(SONNET, SOL, signed_in: [])
+    stub_catalogue(SONNET, SOL, signed_in: %w[ anthropic ])
     @agent.update!(model: SOL[:id])
     with_setting(:pi_durable, :models, [ SONNET[:id], SOL[:id] ]) do
       get agent_path(@agent)

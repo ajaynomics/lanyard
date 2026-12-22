@@ -76,6 +76,17 @@ module BluebubblesTestHelper
       isDelivered: delivered, error: 0, attachments: [] }
   end
 
+  def stub_chat_new(reply = nil)
+    reqs = []
+    stub_request(:post, "#{BLUEBUBBLES}/api/v1/chat/new").with(query: { password: "synthetic-mac-password" }).to_return do |r|
+      reqs << JSON.parse(r.body)
+      a = reply.respond_to?(:call) ? reply.call(reqs.last) : reply
+      next a if a.is_a?(Hash) && a.key?(:status)
+      json(status: 200, data: { guid: "#{reqs.last["service"]};-;#{reqs.last["addresses"].first}", messages: [ a || { guid: "c1", error: 0, isDelivered: true } ] })
+    end
+    reqs
+  end
+
   private
     def json(body) = { status: 200, body: body.to_json, headers: { "Content-Type" => "application/json" } }
 end

@@ -62,4 +62,13 @@ final class NativeSignInTests: XCTestCase {
         let body = try XCTUnwrap(request.httpBody.flatMap { String(data: $0, encoding: .utf8) })
         XCTAssertEqual(body, "code=c0de%2B%2F%3D%26x&code_verifier=\(rfcVerifier)")
     }
+
+    func testTheSignOutSheetOpensTheAppsOwnSignOutAndKnowsItsReturn() {
+        XCTAssertEqual(NativeSignInRequest.signOutURL(base: base).absoluteString, "http://localhost:3000/native_sign_out/new")
+        let scheme = "org.example.lanyard"
+        XCTAssertTrue(NativeSignInRequest.isSignedOut(URL(string: "org.example.lanyard://signed-out")!, scheme: scheme))
+        XCTAssertTrue(NativeSignInRequest.isSignedOut(URL(string: "ORG.EXAMPLE.LANYARD://signed-out")!, scheme: scheme))
+        XCTAssertFalse(NativeSignInRequest.isSignedOut(URL(string: "org.example.lanyard://signed-in?code=abc")!, scheme: scheme))
+        XCTAssertFalse(NativeSignInRequest.isSignedOut(URL(string: "other.app://signed-out")!, scheme: scheme))
+    }
 }

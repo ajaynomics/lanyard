@@ -1,5 +1,6 @@
 require "test_helper"
 require "open3"
+require_relative "test_helpers/zip_test_helper"
 
 # A file field in the phone app's web view offers Take Photo, and Take Photo
 # runs the camera inside the app's own process. iOS kills an app that touches
@@ -9,6 +10,7 @@ require "open3"
 # so this reads what the Info.plist is generated from: each XcodeGen spec,
 # with its includes merged as XcodeGen merges them.
 class NativeCameraUsageTest < ActiveSupport::TestCase
+  include ZipTestHelper
   SPECS = %w[ ios/project.yml ios/project.testflight.yml ]
 
   FILE_FIELDS = Rails.root.glob("app/views/**/*.erb").flat_map do |view|
@@ -97,7 +99,7 @@ class NativeCameraUsageTest < ActiveSupport::TestCase
         File.write(File.join(bin, "plutil"), "#!/bin/sh\n# plutil -extract KEY raw -o - FILE\ngrep -q \"^$2=\" \"$6\" || exit 1\ngrep \"^$2=\" \"$6\" | cut -d= -f2-\n")
         File.chmod(0o755, File.join(bin, "plutil"))
         ipa = File.join(folder, "Lanyard.ipa")
-        system("cd #{folder.shellescape} && zip -qr #{ipa.shellescape} Payload", exception: true)
+        zip(ipa, folder, "Payload")
         Open3.capture3({ "PATH" => "#{bin}:#{ENV['PATH']}" }, CHECK.to_s, ipa)
       end
     end

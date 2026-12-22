@@ -138,7 +138,7 @@ class SelfServeSettingsSidebarTest < ActionDispatch::IntegrationTest
 
     assert_select "a.settings-nav__out", text: "‹ Agents"
     assert_select "a.settings-nav__link[href=?]", workspaces_path, text: "Workspaces"
-    assert_select "a.settings-nav__link[href=?]", workspace_connectors_path(@workspace), text: "Connectors"
+    assert_select "a.settings-nav__link[href=?]", workspace_connectors_path(@workspace), text: "Connections"
     assert_select "a.settings-nav__link[href=?]", workspace_helpers_path(@workspace), text: "Helpers"
     assert_select "a.settings-nav__link[href=?]", workspace_usage_path(@workspace), text: "Usage"
     assert_select "a.settings-nav__link", text: "Your account", count: 0

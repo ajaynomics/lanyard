@@ -101,4 +101,38 @@ class WorkspaceConnectorsTest < ActionDispatch::IntegrationTest
     stray = @alice.personal_workspace.mcp_servers.new(user: @alice, conversation: @shared_agent.conversation, name: "stray", url: "https://x.example.com/mcp")
     assert_not stray.valid?
   end
+
+  test "an existing Google Chat connector renders as unavailable, refuses sign-in, and can be removed" do
+    workspace = @bob.personal_workspace
+    chat = workspace.mcp_servers.new(user: @bob, name: "chat", url: "https://chatmcp.googleapis.com/mcp/v1",
+      oauth_app: "google", oauth_scope: "https://www.googleapis.com/auth/chat.spaces.readonly",
+      oauth_tokens: { "access_token" => "synthetic-token", "scope" => "https://www.googleapis.com/auth/chat.spaces.readonly" })
+    chat.save!(validate: false)
+
+    get workspace_connectors_path(workspace)
+    assert_response :success
+    assert_select "##{dom_id(chat)}", text: /Unavailable/
+    assert_select "form[action=?]", connector_sign_in_path(chat), count: 0
+    assert_select "#gallery_chat input[name='connector[client_id]']"
+
+    get connector_path(chat)
+    assert_response :success
+    assert_select "p", text: /Google Chat is not available/i
+    assert_select "form[action=?]", connector_sign_in_path(chat), count: 0
+
+    post connector_sign_in_path(chat)
+    assert_redirected_to connector_path(chat)
+    assert_match(/Google Chat is not available/i, flash[:alert])
+
+    assert_no_difference "workspace.mcp_servers.count" do
+      post connectors_path, params: { connector: { name: "chat_2", url: "https://chatmcp.googleapis.com/mcp/v1" } }
+    end
+    # A new one from the gallery is asked for its vault entry.
+    assert_match(/Vault entry can’t be blank/, flash[:alert])
+
+    assert_difference "workspace.mcp_servers.count", -1 do
+      delete connector_path(chat)
+    end
+    assert_redirected_to workspace_connectors_path(workspace)
+  end
 end

@@ -35,7 +35,11 @@ class FirstLoadBudgetTest < ActionDispatch::IntegrationTest
   # that starts folded with its toggle kept across a refresh (message_scroller_controller.js): about 1.5 KB.
   # 2026-12-08: the bars, sidebars and tiles each read one token (tokens.css), set to the palette in the paperwork
   # look, in place of a tile's own colour per icon: about 0.3 KB.
-  BUDGET = 298.kilobytes
+  # 2026-12-15: one look, the site's faces and colours (brand.css) on every page, for the paperwork look to read: about 1.3 KB.
+  # 2026-12-15: PWA visualViewport keyboard inset, safe-area padding, touch target and reduced-motion fixes,
+  # Stimulus lifecycle/leak fixes, narrow-desktop chat container queries, and collapsible desktop sidebar: about 7.5 KB.
+  # 2026-12-15: active helper sub-rows nested under their assistant in the sidebar (reporting-tree.css): about 1.5 KB.
+  BUDGET = 310.kilobytes
 
   setup do
     install_sidecar_settings
@@ -52,7 +56,8 @@ class FirstLoadBudgetTest < ActionDispatch::IntegrationTest
     files = css_select("link[rel=stylesheet], link[rel=modulepreload], script[src]").map { it["href"] || it["src"] }
     assert files.none? { it.include?("novnc") }, "noVNC (190 KB) is for the screen page alone"
     assert files.none? { it.include?("canvas") }, "the canvas's stylesheet and controllers come with the canvas"
-    assert files.none? { it.match?(%r{/assets/(settings|share|pictures)\b}) }, "Settings' notifications, a share's pictures and making pictures smaller load where they are used"
+    assert files.none? { it.match?(%r{/assets/(settings|share|pictures|unsaved|filters|auto_submit|outside|connectors|sign_in)\b}) },
+      "Settings' notifications, a share's pictures, unsaved/filters/auto_submit, outside/connectors/sign_in styles and making pictures smaller load where they are used"
     bytes = files.sum { asset_bytes(it) }
     assert_operator bytes, :<=, BUDGET, "first load is #{bytes / 1024} KB, over the #{BUDGET / 1024} KB budget"
   end

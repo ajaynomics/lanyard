@@ -28,7 +28,7 @@ class WorkspaceInstructionsTest < ActionDispatch::IntegrationTest
   test "an agent's proposal to its workspace's instructions waits for the owner, even where the install approves everything and its switch is off" do
     @workspace.change_instructions(RULES, by: @owner)
     @planner.update!(own_instruction_approval: false)
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       invocation = propose("Answer in British English.\nKeep replies short.")
       assert invocation.awaiting_person?
       assert_equal RULES, @workspace.reload.instructions
@@ -168,7 +168,7 @@ class WorkspaceInstructionsTest < ActionDispatch::IntegrationTest
 
   test "an agent's own self-edit is as before and leaves the workspace's alone" do
     @planner.update!(own_instruction_approval: false)
-    with_setting(:app, :approve_everything, true) do
+    with_setting(:app, :approvals, "everything") do
       assert receive("change_yourself", { "instructions" => "Plan the week.", "scope" => "yourself" })[:status] == "done"
     end
     assert_equal "Plan the week.", @planner.reload.instructions

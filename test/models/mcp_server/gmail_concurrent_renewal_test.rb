@@ -6,6 +6,7 @@ class McpServer::GmailConcurrentRenewalTest < ActiveSupport::TestCase
   self.use_transactional_tests = false
 
   TOKEN = "https://oauth2.googleapis.com/token".freeze
+  REVOKE = "https://oauth2.googleapis.com/revoke".freeze
   MAILBOX = %r{\Ahttps://gmail\.googleapis\.com/gmail/v1/users/me/}
   CALENDAR = "https://www.googleapis.com/calendar/v3/users/me/calendarList".freeze
   # How long a check waits for another thread to get somewhere. Generous, because
@@ -33,9 +34,11 @@ class McpServer::GmailConcurrentRenewalTest < ActiveSupport::TestCase
       end
     @mailbox = stub_request(:get, %r{#{MAILBOX}threads\?}).with(headers: { "Authorization" => "Bearer fictional-fresh" })
       .to_return(body: { threads: [] }.to_json)
+    stub_request(:post, REVOKE).to_return(status: 200)
   end
 
   teardown do
+    stub_request(:post, REVOKE).to_return(status: 200)
     @workspace&.mcp_servers&.destroy_all
     @owner&.made_agents&.destroy_all
     @workspace&.destroy!

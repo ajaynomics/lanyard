@@ -86,7 +86,6 @@ class CanvasTest < ApplicationSystemTestCase
   # check's wait (CI 10151). So a click waits for the frames it loads
   # (ActOnSettledPage), and these read straight after it.
   test "History returns once the versions are on the page" do
-    skip "Quarantined: cable stuck connecting on PG system (seed 57892, \"Item does not match the provided selector\"). Owner: core, the cable cause-hunt on fix/system-cable-connected, which removes this skip."
     visit conversation_path(@conversation)
     find(".document-card").click_on "Open"
     # As on a slow server: the versions arrive a second late.
@@ -162,6 +161,12 @@ class CanvasTest < ApplicationSystemTestCase
     assert_selector ".canvas__page h1", text: "Lisbon"
     page.execute_script(<<~JS)
       window.refetches = []
+      window.refetchSignals = 0
+      document.addEventListener("turbo:before-stream-render", event => {
+        if (event.target.getAttribute("action") !== "refetch") return
+        const render = event.detail.render
+        event.detail.render = async stream => { await render(stream); window.refetchSignals++ }
+      })
       const fetch = window.fetch
       window.fetch = (url, options) => {
         if (options?.headers?.Accept !== "text/vnd.turbo-stream.html") return fetch(url, options)
@@ -173,7 +178,7 @@ class CanvasTest < ApplicationSystemTestCase
     wait_until("the first fetch") { page.evaluate_script("window.refetches.length") == 1 }
     @document.edit([ { "find" => "# Porto", "replace" => "# Faro" } ], by: "agent")
     @document.edit([ { "find" => "# Faro", "replace" => "# Braga" } ], by: "agent")
-    sleep 0.5 # their signals arrive while the first is out
+    wait_until("both signals while the first fetch is out") { page.evaluate_script("window.refetchSignals") == 3 }
     assert_equal 1, page.evaluate_script("window.refetches.length"), "no second fetch while one is out"
 
     page.execute_script("window.refetches[0]()")
@@ -181,8 +186,31 @@ class CanvasTest < ApplicationSystemTestCase
     page.execute_script("window.refetches[1]()")
     assert_selector ".canvas__page h1", text: "Braga"
     assert_selector ".canvas__version", text: /Version 4/
-    sleep 0.5
+    page.evaluate_async_script("requestAnimationFrame(() => arguments[0](true))")
     assert_equal 2, page.evaluate_script("window.refetches.length"), "two signals during a fetch ask for one more, not two"
+  end
+
+  test "a failed refetch logs the error and keeps the current canvas content" do
+    visit conversation_path(@conversation)
+    open_canvas
+    assert_selector ".canvas__page h1", text: "Lisbon"
+    page.execute_script(<<~JS)
+      window.__refetchErrors = []
+      const origError = console.error.bind(console)
+      console.error = (...args) => { window.__refetchErrors.push(args.join(" ")); origError(...args) }
+      const origFetch = window.fetch.bind(window)
+      window.fetch = (input, init) => {
+        if (init?.headers?.Accept === "text/vnd.turbo-stream.html") {
+          return Promise.resolve(new Response("", { status: 503 }))
+        }
+        return origFetch(input, init)
+      }
+    JS
+
+    @document.edit([ { "find" => "# Lisbon", "replace" => "# Porto" } ], by: "agent")
+    wait_until("failed refetch error logged") { page.evaluate_script("window.__refetchErrors.length") == 1 }
+    assert_includes page.evaluate_script("window.__refetchErrors[0]"), "503"
+    assert_selector ".canvas__page h1", text: "Lisbon"
   end
 
   test "a document saved before the stream connects appears without losing the draft" do
@@ -224,7 +252,7 @@ class CanvasTest < ApplicationSystemTestCase
 
     assert sent.sole.start_with?("I swapped day two.\n\n<document_changes>")
     assert_includes sent.sole, "-- Day 2: Belém\n+- Day 2: Cascais"
-    assert_not @document.reload.changed_since_seen?
+    assert_not_includes @agent.documents.changed_since_seen, @document.reload
   end
 
   test "a web page shows as its highlighted source in a monospaced box, and nothing in it runs" do

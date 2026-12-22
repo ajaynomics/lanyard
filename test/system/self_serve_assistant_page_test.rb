@@ -17,6 +17,7 @@ class SelfServeAssistantPageSystemTest < ApplicationSystemTestCase
     @agent = User.find_by!(oidc_sub: "42").agents.sole # tenancy-ok: the signed-in person
     @agent.update!(name: "Rosa")
     @agent.workspace.update!(self_serve: true)
+    @agent.user.update!(username: "owner")
   end
 
   teardown do

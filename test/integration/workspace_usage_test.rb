@@ -181,6 +181,25 @@ class WorkspaceUsageTest < ActionDispatch::IntegrationTest
     assert_select "section#last_month tbody th", text: "EXAMPLE-FILE-A"
   end
 
+  test "unreadable from and to dates fall back to the default or remaining range" do
+    use @ada, model: "anthropic/claude-opus-5-5", input: 111, output: 1, file: "EXAMPLE-FILE-A", at: Time.utc(2026, 10, 30, 12)
+    use @ada, model: "anthropic/claude-opus-5-5", input: 222, output: 2, file: "EXAMPLE-FILE-B", at: Time.utc(2026, 11, 2, 12)
+    use @ada, model: "anthropic/claude-opus-5-5", input: 444, output: 4, at: Time.utc(2026, 11, 16, 12)
+
+    sign_in_via_ajent(subject: "sub-bob", email: "bob@example.com", name: "Bob")
+    get workspace_usage_path(@acorn, from: "not-a-date", to: "2026-02-31")
+    assert_response :success
+    assert_select "section#chosen_dates", count: 0
+    assert_select "section#this_month tbody th", text: "EXAMPLE-FILE-B"
+    assert_select "section#last_month tbody th", text: "EXAMPLE-FILE-A"
+
+    get workspace_usage_path(@acorn, from: "2026-11-10", to: "not-a-date")
+    assert_response :success
+    assert_select "section#chosen_dates h2", text: /From 10 November 2026/
+    assert_select "section#chosen_dates tbody th", text: "untagged"
+    assert_not_includes response.body, "EXAMPLE-FILE-B"
+  end
+
   private
     def use(agent, payer: nil, model: nil, tool: nil, input: 0, output: 0, cost: nil, file: nil, at:)
       agent.workspace.model_usages.create!(agent: agent, agent_name: agent.name, payer: payer, model: model, tool: tool,

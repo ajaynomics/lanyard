@@ -57,7 +57,7 @@ class Conversations::DocumentsControllerTest < ActionDispatch::IntegrationTest
     document = @agent.documents.find_by!(title: "Packing list")
     assert_redirected_to conversation_document_path(@conversation, document)
     assert_equal [ 1, "person", "- hat\n- passport" ], document.current_version.then { [ it.number, it.author, it.body ] }
-    assert document.changed_since_seen?
+    assert_includes @agent.documents.changed_since_seen, document
 
     post conversation_documents_path(@conversation), params: { document: { title: "Trip plan", body: "again" } }
     assert_response :unprocessable_entity
@@ -168,7 +168,7 @@ class Conversations::DocumentsControllerTest < ActionDispatch::IntegrationTest
 
     assert_redirected_to conversation_document_path(@conversation, @document)
     assert_equal [ 2, "person", "# Lisbon\n\nDay 1: Belém" ], @document.reload.current_version.then { [ it.number, it.author, it.body ] }
-    assert @document.changed_since_seen?
+    assert_includes @agent.documents.changed_since_seen, @document
   end
 
   test "a save from a box the agent has written over since keeps the person's words and saves nothing" do

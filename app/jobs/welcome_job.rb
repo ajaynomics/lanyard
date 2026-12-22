@@ -4,14 +4,10 @@
 class WelcomeJob < ApplicationJob
   queue_as :default
 
-  # The hello's second text comes as its own job, a few seconds after the
-  # first. `held:` is kept for jobs queued while the hello waited for the
-  # sending hours: those still send its first text when they run.
-  def perform(user, agent, second: false, held: false)
+  # `second:` and `offer:` jobs, queued before those texts were dropped, send nothing.
+  def perform(user, agent, second: false, offer: false, held: false)
+    return if second || offer
     welcome = Agent::Welcome.new(user, agent)
-    if second then welcome.deliver_second
-    elsif held then welcome.deliver_first
-    else welcome.deliver
-    end
+    held ? welcome.deliver_first : welcome.deliver
   end
 end

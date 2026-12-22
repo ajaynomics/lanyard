@@ -9,13 +9,15 @@ import { getCurrentTools } from '@earendil-works/pi-ai/utils/transcript';
 import { createRuntime } from '../runtime.mjs';
 import { UsageDoc } from '@earendil-works/pi-durable';
 import { App } from '../state.mjs';
-import { HELPER_INSTRUCTIONS } from '../subagent.mjs';
-import { SEARCH_MODEL, searchCodex, answerWithSources } from '../web-search.mjs';
+import { HELPER_INSTRUCTIONS, mirror } from '../subagent.mjs';
+import { toolLine } from '../runtime.mjs';
+import { SEARCH_MODEL, searchCodex, searchGoogleAiUltra, answerWithSources } from '../web-search.mjs';
 import { CLAUDE_CODE_VERSION } from '../claude-subscription.mjs';
 import { nonLocalAttempts } from './local-only.mjs';
 import { railsStandIn, definition } from './rails-stand-in.mjs';
 import { scriptedProvider, fauxAssistantMessage as message, fauxToolCall as call } from './scripted-provider.mjs';
 import { privateDir } from './processes.mjs';
+import { waitFor } from './wait-for.mjs';
 
 const scope = { actorId: 'alice', workspaceId: 'one' };
 const toolUse = (name, args, id) => message(call(name, args, { id }), { stopReason: 'toolUse' });
@@ -32,11 +34,7 @@ async function fixture(t, responses, { deps: { answer = (_requested, allowed) =>
   return { runtime, id, rails, provider, cwd };
 }
 const wait = async (runtime, sub) => (await runtime.harness.submission(sub.id, ctx)).wait(ctx);
-async function until(fn, ms = 5000) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) { const result = await fn(); if (result) return result; await new Promise(r => setTimeout(r, 10)); }
-  throw new Error('fixture_deadline');
-}
+const until = (fn, ms = 5000, what = 'condition did not hold') => waitFor(fn, ms, what, 10);
 
 test('a helper runs the task in a child conversation and its answer is the call result; its calls reach Rails as the root', async t => {
   const frames = [], seen = {};
@@ -121,6 +119,126 @@ test('an agent without helpers has no subagent tool', async t => {
   await wait(f.runtime, await f.runtime.submit(f.id, { ...scope, requestId: 'x', content: 'x', definition: definition({ capabilities: ['codemode'] }) }));
   const tools = (await (await f.runtime.harness.conversation(f.id, ctx)).agent(ctx)).tools.map(tool => tool.name);
   assert.equal(tools.includes('subagent'), false);
+});
+
+// A helper only thinking or writing, with no call of its own, changes nothing
+// its line shows; the parent's frames must still go on, or Rails takes the
+// parent for stuck (Conversation::QUIET_LIMIT). While its run is busy its line
+// beats every helperBeatMs (a minute), so the parent's frames keep coming.
+test('a helper that only thinks, with no call of its own, still keeps the parent\'s frames coming', async t => {
+  const frames = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = await fixture(t, [
+    toolUse('subagent', { task: 'Think it over.' }, 'toolu_h'),
+    async () => { await gate; return message('Thought it over.'); },
+    message('All done.')
+  ], { limits: { frameIntervalMs: 20, helperBeatMs: 50 }, deps: { frame: async data => { frames.push(data); } } });
+  t.after(() => release());
+  const sub = await f.runtime.submit(f.id, { ...scope, requestId: 'help', content: 'get help', definition: definition({}) });
+
+  const helperFrames = () => frames.filter(frame => frame.busy && frame.tools.some(tool => tool.callId === 'toolu_h'));
+  try {
+    await until(async () => helperFrames().length > 0);
+    const before = helperFrames().length;
+    // The helper is held mid-request: nothing it shows changes, yet frames go on.
+    await until(async () => helperFrames().length >= before + 3, 3000);
+  } finally { release(); }
+  assert.equal((await wait(f.runtime, sub)).status, 'done');
+});
+
+// Only a child whose model is generating beats: that is the work its line
+// can't show. In a tool round it has a run but no generation (live.d.ts,
+// LiveState), and a wait on a person is such a round. A beat then would reset
+// the parent's quiet clock for ever once the parent reads running again (its
+// request past expiresAt, runtime.mjs). With no run, as for the moment between
+// its run's end and its call's, no beat either. Driven through mirror() with a
+// stand-in watch of the child's live doc.
+test('a helper\'s line beats only while its model generates: in a tool round, a wait on a person among them, or with no run, no beat', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const flush = async ms => {
+    t.mock.timers.tick(ms);
+    for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+  let deliver;
+  const watch = { value: { run: {}, generation: { attempt: 1 } }, start: callback => { deliver = callback; }, stop: async () => {} };
+  const published = [];
+  const stop = await mirror(async () => [], { watchDoc: async () => watch }, ctx, 7, toolLine, async value => { published.push(value); }, 5, 10);
+  t.after(() => stop());
+  const beats = () => published.filter(value => value.beat).length;
+  await flush(10);
+  await flush(10);
+  assert.ok(beats() >= 2, `expected at least 2 beats while generating, got ${beats()}`);
+
+  for (const [state, why] of [[{ run: {}, tools: [{ callId: 'toolu_a', name: 'ask', status: 'running' }] }, 'no beat while it waits on a person'],
+    [{}, 'no beat while the child has no run']]) {
+    deliver({ kind: 'value', value: state });
+    // Drain any beat already scheduled before the state changed, then advance 15 beat intervals.
+    await flush(30);
+    const from = beats();
+    await flush(150);
+    assert.equal(beats(), from, why);
+  }
+});
+
+// The same through the whole sidecar: a helper waits on the person's answer,
+// and while it waits the parent's frames stop, beats and all.
+test('a helper waiting on the person sends the parent no more frames while it waits', async t => {
+  const BEAT_MS = 50_002, FRAME_MS = 50_001;
+  const beats = [], frameTimers = new Set();
+  const realSetInterval = globalThis.setInterval, realClearInterval = globalThis.clearInterval;
+  const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout;
+  t.mock.method(globalThis, 'setInterval', (fn, ms, ...args) => {
+    if (ms !== BEAT_MS) return realSetInterval(fn, ms, ...args);
+    const entry = { fn, active: true };
+    beats.push(entry);
+    return entry;
+  });
+  t.mock.method(globalThis, 'clearInterval', handle => {
+    if (handle && typeof handle === 'object' && 'active' in handle) { handle.active = false; return; }
+    return realClearInterval(handle);
+  });
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms !== FRAME_MS) return realSetTimeout(fn, ms, ...args);
+    const entry = { fn };
+    frameTimers.add(entry);
+    return entry;
+  });
+  t.mock.method(globalThis, 'clearTimeout', handle => {
+    if (frameTimers.delete(handle)) return;
+    return realClearTimeout(handle);
+  });
+  const flushFrames = async () => {
+    for (let i = 0; i < 6; i++) {
+      for (const entry of [...frameTimers]) { frameTimers.delete(entry); entry.fn(); }
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  };
+  const frames = [];
+  const f = await fixture(t, [
+    toolUse('subagent', { task: 'Ask the person.' }, 'toolu_h'),
+    toolUse('ask', { question: 'Tea?' }, 'toolu_a'),
+    message('Tea it is.'),
+    message('All done.')
+  ], { limits: { frameIntervalMs: FRAME_MS, helperBeatMs: BEAT_MS }, deps: { frame: async data => { frames.push(data); } } });
+  const sub = await f.runtime.submit(f.id, { ...scope, requestId: 'help', content: 'get help', definition: definition({}) });
+
+  await until(async () => f.rails.keys().length === 1);
+  await until(async () => { await flushFrames(); return frames.some(frame => frame.tools.some(tool => tool.callId === 'toolu_h/toolu_a')); });
+  // Its question is on the parent's line; flush any pending frame, then drive 8 beat ticks while it waits.
+  await flushFrames();
+  const waiting = frames.length;
+  assert.ok(beats.some(entry => entry.active), 'helper beat timer is registered');
+  for (let i = 0; i < 8; i++) {
+    for (const entry of beats) if (entry.active) entry.fn();
+    await flushFrames();
+  }
+  assert.equal(frames.length, waiting, 'no frame while the helper waits on the person (8 beats\' time)');
+
+  const key = f.rails.keys()[0];
+  f.rails.decide(key, { selections: ['Tea'] });
+  assert.deepEqual(await f.runtime.wake(f.id, { ...scope, key }), { rung: true });
+  assert.equal((await wait(f.runtime, sub)).status, 'done');
 });
 
 test('one script starts two helpers at once; both answer, and each one\'s calls show under its own line', async t => {
@@ -329,10 +447,187 @@ test('web search on the ChatGPT subscription asks Codex Responses with its web_s
   assert.deepEqual([found.usage.input, found.usage.cacheRead, found.usage.output], [800, 100, 30]);
 });
 
+test('web search on the Google AI Ultra plan asks Google Interactions with google_search, resolves grounding redirects safely, and reports usage', async t => {
+  const token = 'synthetic-google-ultra-token';
+  const redirect = 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/opaque-token';
+  const requests = [];
+  const fetch = async (url, init) => {
+    requests.push({ url, init });
+    if (init.method === 'HEAD') {
+      assert.equal(url, redirect);
+      assert.equal(init.redirect, 'manual');
+      return new Response(null, { status: 302, headers: { location: RAILS_POST } });
+    }
+    return sse([
+      { event_type: 'interaction.created', interaction: { id: '', status: 'in_progress', model: 'gemini-3.5-flash-lite' } },
+      { event_type: 'step.start', index: 0, step: { id: 'call_1', type: 'google_search_call', search_type: 'web_search' } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'google_search_call', arguments: { queries: ['rails 8.2'] } } },
+      { event_type: 'step.stop', index: 0 },
+      { event_type: 'step.start', index: 1, step: { call_id: 'call_1', type: 'google_search_result' } },
+      { event_type: 'step.delta', index: 1, delta: { type: 'google_search_result', result: [{ search_suggestions: '<div/>' }], is_error: false } },
+      { event_type: 'step.stop', index: 1 },
+      { event_type: 'step.start', index: 2, step: { type: 'model_output' } },
+      { event_type: 'step.delta', index: 2, delta: { type: 'text', text: 'Rails 8.2 ' } },
+      { event_type: 'step.delta', index: 2, delta: { type: 'text', text: 'is out.' } },
+      { event_type: 'step.delta', index: 2, delta: { type: 'text_annotation_delta', annotations: [
+        { start_index: 0, end_index: 17, url: redirect, title: 'rubyonrails.org', type: 'url_citation' },
+        { start_index: 0, end_index: 17, url: 'https://example.com/direct', title: 'Direct', type: 'url_citation' },
+        // Look-alikes of the redirect: another host, another path, plain http. None is probed.
+        { url: 'https://example.com/grounding-api-redirect/x', title: 'Host', type: 'url_citation' },
+        { url: 'https://vertexaisearch.cloud.google.com/elsewhere/x', title: 'Path', type: 'url_citation' },
+        { url: 'http://vertexaisearch.cloud.google.com/grounding-api-redirect/x', title: 'Plain', type: 'url_citation' }] } },
+      { event_type: 'step.stop', index: 2 },
+      { event_type: 'interaction.completed', interaction: { id: '', status: 'completed', usage: { total_input_tokens: 900, total_cached_tokens: 100, total_output_tokens: 25, total_thought_tokens: 5, total_tokens: 930 } } },
+    ]);
+  };
+  const provider = scriptedProvider([toolUse('web_search', { query: 'rails 8.2' }, 'toolu_g'), message('Rails 8.2 is out.')], { provider: 'google-ai-ultra', model: { id: 'gemini-4-neon' } });
+  const f = await fixture(t, [], { deps: { ...provider, model: { provider: 'google-ai-ultra', modelId: 'gemini-4-neon' },
+    credential: async name => (name === 'google-ai-ultra' ? { type: 'api_key', key: token } : undefined), fetch } });
+  const sub = await f.runtime.submit(f.id, { ...scope, requestId: 'g1', content: 'is rails 8.2 out?', definition: definition({ model: 'google-ai-ultra/gemini-4-neon' }) });
+  assert.equal((await wait(f.runtime, sub)).status, 'done');
+  const postReq = requests.find(r => r.init.method === 'POST');
+  assert.equal(postReq.url, 'https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota');
+  assert.equal(postReq.init.headers.authorization, `Bearer ${token}`);
+  const body = JSON.parse(postReq.init.body);
+  assert.equal(body.model, 'gemini-3.5-flash-lite');
+  assert.equal(body.store, false);
+  assert.equal(body.stream, true);
+  assert.deepEqual(body.tools, [{ type: 'google_search' }]);
+  assert.deepEqual(body.input, [{ type: 'user_input', content: [{ type: 'text', text: body.input[0].content[0].text }] }]);
+  // Only the vertexaisearch redirect URL gets a HEAD request; direct URLs are never probed.
+  assert.equal(requests.filter(r => r.init.method === 'HEAD').length, 1);
+  const result = (await f.runtime.entries(f.id, scope)).entries.find(e => e.role === 'toolResult' && e.toolName === 'web_search');
+  assert.ok(!result.isError);
+  assert.equal(result.content, `Rails 8.2 is out.\n\nSources:\n- [rubyonrails.org](${RAILS_POST})\n- [Direct](https://example.com/direct)\n- [Host](https://example.com/grounding-api-redirect/x)\n- [Path](https://vertexaisearch.cloud.google.com/elsewhere/x)\n- [Plain](http://vertexaisearch.cloud.google.com/grounding-api-redirect/x)`);
+  const usage = await f.runtime.harness.snapshot(UsageDoc, f.id, ctx);
+  assert.deepEqual([usage.tools.web_search.input, usage.tools.web_search.cacheRead, usage.tools.web_search.output], [800, 100, 30]);
+});
+
+test('web search on Google AI Ultra refuses when signed out, on non-http redirect targets falls back, and surfaces stream errors', async t => {
+  const signedOutProvider = scriptedProvider([toolUse('web_search', { query: 'x' }, 'w1'), message('ok')], { provider: 'google-ai-ultra', model: { id: 'gemini-4-neon' } });
+  const signedOut = await fixture(t, [], { deps: { ...signedOutProvider, model: { provider: 'google-ai-ultra', modelId: 'gemini-4-neon' },
+    fetch: async () => { throw new Error('no network in tests'); } } });
+  await wait(signedOut.runtime, await signedOut.runtime.submit(signedOut.id, { ...scope, requestId: 'a', content: 'x', definition: definition({ model: 'google-ai-ultra/gemini-4-neon' }) }));
+  const refused = (await signedOut.runtime.entries(signedOut.id, scope)).entries.find(e => e.role === 'toolResult');
+  assert.equal(refused.isError, true);
+  assert.equal(refused.content, 'Web search needs the Google AI Ultra plan; it is not signed in.');
+
+  const redirect = 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/opaque-bad';
+  const badRedirectProvider = scriptedProvider([toolUse('web_search', { query: 'x' }, 'w2'), message('ok')], { provider: 'google-ai-ultra', model: { id: 'gemini-4-neon' } });
+  const badRedirect = await fixture(t, [], { deps: { ...badRedirectProvider, model: { provider: 'google-ai-ultra', modelId: 'gemini-4-neon' },
+    credential: async () => ({ type: 'api_key', key: 'synthetic-google-ultra-token' }),
+    fetch: async (url, init) => init.method === 'HEAD' ? new Response(null, { status: 302, headers: { location: 'javascript:alert(1)' } }) : sse([
+      { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Answer.' } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'text_annotation_delta', annotations: [{ url: redirect, title: 'Site', type: 'url_citation' }] } },
+      { event_type: 'interaction.completed', interaction: { status: 'completed', usage: { total_input_tokens: 10, total_output_tokens: 5 } } },
+    ]) } });
+  await wait(badRedirect.runtime, await badRedirect.runtime.submit(badRedirect.id, { ...scope, requestId: 'b', content: 'x', definition: definition({ model: 'google-ai-ultra/gemini-4-neon' }) }));
+  const kept = (await badRedirect.runtime.entries(badRedirect.id, scope)).entries.find(e => e.role === 'toolResult');
+  assert.ok(!kept.isError);
+  assert.equal(kept.content, `Answer.\n\nSources:\n- [Site](${redirect})`);
+
+  const errProvider = scriptedProvider([toolUse('web_search', { query: 'x' }, 'w3'), message('ok')], { provider: 'google-ai-ultra', model: { id: 'gemini-4-neon' } });
+  const failed = await fixture(t, [], { deps: { ...errProvider, model: { provider: 'google-ai-ultra', modelId: 'gemini-4-neon' },
+    credential: async () => ({ type: 'api_key', key: 'synthetic-google-ultra-token' }),
+    fetch: async () => sse([{ event_type: 'error', error: { message: 'boom' } }]) } });
+  await wait(failed.runtime, await failed.runtime.submit(failed.id, { ...scope, requestId: 'c', content: 'x', definition: definition({ model: 'google-ai-ultra/gemini-4-neon' }) }));
+  const err = (await failed.runtime.entries(failed.id, scope)).entries.find(e => e.role === 'toolResult');
+  assert.equal(err.isError, true);
+  assert.equal(err.content, 'Web search failed while the provider was answering.');
+});
+
 test('a provider usage limit leaves the sidecar as rate_limited, other model errors as model_error', async () => {
   const { failureReason } = await import('../runtime.mjs');
   assert.equal(failureReason(undefined), null);
   assert.equal(failureReason({ reason: 'model_error', detail: '429 {"type":"error","error":{"type":"rate_limit_error"}}' }), 'rate_limited');
   assert.equal(failureReason({ reason: 'model_error', detail: 'overloaded' }), 'model_error');
   assert.equal(failureReason({ reason: 'turn_limit', detail: '3 turns' }), 'turn_limit');
+});
+
+test('Google AI Ultra web search throws when interaction.completed reports status failed', async () => {
+  const fetch = async () => sse([
+    { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Partial answer.' } },
+    { event_type: 'interaction.completed', interaction: { status: 'failed' } },
+  ]);
+  await assert.rejects(
+    searchGoogleAiUltra({ query: 'status check', token: 'synthetic-token', fetch }),
+    /Web search failed while the provider was answering\./
+  );
+});
+
+test('Google AI Ultra grounding redirect HEAD enforces the 3 s timeout via AbortSignal without real waiting', async () => {
+  const redirect = 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/slow-item';
+  const observedMs = [];
+  const timeoutController = new AbortController();
+  let headSignalAborted = false;
+  const fetch = async (url, init) => {
+    if (init.method === 'HEAD') {
+      assert.equal(url, redirect);
+      assert.ok(init.signal, 'HEAD request must receive a timeout signal');
+      assert.equal(init.signal.aborted, false);
+      timeoutController.abort(new DOMException('redirect timed out', 'TimeoutError'));
+      headSignalAborted = init.signal.aborted;
+      throw init.signal.reason ?? new Error('signal did not abort');
+    }
+    return sse([
+      { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Answer.' } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'text_annotation_delta', annotations: [
+        { url: redirect, title: 'Slow', type: 'url_citation' }] } },
+      { event_type: 'interaction.completed', interaction: { status: 'completed', usage: { total_input_tokens: 10, total_output_tokens: 5 } } },
+    ]);
+  };
+  const found = await searchGoogleAiUltra({
+    query: 'slow redirect',
+    token: 'synthetic-token',
+    fetch,
+    timeoutSignal: ms => { observedMs.push(ms); return timeoutController.signal; },
+  });
+  assert.deepEqual(observedMs, [3000]);
+  assert.equal(headSignalAborted, true, 'HEAD signal must abort when the 3 s redirect timeout fires');
+  assert.equal(found.sources.length, 1);
+  assert.equal(found.sources[0].url, redirect, 'timed-out redirect falls back to raw URL');
+});
+
+test('Google AI Ultra web search caps resolved citations at SOURCES (8) before probing redirects', async () => {
+  const annotations = Array.from({ length: 12 }, (_, i) => ({
+    url: `https://vertexaisearch.cloud.google.com/grounding-api-redirect/item-${i}`,
+    title: `Source ${i}`,
+    type: 'url_citation',
+  }));
+  const headUrls = [];
+  const fetch = async (url, init) => {
+    if (init.method === 'HEAD') {
+      headUrls.push(url);
+      const id = url.split('item-')[1];
+      return new Response(null, { status: 302, headers: { location: `https://source-${id}.example.test/page` } });
+    }
+    return sse([
+      { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Many results.' } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'text_annotation_delta', annotations } },
+      { event_type: 'interaction.completed', interaction: { status: 'completed', usage: { total_input_tokens: 20, total_output_tokens: 10 } } },
+    ]);
+  };
+  const found = await searchGoogleAiUltra({ query: 'many sources', token: 'synthetic-token', fetch });
+  assert.equal(headUrls.length, 8, 'must probe at most SOURCES (8) redirects');
+  assert.equal(found.sources.length, 8);
+  assert.equal(found.sources[0].url, 'https://source-0.example.test/page');
+  assert.equal(found.sources[7].url, 'https://source-7.example.test/page');
+});
+
+test('web search logs a grounding redirect check failure whole', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(String(line)));
+  const token = 'synthetic-search-secret-token';
+  const redirect = 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/opaque-secret-id';
+  const fetch = async (_url, init) => {
+    if (init.method === 'HEAD') throw Object.assign(new TypeError(`head failed ${redirect} ${token}`), { cause: { code: 'ECONNRESET' } });
+    return sse([
+      { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Answer.' } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'text_annotation_delta', annotations: [{ url: redirect, title: 'Src', type: 'url_citation' }] } },
+      { event_type: 'interaction.completed', interaction: { status: 'completed', usage: { total_input_tokens: 10, total_output_tokens: 5 } } },
+    ]);
+  };
+  const found = await searchGoogleAiUltra({ query: 'redirect fail', token, fetch });
+  assert.equal(found.sources[0].url, redirect);
+  assert.ok(errors.includes(`web-search: grounding redirect check failed: TypeError: head failed ${redirect} ${token} (cause: [object Object] (ECONNRESET))`), errors.join('\n'));
 });

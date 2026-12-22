@@ -7,6 +7,8 @@ Rails.application.config.filter_parameters += [
   :passw, :passphrase, :email, :secret, :token, :code, :_key, :crypt, :salt, :certificate, :otp, :ssn, :cvv, :cvc,
   /\Astate\z/, /\Aerror_description\z/,
   "agent_setup.authorization", "agent_setup.instructions",
+  # Why an admin opened someone's agent (Admin::Agents::ViewsController).
+  "admin_view.reason",
   /\Aphone_number\z/,
   # Approvals by text: the person's mobile (Settings::ApprovalPhonesController).
   "approval_phone.number",

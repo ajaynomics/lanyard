@@ -38,7 +38,7 @@ class SelfServeHowToReachHerSystemTest < ApplicationSystemTestCase
       assert_selector "h1", text: "How to reach her"
       assert_selector "p.muted", text: "Her email address, phone number and calendar."
       assert_selector "section[aria-labelledby=channel_email]", text: @agent.email_address
-      assert_selector "section[aria-labelledby=channel_email] .ui-group__help", text: "Mail to this address reaches her. Her replies to you don’t need your OK. Other mail she sends waits for it, unless you told her “Always” for that person."
+      assert_selector "section[aria-labelledby=channel_email] .ui-group__help", text: "Mail to this address reaches her. Her replies to you don’t need your yes. Other mail she sends waits for it, unless you told her “Always” for that person."
       assert_no_selector "#sending_hours", wait: 0
       assert_selector "#phone_number", text: "(647) 555-0123"
       # The titles are uppercased by CSS: matched by selector, its text ignoring case.

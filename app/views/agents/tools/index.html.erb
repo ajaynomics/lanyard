@@ -9,11 +9,7 @@
 <% core_ids = @agent.core_server_ids %>
 <% level = count > Agent::TOOL_LIMIT ? "over" : count >= Agent::TOOL_WARNING ? "near" : "ok" %>
 <section class="ui-group" id="tool_meter">
-  <div class="ui-meter" data-level="<%= level %>">
-    <span class="ui-meter__label" id="tool_meter_label"><%= count %> of <%= Agent::TOOL_LIMIT %> tools</span>
-    <span class="ui-meter__bar" role="meter" aria-valuemin="0" aria-valuemax="<%= Agent::TOOL_LIMIT %>" aria-valuenow="<%= [ count, Agent::TOOL_LIMIT ].min %>"
-          aria-labelledby="tool_meter_label" style="--value: <%= [ count * 100 / Agent::TOOL_LIMIT, 100 ].min %>%"></span>
-  </div>
+  <%= render "ui/meter", value: count, max: Agent::TOOL_LIMIT, level: level, label: "#{count} of #{Agent::TOOL_LIMIT} tools", label_id: "tool_meter_label" %>
   <p class="ui-group__help">
     <% if level == "ok" %>
       An agent starts with up to <%= Agent::TOOL_LIMIT %> tools, those it brings itself among them. That leaves room to load more during a conversation.

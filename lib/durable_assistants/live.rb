@@ -22,7 +22,6 @@ module DurableAssistants
     # its session.started (expires_at), not published as a figure.
     LISTEN_LIMIT = 2.hours
     LOST = [ Async::WebSocket::ConnectionError, Protocol::WebSocket::Error, Async::TimeoutError, *NOT_SENT, *MAYBE ].freeze
-    FIRST_ATTACH_WAIT = 0.25 # seconds; well within the sideband's replay window
     REFUSAL_CODES = %w[ invalid_api_key model_not_found rate_limit_exceeded session_not_found unknown_parameter ].freeze
     REFUSAL_TYPES = %w[ invalid_request_error authentication_error rate_limit_error server_error ].freeze
     REFUSAL_LIMIT = 4.kilobytes
@@ -86,6 +85,8 @@ module DurableAssistants
         sideband&.barrier&.stop
       end
       audit(call_id, attempt, "stage=read closed before session.closed")
+      Rails.error.report(Error.new("Lost the call's events (closed before session.closed)"), handled: true,
+        context: { call_id: call_id, stage: "read" }.compact)
       false
     rescue *LOST => problem
       response = problem.response if problem.is_a?(Async::WebSocket::ConnectionError)
@@ -101,14 +102,17 @@ module DurableAssistants
         provider += " provider_type=#{provider_type || 'unknown'}" if refused_upgrade
       end
       audit(call_id, attempt, "stage=#{stage} failed error=#{kind} http=#{status || 'unknown'} ws_close=#{code || 'unknown'}#{provider}")
-      if attempt == 1 && (refused_upgrade || transient?(problem, status, code))
-        Async::Task.current.sleep(FIRST_ATTACH_WAIT) if refused_upgrade
-        return false
-      end
 
       http = "HTTP #{status}" if status
       close = "WebSocket #{code}" if code
-      raise Error, "Lost the call's events (#{[ kind, http, close ].compact.join(', ')})", cause: nil
+      detail = [ kind, http, close ].compact.join(", ")
+      if attempt == 1 && transient?(problem, status, code)
+        Rails.error.report(Error.new("Lost the call's events (#{detail})"), handled: true,
+          context: { call_id: call_id, stage: stage }.compact)
+        return false
+      end
+
+      raise Error, "Lost the call's events (#{detail})", cause: nil
     end
 
     # The WebSocket client has already buffered a refused upgrade. Parse
@@ -160,6 +164,8 @@ module DurableAssistants
     def self.parsed(message)
       JSON.parse(message.to_str)
     rescue JSON::ParserError
+      Rails.error.report(JSON::ParserError.new("OpenAI Live sideband event is not valid JSON"), handled: true)
+      nil
     end
 
     def self.post(key, session_id, action, body)
@@ -167,7 +173,7 @@ module DurableAssistants
       request = Net::HTTP::Post.new("/v1/live/sessions/#{session_id}/#{action}", "Authorization" => "Bearer #{key}", "Content-Type" => "application/json")
       request.body = body.to_json unless body.nil?
       yield :attempted if block_given?
-      response = Net::HTTP.start(HOST, 443, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
+      response = Net::HTTP.start(HOST, 443, nil, use_ssl: true, open_timeout: TIMEOUT, read_timeout: TIMEOUT) { it.request(request) }
       if response.is_a?(Net::HTTPSuccess)
         yield :confirmed if block_given?
         return

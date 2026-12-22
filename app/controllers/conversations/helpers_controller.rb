@@ -1,8 +1,15 @@
-# A person's Cancel for a helper the agent started in the background (Helper),
-# from its line in the thread or the Helpers panel. Both are redrawn by
-# broadcast; one that already finished says so.
+# A background helper's own thread (show) and Cancel (destroy), from the
+# sidebar under its assistant, its line in the parent thread, or the Helpers panel.
 class Conversations::HelpersController < ApplicationController
   include RedrawnByBroadcast
+
+  def show
+    @conversation = find_in_workspace(:conversations, params[:conversation_id])
+    @agent = @conversation.agent
+    raise ActiveRecord::RecordNotFound if @agent.workspace.self_serve?
+    @helper = @conversation.helpers.find(params[:id])
+    @groups = Workspace::Group.of(Current.user)
+  end
 
   def destroy
     conversation = find_in_workspace(:conversations, params[:conversation_id])

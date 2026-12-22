@@ -23,12 +23,14 @@
     </ul>
     <p class="ui-group__help">Tap “Ask me first” on one, and <%= @agent.name %> checks with you before she does it next time.</p>
   <% else %>
-    <p class="ui-group__help">Nothing here yet. When <%= @agent.name %> asks before doing something, answer “Always”, and she won’t ask before doing that kind of thing again. “Always with” on an email or a text covers only the people it names, each on their own. Each shows up here.</p>
+    <p class="ui-group__help">Nothing here yet. When <%= @agent.name %> asks before doing something, choose “Always, for <%= @agent.name %>” and she won’t ask before doing that kind of thing again. “Always, with …” on an email or a text covers only the people it names, each on their own. Each shows up here.</p>
   <% end %>
   <%# Tool::SendText#asks and Conversation#member_reply?, in the approved words: for one person, theirs alone. -%>
   <p class="ui-group__help"><%= if @agent.workspace.memberships.one?
-        "She never asks before texting your confirmed cell, or before replying to an email you sent her when the reply goes only to you."
+        "She doesn’t ask before texting your confirmed cell, replying to an email you sent her when it goes only to you, or emailing you alone when you asked her to. Payments always ask. Sign-ins ask too, unless you chose “Always allow” for that site."
+      elsif @agent.workspace.owner == Current.user
+        "She doesn’t ask before texting a confirmed cell in your office, replying to an email someone in your office sent her when it goes only to them, or emailing you alone when you asked her to. Payments always ask. Sign-ins ask too, unless you chose “Always allow” for that site."
       else
-        "She never asks before texting a confirmed cell in your office, or before replying to an email someone in your office sent her when the reply goes only to them."
+        "She doesn’t ask before texting a confirmed cell in your office, or replying to an email someone in your office sent her when it goes only to them. Payments always ask. Sign-ins ask too, unless someone chose “Always allow” for that site."
       end %></p>
 </section>

@@ -1,15 +1,18 @@
 require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
+require_relative "../test_helpers/email_test_helper"
 
 # An assistant looks after her own connectors and computer:
 # she sends her owner a signed link that opens on one Connect button, or on
 # her computer's settings, and she disconnects a connector only once the owner
 # says yes, every time.
 class AgentConnectorsTest < ActionDispatch::IntegrationTest
-  include AgentTestHelper
+  include AgentTestHelper, EmailTestHelper
   include ActiveJob::TestHelper
 
   setup do
+    # Her links go to her owner by email here (Tool::LinkToConnect).
+    install_email_settings
     install_sidecar_settings
     sign_in_via_ajent
     @person = User.find_by!(oidc_sub: "42") # tenancy-ok: the test reads the person it signed in
@@ -17,32 +20,34 @@ class AgentConnectorsTest < ActionDispatch::IntegrationTest
     @conversation = create_conversation(@agent)
   end
   teardown do
+    remove_email_settings
     travel_back
     remove_sidecar_settings
   end
 
-  test "she gets a signed link that opens, for her owner, on one Connect Gmail button that comes back to her thread" do
+  test "she gets a signed link that opens, for her owner, on one Connect Notion button that comes back to her thread" do
     with_google_app do
-      link = invoke("link_to_connect", { "service" => "gmail" }).fetch("result").fetch("link")
-      assert_match %r{\Ahttp://localhost/connect/gmail/[^/]+\z}, link
+      assert invoke("link_to_connect", { "service" => "notion" }).fetch("result").fetch("sent")
+      link = Tool::LinkToConnect.link(@agent, "notion")
+      assert_match %r{\Ahttp://localhost/connect/notion/[^/]+\z}, link
 
       get URI(link).path
       assert_response :ok
       assert_select "form[action=?][data-turbo=false]", connectors_path(workspace_id: @agent.workspace_id) do
-        assert_select "input[name='connector[name]'][value=gmail]"
-        assert_select "input[name='connector[gallery]'][value=gmail]"
+        assert_select "input[name='connector[name]'][value=notion]"
+        assert_select "input[name='connector[gallery]'][value=notion]"
         assert_select "input[name=return_to_conversation_id][value=?]", @conversation.id.to_s
-        assert_select "button", "Connect Gmail"
+        assert_select "button", "Connect Notion"
       end
     end
   end
 
   test "the link opens for that service only, for her owner only, and lapses" do
     with_google_app do
-      path = URI(invoke("link_to_connect", { "service" => "gmail" }).dig("result", "link")).path
+      path = URI(Tool::LinkToConnect.link(@agent, "notion")).path
 
-      get path.sub("/gmail/", "/calendar/")
-      assert_response :not_found, "signed for Gmail only"
+      get path.sub("/notion/", "/calendar/")
+      assert_response :not_found, "signed for Notion only"
 
       travel Tool::LinkToConnect::LASTS + 1.minute
       get path
@@ -62,29 +67,15 @@ class AgentConnectorsTest < ActionDispatch::IntegrationTest
   test "on a short host the link is at most 70 characters, even for an agent numbered in the millions, and opens for her owner" do
     with_google_app do
       with_setting(:app, :url, "https://x.test") do
-        link = invoke("link_to_connect", { "service" => "gmail" }).dig("result", "link")
+        link = Tool::LinkToConnect.link(@agent, "notion")
         assert_operator link.length, :<=, 70, link
         large = Agent.new(id: 99_999_999, workspace: @agent.workspace)
-        large_link = Tool::LinkToConnect.new(Struct.new(:conversation, :agent, :user, :call_arguments)
-          .new(@conversation, large, @person, { "service" => "calendar" })).call(service: "calendar").fetch(:link)
+        large_link = Tool::LinkToConnect.link(large, "calendar")
         assert_operator large_link.length, :<=, 70, large_link
         get URI(link).path
         assert_response :ok
-        assert_select "button", "Connect Gmail"
+        assert_select "button", "Connect Notion"
       end
-    end
-  end
-
-  # Links sent before they were short: still hers to open while they last, for one deploy.
-  test "a link sent as her signed id still opens for her owner until it lapses" do
-    with_google_app do
-      path = connect_link_path("gmail", @agent.signed_id(purpose: "connect_gmail", expires_in: Tool::LinkToConnect::LASTS))
-      get path
-      assert_response :ok
-      assert_select "button", "Connect Gmail"
-      travel Tool::LinkToConnect::LASTS + 1.minute
-      get path
-      assert_response :not_found
     end
   end
 
@@ -101,8 +92,38 @@ class AgentConnectorsTest < ActionDispatch::IntegrationTest
     assert_match "already connected", refused.to_json
   end
 
+  {
+    gmail: [ "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose", "https://www.googleapis.com/auth/gmail.modify" ],
+    drive: [ "https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/drive" ]
+  }.each do |service, (old, now)|
+    test "a #{service} signed in before the gallery asked for #{now} gets a link, and its Connect signs that same connector in again" do
+      with_google_app do
+        connector = @agent.workspace.mcp_servers.create!(user: @person, name: service, **McpServer.gallery_attributes(service), oauth_scope: old,
+          oauth_tokens: { "access_token" => "synthetic", "scope" => old, "signed_in_at" => Time.current.to_i })
+        assert connector.signed_in?
+
+        assert invoke("link_to_connect", { "service" => service.to_s }).dig("result", "sent")
+        host! "localhost"
+        path = URI(Tool::LinkToConnect.link(@agent, service.to_s)).path
+        with_setting(:access, :emails, [ @person.email ]) do
+          get path
+          assert_response :ok
+          post path, headers: { "Sec-Fetch-Site" => "same-origin" }
+        end
+        assert_response :see_other
+        assert_includes URI.decode_www_form(URI(response.location).query).to_h.fetch("scope").split, now, "her link asks Google for the gallery's value"
+        assert connector.reload.resumable_by?(@person), "Connect carries on with this connector rather than adding another"
+        host! "www.example.com"
+
+        connector.update!(oauth_tokens: connector.oauth_tokens.merge("scope" => now))
+        assert_match "already connected", invoke("link_to_connect", { "service" => service.to_s }, call_id: "toolu_2").to_json
+      end
+    end
+  end
+
   test "a computer link opens her computer's settings, except on a self-serve install" do
-    link = invoke("link_to_connect", { "service" => "computer" }, call_id: "toolu_1").dig("result", "link")
+    assert invoke("link_to_connect", { "service" => "computer" }, call_id: "toolu_1").dig("result", "sent")
+    link = Tool::LinkToConnect.link(@agent, "computer")
     get URI(link).path
     assert_redirected_to agent_computer_path(@agent)
 
@@ -110,14 +131,12 @@ class AgentConnectorsTest < ActionDispatch::IntegrationTest
     assert invoke("link_to_connect", { "service" => "computer" }, call_id: "toolu_2")["isError"]
   end
 
-  test "disconnecting asks her owner every time, even where everything is approved, and only then signs the connector out" do
+  test "disconnecting asks every time, even where the install allows everything, and only then signs the connector out" do
     notion = @agent.workspace.mcp_servers.create!(user: @person, name: "notion", url: "https://mcp.notion.com/mcp",
       oauth_tokens: { "access_token" => "synthetic", "signed_in_at" => Time.current.to_i })
 
-    with_setting(:app, :approve_everything, true) do
-      with_setting(:app, :approvals, "allow") do
-        assert_equal "waiting", invoke("disconnect_connector", { "name" => "notion" })["status"]
-      end
+    with_setting(:app, :approvals, "allow") do
+      assert_equal "waiting", invoke("disconnect_connector", { "name" => "notion" })["status"]
     end
     card = @conversation.invocations.sole
     assert card.awaiting_person?
@@ -141,8 +160,8 @@ class AgentConnectorsTest < ActionDispatch::IntegrationTest
     names = @agent.own_tools.map(&:tool_name)
     assert_includes names, "link_to_connect"
     assert_includes names, "disconnect_connector"
-    assert_not @conversation.declares?("link_to_connect")
-    assert_not @conversation.declares?("disconnect_connector")
+    assert_not_includes @conversation.tools.map(&:tool_name), "link_to_connect"
+    assert_not_includes @conversation.tools.map(&:tool_name), "disconnect_connector"
   end
 
   private

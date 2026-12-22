@@ -8,24 +8,42 @@ import { Controller } from "@hotwired/stimulus"
 // address and Rails has it too, so a device removed in the list reads off.
 export default class extends Controller {
   static targets = ["switch", "result", "test", "choices"]
-  static values = { key: String, url: String }
+  static values = { key: String, url: String, supportAddress: String }
 
   connect() {
     this.refresh()
   }
 
   async refresh() {
-    this.show(await this.state())
+    const state = await this.state()
+    if (this.element.isConnected) this.show(state)
   }
 
   // The permission is asked from this click and nowhere else: never on load.
   async toggle() {
     const on = this.switchTarget.checked
     this.switchTarget.disabled = true
+    let changed = true
     try {
-      on ? await this.subscribe() : await this.unsubscribe()
+      changed = on ? await this.subscribe() : (await this.unsubscribe(), true)
     } catch (error) {
-      console.warn("Notifications could not be changed", error)
+      console.error("Notifications could not be changed", error)
+      if (on && Notification.permission === "denied") {
+        this.alert("Your browser is blocking notifications from this site. Allow them in your browser’s settings, then turn this on again.")
+      } else {
+        this.alertWithSupport(on ? "Couldn’t turn on notifications. Try again. If it still fails, write to " : "Couldn’t turn off notifications. Try again. If it still fails, write to ")
+      }
+      await this.refresh()
+      return
+    }
+    if (on && Notification.permission === "denied") {
+      this.alert("Your browser is blocking notifications from this site. Allow them in your browser’s settings, then turn this on again.")
+      await this.refresh()
+      return
+    }
+    if (!changed) {
+      await this.refresh()
+      return
     }
     // The list of devices follows, morphed in place (this row is kept), and the morph refreshes the switch
     // (turbo:morph). Refreshing before it lands would find this device not yet listed and flip the switch
@@ -62,22 +80,68 @@ export default class extends Controller {
   }
 
   async subscribe() {
-    if (await Notification.requestPermission() !== "granted") return
+    if (await Notification.requestPermission() !== "granted") return false
     const registration = await navigator.serviceWorker.ready
     // A fresh address each time: one made with keys the install has since replaced would never be delivered to.
     await (await registration.pushManager.getSubscription())?.unsubscribe()
     const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decode(this.keyValue) })
     const { endpoint, keys: { p256dh, auth } } = subscription.toJSON()
     const response = await this.request("POST", this.urlValue, { push_subscription: { endpoint, p256dh_key: p256dh, auth_key: auth } })
-    if (!response.ok) await subscription.unsubscribe()
+    if (!response.ok) {
+      await subscription.unsubscribe()
+      throw new Error(`Couldn’t turn on notifications (HTTP ${response.status}).`)
+    }
+    return true
   }
 
   async unsubscribe() {
     const subscription = await this.subscription()
     if (!subscription) return
     const row = this.row(subscription)
-    if (row) await this.request("DELETE", row.dataset.pushUrl)
+    if (row) {
+      const response = await this.request("DELETE", row.dataset.pushUrl)
+      if (!response.ok) throw new Error(`Couldn’t turn off notifications (HTTP ${response.status}).`)
+    }
     await subscription.unsubscribe()
+  }
+
+  alert(message) {
+    this.showFlash(document.createTextNode(message))
+  }
+
+  alertWithSupport(prefix) {
+    const fragment = document.createDocumentFragment()
+    fragment.append(document.createTextNode(prefix))
+    if (this.supportAddressValue) {
+      const link = document.createElement("a")
+      link.href = `mailto:${this.supportAddressValue}`
+      link.textContent = this.supportAddressValue
+      fragment.append(link, document.createTextNode("."))
+    } else {
+      fragment.append(document.createTextNode("support."))
+    }
+    this.showFlash(fragment)
+  }
+
+  showFlash(content) {
+    const container = document.getElementById("flash")
+    if (!container) return
+    const flash = document.createElement("div")
+    flash.className = "flash"
+    flash.setAttribute("role", "alert")
+    flash.dataset.kind = "alert"
+    flash.dataset.controller = "toast"
+    const text = document.createElement("p")
+    text.className = "flash__message"
+    text.append(content)
+    const close = document.createElement("button")
+    close.type = "button"
+    close.className = "flash__close"
+    close.dataset.action = "toast#close"
+    close.setAttribute("aria-label", "Dismiss")
+    close.title = "Dismiss"
+    flash.append(text, close)
+    container.replaceChildren(flash)
   }
 
   async state() {
@@ -87,7 +151,8 @@ export default class extends Controller {
     const subscription = await this.subscription()
     document.querySelectorAll("[data-this-device]").forEach(mark => mark.hidden = true)
     const row = subscription && this.row(subscription)
-    if (row) row.querySelector("[data-this-device]").hidden = false
+    const mark = row?.querySelector("[data-this-device]")
+    if (mark) mark.hidden = false
     return Notification.permission === "granted" && row ? "on" : "off"
   }
 
@@ -121,7 +186,7 @@ export default class extends Controller {
 
 // iPadOS calls itself a Mac; its touch screen gives it away.
 const appleMobile = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
-const installed = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true
+const installed = () => matchMedia("(display-mode: standalone)").matches || matchMedia("(display-mode: window-controls-overlay)").matches || navigator.standalone === true
 
 // The VAPID public key, base64url, as the bytes pushManager.subscribe wants.
 const decode = key => {

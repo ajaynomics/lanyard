@@ -22,9 +22,11 @@ module Tool::SendsMailOnce
     "Don't send it again. Tell your person, who can look for it by its Message-ID and say on its card whether it went."
 
   # The server may have taken the message: these come only once a connection
-  # is open, and may come after the message was on its way. Anything else
-  # (refused, unreachable, a 4xx or 5xx) sent nothing.
-  MAY_HAVE_GONE = [ Net::ReadTimeout, Net::WriteTimeout, EOFError, Errno::ECONNRESET, Errno::EPIPE ].freeze
+  # is open (ETIMEDOUT while opening is Net::OpenTimeout, ApplicationMailer),
+  # and may come after the message was on its way. Anything else (refused,
+  # unreachable, a 4xx or 5xx) sent nothing.
+  MAY_HAVE_GONE = [ Net::ReadTimeout, Net::WriteTimeout, EOFError, Errno::ECONNRESET, Errno::EPIPE,
+    Errno::ETIMEDOUT, OpenSSL::SSL::SSLError ].freeze
 
   # The server may have taken the message: it went quiet, or dropped the
   # connection, after the message was on its way.
@@ -88,17 +90,40 @@ module Tool::SendsMailOnce
       end
       found = begin
         find_dispatched(dispatch)
-      rescue Dispatch::LookupFailed
+      rescue Dispatch::LookupFailed => problem
+        report_lookup_failed(dispatch, problem)
+        nil
       end
       found ? dispatch.confirm(found) : dispatch.checking!
       mail_tried(dispatch, to)
     end
 
     # What the call answers for mail it tried, once its server never answered.
+    def report_lookup_failed(dispatch, problem)
+      # Pre-populate backtrace so ErrorReporter#ensure_backtrace does not re-raise and attach $! as cause.
+      error = Dispatch::LookupFailed.new("Sent lookup failed (#{problem.class.name})")
+      error.set_backtrace(caller_locations)
+      Rails.error.report(error, handled: true, context: { dispatch_id: dispatch.id, agent_id: dispatch.agent.id })
+    end
+
     def mail_tried(dispatch, to)
       raise Tool::Refusal, "This email to #{to.to_sentence} was not sent." if dispatch.not_sent?
       return { sent: to, messageId: dispatch.provider_id } if dispatch.sent?
       { unknown: to, messageId: dispatch.provider_id, note: dispatch.unknown? ? UNCONFIRMABLE : CHECKING }
+    end
+
+    # A permanent 5xx rejection from SMTP (e.g. 550 refused recipient): the
+    # server turned the message away before accepting it, so nothing was sent.
+    # Speaks in our own words with only the 3-digit status code, never echoing
+    # raw server text (which may name a forced Bcc or carry untrusted words).
+    def smtp_refusal(error, what: "nothing was sent")
+      code = (error.respond_to?(:response) && error.response&.status.to_s[/\A5\d\d\z/]) || error.message.to_s[/\A(5\d\d)\b/, 1]
+      detail = code ? " (SMTP #{code})" : ""
+      if code.in?(%w[ 550 551 553 ])
+        "The mail server refused the address#{detail}, so #{what}. Check the address and tell your person it was not sent."
+      else
+        "The mail server refused the message#{detail}, so #{what}. Tell your person it was not sent."
+      end
     end
 
     # The same message again, just sent or perhaps sent: the agent retrying

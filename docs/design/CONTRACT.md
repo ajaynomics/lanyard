@@ -112,8 +112,7 @@ sign-in; a run on one without a key stops with `credential_missing`.
 summarized and the model works from the summary and the recent messages. It
 appears as an entry with role `summary`; the messages it replaced stay in
 `entries`. The sidecar summarizes on its own at 180,000 tokens
-(`min(180000, contextWindow − 16384)`, overridable with
-`AGENT_COMPACT_AT_TOKENS`), starting in the background 32,768 tokens earlier.
+(`min(180000, contextWindow − 16384)`), starting in the background 32,768 tokens earlier.
 `compactions` asks for one now (`/compact`): `instructions`, at most 4,096
 characters (`422 invalid_instructions` otherwise), say what it should keep.
 The conversation goes on while it is made; it is placed when the conversation

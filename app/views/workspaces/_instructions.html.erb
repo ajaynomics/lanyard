@@ -8,6 +8,7 @@
   <h2 class="ui-group__title" id="workspace_instructions_title">Shared instructions</h2>
   <div class="ui-group__body">
     <% if owner %>
+      <%= javascript_import_module_tag "unsaved" %>
       <%= form_with model: workspace, url: workspace_instructions_path(workspace), method: :patch, class: "form",
             data: { controller: "unsaved", action: "input->unsaved#change submit->unsaved#save beforeunload@window->unsaved#warn turbo:click@document->unsaved#clicked turbo:before-visit@document->unsaved#confirm" } do |form| %>
         <div class="field">

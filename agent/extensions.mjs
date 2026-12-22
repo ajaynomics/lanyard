@@ -1,13 +1,15 @@
 import { defineExtension, defineTool, section, InboxDoc } from '@earendil-works/pi-durable';
 import { awaitWithContext } from '@earendil-works/chord/context';
-import { App, digest } from './state.mjs';
-import { checkSignInScreen, fillSignIn, OLD_SCREEN_HELPERS, screenProof } from './sign-in.mjs';
+import { App, digest, pruneRequests, staleRequest } from './state.mjs';
+import { checkSignInScreen, fillSignIn, screenProof } from './sign-in.mjs';
 import { fillCard } from './card.mjs';
 import { saveFile } from './files.mjs';
 import { uploadFiles } from './attachments.mjs';
 import { toolSearch } from './tool-search.mjs';
 import { SSH_BROWSER_UNAVAILABLE } from './ssh-computers.mjs';
 import { RELAY_UNAVAILABLE } from './browser-relay.mjs';
+import { errorCode, terminalClientError, formatError } from './error-code.mjs';
+import { abortablePause } from './pause.mjs';
 
 export const textResult = value => ({ output: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] });
 // A durable wait for a person, under the key Rails named for it (the key
@@ -24,6 +26,7 @@ export async function personWait(api, context, key, expiresAt, options, { queued
   const seen = await api.commit(async tx => {
     const app = await tx.doc(App, api.conversationId);
     if (!app.actorId || !app.workspaceId) throw new Error('scope_missing');
+    pruneRequests(app.requests, api.now?.() ?? Date.now());
     const request = app.requests[id];
     if (request?.status === 'cancelled') throw new Error('input_cancelled');
     // The wait is this call's from now on, so it ends with the call (endWaits).
@@ -71,11 +74,14 @@ export async function personWait(api, context, key, expiresAt, options, { queued
 // the call, whose end settles them here. A call that never waited writes nothing.
 async function endWaits(api, context) {
   if (context.abortSignal?.aborted) return;
-  const held = request => request.status === 'pending' && request.taskId === api.taskId && request.callId === api.callId;
+  const now = api.now?.() ?? Date.now();
+  const drop = request => (request.status === 'pending' && request.taskId === api.taskId && request.callId === api.callId) ||
+    staleRequest(request, now);
   const app = await api.snapshot(App, api.conversationId, context);
-  if (!Object.values(app?.requests ?? {}).some(held)) return;
+  if (!Object.values(app?.requests ?? {}).some(drop)) return;
   await api.commit(async tx => {
-    for (const request of Object.values((await tx.doc(App, api.conversationId)).requests)) if (held(request)) request.status = 'settled';
+    const { requests } = await tx.doc(App, api.conversationId);
+    for (const [id, request] of Object.entries(requests)) if (drop(request)) delete requests[id];
   }, context);
 }
 
@@ -114,13 +120,21 @@ async function completeSignIn(computer, options, api, ctx, call, reply, pinned) 
   return fillSignIn(options.signIn, call, result, await exactSignInScreen(computer, options, api, ctx), ctx, reply.screenProof, pinned);
 }
 
-// Rails answers a call with "done", "waiting" or "handedBack"; a network failure (Rails
-// restarting) is retried briefly before it becomes the call's error.
+// Rails answers a call with "done", "waiting" or "handedBack"; only transport
+// and timeout failures (Rails restarting) retry briefly. An HTTP response with
+// a status means Rails answered, so retrying only repeats the refusal.
 async function invokeRails(options, call, signal) {
   for (let attempt = 0; ; attempt++) {
     try { return await options.invoke(call, signal); } catch (error) {
-      if (signal?.aborted || attempt >= options.invokeRetries) throw error;
-      await new Promise(resolve => setTimeout(resolve, options.invokeRetryMs * 2 ** attempt));
+      if (terminalClientError(error)) {
+        console.error(`extensions: invoke ${call.tool} rejected (${formatError(error)})`);
+        throw error;
+      }
+      if (signal?.aborted || Number.isInteger(error?.status) || attempt >= options.invokeRetries) throw error;
+      console.error(`extensions: invoke ${call.tool} attempt ${attempt + 1} failed (${error?.name ?? 'Error'}: ${error?.message ?? error}); retrying`);
+      // A stopped call ends during the pause, and Rails isn't asked again.
+      await abortablePause(options.invokeRetryMs * 2 ** attempt, signal);
+      signal?.throwIfAborted();
     }
   }
 }
@@ -146,7 +160,7 @@ async function callRails(options, signed, call, api, ctx, { helper = false, comp
   const exact = call.tool === 'sign_in_with_saved_password' && (call.arguments?.step ?? 'sign_in') === 'sign_in' &&
     !Object.hasOwn(call.arguments ?? {}, 'password_fields') && computer?.browserRelay !== true;
   const request = exact ? { ...signed, screenSignIn: true } : signed;
-  let proof, expectedProof, pinned, outdated;
+  let proof, expectedProof, pinned, refused;
   const wait = async () => {
     asking = await personWait(api, ctx, key, expiresAt, options, { queued: handBack }) === 'queued';
   };
@@ -156,19 +170,33 @@ async function callRails(options, signed, call, api, ctx, { helper = false, comp
       reply = await invokeRails(options, { ...request, ...(asking ? { handBack: true } : {}), ...proof }, ctx.abortSignal);
       proof = undefined;
     } catch (error) {
-      if (key === undefined || ctx.abortSignal?.aborted || api.now() >= expiresAt) throw error;
+      if (terminalClientError(error)) {
+        console.error(`extensions: recheck ${call.tool} rejected (${formatError(error)})`);
+        throw error;
+      }
+      if (key === undefined || ctx.abortSignal?.aborted || api.now() >= expiresAt) {
+        // Rails unreachable through every retry (invokeRails): reported once, by its transport's code. One that
+        // answered with a status is Rails' own to report, and a stopped call is no failure.
+        if (!ctx.abortSignal?.aborted && !Number.isInteger(error?.status)) {
+          options.logError?.(`extensions: ERROR: rails call ${call.tool} failed after ${options.invokeRetries} retries: ${formatError(error)}`,
+            { category: 'rails_invoke_failed', class: errorCode(error) });
+        }
+        throw error;
+      }
+      console.error(`extensions: recheck ${call.tool} failed (${formatError(error)}); waiting to retry`);
       await wait();
       continue;
     }
-    if (outdated) {
-      // Close the Rails challenge with no target before returning the screen's reason.
+    if (refused) {
+      // Close the Rails challenge with no target before returning the screen's reason,
+      // so the agent reads why (an older screen, no page on the saved site), not that it changed.
       if (reply?.status !== 'done' || reply.isError !== true) throw new Error('invalid_rails_reply');
-      return { ...textResult(OLD_SCREEN_HELPERS), isError: true };
+      return { ...textResult(refused), isError: true };
     }
     if (reply?.status === 'screenSignIn') {
       if (!exact || expectedProof || !screenProof(reply.challenge)) throw new Error('invalid_rails_reply');
       const checked = await checkSignInScreen(reply, await exactSignInScreen(computer, options, api, ctx), ctx);
-      outdated = checked.outdated;
+      refused = checked.error;
       pinned = checked.target;
       expectedProof = reply.challenge;
       proof = { screenCheck: reply.screenCheck, screenProof: expectedProof, screenTarget: pinned ?? null };

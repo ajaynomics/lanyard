@@ -33,8 +33,17 @@ class McpServer::VaultAppRenewalTest < ActiveSupport::TestCase
     @workspace.update!(passbolt_url: "https://vault.example.test", passbolt_private_key: KEY, passbolt_passphrase: PASS)
     @fake = FakeOauthMcp.new(token_endpoint: TOKEN)
     @fake.know_client(CLIENT_ID)
-    # A refresh that takes a moment, so the second call arrives while the first is still waiting on Slack.
-    slack = ->(env) { sleep 0.5 if env["PATH_INFO"] == URI(TOKEN).path && @signed_in; @fake.call(env) }
+    @refresh_started, @release_refresh = Queue.new, Queue.new
+    @hold_refresh = false
+    # Hold the first refresh at Slack until the second call has arrived.
+    slack = ->(env) do
+      if @hold_refresh && env["PATH_INFO"] == URI(TOKEN).path && @signed_in
+        @hold_refresh = false
+        @refresh_started << true
+        raise "timed out waiting to release refresh" unless @release_refresh.pop(timeout: 5)
+      end
+      @fake.call(env)
+    end
     [ SLACK, %r{\Ahttps://slack\.com/}, %r{\Ahttps://evil\.example\.test/} ].each { stub_request(:any, it).to_rack(slack) }
 
     @connector = @user.mcp_servers.create!(name: "slack", **McpServer.gallery_attributes(:slack), vault_entry: "Household Slack app")
@@ -47,6 +56,7 @@ class McpServer::VaultAppRenewalTest < ActiveSupport::TestCase
   end
 
   teardown do
+    @release_refresh << true if @release_refresh
     remove_fake_passbolt
     @workspace&.mcp_servers&.destroy_all
     @user&.made_agents&.destroy_all
@@ -55,23 +65,30 @@ class McpServer::VaultAppRenewalTest < ActiveSupport::TestCase
   end
 
   test "two calls that find the token expired send one refresh; the other uses its token or is told to try again; kept encrypted and never in the vault" do
-    calls = 2.times.map do
-      Thread.new do
-        ActiveRecord::Base.connection_pool.with_connection do
-          server = McpServer.find(@connector.id) # tenancy-ok: the test's own connector, read afresh as a second request would
-          server.call_tool("echo", { text: "hi" })
-          server.oauth_tokens["access_token"]
-        rescue McpServer::Renewing => problem
-          problem.message
-        end
+    @hold_refresh = true
+    first = Thread.new do
+      ActiveRecord::Base.connection_pool.with_connection do
+        server = McpServer.find(@connector.id) # tenancy-ok: the test's own connector, read afresh as a second request would
+        server.call_tool("echo", { text: "hi" })
+        server.oauth_tokens["access_token"]
       end
-    end.map(&:value)
+    end
+    begin
+      assert @refresh_started.pop(timeout: 5), "first call entered refresh"
+
+      problem = assert_raises(McpServer::Renewing) do
+        McpServer.find(@connector.id).call_tool("echo", { text: "hi" }) # tenancy-ok: the test's own connector, read afresh as a second request would
+      end
+      assert_equal "slack's sign-in is being renewed; try again in a few seconds.", problem.message
+    ensure
+      @release_refresh << true
+    end
+    renewed_token = first.value
 
     assert_equal 1, @fake.token_requests.count { it["grant_type"] == "refresh_token" }, "one refresh, not one per call"
     renewed = @connector.reload.oauth_tokens
     assert_not_equal @expired["access_token"], renewed["access_token"]
-    assert_includes calls, renewed["access_token"]
-    assert_empty calls - [ renewed["access_token"], "slack's sign-in is being renewed; try again in a few seconds." ]
+    assert_equal renewed["access_token"], renewed_token
 
     stored = McpServer.connection.select_value("SELECT oauth_tokens FROM mcp_servers WHERE id = #{@connector.id}")
     assert_equal %w[ h p ], JSON.parse(stored).keys.sort, "kept as ciphertext"
@@ -79,6 +96,9 @@ class McpServer::VaultAppRenewalTest < ActiveSupport::TestCase
 
     assert_operator @native_reads.size, :>=, 1, "the app is read from the vault for the refresh"
     assert_empty passbolt_calls, "nothing is saved to the vault: passbolt-save never runs"
+  ensure
+    @release_refresh&.push(true)
+    first&.join(5)
   end
 
   test "a renewal whose server now names a token address off the vault entry's host is refused by name, sends nothing there and lets the claim go" do

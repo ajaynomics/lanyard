@@ -1,4 +1,9 @@
 module ApplicationHelper
+  # How long a notice toast stays before removing itself (layouts/_flash,
+  # toast_controller.js). System tests set this to 0 so a slow runner never
+  # loses a flash before an assertion reads it.
+  mattr_accessor :toast_dismiss_ms, default: 6000
+
   # How the app presents itself here: the install's name and colour, or the
   # workspace's own where its owner set them (Brand).
   def brand = Current.workspace&.brand || Brand.install
@@ -17,8 +22,15 @@ module ApplicationHelper
   # ("Eastern Time (US & Canada)"), a tz one or an ActiveSupport::TimeZone.
   def time_zone_in_words(zone) = PhoneNumberOrder::Place.zone_words(Time.find_zone!(zone).tzinfo.name)
 
-  # A time in a zone, the zone said in words ("9:10 PM Eastern time").
-  def time_in_zone(time, zone, format) = "#{time.in_time_zone(zone).strftime(format)} #{time_zone_in_words(zone)}"
+  # A time in a zone as people say it, the zone in words ("9:10 pm Eastern time"), after its date where `date` gives
+  # one ("Tue 17 Nov, 8 am Eastern time").
+  def time_in_zone(time, zone, date: nil)
+    local = time.in_time_zone(zone)
+    "#{local.strftime(date.to_s)}#{time_of_day(local)} #{time_zone_in_words(zone)}"
+  end
+
+  # A clock time as people say it: "8 am" on the hour, "11:40 pm" off it; the am or pm lowercase, as a routine's is.
+  def time_of_day(time) = time.strftime(time.min.zero? ? "%-l %P" : "%-l:%M %P")
 
   # A page's address at the install's own URL (APP__URL), as a shared link names it, whatever host the request came by.
   def install_url(path) = URI.join(DurableAssistants.config(:app, :url).presence || root_url, path).to_s
@@ -29,6 +41,13 @@ module ApplicationHelper
   # The assistant as Settings say her: "her" and "she" with the paperwork look, "its" and "it" without.
   def her = paperwork_look? ? "her" : "its"
   def she = paperwork_look? ? "she" : "it"
+
+  # Code in a fence longer than any run of backticks inside it, so the
+  # Markdown renderer's highlighter colours it and nothing in it ends it.
+  def fenced_code(code, language = "")
+    fence = "`" * [ 3, code.scan(/`+/).map(&:size).max.to_i + 1 ].max
+    markdown("#{fence}#{language}\n#{code}\n#{fence}")
+  end
 
   # The header's icon, in the workspace's own colour where it has one.
   def brand_icon_path = brand.accent_hue == Brand.install.accent_hue ? "/icons/favicon.svg" : "/icons/favicon.svg?hue=#{brand.accent_hue}"
@@ -45,7 +64,7 @@ module ApplicationHelper
   # a class can only come from the renderer, since raw HTML never gets through.
   # No heading anchors: the sanitizer would leave each an empty, unnamed link.
   def markdown(text)
-    html = Commonmarker.to_html(text.to_s, options: { render: { unsafe: false },
+    html = Markdown.to_html(text.to_s, options: { render: { unsafe: false },
       extension: { table: true, strikethrough: true, autolink: true, tasklist: true, footnotes: true, header_ids: nil } },
       plugins: { syntax_highlighter: { theme: "" } })
     sanitize(readable(html), tags: MARKDOWN_TAGS, attributes: MARKDOWN_ATTRIBUTES)
@@ -59,6 +78,15 @@ module ApplicationHelper
       url, after = url_and_after(url)
       [ words, link_to(url, url, target: "_blank", rel: "noopener noreferrer"), after ]
     end)
+  end
+
+  # Links the install's support address inside plain UI words, keeping everything else escaped.
+  def link_support(text)
+    address = DurableAssistants.config(:app, :support_address).to_s
+    return text.to_s if address.blank? || !text.to_s.include?(address)
+
+    before, after = text.to_s.split(address, 2)
+    safe_join([ before, mail_to(address), after ])
   end
 
 
@@ -107,6 +135,15 @@ module ApplicationHelper
     when /\Amcp__([a-z0-9]+(?:_[a-z0-9]+)*)__(.+)\z/ then "#{$2.humanize(capitalize: false)} (#{$1})"
     else name.to_s.humanize(capitalize: false)
     end
+  end
+
+  # A call's line, "bash: Check git status": a bash call says the summary the model gave it, if any,
+  # cut short; any other call reads as its label. Bash only: code mode's
+  # script is raw text on some models, with nowhere to put one.
+  def call_title(name, arguments)
+    summary = arguments["summary"] if name == "bash" && arguments.is_a?(Hash) && arguments["summary"].is_a?(String)
+    summary = summary.squish.truncate(60, omission: "…").presence if summary
+    [ tool_label(name, arguments), summary ].compact.join(": ")
   end
 
   private

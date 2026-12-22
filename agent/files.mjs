@@ -51,7 +51,7 @@ export function safeName(name) {
 // still be inside it; only a staging folder that failed is, and the last
 // good version stays where it was. A staging folder is never a version.
 export const SKILLS = `${HOME}/skills`;
-const SKILL_FOLDER = /^\/home\/agent\/skills\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 export const UNPACK = [
   'dir=$1 tar=$2 versions=$(dirname -- "$1")/.$(basename -- "$1") && version=$versions.v-$3',
@@ -69,18 +69,29 @@ export const UNPACK = [
   'exit 0'
 ].join('\n');
 
-// The skill's answer is checked before its tar is written (writeWhole).
-function skillRefusal(result) {
-  const { folder, file } = result;
-  if (typeof folder !== 'string' || !SKILL_FOLDER.test(folder)) return 'The skill\'s folder was not where skills go, so its files were not saved.';
-  if (!DIGEST.test(String(file?.digest))) return 'The skill\'s files came without their version, so they were not saved.';
+const skillsRoot = env => `${filesHome(env).replace(/\/+$/, '')}/skills`;
+
+function skillTarget(result, env) {
+  const root = skillsRoot(env), folder = result?.folder;
+  if (typeof folder !== 'string') return null;
+  const name = folder.startsWith(`${root}/`) ? folder.slice(root.length + 1)
+    : folder.startsWith('skills/') ? folder.slice('skills/'.length) : null;
+  return name && SKILL_NAME.test(name) ? `${root}/${name}` : null;
 }
 
-async function unpackSkill(tar, result, env, context) {
-  const { file, folder, ...answer } = result;
-  const unpacked = await env.exec(['sh', '-c', UNPACK, 'sh', folder, tar, file.digest], { timeout: 60 }, context);
+// The skill's answer is checked before its tar is written (writeWhole).
+function skillRefusal(result, env) {
+  if (!skillTarget(result, env)) return 'The skill\'s folder was not where skills go, so its files were not saved.';
+  if (!DIGEST.test(String(result?.file?.digest))) return 'The skill\'s files came without their version, so they were not saved.';
+}
+
+async function unpackSkill(tar, target, result, env, context) {
+  const { file, folder: _folder, ...answer } = result;
+  const unpacked = await env.exec(['sh', '-c', UNPACK, 'sh', target, tar, file.digest], { timeout: 60 }, context);
   if (!unpacked.ok) return { ...textResult({ ...answer, folder: null, note: 'The skill\'s files could not be unpacked on the computer.' }), isError: true };
-  return textResult({ ...answer, folder, note: `Its files are in ${folder}; paths in the skill are relative to it. Open them only when the skill says to.` });
+  const location = answer.location !== undefined ? `${target}/SKILL.md` : undefined;
+  return textResult({ ...answer, ...(location ? { location } : {}), folder: target,
+    note: `Its files are in ${target}; paths in the skill are relative to it. Open them only when the skill says to.` });
 }
 
 // Free space on the computer where the file goes, in bytes; undefined when
@@ -139,7 +150,7 @@ const isPdf = file => file?.type === 'application/pdf' || /\.pdf$/i.test(String(
 // or the folder another computer works in (an SSH machine's, this host's).
 // Nowhere when it has none.
 const onSprite = env => env?.id?.startsWith('sprites:') === true;
-const filesHome = env => onSprite(env) ? HOME : env?.cwd;
+export const filesHome = env => onSprite(env) ? HOME : env?.cwd;
 
 // One folder per call: a replay writes the same files again, and two
 // calls' files of one name don't meet.
@@ -154,7 +165,8 @@ async function fetchAndWrite(fetchFile, call, index, folder, path, env, context,
   try {
     download = await fetchFile({ actorId: call.actorId, workspaceId: call.workspaceId, conversationId: call.conversationId,
       taskId: call.taskId, callId: call.callId, ...(index === undefined ? {} : { index }) }, context.abortSignal);
-  } catch {
+  } catch (error) {
+    console.error(`files: fetch failed for ${call.tool}: ${error?.name ?? 'Error'}: ${error?.message ?? error}`);
     return { note: 'The file could not be fetched. Ask for it again.' };
   }
   // Bytes already in hand are one chunk.
@@ -267,15 +279,16 @@ export async function saveFile(fetchFile, call, result, api, context) {
   if (Array.isArray(result?.found_files)) return saveFound(fetchFile, call, result, env, context);
   // Only read_skill's answer is a skill's folder: another tool's "folder" is just a field.
   const skill = call.tool === 'read_skill' && result?.folder !== undefined;
-  if (skill && !onSprite(env)) return { ...textResult({ ...result, file: undefined, folder: null, note: NO_COMPUTER }), isError: true };
-  if (skill && skillRefusal(result)) return { ...textResult({ ...result, file: undefined, folder: null, note: skillRefusal(result) }), isError: true };
+  const refusal = skill ? skillRefusal(result, env) : undefined;
+  if (refusal) return { ...textResult({ ...result, file: undefined, folder: null, note: refusal }), isError: true };
+  const target = skill ? skillTarget(result, env) : undefined;
   // A skill's tar waits beside its folder.
-  const folder = skill ? SKILLS : callFolder(call, env);
-  const path = skill ? `${SKILLS}/.${result.folder.split('/').pop()}.${randomBytes(6).toString('hex')}.tar` : `${folder}/${safeName(result?.file?.name)}`;
+  const folder = skill ? skillsRoot(env) : callFolder(call, env);
+  const path = skill ? `${folder}/.${target.split('/').pop()}.${randomBytes(6).toString('hex')}.tar` : `${folder}/${safeName(result?.file?.name)}`;
   const wrote = await fetchAndWrite(fetchFile, call, undefined, folder, path, env, context,
     skill ? 'The computer would not take the skill\'s files.' : 'The computer would not take the file.');
   if (!wrote.ok) return { ...textResult(skill ? { ...result, file: undefined, folder: null, note: wrote.note } : { ...result, saved: null, note: wrote.note }), isError: true };
-  if (skill) return unpackSkill(path, result, env, context);
+  if (skill) return unpackSkill(path, target, result, env, context);
   // Gmail's get_attachment is a download, even when its connector has another name.
   const attachment = call.tool?.startsWith('mcp__') && call.tool.endsWith('__get_attachment');
   if (attachment || !isPdf(result?.file)) return textResult({ ...result, saved: path });

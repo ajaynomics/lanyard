@@ -24,17 +24,25 @@ struct WatchApp: App {
 /// cards waiting. Read again on demand; never answered from a stale copy.
 @MainActor
 final class Inbox: ObservableObject {
-    @Published private(set) var outcome: ListOutcome?
+    /// The last good list, kept through a failed or cancelled load.
+    @Published private(set) var shown = Shown<ListOutcome>()
+    var outcome: ListOutcome? { shown.outcome }
+    /// Why the latest load failed, said above the list it left in place.
+    var problem: String? { shown.problem }
     @Published private(set) var loading = false
+    private var loads = SerialLoads()
 
     /// One load at a time: launch and a token arriving can both ask at once.
+    /// One asked for while a load runs is not dropped: it runs once more after.
     func refresh() async {
-        guard !loading else { return }
+        guard loads.ask() else { return }
         loading = true
-        let earlier = outcome?.listing
-        outcome = ListOutcome(await Rails.send(.list))
+        repeat {
+            let earlier = outcome?.listing
+            shown.take(ListOutcome(await Rails.send(.list)))
+            // A card that came in since the last look, as a notice would say.
+            if outcome?.listing?.hasNewCards(since: earlier) == true { WatchHaptic.notification.play() }
+        } while loads.finished()
         loading = false
-        // A card that came in since the last look, as a notice would say.
-        if outcome?.listing?.hasNewCards(since: earlier) == true { WatchHaptic.notification.play() }
     }
 }

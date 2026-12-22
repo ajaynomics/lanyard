@@ -117,6 +117,18 @@ final class NoticeRouteTests: XCTestCase {
         XCTAssertEqual(reply.path, "/conversations/3")
     }
 
+    /// Allowed or declined from a notice, the icon's badge follows at once:
+    /// Rails' count of cards still waiting, else one fewer, never below zero.
+    func testAConfirmedDecisionSetsTheIconsBadge() {
+        let deny = NoticeAnswer.decide(conversationId: 2, invocationId: 5, decision: "deny", version: "v1")
+        XCTAssertEqual(NoticeReceipt.badge(after: deny, body: Data(#"{"decision":"deny","waiting":3}"#.utf8), shown: 7), 3)
+        XCTAssertEqual(NoticeReceipt.badge(after: deny, body: Data(#"{"decision":"deny","waiting":0}"#.utf8), shown: 1), 0)
+        XCTAssertEqual(NoticeReceipt.badge(after: deny, body: Data(#"{"decision":"deny"}"#.utf8), shown: 4), 3, "an older Rails")
+        XCTAssertEqual(NoticeReceipt.badge(after: deny, body: Data("{}".utf8), shown: 0), 0, "never below zero")
+        let reply = NoticeAnswer.reply(conversationId: 3, text: "Yes", requestId: "notice-1")
+        XCTAssertNil(NoticeReceipt.badge(after: reply, body: Data(#"{"accepted":true}"#.utf8), shown: 4))
+    }
+
     private func body(of request: URLRequest) throws -> [String: String] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: String])
     }

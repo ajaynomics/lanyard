@@ -6,7 +6,7 @@ require_relative "../test_helpers/passbolt_test_helper"
 
 # change_own_mail: an agent moves, deletes, marks and labels messages in its
 # own mail account, named as read_own_mail gives them, with nobody asked
-# first. The real Net::IMAP client talks to the recording IMAP server over
+# first but for a delete, which the person allows every time. The real Net::IMAP client talks to the recording IMAP server over
 # TLS, so each test sees exactly the commands its box was sent.
 class ChangeOwnMailTest < ActiveSupport::TestCase
   include AgentTestHelper
@@ -61,7 +61,7 @@ class ChangeOwnMailTest < ActiveSupport::TestCase
     assert_equal [ "Room 1", "Room 2" ], @server.folders["Archive"].map { it.raw[/Subject: (.*)/, 1].strip }
   end
 
-  test "a delete moves the mail to its own Trash with no card; mail in Trash cannot be purged" do
+  test "an allowed delete moves the mail to its own Trash; mail in Trash cannot be purged" do
     @agent.workspace.update!(approval_policy: "others")
     @server.capabilities = "IMAP4rev1 UIDPLUS MOVE"
     assert_equal({ folder: "INBOX", uids: [ 1 ], done: "delete", to: "Deleted Items" }, call_tool("t1", { "action" => "delete", "uids" => [ 1 ] }))
@@ -72,15 +72,37 @@ class ChangeOwnMailTest < ActiveSupport::TestCase
     uid = @server.folders["Deleted Items"].sole.uid
     @server.commands.clear
     arguments = { "action" => "delete", "folder" => "Deleted Items", "uids" => [ uid ] }
-    assert_equal "Mail in Trash stays there; empty it in the mail app.", call_tool("purge1", arguments, error: true)
+    assert_equal "Approved, but it failed: Mail in Trash stays there; empty it in the mail app.", call_tool("purge1", arguments, error: true)
     assert_empty writes
     assert_equal [ uid ], @server.folders["Deleted Items"].map(&:uid)
+  end
+
+  test "a delete waits for a person, even where everything is approved, and moves the mail to Trash once allowed" do
+    @server.capabilities = "IMAP4rev1 UIDPLUS MOVE"
+    arguments = { "action" => "delete", "uids" => [ 1 ] }
+
+    receive_call("w1", arguments)
+    perform_enqueued_jobs(only: InvocationCallJob)
+    assert @conversation.invocations.find_by!(call_id: "w1").awaiting_person?
+    assert_empty writes
+
+    @conversation.invocations.find_by!(call_id: "w1").approve!(by: @agent.user)
+    assert_equal({ folder: "INBOX", uids: [ 1 ], done: "delete", to: "Deleted Items" }, call_tool("w1", arguments))
+    assert_equal [ "Room 1" ], @server.folders["Deleted Items"].map { it.raw[/Subject: (.*)/, 1].strip }
+  end
+
+  test "a mark, a move or a label asks nobody, on the strictest policy too" do
+    @agent.workspace.update!(approval_policy: nil)
+    @server.capabilities = "IMAP4rev1 UIDPLUS MOVE"
+
+    assert_equal({ folder: "INBOX", uids: [ 1 ], done: "mark_read" }, call_tool("m1", { "action" => "mark_read", "uids" => [ 1 ] }))
+    assert_equal({ folder: "INBOX", uids: [ 2 ], done: "move", to: "Archive" }, call_tool("m2", { "action" => "move", "uids" => [ 2 ], "to" => "Archive" }))
   end
 
   test "an account with no Trash folder deletes nothing" do
     @server.forget("Deleted Items")
     @server.capabilities = "IMAP4rev1 UIDPLUS MOVE"
-    assert_equal "This account has no Trash folder, so nothing was deleted.", call_tool("n1", { "action" => "delete", "uids" => [ 1 ] }, error: true)
+    assert_equal "Approved, but it failed: This account has no Trash folder, so nothing was deleted.", call_tool("n1", { "action" => "delete", "uids" => [ 1 ] }, error: true)
     assert_empty writes
   end
 
@@ -91,13 +113,13 @@ class ChangeOwnMailTest < ActiveSupport::TestCase
 
     assert_equal [ [ "SELECT", "INBOX" ], [ "UID COPY", "2", "Deleted Items" ], [ "UID STORE", "2", "+FLAGS", "\\Deleted" ], [ "UID EXPUNGE", "2" ] ], writes
     assert_equal [ 1, 3 ], @server.folders["INBOX"].map(&:uid)
-    assert_equal "No message gone@example.com in INBOX.", call_tool("d2", { "action" => "delete", "message_id" => "gone@example.com" }, error: true)
+    assert_equal "Approved, but it failed: No message gone@example.com in INBOX.", call_tool("d2", { "action" => "delete", "message_id" => "gone@example.com" }, error: true)
   end
 
   test "a server without UIDPLUS, which could expunge only every message marked deleted, is asked to delete or copy nothing" do
     @server.capabilities = "IMAP4rev1"
     refusal = "This mail server can't remove only the chosen messages (it has no UIDPLUS), so nothing was changed."
-    assert_equal refusal, call_tool("u1", { "action" => "delete", "uids" => [ 1 ] }, error: true)
+    assert_equal "Approved, but it failed: #{refusal}", call_tool("u1", { "action" => "delete", "uids" => [ 1 ] }, error: true)
     assert_equal refusal, call_tool("u2", { "action" => "move", "uids" => [ 1 ], "to" => "Archive" }, error: true)
     assert_equal [ [ "SELECT", "INBOX" ], [ "SELECT", "INBOX" ] ], writes
     assert_equal [ 1, 2, 3 ], @server.folders["INBOX"].map(&:uid)
@@ -130,12 +152,24 @@ class ChangeOwnMailTest < ActiveSupport::TestCase
   private
     def writes = @server.commands.select { WRITES.include?(it.first) }
 
+    def receive_call(call_id, arguments)
+      payload = invocation_payload(@conversation, tool: "change_own_mail", arguments: arguments, call_id: call_id)
+      Invocation.receive(@conversation, task_id: payload[:taskId], call_id: call_id, tool: "change_own_mail",
+        arguments: arguments, digest: payload[:digest]).deep_symbolize_keys
+    end
+
     def call_tool(call_id, arguments, error: false)
       payload = invocation_payload(@conversation, tool: "change_own_mail", arguments: arguments, call_id: call_id)
       receive = -> { Invocation.receive(@conversation, task_id: payload[:taskId], call_id: call_id, tool: "change_own_mail",
         arguments: arguments, digest: payload[:digest]).deep_symbolize_keys }
       receive.call
       perform_enqueued_jobs(only: InvocationCallJob)
+      waiting = @conversation.invocations.find_by!(call_id: call_id)
+      if waiting.awaiting_person?
+        waiting.approve!(by: @agent.user)
+        receive.call
+        perform_enqueued_jobs(only: InvocationCallJob)
+      end
       outcome = receive.call
       assert_equal error, !!outcome[:isError], outcome.inspect
       error ? outcome.dig(:result, :error) : outcome[:result]

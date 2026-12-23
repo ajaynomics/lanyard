@@ -81,3 +81,13 @@ jobs:
           name: system-test-failures
           path: tmp/screenshots
           if-no-files-found: warn
+
+  # The one check main requires: green only when both jobs above are.
+  ci:
+    if: always()
+    needs: [test, system]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require the Rails and system tests
+        run: test "${{ needs.test.result }} ${{ needs.system.result }}" = "success success"

@@ -46,7 +46,7 @@ class AgentMailAccountTest < ActionDispatch::IntegrationTest
     mail = ActionMailer::Base.deliveries.sole
     assert_equal "Travel desk <desk@mail.example.com>", mail[:from].to_s
     assert_equal({ address: SERVER, port: 587, domain: "mail.example.com", user_name: "maya", password: KEY, authentication: :plain,
-      tls: false, ssl: false, enable_starttls: :always, enable_starttls_auto: false }, mail.delivery_method.settings.except(:location, :arguments))
+      tls: false, ssl: false, enable_starttls: :always, enable_starttls_auto: false, open_timeout: 20, read_timeout: 120 }, mail.delivery_method.settings.except(:location, :arguments))
     assert_includes passbolt_calls, "get resource"
     assert_equal install_settings, ActionMailer::Base.smtp_settings, "the install's own settings are untouched"
     assert_nil AgentMailer.smtp_settings[:password]

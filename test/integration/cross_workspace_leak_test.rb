@@ -437,8 +437,8 @@ class CrossWorkspaceRoutesTest < ActionDispatch::IntegrationTest
   test "a picture of B's, by its link, is not Bob's to fetch" do
     Rails.application.eager_load!
     attached = ApplicationRecord.descendants.select { it.reflect_on_all_attachments.any? }.map(&:name).sort
-    # OutboundCall's audio is in no ReachableBlobs scope on purpose: only OutboundCalls::RecordingsController serves it.
-    assert_equal %w[ Conversation::Submission Invocation Message OutboundCall Share Upload Workspace ], attached, "A record with attachments says who reaches them in ReachableBlobs"
+    # OutboundCall's and Voicemail's audio are in no ReachableBlobs scope on purpose.
+    assert_equal %w[ Conversation::Submission Invocation Message OutboundCall Share Upload Voicemail Workspace ], attached, "A record with attachments says who reaches them in ReachableBlobs"
 
     file = @b_share.files.sole
     [ file, @b.export ].flat_map { [ rails_blob_path(it, disposition: :attachment), rails_storage_proxy_path(it) ] }.each do |path|

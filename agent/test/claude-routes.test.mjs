@@ -76,9 +76,10 @@ function anthropic(t) {
     if (seen.tokens && url.href === 'https://platform.claude.com/v1/oauth/token') return seen.tokens(JSON.parse(init.body));
     if (!url.href.startsWith('https://api.anthropic.com/v1/messages')) throw new Error(`unexpected request to ${url.href}`);
     const body = JSON.parse(init.body);
-    const account = accountOf(new Headers(init.headers ?? input.headers).get('authorization'));
+    const headers = new Headers(init.headers ?? input.headers);
+    const account = accountOf(headers.get('authorization'));
     seen.calls.push(account);
-    const intercepted = seen.inspect?.(body);
+    const intercepted = seen.inspect?.(body, headers);
     if (intercepted) return intercepted;
     if (seen.limited.has(account)) {
       const reset = seen.limited.get(account);
@@ -96,8 +97,8 @@ function anthropic(t) {
   return seen;
 }
 
-function definition(claudeRoute, { model = 'anthropic/claude-sonnet-5-5', thinkingLevel = 'off', capabilities = [] } = {}) {
-  const body = { instructions: 'You are a fixture agent.', model, thinkingLevel, capabilities,
+function definition(claudeRoute, { model = 'anthropic/claude-sonnet-5-5', thinkingLevel = 'off', capabilities = [], instructions = 'You are a fixture agent.' } = {}) {
+  const body = { instructions, model, thinkingLevel, capabilities,
     tools: [{ name: 'note', description: 'Save a note', parameters: { type: 'object', properties: { key: { type: 'string' } } } }],
     ...(claudeRoute ? { claudeRoute } : {}) };
   return { ...body, digest: digest(body) };
@@ -193,7 +194,9 @@ test('an Opus subscription summary is encoded as its turns are, so it reads thei
   f.api.inspect = body => { wires.push(body); };
   const opus = await f.conversation('main', { model: 'anthropic/claude-opus-5-5', thinkingLevel: 'medium' });
   for (const words of ['first', 'second']) assert.equal((await opus.run(words)).status, 'done');
-  const turn = wires.at(-1);
+  // The first turn is sent whole; the second continues it on Anthropic's side, without its system prompt and tools.
+  const [turn, continued] = wires;
+  assert.equal(continued.thread?.type, 'continue');
   await f.runtime.compact(opus.id, { ...scope, requestId: 'c-1' });
   await eventually(async () => (await f.runtime.entries(opus.id, scope)).entries.some(entry => entry.role === 'summary'));
   const summary = wires.at(-1);
@@ -203,6 +206,10 @@ test('an Opus subscription summary is encoded as its turns are, so it reads thei
   assert.deepEqual(summary.thinking, turn.thinking);
   assert.deepEqual(summary.system, turn.system);
   assert.deepEqual(summary.tools, turn.tools);
+  assert.ok(turn.tools.length > 0 && turn.system.length > 1, 'its own instructions and tools, not only the billing line');
+  // It is written from what came before the kept reply, so it can't continue from that reply: sent whole, a thread of its own.
+  assert.equal(summary.thread?.type, 'create');
+  assert.deepEqual(summary.messages.map(message => message.role), ['user', 'assistant', 'user', 'user']);
 });
 
 test('Opus with an API key keeps its existing effort encoding', async t => {
@@ -213,6 +220,96 @@ test('Opus with an API key keeps its existing effort encoding', async t => {
   assert.equal((await opus.run()).status, 'done');
   assert.equal(wire.model, 'claude-opus-5-5');
   assert.equal(wire.messages.at(-1).output_config.effort, 'medium');
+});
+
+// Opus and Sonnet 5.6 run at the effort the agent asks, sent explicitly, and with adaptive thinking, never a budget
+// (a budget is a 400 on 5.6). On the subscription, install's or the agent's own, it goes at the top level as Opus 5.5's does.
+for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
+  for (const own of [undefined, token('own')]) test(`${model} on ${own ? 'its own' : 'the install\'s'} subscription sends effort high at the top level and no thinking budget`, async t => {
+    const f = await setup(t, undefined, { own });
+    let wire;
+    f.api.inspect = body => { wire = body; };
+    const agent = await f.conversation('main', { model: `anthropic/${model}`, thinkingLevel: 'high' });
+    assert.equal((await agent.run()).status, 'done');
+    assert.equal(wire.model, model);
+    assert.equal(wire.output_config?.effort, 'high', 'at the top level');
+    assert.ok(!wire.messages.some(message => message.output_config), 'no effort marker in the messages');
+    assert.deepEqual(f.api.calls, [own ? 'own' : 'main']);
+    assert.equal(wire.thinking.type, 'adaptive');
+    assert.equal(wire.thinking.budget_tokens, undefined);
+  });
+
+  test(`${model} with an API key sends effort high and no thinking budget`, async t => {
+    const f = await setup(t, [], { anthropicApiKey: 'synthetic-api-key' });
+    let wire;
+    f.api.inspect = body => { wire = body; };
+    const agent = await f.conversation(undefined, { model: `anthropic/${model}`, thinkingLevel: 'high' });
+    assert.equal((await agent.run()).status, 'done');
+    assert.equal(wire.model, model);
+    // Pi's encoding: the level is the last message's, over a fixed one at the top.
+    assert.equal(wire.messages.at(-1).output_config?.effort, 'high');
+    assert.equal(wire.thinking.type, 'adaptive');
+    assert.equal(wire.thinking.budget_tokens, undefined);
+  });
+}
+
+// Anthropic's rule for Claude 5.6, stood in for: a thinking block is bound to the history it was thought after, and sent
+// back after any other it is a 400, unless the request asks, with the beta, to drop it. The stand-in is the documented
+// rule, not proof of what the real endpoint answers.
+function bindsThinking(f) {
+  const bound = new Map(), requests = [];
+  const historyBefore = (body, index) => JSON.stringify([body.system, body.messages.slice(0, index)],
+    (key, value) => key === 'cache_control' ? undefined : key === 'content' && typeof value === 'string' ? [{ type: 'text', text: value }] : value);
+  f.api.inspect = (body, headers) => {
+    const drops = body.thinking?.block_binding?.prefix_mismatch_behavior === 'drop_block' &&
+      (headers.get('anthropic-beta') ?? '').split(',').map(beta => beta.trim()).includes('thinking-binding-controls-2026-08-01');
+    const changed = body.messages.some((message, index) => Array.isArray(message.content) && message.content.some(block =>
+      block.type === 'thinking' && bound.get(block.signature) !== historyBefore(body, index)));
+    requests.push({ body, changed, drops });
+    if (changed && !drops) return new Response(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error',
+      message: 'thinking blocks must follow the history they were generated after' } }), { status: 400, headers: { 'content-type': 'application/json' } });
+    const signature = `signature-${requests.length}`;
+    bound.set(signature, historyBefore(body, body.messages.length));
+    return new Response(sse([
+      ['message_start', { type: 'message_start', message: { id: `msg_${requests.length}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage } }],
+      ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'A fixture thought.' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature } }],
+      ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+      ['content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Answered.' } }],
+      ['content_block_stop', { type: 'content_block_stop', index: 1 }],
+      ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage }],
+      ['message_stop', { type: 'message_stop' }]
+    ]), { headers: { 'content-type': 'text/event-stream' } });
+  };
+  return requests;
+}
+
+for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6']) for (const own of [undefined, token('own')]) {
+  test(`${model} on ${own ? 'its own' : 'the install\'s'} subscription answers a thread whose opening prompt changed after it had thought`, async t => {
+    const f = await setup(t, undefined, { own });
+    const requests = bindsThinking(f);
+    const options = { model: `anthropic/${model}`, thinkingLevel: 'high', instructions: 'Your name is Ada.\n\nPlan trips.' };
+    const agent = await f.conversation('main', options);
+    assert.equal((await agent.run('first')).status, 'done');
+    options.instructions = 'Your name is Bea.\n\nPlan trips.';
+    const second = await agent.run('second');
+    assert.ok(requests.at(-1).changed, 'the thinking went back after a changed prompt');
+    assert.deepEqual([second.status, second.reply], ['done', 'Answered.'], JSON.stringify(second.failure));
+    assert.equal(requests.at(-1).body.output_config.effort, 'high', 'effort still at the top level');
+  });
+}
+
+test('Opus 5.5 on the subscription is asked as before, with nothing about dropping thinking', async t => {
+  const f = await setup(t);
+  let wire;
+  f.api.inspect = (body, headers) => { wire = { body, beta: headers.get('anthropic-beta') }; };
+  const opus = await f.conversation('main', { model: 'anthropic/claude-opus-5-5', thinkingLevel: 'high' });
+  assert.equal((await opus.run()).status, 'done');
+  assert.equal(wire.body.thinking.type, 'adaptive');
+  assert.equal(wire.body.thinking.block_binding, undefined);
+  assert.doesNotMatch(wire.beta, /thinking-binding-controls/);
 });
 
 test('the setting is an ordered list of named sockets, checked at boot', () => {

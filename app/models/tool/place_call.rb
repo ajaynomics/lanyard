@@ -81,7 +81,7 @@ class Tool::PlaceCall < Tool
   # only to the AI gateway (AiGateway), not to the voice model.
   def self.available_to?(agent)
     voice = DurableAssistants.config(:voice)
-    !AiGateway.client?(agent.workspace) && voice&.enabled == true &&
+    !AiGateway.blocks_openai_voice?(agent) && voice&.enabled == true &&
       voice.values_at(:call_trigger_url, :call_trigger_token_file).all?(&:present?) && agent.calls?
   end
 

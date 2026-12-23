@@ -51,10 +51,10 @@ class Conversation::StatusLineTest < ActiveSupport::TestCase
     @agent.workspace.update!(self_serve: true, install_sign_in: true)
     @agent.update_columns(model: "anthropic/claude-haiku-5-5")
 
-    with_setting(:pi_durable, :models, [ "anthropic/claude-haiku-5-5", "anthropic/claude-opus-5-5" ]) do
+    with_setting(:pi_durable, :models, [ "anthropic/claude-haiku-5-5", "anthropic/claude-opus-5-6" ]) do
       with_setting(:app, :default_model, nil) do
         with_setting(:pi_durable, :model_limits, { "haiku" => "off" }) do
-          assert_equal "Claude Opus 5.5", Conversation::StatusLine.new(@conversation).model_name
+          assert_equal "Claude Opus 5.6", Conversation::StatusLine.new(@conversation).model_name
         end
       end
     end
@@ -90,6 +90,32 @@ class Conversation::StatusLineTest < ActiveSupport::TestCase
     assert_includes summary.text, "$2.14 this thread"
     assert summary.at_css("[data-nearly-full]")
     assert_equal "Getting full: summarizes soon", summary.at_css(".status-line__attention").text
+  end
+
+  test "on a customer's own Claude plan or key, it is nearly full by that one's lower limit" do
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [
+      { id: @agent.model, name: "Claude Sonnet 5.5", thinkingLevels: %w[ high ], images: true, contextWindow: 1_000_000, compactAt: 458_752, ownClaudeCompactAt: 180_000 } ] }.to_json)
+    reply(tokens: 170_000)
+    assert_equal [ 458_752, false ], line.then { [ it.compact_at, it.nearly_full? ] }
+
+    @agent.credentials.create!(kind: "anthropic_key", name: "Claude API key", secret: { "key" => "sk-ant-api03-made-up-for-tests-only-wxyz" })
+    assert_equal [ 180_000, true ], line.then { [ it.compact_at, it.nearly_full? ] }
+  end
+
+  # Rails keeps the sidecar's answer ten minutes, so for that long after a deploy it may be an older sidecar's.
+  test "on a customer's own Claude, an answer from before that limit still says it is nearly full" do
+    @agent.credentials.create!(kind: "claude_sub", name: "Claude sign-in", secret: { "key" => "sk-ant-oat01-made-up-for-tests-only-wxyz" })
+    reply(tokens: 140_000)
+    assert_equal [ 160_000, true ], line.then { [ it.compact_at, it.nearly_full? ] }
+  end
+
+  test "an assistant on GPT whose helpers may run on a customer's own Claude is nearly full by GPT's own limit" do
+    @agent.update_column(:model, "openai-codex/gpt-6.1-sol")
+    @agent.credentials.create!(kind: "anthropic_key", name: "Claude API key", secret: { "key" => "sk-ant-api03-made-up-for-tests-only-wxyz" })
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { models: [
+      { id: @agent.model, name: "GPT 6.1 Sol", thinkingLevels: %w[ high ], images: true, contextWindow: 500_000, compactAt: 200_000, ownClaudeCompactAt: 1_000 } ] }.to_json)
+    reply(tokens: 170_000)
+    assert_equal [ 200_000, true ], line.then { [ it.compact_at, it.nearly_full? ] }
   end
 
   test "Concourse: connected quietly, red when mail can't arrive, with the day's mail and open tasks in Details" do
@@ -160,5 +186,6 @@ class Conversation::StatusLineTest < ActiveSupport::TestCase
       @conversation.messages.create!(entry_key: "r", entry_id: 2, role: "assistant", content: "Hi", usage: { "totalTokens" => tokens, "model" => @agent.model })
     end
 
+    def line = Conversation::StatusLine.new(Conversation.find(@conversation.id)) # tenancy-ok: this test's own thread
     def html = Nokogiri::HTML.fragment(ApplicationController.render(partial: "conversations/status_line", locals: { conversation: @conversation }))
 end

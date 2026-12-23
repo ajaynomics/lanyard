@@ -21,10 +21,22 @@ class TelnyxProfilesTaskTest < ActiveSupport::TestCase
       raise DurableAssistants::Carrier::Error.new("Telnyx refused the request (HTTP 422; 10015)", reason: :refused) if number == "8025550162"
       "profile-#{number}"
     end
+    registered = @registered = []
+    @register_on_campaign = Telnyx.method(:register_on_campaign) if Telnyx.respond_to?(:register_on_campaign)
+    Telnyx.define_singleton_method(:register_on_campaign) do |number|
+      registered << number
+      raise DurableAssistants::Carrier::Error.new("Telnyx refused the request (HTTP 422; 10015)", reason: :refused) if number == "8025550162"
+      true
+    end
   end
 
   teardown do
     Telnyx.define_singleton_method(:give_profile, @give_profile)
+    if @register_on_campaign
+      Telnyx.define_singleton_method(:register_on_campaign, @register_on_campaign)
+    else
+      Telnyx.singleton_class.remove_method(:register_on_campaign)
+    end
     Rails.application.config.x.telnyx.replace(@previous)
   end
 
@@ -66,7 +78,39 @@ class TelnyxProfilesTaskTest < ActiveSupport::TestCase
 
     assert_equal [ "8025550161", "8025550163" ], @given
     assert_equal 3, TelnyxNumber.count
+    assert_equal [ nil, nil, nil ], TelnyxNumber.order(:number).pluck(:registered_at), "profiles leave 10DLC registration for telnyx:register"
     assert_no_match(/refused/, output)
+  end
+
+  test "telnyx:register dry run lists unregistered profiled numbers and touches nothing" do
+    TelnyxNumber.create!(number: "8025550161", messaging_profile_id: "profile-1", registered_at: Time.current)
+    TelnyxNumber.create!(number: "8025550162", messaging_profile_id: "profile-2")
+
+    output = run_task(name: "telnyx:register")
+
+    assert_match "8025550161: registered on campaign already", output
+    assert_match "8025550162: would register on campaign (CONFIRM=yes registers it)", output
+    assert_match "8025550163: has no profile yet", output
+    assert_empty @registered
+    assert_nil TelnyxNumber.find_by!(number: "8025550162").registered_at
+  end
+
+  test "telnyx:register registers each profiled unregistered number, stamps registered_at, and aborts naming refusals after trying the rest" do
+    TelnyxNumber.create!(number: "8025550161", messaging_profile_id: "profile-1", registered_at: 1.day.ago)
+    TelnyxNumber.create!(number: "8025550162", messaging_profile_id: "profile-2")
+    TelnyxNumber.create!(number: "8025550163", messaging_profile_id: "profile-3")
+
+    output, failure = run_failing_task(name: "telnyx:register", CONFIRM: "yes")
+
+    assert_equal [ "8025550162", "8025550163" ], @registered
+    assert_nil TelnyxNumber.find_by!(number: "8025550162").registered_at
+    assert TelnyxNumber.find_by!(number: "8025550163").registered_at.present?
+    assert TelnyxNumber.registered?("8025550163")
+    assert_not TelnyxNumber.registered?("8025550162")
+    assert_match "8025550163: registered on campaign", output
+    assert_match "8025550162: refused:", output
+    assert_not_equal 0, failure.status
+    assert_match "8025550162", failure.message
   end
 
   test "a number is kept once, as ten digits, with its profile" do
@@ -78,20 +122,20 @@ class TelnyxProfilesTaskTest < ActiveSupport::TestCase
   end
 
   private
-    def run_task(**env)
+    def run_task(name: "telnyx:profiles", **env)
       saved = ENV["CONFIRM"]
       ENV.delete("CONFIRM")
       env.each { |key, value| ENV[key.to_s] = value }
-      task = -> { Rake::Task["telnyx:profiles"].execute }
+      task = -> { Rake::Task[name].execute }
       capture_io { block_given? ? yield(task) : task.call }.first
     ensure
       saved.nil? ? ENV.delete("CONFIRM") : ENV["CONFIRM"] = saved
     end
 
     # The task's output and the exit it ends with (abort: a non-zero status, its message on stderr).
-    def run_failing_task(**env)
+    def run_failing_task(name: "telnyx:profiles", **env)
       failure = nil
-      output = run_task(**env) { |task| failure = assert_raises(SystemExit) { task.call } }
+      output = run_task(name:, **env) { |task| failure = assert_raises(SystemExit) { task.call } }
       [ output, failure ]
     end
 end

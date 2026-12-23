@@ -8,7 +8,7 @@
 <% output = tool["output"].to_s %>
 <div id="<%= Invocation.dom_target(tool["callId"]) %>" class="tool-call" data-seq="<%= seq %>">
   <% title = case status when "failed" then "Failed to run #{name}" when "done" then "Ran #{name}" else "Running #{name}…" end %>
-  <%= render "ui/trace", title: title, status: (status == "failed" ? :error : (:running unless settled)), open: status == "failed", class: ("work" if settled) do %>
+  <%= render "ui/trace", title: title, status: (status == "failed" ? :error : (:running unless settled)), open: status == "failed", class: "work" do %>
     <%= render "messages/call_input", name: tool["name"], arguments: tool["arguments"] %>
     <% if settled && output.present? %>
       <%= render "ui/code_block", code: output, label: status == "failed" ? "Error" : "Result" %>

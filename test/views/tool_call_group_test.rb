@@ -23,7 +23,7 @@ class ToolCallGroupTest < ActionView::TestCase
 
     render partial: "messages/message", locals: { message: }
 
-    assert_select "details.ui-trace.tool-call-group.work:not([open])", count: 1
+    assert_select "details.ui-trace.tool-call-group:not([open])", count: 1
     assert_select "details.tool-call-group > summary", text: "Ran get issue (linear) ×8, list issues (linear) ×6"
     assert_select "details.tool-call-group .tool-call", count: 14
   end
@@ -39,7 +39,7 @@ class ToolCallGroupTest < ActionView::TestCase
 
     render partial: "messages/message", locals: { message: }
 
-    assert_select "##{Invocation.dom_target('toolu_cm')}_calls details.ui-trace.tool-call-group.work:not([open])", count: 1
+    assert_select "##{Invocation.dom_target('toolu_cm')}_calls details.ui-trace.tool-call-group:not([open])", count: 1
     assert_select "##{Invocation.dom_target('toolu_cm')}_calls details.tool-call-group > summary",
       text: "Ran list issues (linear) ×6, get issue (linear) ×8"
     assert_select "##{Invocation.dom_target('toolu_cm')}_calls details.tool-call-group .tool-call", count: 14
@@ -60,7 +60,7 @@ class ToolCallGroupTest < ActionView::TestCase
       text: /Failed to run get issue \(linear\).*Linear rate limit exceeded/m
   end
 
-  test "a single call is not wrapped in a group; running groups say Running and are not work" do
+  test "a single call is not wrapped in a group; running groups say Running" do
     one = reply(tool_calls: [ { "id" => "call_one", "name" => "mcp__linear__get_issue", "arguments" => {} } ])
     @conversation.invocations.create!(task_id: "7", call_id: "call_one", tool_name: "mcp__linear__get_issue",
       arguments: {}, digest: "d-one", state: "succeeded", result: { "ok" => true }, expires_at: 1.hour.from_now)
@@ -75,7 +75,7 @@ class ToolCallGroupTest < ActionView::TestCase
     running_message = reply(tool_calls: running_calls)
     render partial: "messages/message", locals: { message: running_message }
 
-    assert_select "details.ui-trace.tool-call-group[data-status=running]:not(.work):not([open]) > summary",
+    assert_select "details.ui-trace.tool-call-group[data-status=running]:not([open]) > summary",
       text: "Running get issue (linear) ×3…"
   end
 

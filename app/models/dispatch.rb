@@ -86,7 +86,7 @@ class Dispatch < ApplicationRecord
     matches.waiting.or(matches.where(state: :sent, created_at: REPEAT_WITHIN.ago..)).order(:created_at).last
   end
 
-  def words = lookup.dispatch_words(invocation.call_arguments)
+  def words = lookup == Tool::SendText ? lookup.dispatch_words(invocation.call_arguments, sender:) : lookup.dispatch_words(invocation.call_arguments)
 
   # Mail, sent under a Message-ID chosen first (Tool::SendsMailOnce), which
   # a person looks for in the Sent folder.
@@ -97,6 +97,21 @@ class Dispatch < ApplicationRecord
 
   # The provider answered: it went, with its id.
   def confirm(id) = update!(state: :sent, provider_id: id.to_s, settled_at: Time.current)
+
+  # Telnyx reported a delivery failure after accepting the send (message.finalized):
+  # mark not_sent once and tell the assistant so it never assumes the text arrived.
+  def fail_delivery!(status:, error_code: nil)
+    failed = with_lock do
+      (pending? || checking? || sent? || unknown?) && closed_by_id.nil? &&
+        update!(state: :not_sent, settled_at: Time.current)
+    end
+    return unless failed
+
+    detail = [ status, error_code ].compact.join("; ")
+    DispatchReportJob.perform_later(self,
+      "Your text to #{words.to} was not delivered by Telnyx (#{detail}). Don't assume it arrived.",
+      "dispatch:#{id}:dlr_failed")
+  end
 
   # The provider refused it, or was never reached: nothing went.
   def refused = update!(state: :not_sent, settled_at: Time.current)

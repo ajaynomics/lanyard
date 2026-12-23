@@ -22,15 +22,17 @@ class ApplicationMailer < ActionMailer::Base
   # Mail goes out only through the install's SMTP server (config/mail.yml).
   def self.delivers? = DurableAssistants.config(:mail, :smtp_address).present?
 
+  # Held back while its server refuses us (MailServer). A test's deliveries name none.
   def self.deliver_mail(mail)
-    super
-  rescue Net::OpenTimeout
-    raise Net::OpenTimeout, "SMTP server timed out opening the connection.", cause: nil
+    settings = mail.delivery_method.try(:settings)
+    settings&.dig(:address) ? MailServer.deliver(settings) { super } : super
   end
 
   # TLS that fails while the connection opens: nothing was sent. An IOError,
   # as a dropped connection is, so what rides out one rides out this.
-  class NotOpened < IOError; end
+  class NotOpened < IOError
+    include MailServer::Blip
+  end
 
   # What fails while the session opens (Net::SMTP#do_start: connecting, TLS,
   # the greeting, signing in) sent nothing. Once it is open, a timeout or
@@ -39,10 +41,38 @@ class ApplicationMailer < ActionMailer::Base
   module Opening
     private def do_start(...)
       super
-    rescue Errno::ETIMEDOUT
-      raise Net::OpenTimeout, "SMTP server timed out opening the connection.", cause: nil
+    rescue Errno::ETIMEDOUT, Net::OpenTimeout, Net::ReadTimeout
+      raise Net::OpenTimeout.new("SMTP server timed out opening the connection.").extend(MailServer::Blip), cause: nil
     rescue OpenSSL::SSL::SSLError
       raise NotOpened, "SMTP server's TLS failed opening the connection, so nothing was sent.", cause: nil
+    rescue MailServer::SignIn
+      raise
+    rescue Net::SMTPFatalError, Net::SMTPSyntaxError => error # a 5xx greeting, as MXroute's block is
+      raise error.extend(MailServer::NothingSent)
+    rescue StandardError => error
+      raise error.extend(MailServer::Blip)
+    end
+
+    def authenticate(...)
+      super
+    rescue Net::SMTPError => error
+      raise error.extend(MailServer::SignIn)
+    end
+
+    # Gone quiet, or hung up, before it was given the message: nothing went, so this mail is put off, as by a 4xx.
+    %i[ mailfrom rcptto ].each do |step|
+      define_method(step) do |address|
+        super(address)
+      rescue Timeout::Error, IOError, SystemCallError, OpenSSL::SSL::SSLError
+        raise Net::SMTPServerBusy, "The mail server stopped answering before it was given the message.", cause: nil
+      end
+    end
+
+    # The server has answered for the message by now: a goodbye that fails takes nothing back.
+    private def do_finish
+      super
+    rescue Net::ProtocolError, Timeout::Error, IOError, SystemCallError, OpenSSL::SSL::SSLError
+      nil
     end
   end
   Net::SMTP.prepend Opening

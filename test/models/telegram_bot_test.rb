@@ -419,14 +419,14 @@ class TelegramBotTest < ActionDispatch::IntegrationTest
   end
 
   test "a vault entry whose token belongs to another bot is refused before sending, naming both bots and never the token" do
-    @bot.update!(username: "donna_test_bot")
+    @bot.update!(username: "robin_test_bot")
     stub_request(:post, "#{API}/getMe").to_return(body: { ok: true, result: { id: 999, is_bot: true, first_name: "Jane", username: "jane_test_bot" } }.to_json)
     sent = stub_send(GROUP, "Hi.")
 
     error = nil
     logged = log { error = assert_raises(TelegramBot::SignInError) { @bot.say(GROUP, "Hi.") } }
     assert_includes error.message, "jane_test_bot"
-    assert_includes error.message, "donna_test_bot"
+    assert_includes error.message, "robin_test_bot"
     assert_match(/fix the vault entry/i, error.message)
     assert_not_includes error.message, TOKEN.split(":").last
     assert_not_includes logged, TOKEN.split(":").last
@@ -437,12 +437,12 @@ class TelegramBotTest < ActionDispatch::IntegrationTest
     perform_enqueued_jobs(only: InvocationCallJob)
     inv_error = @conversation.invocations.find_by!(call_id: "s-mismatch").error
     assert_includes inv_error, "jane_test_bot"
-    assert_includes inv_error, "donna_test_bot"
+    assert_includes inv_error, "robin_test_bot"
     assert_not_includes inv_error, TOKEN.split(":").last
 
     stub_request(:post, "#{API}/getMe").to_return(body: { ok: true, result: { id: 999, is_bot: true, first_name: "Nameless" } }.to_json)
     blank_error = assert_raises(TelegramBot::SignInError) { @bot.say(GROUP, "Hi.") }
-    assert_includes blank_error.message, "donna_test_bot"
+    assert_includes blank_error.message, "robin_test_bot"
     assert_not_includes blank_error.message, TOKEN.split(":").last
 
     @bot.update!(username: nil)
@@ -455,11 +455,11 @@ class TelegramBotTest < ActionDispatch::IntegrationTest
 
   test "a matching token sends case-insensitively and caches getMe per resolved entry without storing the token" do
     cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
-    @bot.update!(username: "donna_test_bot")
+    @bot.update!(username: "robin_test_bot")
     stub_request(:post, "#{API}/getMe").to_return(body: { ok: true, result: { id: 123, is_bot: true, first_name: "Nameless" } }.to_json)
     assert_raises(TelegramBot::SignInError) { @bot.say(GROUP, "On it.") }
 
-    me = stub_request(:post, "#{API}/getMe").to_return(body: { ok: true, result: { id: 123, is_bot: true, first_name: "Donna", username: "Donna_Test_Bot" } }.to_json)
+    me = stub_request(:post, "#{API}/getMe").to_return(body: { ok: true, result: { id: 123, is_bot: true, first_name: "Robin", username: "Robin_Test_Bot" } }.to_json)
     sent = stub_send(GROUP, "On it.")
 
     assert_equal 77, @bot.say(GROUP, "On it.")

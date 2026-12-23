@@ -37,7 +37,8 @@ import { privateDir } from './processes.mjs';
 // The service the SDK itself is generated from, so the stand-in answers its exact messages.
 const SDK = dirname(createRequire(import.meta.url).resolve('@boxd-sh/sdk'));
 const generated = await import(join(SDK, '_generated', 'api.js'));
-const message = (method, value) => generated[`${method[0].toUpperCase()}${method.slice(1)}Response`].fromPartial(value);
+const message = (method, value, responseName = `${method[0].toUpperCase()}${method.slice(1)}Response`) =>
+  generated[responseName].fromPartial(value);
 
 const SPAWNER = join(dirname(fileURLToPath(import.meta.url)), '..', 'guest', 'spawner.mjs');
 // CI runs the tests as root, which the spawner refuses on a machine.
@@ -46,10 +47,10 @@ const PATH = [...new Set([dirname(process.execPath), '/usr/bin', '/bin'])].join(
 const GIB = 1024 ** 3;
 const SIZES = [[1, 4 * GIB], [2, 8 * GIB], [4, 16 * GIB], [8, 32 * GIB]];
 
-export async function boxdStandIn({ token = 'made-up-token', image = 'registry.example/acme/agent:test', root, maxVcpu = 4, browserEnv, browserArgs = [], machineEnv = {}, echoRefused = false, signInUnsupported = false } = {}) {
+export async function boxdStandIn({ token = 'made-up-token', image = 'registry.example/acme/agent:test', root, maxVcpu = 4, browserEnv, browserArgs = [], machineEnv = {}, echoRefused = false, signInUnsupported = false, ignoreIsolated = false, omitIsolated = false, ignoreSshOff = false, omitSshDisabled = false, proxyAuthDefault = true, defaultProxyPublic = false, defaultProxyMissing = false, region = 'fra', regions } = {}) {
   root ??= await privateDir('boxd-');
-  const machines = new Map(), log = [];
-  let openStreams = 0;
+  const machines = new Map(), snapshots = new Map(), log = [];
+  let openStreams = 0, port = 0;
   // A Unix socket's path is short (108 bytes), so in the temp directory itself.
   const sockets = `boxd-browser-${randomBytes(6).toString('hex')}`;
   const spawnSocketOf = name => join(tmpdir(), `${sockets}-${name}.sock`);
@@ -57,23 +58,29 @@ export async function boxdStandIn({ token = 'made-up-token', image = 'registry.e
   const refusal = call => echoRefused ? `bad token ${call.metadata.get('authorization')[0]}` : 'bad token';
   const refused = (code, details) => Object.assign(new Error(details), { code, details });
   const missing = () => refused(status.NOT_FOUND, 'vm not found');
-  const unary = (name, handle) => async (call, reply) => {
+  const unary = (name, handle, responseName) => async (call, reply) => {
     const vm = call.request.vmId ?? call.request.vm ?? call.request.name;
     log.push(`${name} ${vm ?? ''}`.trim());
     if (!authorized(call)) return reply({ code: status.UNAUTHENTICATED, details: refusal(call) });
-    try { reply(null, message(name, await handle(call.request, machines.get(vm)))); } catch (error) { reply(error); }
+    try { reply(null, message(name, await handle(call.request, machines.get(vm)), responseName)); } catch (error) { reply(error); }
   };
   const info = machine => ({ vmId: machine.id ?? machine.name, name: machine.name, imageRef: machine.image, status: machine.status,
-    vcpu: machine.vcpu, memoryBytes: machine.memoryBytes, diskBytes: machine.diskBytes, bootTimeMs: machine.bootTimeMs ?? 0 });
+    vcpu: machine.vcpu, memoryBytes: machine.memoryBytes, diskBytes: machine.diskBytes, bootTimeMs: machine.bootTimeMs ?? 0,
+    ...(omitIsolated ? {} : { isolated: machine.isolated === true }),
+    ...(omitSshDisabled ? {} : { sshDisabled: machine.sshDisabled === true }),
+    networks: machine.networks ?? [],
+    region: machine.region ?? region });
   const size = ({ vcpu = 0 } = {}) => (vcpu ? SIZES.find(([v]) => v === vcpu) : SIZES.findLast(([v]) => v <= maxVcpu)) ??
     (() => { throw refused(status.INVALID_ARGUMENT, `no size has ${vcpu} vCPU`); })();
 
   // Each process a machine runs leads its own group, so a sleep pauses or ends all it started.
   const signal = (machine, name) => { for (const child of machine.processes) try { process.kill(-child.pid, name); } catch {} };
-  const firstStarts = new Map(), destroyRefused = new Set(), proxyAuthRefused = new Set();
+  const firstStarts = new Map(), destroyRefused = new Set(), destroyLinger = new Map(), proxyAuthRefused = new Set();
+  const createLookupRefused = new Set(), dropIsolatedOnBoot = new Set(), onReboot = new Map();
   async function boot(machine) {
     machine.status = 'running';
     machine.bootTimeMs = 1500;
+    if (dropIsolatedOnBoot.has(machine.name)) machine.isolated = false;
     if (!browserEnv) return;
     machine.socket = spawnSocketOf(machine.name);
     const spawner = spawn(process.execPath, [SPAWNER, ...AS_ROOT, ...browserArgs], { detached: true, stdio: ['ignore', 'pipe', 'inherit'],
@@ -104,19 +111,109 @@ export async function boxdStandIn({ token = 'made-up-token', image = 'registry.e
   const server = new Server();
   server.addService(generated.BoxdApiService, new Proxy({
     whoami: unary('whoami', () => ({ userId: 'usr_test' })),
+    getOrgProxyAuthDefault: unary('getOrgProxyAuthDefault', () => (proxyAuthDefault == null ? {} : { enabled: proxyAuthDefault === true })),
+    listRegions: unary('listRegions', () => ({
+      regions: (typeof regions === 'function' ? regions(`http://127.0.0.1:${port}`) : regions) ??
+        [{ id: region, name: region === 'fra' ? 'Frankfurt' : region, zone: region === 'fra' ? 'boxd.sh' : `${region}.boxd.sh`,
+          apiEndpoint: `http://127.0.0.1:${port}`, home: true, orgState: 'enabled' }],
+      orgId: 'org_test',
+      thisRegion: region
+    })),
     getVm: unary('getVm', async (_, machine) => {
       if (!machine) throw missing();
       // `lookups`: how many it answers before it is refused, or (`vanish`) found missing.
       if (machine.lookups !== undefined && machine.lookups-- <= 0) throw machine.vanish ? missing() : refused(status.PERMISSION_DENIED, 'lookups refused');
+      if (machine.lingerPolls !== undefined) {
+        if (machine.lingerPolls-- <= 0) {
+          machines.delete(machine.name);
+          await rm(machine.dir, { recursive: true, force: true });
+          throw missing();
+        }
+        return info(machine);
+      }
       if (machine.status === 'pending' && --machine.pendingPolls <= 0) await boot(machine);
       return info(machine);
     }),
+    getSnapshot: unary('getSnapshot', async request => {
+      const snap = snapshots.get(request.name);
+      if (!snap) throw refused(status.NOT_FOUND, `snapshot not found: ${request.name}`);
+      if (snap.getDelayMs) await new Promise(resolve => setTimeout(resolve, snap.getDelayMs));
+      if (snap.getError) throw refused(status.UNAVAILABLE, snap.getError);
+      return {
+        snapshot: {
+          snapshotId: snap.id ?? `snap_${request.name}`,
+          name: request.name,
+          version: snap.version ?? 1,
+          status: snap.status ?? 'ready',
+          sizeBytes: snap.sizeBytes ?? 1024,
+          vcpu: snap.vcpu ?? 1,
+          memoryBytes: Number(snap.memoryBytes ?? 4 * GIB),
+          createdAt: 1700000000000,
+          updatedAt: 1700000000000,
+          storage: snap.storage ?? 'local',
+          archived: snap.archived ?? false,
+          region: snap.region ?? region,
+          os: snap.os ?? 'linux'
+        }
+      };
+    }),
+    createVmFromSnapshot: unary('createVmFromSnapshot', async request => {
+      if (machines.has(request.name)) throw refused(status.ALREADY_EXISTS, `${request.name} exists`);
+      const snap = snapshots.get(request.snapshot);
+      if (!snap) throw refused(status.NOT_FOUND, `snapshot not found: ${request.snapshot}`);
+      if (request.config?.vcpu || request.config?.memoryBytes || request.config?.diskBytes) {
+        throw refused(status.INVALID_ARGUMENT, 'cannot specify machine size when creating from a snapshot');
+      }
+      const machine = {
+        name: request.name,
+        image: snap.image ?? image,
+        vcpu: snap.vcpu ?? 1,
+        memoryBytes: Number(snap.memoryBytes ?? 4 * GIB),
+        diskBytes: 0,
+        env: {},
+        idleIgnoreOutbound: request.config?.idleIgnoreOutbound,
+        isolated: ignoreIsolated ? false : Boolean(request.isolated),
+        sshDisabled: ignoreSshOff ? false : request.config?.network?.ssh === false,
+        networks: [],
+        region,
+        fromSnapshot: request.snapshot,
+        ...(createLookupRefused.has(request.name) ? { lookups: 0 } : {}),
+        created: request,
+        dir: join(root, request.name),
+        processes: new Set()
+      };
+      await mkdir(machine.dir, { recursive: true });
+      if (snap.onCreate) await snap.onCreate(machine);
+      machines.set(machine.name, machine);
+      if (firstStarts.has(machine.name)) Object.assign(machine, { status: 'pending', pendingPolls: firstStarts.get(machine.name) });
+      else await boot(machine);
+      return { vmId: machine.name, name: machine.name, image: machine.image, status: machine.status };
+    }, 'CreateVmResponse'),
+    rebootVm: unary('rebootVm', async (_, machine) => {
+      if (!machine) throw missing();
+      const hook = onReboot.get(machine.name);
+      if (hook) await hook(machine);
+      return {};
+    }),
     createVm: unary('createVm', async request => {
       if (machines.has(request.name)) throw refused(status.ALREADY_EXISTS, `${request.name} exists`);
+      for (const proxy of request.config?.network?.proxies ?? []) {
+        if (!(proxy.name ?? '')) {
+          throw refused(status.FAILED_PRECONDITION, 'subdomain name cannot be empty');
+        }
+        if (!/^[a-z0-9-]+$/.test(proxy.name)) {
+          throw refused(status.FAILED_PRECONDITION, 'subdomain name must contain only lowercase letters, numbers, and hyphens');
+        }
+      }
       const [vcpu, memoryBytes] = size(request.config);
       const machine = { name: request.name, image: request.imageRef || image, vcpu, memoryBytes, diskBytes: request.config?.diskBytes || 0,
         env: Object.fromEntries((request.env ?? []).map(({ key, value }) => [key, value])),
         idleIgnoreOutbound: request.config?.idleIgnoreOutbound,
+        isolated: ignoreIsolated ? false : Boolean(request.isolated),
+        sshDisabled: ignoreSshOff ? false : request.config?.network?.ssh === false,
+        networks: request.networks ?? [],
+        region,
+        ...(createLookupRefused.has(request.name) ? { lookups: 0 } : {}),
         created: request, dir: join(root, request.name), processes: new Set() };
       await mkdir(machine.dir, { recursive: true });
       machines.set(machine.name, machine);
@@ -145,6 +242,15 @@ export async function boxdStandIn({ token = 'made-up-token', image = 'registry.e
       const auth = !signInUnsupported && machine.defaultRouteAuth === 'on';
       return { auth, authSetting: machine.defaultRouteAuth ?? 'inherit', authSource: machine.defaultRouteAuth && machine.defaultRouteAuth !== 'inherit' ? 'proxy' : 'org', authPreflight: false };
     }),
+    listProxies: unary('listProxies', (_, machine) => {
+      if (!machine) throw missing();
+      if (defaultProxyMissing) return { proxies: [] };
+      const authSetting = signInUnsupported ? 'inherit' : (machine.defaultRouteAuth ?? 'inherit');
+      const auth = !signInUnsupported && !defaultProxyPublic && (authSetting === 'on' || (authSetting === 'inherit' && proxyAuthDefault === true));
+      return { proxies: [{ name: '', vmId: machine.id ?? machine.name, vmName: machine.name, domain: `${machine.name}.boxd.sh`,
+        effectivePort: 8000, portMode: 'auto', isDefault: true, auth, authSetting,
+        authSource: authSetting !== 'inherit' ? 'proxy' : 'org', authPreflight: false }] };
+    }),
     wakeVm: unary('wakeVm', (_, machine) => { from(machine, 'hibernated', 'wake'); resume(machine); return {}; }),
     resumeVm: unary('resumeVm', (_, machine) => { from(machine, 'suspended', 'resume'); resume(machine); return { resumeUs: 840 }; }),
     destroyVm: unary('destroyVm', async (_, machine) => {
@@ -152,6 +258,13 @@ export async function boxdStandIn({ token = 'made-up-token', image = 'registry.e
       if (destroyRefused.has(machine.name)) throw refused(status.UNAVAILABLE, 'boxd could not delete it just now');
       signal(machine, 'SIGKILL');
       if (machine.socket) await rm(machine.socket, { force: true });
+      const linger = destroyLinger.get(machine.name);
+      if (linger) {
+        if (Number.isFinite(linger)) destroyLinger.delete(machine.name);
+        machine.lingerPolls = linger;
+        machine.status = 'destroying';
+        return {};
+      }
       machines.delete(machine.name);
       await rm(machine.dir, { recursive: true, force: true });
       return {};
@@ -191,11 +304,11 @@ export async function boxdStandIn({ token = 'made-up-token', image = 'registry.e
   }, {
     get: (handlers, name) => handlers[name] ?? ((call, reply) => reply?.({ code: status.UNIMPLEMENTED, details: `${String(name)} is not in the stand-in` }))
   }));
-  const port = await new Promise((resolve, reject) =>
+  port = await new Promise((resolve, reject) =>
     server.bindAsync('127.0.0.1:0', ServerCredentials.createInsecure(), (error, bound) => error ? reject(error) : resolve(bound)));
 
   return {
-    url: `http://127.0.0.1:${port}`, token, image, log, machines,
+    url: `http://127.0.0.1:${port}`, token, image, log, machines, snapshots,
     spawnSocketOf,
     streams: () => openStreams,
     // As boxd's own idle timers, or someone's console, put a running machine to sleep.
@@ -206,13 +319,21 @@ export async function boxdStandIn({ token = 'made-up-token', image = 'registry.e
     firstStarts,
     // Names whose delete boxd refuses (UNAVAILABLE), as a platform hiccup might.
     destroyRefused,
+    // Names whose delete returns before getVm stops returning the machine for N polls (or Infinity).
+    destroyLinger,
+    // Hooks run when rebootVm is called for a machine name.
+    onReboot,
     // Names whose route sign-in boxd refuses (UNAVAILABLE).
     proxyAuthRefused,
+    // Names whose follow-up getVm right after createVm is refused (so the SDK falls back without confirming isolated).
+    createLookupRefused,
+    // Names whose isolated flag drops to false once booted.
+    dropIsolatedOnBoot,
     // A machine as an earlier turn left it; a boot time of 0 is the SDK's null.
     // `id`: boxd's own id for it, when not its name; `execRefused`: running, but exec never answers.
-    async seed(name, { status, bootTimeMs = 0, pendingPolls = Infinity, ...more }) {
+    async seed(name, { status, bootTimeMs = 0, pendingPolls = Infinity, isolated = true, sshDisabled = true, networks = [], region: seededRegion = region, ...more }) {
       const [vcpu, memoryBytes] = SIZES[0];
-      const machine = { name, image, vcpu, memoryBytes, diskBytes: 0, env: {}, dir: join(root, name), processes: new Set(), status, bootTimeMs, pendingPolls, ...more };
+      const machine = { name, image, vcpu, memoryBytes, diskBytes: 0, env: {}, dir: join(root, name), processes: new Set(), status, bootTimeMs, pendingPolls, isolated, sshDisabled, networks, region: seededRegion, ...more };
       await mkdir(machine.dir, { recursive: true });
       machines.set(name, machine);
     },

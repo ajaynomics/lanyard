@@ -192,8 +192,10 @@ class ApprovalPhoneTest < ActiveSupport::TestCase
 
   test "a number someone else has confirmed is confirmed for another person too: one person, one phone; a number, several people" do
     other = create_user(name: "Other")
-    ApprovalPhone.ask(other, "6045550199", agent: other.agents.sole, text_consent: true)
-    other.approval_phone.then { it.confirm(it.code) }
+    other_agent = other.agents.sole
+    other_agent.update_column(:phone_number, "4165550124")
+    ApprovalPhone.ask(other, "6045550199", agent: other_agent, text_consent: true)
+    assert other.approval_phone.then { it.confirm(it.code) }
 
     ApprovalPhone.ask(@user, "6045550199", agent: @agent, text_consent: true)
     phone = @user.reload.approval_phone

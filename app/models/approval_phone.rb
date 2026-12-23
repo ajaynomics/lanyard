@@ -58,11 +58,13 @@ class ApprovalPhone < ApplicationRecord
   # A fresh six-digit code for `number`, texted from `agent`, replacing any
   # number the person had before. False, with errors, for a number that isn't one.
   def self.ask(user, number, agent:, text_consent:)
+    send_now = agent.texts_out?
     phone = find_or_initialize_by(user: user)
-    phone.assign_attributes(number: number, agent: agent, text_consent: text_consent, code: format("%06d", SecureRandom.random_number(1_000_000)),
-      code_sent_at: Time.current, code_send_failed_at: nil, attempts: 0, confirmed_at: nil)
+    phone.assign_attributes(number: number, agent: agent, text_consent: text_consent,
+      code: (format("%06d", SecureRandom.random_number(1_000_000)) if send_now),
+      code_sent_at: (Time.current if send_now), code_send_failed_at: nil, code_message_id: nil, attempts: 0, confirmed_at: nil)
     saved = transaction { phone.save.tap { phone.text_cards_on if it } }
-    saved.tap { ApprovalPhoneCodeJob.perform_later(phone) if it }
+    saved.tap { ApprovalPhoneCodeJob.perform_later(phone) if it && send_now }
   end
 
   # A mobile given while signing up, before the agent has a number to text
@@ -70,7 +72,8 @@ class ApprovalPhone < ApplicationRecord
   # or nil for a number that isn't one.
   def self.hold(user, number, agent:, text_consent:)
     phone = find_or_initialize_by(user: user)
-    phone.assign_attributes(number: number, agent: agent, text_consent: text_consent, code: nil, code_sent_at: Time.current, attempts: 0, confirmed_at: nil)
+    phone.assign_attributes(number: number, agent: agent, text_consent: text_consent, code: nil,
+      code_sent_at: Time.current, code_message_id: nil, attempts: 0, confirmed_at: nil)
     phone if transaction { phone.save.tap { phone.text_cards_on if it } }
   end
 
@@ -91,7 +94,12 @@ class ApprovalPhone < ApplicationRecord
     return ask(user, number, agent:, text_consent:) if agent.phone_number
     return unless (phone = hold(user, number, agent:, text_consent:))
 
-    agent.take_spare_number ? phone.text_held_code(agent) : phone.tap { PhoneNumberOrder.near_mobile(agent, it.number) }
+    if agent.take_spare_number
+      agent.texts_out? ? phone.text_held_code(agent) : phone.update!(code_sent_at: nil)
+      phone
+    else
+      phone.tap { PhoneNumberOrder.near_mobile(agent, it.number) unless DurableAssistants::Telnyx.only? }
+    end
   end
 
   # What the person who gave `number` is told when it isn't one we can text (SignUp, MobilesController,
@@ -107,10 +115,16 @@ class ApprovalPhone < ApplicationRecord
 
   def held? = code.nil? && !confirmed?
 
-  # Sent by a screen with the code box (SetupsController, MobilesController), once the agent has its number.
+  # Sent by a screen with the code box (SetupsController, MobilesController), once the agent can send texts.
+  # Never fires for someone who signed up without a code (code_sent_at nil).
   def text_held_code(agent)
-    self.class.ask(user, number, agent:, text_consent: false) if held? && agent_id == agent.id && agent.phone_number
+    self.class.ask(user, number, agent:, text_consent: false) if held? && code_sent_at.present? && agent_id == agent.id && agent.texts_out?
   end
+
+  # Whether sign-up/setup and Home should show the confirmation-code step: unconfirmed,
+  # a code (or wait for a number) was started (code_sent_at present), and the agent
+  # either is still waiting for a number or can send outbound texts now.
+  def needs_code_step? = !confirmed? && code_sent_at.present? && (agent.phone_number.nil? || agent.texts_out?)
 
   def confirmed? = confirmed_at.present?
 
@@ -143,14 +157,14 @@ class ApprovalPhone < ApplicationRecord
   # they are now, so a new cell given meanwhile is neither confirmed nor charged.
   def confirm(given, texted: nil)
     with_lock do
-      if confirmed? || code.blank? || code_sent_at < CODE_LASTS.ago || attempts >= TRIES
+      if confirmed? || code.blank? || code_sent_at.nil? || code_sent_at < CODE_LASTS.ago || attempts >= TRIES
         false
       elsif texted && (agent_id != texted[:agent].id || !on?(texted[:from]))
         false
       elsif increment!(:attempts) && !ActiveSupport::SecurityUtils.secure_compare(texted ? code_to_text : code, given.to_s.gsub(/\D/, ""))
         false
       else
-        update!(confirmed_at: Time.current, code: nil)
+        update!(confirmed_at: Time.current, code: nil, code_message_id: nil)
       end
     end
   end

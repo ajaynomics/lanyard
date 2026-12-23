@@ -3,8 +3,8 @@ require_relative "../test_helpers/agent_test_helper"
 
 # Show assistant work (users.show_work): one broadcast draws a thread for every member, so the thread marks
 # the work (`.work`), and the page hides it for a person who has the switch off ([data-show-work=false]).
-# What she needs is never marked: the words, cards, the steps, the typing dots, "This reply failed." and an
-# approved action that didn't happen.
+# What she needs is never marked: the words, cards, the checklist, a helper's line, the typing dots, "This reply
+# failed." and an approved action that didn't happen.
 class ShowWorkTest < ActionView::TestCase
   include AgentTestHelper
 
@@ -36,6 +36,64 @@ class ShowWorkTest < ActionView::TestCase
     card = invocation("forget_note", "awaiting_person") # asks :approval; send_text needs a number this agent has not
     render partial: "invocations/invocation", locals: { invocation: card }
     assert_select ".approval"
+    assert_select ".work", count: 0
+  end
+
+  # While it runs the typing dots say it is at it (conversations/_live): its input and output are hers only if she asks.
+  test "a running step is work, with what it prints: the computer's own, a script's, and the ledger's" do
+    running = reply(tool_calls: [ { "id" => "call_bash", "name" => "bash", "arguments" => { "command" => "ls /secret" } } ])
+    render partial: "messages/message", locals: { message: running }
+    assert_select ".ui-trace.work[data-status=running]", text: /\ARunning /
+    assert_select ".tool-call__output.work", count: 1
+
+    render partial: "messages/tool_output", locals: { call_id: "call_bash", output: "line 1" }
+    assert_select ".tool-call__output.work .ui-code", text: /line 1/
+
+    render partial: "messages/live_tool_call", locals: { tool: { "callId" => "toolu_s/c1", "name" => "bash", "status" => "running", "output" => "line 1" } }
+    assert_select ".tool-call > :not(.work)", count: 0
+
+    render partial: "invocations/invocation", locals: { invocation: invocation("forget_note", "running") }
+    assert_select ".tool-call > .ui-trace.work[data-status=running]"
+  end
+
+  test "a step still waiting on a person when its time ran out is not work" do
+    waited = invocation("forget_note", "awaiting_person")
+    waited.update_columns(expires_at: 1.hour.ago)
+    render partial: "invocations/trace", locals: { invocation: waited, name: "forget note" }
+    assert_select ".ui-trace", text: /Waited too long/
+    assert_select ".work", count: 0
+  end
+
+  test "a helper's line, its count so far and its Cancel are not work; the steps it took are" do
+    render partial: "messages/tool_output", locals: { call_id: "toolu_h", count: 3 }
+    assert_select ".tool-call__output:not(.work) .tool-call__progress", "3 calls so far"
+
+    helper = @conversation.helpers.create!(call_id: "toolu_h", task: "Find a hotel", state: "running",
+      calls: [ { "callId" => "c1", "name" => "bash", "arguments" => {}, "status" => "running" } ])
+    render partial: "helpers/helper", locals: { helper: }
+    assert_select ".helper > .ui-trace:not(.work) > summary", text: /Helper working on: Find a hotel/
+    assert_select ".work button", count: 0
+    assert_select "button", text: /Cancel/
+    assert_select ".helper .tool-call > .ui-trace.work"
+  end
+
+  test "a picture a tool looked at is work, in its call's place and on its own; one the person sent is not" do
+    looked = reply(tool_calls: [ { "id" => "call_shot", "name" => "screenshot", "arguments" => {} } ])
+    result = @conversation.messages.create!(entry_key: "shot", entry_id: 90, role: "toolResult", tool_call_id: "call_shot", tool_name: "screenshot", content: "")
+    result.images.attach(picture)
+    render partial: "messages/message", locals: { message: looked }
+    assert_select ".ui-images.work", count: 1
+
+    # Its call is on no reply here, so it shows on its own.
+    alone = @conversation.messages.create!(entry_key: "alone", entry_id: 92, role: "toolResult", tool_call_id: "call_gone", tool_name: "screenshot", content: "")
+    alone.images.attach(picture)
+    render partial: "messages/message", locals: { message: alone }
+    assert_select ".ui-message.work[data-role=tool] .ui-images", count: 1
+
+    sent = @conversation.messages.create!(entry_key: "sent", entry_id: 91, role: "user", content: "Look")
+    sent.images.attach(picture)
+    render partial: "messages/message", locals: { message: sent }
+    assert_select ".ui-images", count: 1
     assert_select ".work", count: 0
   end
 
@@ -83,6 +141,8 @@ class ShowWorkTest < ActionView::TestCase
   end
 
   private
+    def picture = { io: StringIO.new("synthetic picture"), filename: "shot.png", content_type: "image/png" }
+
     def reply(**attributes)
       @next = (@next || 0) + 1
       @conversation.messages.create!(entry_key: "reply-#{@next}", entry_id: @next, role: "assistant", content: "", **attributes)

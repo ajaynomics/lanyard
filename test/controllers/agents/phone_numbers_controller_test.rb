@@ -34,7 +34,7 @@ class Agents::PhoneNumbersControllerTest < ActionDispatch::IntegrationTest
     assert_nil @agent.reload.phone_number
   end
 
-  # The one rule Agent::PhonePool keeps (ajent-to #105): a Telnyx pool number with no
+  # The one rule Agent::PhonePool keeps: a Telnyx pool number with no
   # messaging profile of its own has no webhook, so no agent has it, set here or taken.
   test "a Telnyx pool number is given here only once it has its own messaging profile; any other number as before" do
     install_voipms_settings

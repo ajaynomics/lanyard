@@ -191,6 +191,18 @@ class RateLimitsTest < ActionDispatch::IntegrationTest
     assert_response :unauthorized, "another address has its own count"
   end
 
+  test "Telnyx's TeXML voicemail callbacks: 600 a minute per address" do
+    %w[ /telnyx/calls /telnyx/calls/hangup /telnyx/recordings ].each do |path|
+      [ ActionController::Base, ActionController::API ].each { it.cache_store.clear }
+      600.times { post path, params: "CallSid=1", headers: { "Content-Type" => "application/x-www-form-urlencoded" } }
+      assert_response :forbidden, path
+      post path, params: "CallSid=1", headers: { "Content-Type" => "application/x-www-form-urlencoded" }
+      assert_response :too_many_requests, path
+      post path, params: "CallSid=1", headers: { "Content-Type" => "application/x-www-form-urlencoded", "REMOTE_ADDR" => "198.51.100.2" }
+      assert_response :forbidden, "#{path}: another address has its own count"
+    end
+  end
+
   test "native sign-out: 10 every 3 minutes per address" do
     10.times { get new_native_sign_out_path }
     assert_response :redirect

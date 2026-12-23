@@ -1,4 +1,3 @@
-<%# The card's refusal for one field, under it (SignUp). -%>
-<% if (error = sign_up.errors.messages_for(field).first) %>
-  <p class="field__error" id="sign_up_<%= field %>_error" role="alert"><%= error %></p>
-<% end %>
+<%# The card's refusal for one field, under it: Rails' (SignUp), or the browser's own check in the same words
+    (offer_controller). Empty, it takes no room. -%>
+<p class="field__error" id="sign_up_<%= field %>_error" role="alert"><%= sign_up.errors.messages_for(field).first %></p>

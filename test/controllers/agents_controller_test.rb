@@ -276,7 +276,7 @@ class AgentsControllerTest < ActionDispatch::IntegrationTest
     assert_equal [ [ "Minimal", "minimal" ], [ "Low", "low" ], [ "Medium", "medium" ], [ "High", "high" ], [ "Extra high", "xhigh" ], [ "Maximum", "max" ] ],
       JSON.parse(sol["data-thinking-levels"])
     assert_select "select[name='agent[thinking_level]'] option", 5, "the current model's levels"
-    assert_select "select[name='agent[thinking_level]'] option[selected][value=medium]"
+    assert_select "select[name='agent[thinking_level]'] option[selected][value=#{@agent.thinking_level}]"
     assert_select "[data-controller~=thinking-levels] select[data-action='thinking-levels#offer']"
   end
 

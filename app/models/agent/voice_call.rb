@@ -133,8 +133,8 @@ class Agent::VoiceCall < ApplicationRecord
 
     def answer_parameters(config)
       agent&.with_lock do
-        # A client workspace's words go only to the AI gateway, never to the voice model (AiGateway).
-        if AiGateway.client?(agent.workspace)
+        # A gateway-confined or gateway-backed assistant's words go only to its AI gateway, never to the voice model (AiGateway).
+        if AiGateway.blocks_openai_voice?(agent)
           Rails.logger.warn("Voice call rejected: a client workspace's agent uses only the AI gateway")
           next
         end

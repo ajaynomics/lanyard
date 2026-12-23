@@ -142,6 +142,35 @@ class ConfigTest < ActiveSupport::TestCase
     end
   end
 
+  test "production cannot boot with PI_DURABLE__COMPUTERS, PI_DURABLE__SELF_SERVE_BOXD, and APP__STARTER_COMPUTER out of sync" do
+    base = { app: { url: "https://assistants.example" }, oidc: { issuer: "https://id.example", client_id: "id", client_secret: "secret" } }
+
+    [
+      { pi_durable: { computers: %w[ sprites ], self_serve_boxd: false }, app: { starter_computer: "sprites" } },
+      { pi_durable: { computers: %w[ sprites boxd ], self_serve_boxd: false }, app: { starter_computer: "sprites" } },
+      { pi_durable: { computers: %w[ sprites boxd ], self_serve_boxd: true }, app: { starter_computer: "sprites" } },
+      { pi_durable: { computers: %w[ sprites boxd ], self_serve_boxd: true }, app: { starter_computer: "boxd" } },
+      { pi_durable: { computers: %w[ boxd ], self_serve_boxd: true }, app: { starter_computer: "boxd" } }
+    ].each do |valid|
+      assert_empty ProductionSecrets.missing(config_like(base.deep_merge(valid))), "expected valid: #{valid.inspect}"
+    end
+
+    no_opt_in = config_like(base.deep_merge(pi_durable: { computers: %w[ sprites boxd ], self_serve_boxd: false }, app: { starter_computer: "boxd" }))
+    assert_equal [ "config.x.pi_durable.self_serve_boxd must be true when APP__STARTER_COMPUTER is boxd (see config/pi_durable.yml, config/app.yml)" ],
+      ProductionSecrets.missing(no_opt_in)
+
+    missing_boxd = config_like(base.deep_merge(pi_durable: { computers: %w[ sprites ], self_serve_boxd: true }, app: { starter_computer: "sprites" }))
+    assert_equal [ "config.x.pi_durable.computers must include boxd when PI_DURABLE__SELF_SERVE_BOXD is true (see config/pi_durable.yml)" ],
+      ProductionSecrets.missing(missing_boxd)
+
+    missing_starter = config_like(base.deep_merge(pi_durable: { computers: %w[ boxd ], self_serve_boxd: true }, app: { starter_computer: "sprites" }))
+    assert_equal [ "config.x.app.starter_computer (sprites) must be listed in PI_DURABLE__COMPUTERS (see config/app.yml, config/pi_durable.yml)" ],
+      ProductionSecrets.missing(missing_starter)
+
+    error = assert_raises(RuntimeError) { ProductionSecrets.check!(no_opt_in) }
+    assert_match "self_serve_boxd", error.message
+  end
+
   test "legal_dir is APP__LEGAL_DIR's folder, and unset or blank there is none" do
     legal_dir = ->(raw) do
       with_env("APP__LEGAL_DIR" => raw) do
@@ -265,6 +294,22 @@ class ConfigTest < ActiveSupport::TestCase
     end
   end
 
+  test "the time new sign-ups are asked about new recipients from is a full time or blank, and anything else fails the boot" do
+    { nil => nil, "" => nil, "2026-12-23T20:00:00Z" => "2026-12-23T20:00:00Z" }.each do |raw, expected|
+      with_env("APP__NEW_RECIPIENTS_ASK_SINCE" => raw) do
+        Rails.app.creds.reload
+        assert_equal [ expected ], [ Rails.application.config_for(:app, env: "production")[:new_recipients_ask_since] ]
+      end
+    end
+    %w[ true tomorrow 2026-12-23 2026-12-23T20:00:00 ].each do |bad|
+      with_env("APP__NEW_RECIPIENTS_ASK_SINCE" => bad) do
+        Rails.app.creds.reload
+        error = assert_raises(ArgumentError) { Rails.application.config_for(:app, env: "production") }
+        assert_match "APP__NEW_RECIPIENTS_ASK_SINCE", error.message
+      end
+    end
+  end
+
   test "boolean and enum switches accept blank, valid values, and reject typos at boot" do
     { nil => "ask", "" => "ask", "ask" => "ask", "allow" => "allow", "everything" => "everything" }.each do |raw, expected|
       with_env("APP__APPROVALS" => raw) do
@@ -289,8 +334,10 @@ class ConfigTest < ActiveSupport::TestCase
       [ :app, :indexable_site, "APP__INDEXABLE_SITE" ] => false,
       [ :app, :sign_up_card, "APP__SIGN_UP_CARD" ] => false,
       [ :app, :paperwork_look, "APP__PAPERWORK_LOOK" ] => false,
+      [ :pi_durable, :self_serve_boxd, "PI_DURABLE__SELF_SERVE_BOXD" ] => false,
       [ :link, :test_mode, "LINK__TEST_MODE" ] => false,
-      [ :voipms, :order, "VOIPMS__ORDER" ] => false
+      [ :voipms, :order, "VOIPMS__ORDER" ] => false,
+      [ :telnyx, :texts_off, "TELNYX__TEXTS_OFF" ] => false
     }
     switches.each do |(file, key, env_name), default|
       { nil => default, "" => default, "true" => true, "false" => false }.each do |raw, expected|
@@ -375,5 +422,6 @@ class ConfigTest < ActiveSupport::TestCase
       yield
     ensure
       variables.each_key { |key| previous.key?(key) ? ENV[key] = previous[key] : ENV.delete(key) }
+      Rails.app.creds.reload # it keeps what ENV held, so a bad value would fail whichever test reads config next
     end
 end

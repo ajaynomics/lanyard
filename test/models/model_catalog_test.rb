@@ -20,15 +20,15 @@ class ModelCatalogTest < ActiveSupport::TestCase
     assert_equal "Claude Sonnet 5.5 · Subscription", ModelCatalog::Choice.new(id: "anthropic/claude-sonnet-5-5", name: "Claude Sonnet 5.5", thinking_levels: []).option_label
   end
 
-  test "both ways to Claude are on the allow-list, and the default is unchanged" do
+  test "both ways to Claude offer Opus and Sonnet 5.6, and the default is Opus 5.6" do
     %w[ production development ].each do |env|
       config = Rails.application.config_for(:pi_durable, env: env)
       %w[ anthropic anthropic-api ].each do |route|
-        assert_equal %w[ claude-fable-5-2 claude-opus-5-5 claude-sonnet-5-5 claude-haiku-5-5 ],
+        assert_equal %w[ claude-fable-5-2 claude-opus-5-6 claude-sonnet-5-6 claude-haiku-5-5 ],
           config[:models].grep(%r{\A#{route}/}).map { it.delete_prefix("#{route}/") }, "#{route}, #{env}"
       end
     end
-    assert_equal "anthropic/claude-opus-5-5", Rails.application.config_for(:pi_durable, env: "production")[:default_model]
+    assert_equal "anthropic/claude-opus-5-6", Rails.application.config_for(:pi_durable, env: "production")[:default_model]
   end
 
   # GPT-6.2 Sol and Astra replace GPT-6.1 Sol and GPT-6 Astra on both

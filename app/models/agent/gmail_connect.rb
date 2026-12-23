@@ -1,5 +1,5 @@
 # Her Google service, connected from a link sent to her owner, with no sign-in to the app (ConnectGoogleLinksController):
-# her welcome email's Gmail link (WelcomeMailer), which lasts three days since a welcome email may wait to be read, or
+# /setup's Gmail link, which welcome emails also carried until 23 Dec 2026, so it lasts three days, or
 # the link she sends for Gmail, Calendar or Drive (Tool::LinkToConnect), which lasts as its links do. It is a signed
 # message carrying her id, its lapse time and the service (her own, a short SignedToken per service), which live?
 # checks, so a lapsed or used link is still known to be hers and can say whom to text for a new one. One signed before
@@ -18,7 +18,7 @@ class Agent::GmailConnect
 
   def self.token_for(agent, service = NAME, lasts: LASTS) = verifier.generate([ agent.id, lasts.from_now.to_i, service ], purpose: PURPOSE)
 
-  # Her link, as her welcome email and the page after her code give it: self-serve, on the app's own origin, the only
+  # Her link, as the page after her code gives it: self-serve, on the app's own origin, the only
   # one the Google start answers on (GoogleAccountStart.canonical_origin). Nil where there is none to give.
   def self.link(agent)
     return unless agent.workspace.self_serve? && agent.conversation && GoogleAccountStart.canonical_origin

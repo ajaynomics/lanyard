@@ -14,9 +14,10 @@ because a person's replies are often more than five minutes apart, and a lapsed
 cache reads the whole thread again. Writing to an hour's cache costs twice the
 input price instead of 1.25 times; reading costs the same tenth. The Claude
 subscription honours it. A summary (compaction) on Anthropic's models is asked
-in the conversation's own request with one message after it, so it reads the
-conversation's cache (`agent/patches.mjs`, until pi#12644 ships upstream); on
-another provider's model it asks for no cache and gets none.
+in the conversation's own request, as it was before the first message the
+summary keeps, with one message after it. An earlier turn sent that very start,
+so it reads the cache that turn wrote (`agent/patches.mjs`, until pi#12644 ships
+upstream); on another provider's model it asks for no cache and gets none.
 
 OpenAI keeps its cache for a few minutes. `Message::PromptCache#cache_ttl`
 holds the figure for each reply, by the model that made it: `LONG` for
@@ -41,10 +42,13 @@ change to the agent's name or address always starts over. Either comes from:
   after the rest, so it keeps the cache);
 - a summary of earlier messages (`/compact`, or when the context fills).
 
-Opus 5.5 subscription turns send the selected effort in the request's top-level
-field. The subscription endpoint can reject a trailing effort marker instead
-of a final user message. The different encoding can miss the existing cache
-once; it rewrites no stored history. API-key requests and summaries are unchanged.
+Opus 5.5, Opus 5.6 and Sonnet 5.6 subscription turns, on the install's plan or
+a person's own, send the selected effort in the request's top-level field. The
+subscription endpoint can reject a trailing effort marker instead of a final
+user message. The different encoding can miss the existing cache once; it
+rewrites no stored history. Claude 5.6 is also asked to drop thinking that a
+changed history no longer matches, which it would otherwise refuse. API-key
+requests and summaries are unchanged.
 
 ## Tool changes keep the cache
 

@@ -2,6 +2,56 @@
 
 Notes for earlier releases are on the GitHub releases page.
 
+## Unreleased
+
+Changes since 0.6.0. No version has been cut from them yet.
+
+### New
+
+- **Slack.** A person connects Slack as themselves, and their agent finds, reads
+  and sends their messages, direct messages included. Each message asks first,
+  until they answer Always. It needs a Slack app of your own, made from
+  `config/slack/app_manifest.yml` (`docs/connectors.md`).
+- **Google in one sign-in.** Gmail, Calendar and Drive connect together, and only
+  those the person allows at Google.
+- **A setup page.** After signing up, `/setup` offers Google, Slack and the
+  person's own Claude plan, API key or AI gateway in one place, each optional.
+- **Sign-up on one screen**, where `APP__SIGN_UP_CARD` is on.
+- **Voicemail on Telnyx.** A call to an agent's Telnyx number can leave a message,
+  which reaches its thread written out (`docs/phone.md`).
+- **boxd for self-serve workspaces** (`PI_DURABLE__SELF_SERVE_BOXD`), and
+  `bin/rails computers:switch_to_boxd` moves chosen agents from Sprites.
+- **Ask before anyone new.** From the time in `APP__NEW_RECIPIENTS_ASK_SINCE`, a
+  new sign-up is asked before the first email, text, call or invitation to
+  someone they haven't said yes to.
+- **Telnyx settings.** `TELNYX__ONLY` keeps new self-serve agents off voip.ms, and
+  `TELNYX__TEXTS_OFF` holds texts until the carriers approve your numbers.
+
+### Changed
+
+- Claude Opus 5.6 is the default model, and Opus and Sonnet 5.6 are on the picker.
+- An AI gateway's address may have a path. Saving one sends it a short real
+  message first, and says why if the gateway refuses the key.
+- With **Show assistant work** off, a thread shows none of an agent's steps.
+  `bin/rails users:hide_work` with `CONFIRM=yes` turns it off for everyone
+  already here.
+- A reply that failed or was cut short says so, and still says so on a reload.
+- While a mail server refuses the install, mail waits and is tried once an hour,
+  and an alarm that was missed is mailed late, saying so.
+- One Gmail message that can't be read no longer holds up those behind it.
+- Claude summarises a long thread later, at 458,752 tokens where the model holds
+  that many, and at 300,000 for Opus 5.6 on a Claude plan. On a person's or a
+  workspace's own plan, key or gateway it stays at 180,000.
+
+### Upgrading
+
+- **Back up your database before upgrading**
+  ([how to restore it](ops/backup/README.md#putting-a-backup-live)). There are
+  three new migrations.
+- **If you text through Telnyx, run `bin/rails telnyx:register`**, first as it is
+  to see what it would do, then with `CONFIRM=yes`. Until a number is registered
+  to your approved campaign, its agent sends no texts from it.
+
 ## 0.6.0
 
 There is no 0.5.0. This release has everything since 0.4.0.

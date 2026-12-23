@@ -115,27 +115,35 @@ export const DEFAULT_LIMITS = Object.freeze({ maxRequests: 300, requestIdleMs: 3
 // Durable's automatic compaction (summarise older context before it overflows),
 // on by default with Durable's thresholds; `config.compaction` overrides fields.
 export const DEFAULT_COMPACTION = Object.freeze({ ...DEFAULT_COMPACTION_POLICY, enabled: true });
-// Summarise at 180,000 tokens, however large the window. Every model call reads
-// the whole context again, mostly from the prompt cache at a tenth of the input
-// price, so that re-read is most of an agent's cost. Summarising earlier keeps
-// the average call smaller; a summary costs a full-price read and rewrites the
+// Summarise at 180,000 tokens, however large the window, unless the model has a
+// limit of its own below. Every model call reads the whole context again, mostly
+// from the prompt cache at a tenth of the input price (a twentieth on Claude 5.5 and 5.6),
+// so that re-read is most of an agent's cost. Summarising earlier keeps
+// the average call smaller; a summary costs its output and rewrites the
 // cache, so summarising much earlier than this costs more than it saves
-// (the numbers: docs/agent.md, "Summaries and a provider's refusal"). A model
+// (the estimates: docs/agent.md, "Summaries and a provider's refusal"). A model
 // also reasons worse over a very long context.
 export const COMPACT_AT_TOKENS = 180000;
-// Models whose large window warrants a higher default compaction threshold:
-// gemini-4-neon blocks at 448 * 1024 (458,752; reserveTokens 589,824 on 1,048,576).
-export const MODEL_COMPACT_AT_TOKENS = Object.freeze({ 'google-ai-ultra/gemini-4-neon': 448 * 1024 });
+// Gemini 4 Neon, and every Claude model whose window holds it on the install's
+// own plan or key, block at 448 * 1024 instead (458,752). An agent with many tools
+// restarts at about 120,000 after a summary, so at 180,000 it summarised every few minutes.
+// Not Haiku on the key: 5.5 costs five times as much above 100,000, and a key pays by use.
+export const LARGE_COMPACT_AT_TOKENS = 448 * 1024;
+export const MODEL_COMPACT_AT_TOKENS = Object.freeze({ 'google-ai-ultra/gemini-4-neon': LARGE_COMPACT_AT_TOKENS, 'anthropic/claude-opus-5-6': 300000 });
+const INSTALL_CLAUDE = Object.freeze(['anthropic', API_KEY_PROVIDER]);
 
-export function compactAtTokens(model, configured) {
+// Without `contextWindow`, the limit on a customer's own Claude plan, key or gateway: a
+// longer context would raise their bill or run their plan down, so the rule is not theirs.
+export function compactAtTokens(model, configured, contextWindow) {
   if (configured !== undefined) return configured;
   const route = typeof model === 'string' ? model : model?.provider && (model.modelId ?? model.id) ? `${model.provider}/${model.modelId ?? model.id}` : null;
+  if (contextWindow > LARGE_COMPACT_AT_TOKENS && INSTALL_CLAUDE.includes(route?.split('/')[0]) && !route.startsWith(`${API_KEY_PROVIDER}/claude-haiku-`)) return LARGE_COMPACT_AT_TOKENS;
   return (route && MODEL_COMPACT_AT_TOKENS[route]) ?? COMPACT_AT_TOKENS;
 }
 // Durable blocks to compact above contextWindow - reserveTokens, harness-wide,
 // so a large window gets its own reserve to block at `compactAt` instead.
 // backgroundTokens keeps its default: a background summary starts that much
-// earlier (about 147k). A window already blocking below compactAt needs none.
+// earlier (about 147k at 180,000). A window already blocking below compactAt needs none.
 export function compactionOverride(contextWindow, settings, compactAt = COMPACT_AT_TOKENS) {
   if (!Number.isInteger(contextWindow)) return undefined;
   const reserveTokens = Math.max(settings.reserveTokens, contextWindow - compactAt);
@@ -372,6 +380,24 @@ const validSubscription = setting => isAbsolute(setting.file ?? '') && /^[a-f0-9
 // back to the next route at a usage limit. Never with claudeBorrow. With
 // claudeSubscription too, the install's own grant stays `lendable`: how its
 // own calls are routed has no bearing on what it lends.
+// Delete when pi-ai ships 5.6. pi-ai 1.10.0 knows no Claude 5.6, so Opus and Sonnet 5.6 are their 5.5 entries under
+// the new ids, priced as Anthropic's models overview lists them (read 21 Dec): Opus $4/$20 and Sonnet $2/$10 per
+// million tokens in and out, cache reads 5% of input, cache writes at 5.5's ratio (1.25 times input), 1M context
+// and 128K output as 5.5.
+const CLAUDE_5_6 = {
+  'claude-opus-5-5': { id: 'claude-opus-5-6', name: 'Claude Opus 5.6', cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 } },
+  'claude-sonnet-5-5': { id: 'claude-sonnet-5-6', name: 'Claude Sonnet 5.6', cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 } }
+};
+
+export function withClaude56(provider) {
+  const withNew = models => [...models, ...models.flatMap(model => {
+    const added = CLAUDE_5_6[model.id];
+    return added && !models.some(each => each.id === added.id) ? [{ ...model, ...added, contextWindow: 1000000, maxTokens: 128000 }] : [];
+  })];
+  return { ...provider, getModels: () => withNew(provider.getModels()),
+    ...(provider.getAllModels ? { getAllModels: () => withNew(provider.getAllModels()) } : {}) };
+}
+
 export function productionModels({ openaiApiKey, anthropicApiKey, gatewayUrl, gatewayKey, gatewayHeader, claudeSubscription, claudeBorrow, claudeRoutes, claudeLend, chatgptSubscription, chatgptBorrow, googleAiUltraClientId, googleAiUltraClientSecret, modelMode, now, logError = line => console.error(line) } = {}) {
   const keys = { openai: openaiApiKey, anthropic: anthropicApiKey };
   for (const [provider, key] of Object.entries(keys)) if (key !== undefined && key !== null && key !== '') requiredString(key, `${provider}_key`);
@@ -423,7 +449,7 @@ export function productionModels({ openaiApiKey, anthropicApiKey, gatewayUrl, ga
   const refuse = async () => { throw new Error('credential_mutation_disabled'); };
   const models = createModels({ credentials: { read, modify: refuse, delete: refuse,
     list: async () => [...Object.keys(credentials), ...Object.keys(subscriptions), ...Object.keys(apiKeys)].map(providerId => ({ providerId, type: 'api_key' })) } });
-  const offer = provider => models.setProvider(currentInstructions(provider));
+  const offer = provider => models.setProvider(currentInstructions(withClaude56(provider)));
   if (credentials.openai) offer(openaiProvider());
   if (credentials.anthropic) offer(anthropicProvider());
   if (subscriptions.anthropic) offer(subscriptionProvider());
@@ -456,7 +482,7 @@ export function ownCredentialModels({ gatewayHeader, gatewayAddress } = {}) {
   const models = createModels({ credentials: { read: none, modify: refuse, delete: refuse, list: async () => [] },
     authContext: { env: none, fileExists: async () => false } });
   for (const provider of [subscriptionProvider(), apiKeyProvider(), chatgptProvider(), openaiProvider(), gatewayProvider(undefined, { header: gatewayHeader, guard: { allowed: gatewayAddress } })])
-    models.setProvider(currentInstructions(provider));
+    models.setProvider(currentInstructions(withClaude56(provider)));
   return models;
 }
 
@@ -469,17 +495,21 @@ function ownCredential(permission, model, ownModels) {
   const provider = OWN_PROVIDERS[handed?.kind];
   const ownModel = provider && typeof handed.key === 'string' && /^[\x21-\x7e]{20,4096}$/.test(handed.key) && ownModels.getModel(provider, model.id);
   if (!ownModel) throw new Error(OWN_CREDENTIAL_UNUSABLE);
-  return { model: ownModel, key: handed.key };
+  // Their own Claude plan is the same endpoint as the install's, so its effort goes the same way (topLevelEffort).
+  return { model: topLevelEffort(ownModel, handed.kind === 'claude_sub'), key: handed.key };
 }
 
 function ownGatewayModel(modelId, ownModels) {
   if (typeof modelId !== 'string' || !GATEWAY_MODEL_ID.test(modelId)) return undefined;
   const template = ownModels?.getModel(GATEWAY_PROVIDER, modelId) ?? ownModels?.getModels(GATEWAY_PROVIDER)[0];
-  return template ? { ...template, id: modelId, name: template.id === modelId ? template.name : modelId, provider: OWN_GATEWAY_PROVIDER } : undefined;
+  return template ? { ...template, id: modelId, name: template.id === modelId ? template.name : modelId, provider: OWN_GATEWAY_PROVIDER,
+    compat: { ...template.compat, supportsMidConvoEffort: false, supportsMidConvoToolChanges: false } } : undefined;
 }
 
 // A Claude model on the workspace's own gateway: the gateway's route for it,
 // at the address handed with the key, checked as the install's is.
+// Customer gateways (e.g. Bedrock routes) reject mid-conversation effort markers and
+// mid-conversation tool_addition blocks, so both are disabled here and effort goes top-level.
 function ownGateway(handed, model, ownModels) {
   let settings;
   try { settings = gatewaySettings(handed.baseUrl, handed.key); } catch { throw new Error(OWN_CREDENTIAL_UNUSABLE); }
@@ -488,15 +518,18 @@ function ownGateway(handed, model, ownModels) {
   const template = ownModels.getModels(GATEWAY_PROVIDER)[0];
   const ownModel = settings && route && (ownModels.getModel(GATEWAY_PROVIDER, route) ?? (template && { ...template, id: route, name: route }));
   if (!ownModel) throw new Error(OWN_CREDENTIAL_UNUSABLE);
-  return { model: { ...ownModel, baseUrl: settings.baseUrl }, key: settings.key };
+  return {
+    model: { ...ownModel, baseUrl: settings.baseUrl, compat: { ...ownModel.compat, supportsMidConvoEffort: false, supportsMidConvoToolChanges: false } },
+    key: settings.key
+  };
 }
 
 // What a route offers an agent's settings: pi-ai's facts about the model, and
 // where this sidecar summarises its conversations.
-export function modelView(model, compactAt = null) {
+export function modelView(model, compactAt = null, ownClaudeCompactAt = compactAt) {
   return { id: routeName({ provider: model.provider, modelId: model.id }), name: model.name ?? model.id,
     thinkingLevels: getSupportedThinkingLevels(model), images: (model.input ?? []).includes('image'),
-    contextWindow: model.contextWindow ?? null, compactAt };
+    contextWindow: model.contextWindow ?? null, compactAt, ownClaudeCompactAt };
 }
 
 // One committed entry as the messages Rails shows: text, tool calls with their
@@ -634,7 +667,7 @@ export function validDefinition(input, routes, reserved = new Set(), offered = {
   const invalid = category => new ApiError(422, category);
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid('invalid_definition');
   const { digest: claimed, ...body } = input;
-  const keys = Object.keys(body).filter(key => !['computer', 'capabilities', 'lookup', 'claudeRoute', 'helperModels', 'backgroundBash'].includes(key)).sort().join(',');
+  const keys = Object.keys(body).filter(key => !['computer', 'capabilities', 'lookup', 'claudeRoute', 'helperModels', 'backgroundBash', 'ownClaude'].includes(key)).sort().join(',');
   if (keys !== 'instructions,model,thinkingLevel,tools') throw invalid('invalid_definition');
   if (typeof claimed !== 'string' || digest(body) !== claimed) throw invalid('definition_digest_mismatch');
   if (typeof body.instructions !== 'string' || body.instructions.length > 65536) throw invalid('invalid_instructions');
@@ -648,6 +681,8 @@ export function validDefinition(input, routes, reserved = new Set(), offered = {
   if (computer && offered[computer.provider] !== true) throw invalid('computer_unavailable');
   // Background commands (bash-tasks.mjs): asked for with a computer, or not at all (Agent#background_bash?).
   if (body.backgroundBash !== undefined && (body.backgroundBash !== true || !computer)) throw invalid('invalid_definition');
+  // Its Claude calls run on a customer's own plan, key or gateway (Agent#own_claude?), or it is left out.
+  if (body.ownClaude !== undefined && body.ownClaude !== true) throw invalid('invalid_definition');
   if (!Array.isArray(body.tools)) throw invalid('invalid_tools');
   // One set of names for declared and lookup tools alike: a script calls each by its name.
   const names = new Set();
@@ -1018,11 +1053,12 @@ const GUARD_STOPS = Object.freeze(['model_route_denied', 'request_limit', 'scope
   PAUSED, ...GATEWAY_REFUSALS, OWN_CREDENTIAL_UNUSABLE, CRASH_LOOP, VOICE_VERIFICATION_LOST, 'rate_limited']);
 
 // Opus 5.5's subscription rejects Pi's effort marker after the last user
-// message. Generation uses Pi's top-level effort encoding instead, and so does
+// message, and Opus and Sonnet 5.6 are sent the same way. Generation uses Pi's top-level effort encoding instead, and so does
 // Durable's summary, asked in the generation's own request (agent/patches.mjs),
 // which must be encoded as it is to read its cache. Other callers keep Pi's.
+const TOP_LEVEL_EFFORT = new Set(['claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6']);
 const topLevelEffort = (model, claudeSubscription) => claudeSubscription && model.provider === 'anthropic' &&
-  model.id === 'claude-opus-5-5' && model.api === 'anthropic-messages' && model.compat?.supportsMidConvoEffort
+  TOP_LEVEL_EFFORT.has(model.id) && model.api === 'anthropic-messages' && model.compat?.supportsMidConvoEffort
   ? { ...model, compat: { ...model.compat, supportsMidConvoEffort: false } } : model;
 
 function guardedModels(models, reserve, routes, idleMs, { claudeSubscription, codexVoiceGuard, ownModels, timers = globalThis, logError = line => console.error(line) }) {
@@ -1207,12 +1243,15 @@ export async function createRuntime(config, dependencies = {}) {
   const now = dependencies.now ?? Date.now;
   // Durable's policy is fixed when the harness opens, so every route's override
   // is computed now, keyed by the exact "provider/modelId" Durable looks up.
-  const modelOverrides = {};
-  for (const candidate of routes) {
-    const override = compactionOverride(modelOf(candidate).contextWindow, compaction, compactAtTokens(candidate, configuredCompactAt));
-    if (override) modelOverrides[routeName(candidate)] = override;
-  }
-  const compactAtFor = candidate => compactAtOf(modelOf(candidate).contextWindow, compaction, compactAtTokens(candidate, configuredCompactAt));
+  const windowOf = candidate => modelOf(candidate).contextWindow;
+  const limitOf = candidate => compactAtTokens(candidate, configuredCompactAt, windowOf(candidate));
+  const ownClaudeLimitOf = candidate => compactAtTokens(candidate, configuredCompactAt);
+  const overridesFor = (candidates, limit) => Object.fromEntries(candidates.map(candidate =>
+    [routeName(candidate), compactionOverride(windowOf(candidate), compaction, limit(candidate))]).filter(([, override]) => override));
+  const modelOverrides = overridesFor(routes, limitOf);
+  // Set on the conversation of an agent on a customer's own Claude; its helpers and copies inherit it.
+  const ownClaudeCompaction = { modelOverrides: overridesFor(routes.filter(candidate => limitOf(candidate) !== ownClaudeLimitOf(candidate)), ownClaudeLimitOf) };
+  const compactAtFor = (candidate, limit = limitOf) => compactAtOf(windowOf(candidate), compaction, limit(candidate));
   const priced = Object.fromEntries(routes.map(candidate => [routeName(candidate),
     Object.values(models.getModel(candidate.provider, candidate.modelId).cost ?? {}).some(rate => typeof rate === 'number' && rate > 0)]));
   if (typeof dependencies.authorize !== 'function' && typeof config.authorize !== 'function') throw new Error('authorization_callback_required');
@@ -1837,6 +1876,7 @@ export async function createRuntime(config, dependencies = {}) {
       const instructions = [definition.instructions, notes?.section].filter(Boolean).join('\n\n');
       const before = (await conversation.agent(context))?.tools ?? [];
       await conversation.configure({ model: { provider, modelId }, thinkingLevel, instructions, modelTools: null,
+        compaction: definition.ownClaude ? ownClaudeCompaction : null,
         extensions: [...infraFor(), extension, ...capabilitiesFor(definition), ...computerFor(definition)] }, context);
       // A deferred tool the model loaded (tool_search) is not among the new
       // definition's tools, yet the model was offered it: it stays loaded.
@@ -1977,7 +2017,7 @@ export async function createRuntime(config, dependencies = {}) {
           throw error?.message === 'host_key_changed' ? new ApiError(409, 'host_key_changed') : new ApiError(502, 'host_unreachable');
         }
       },
-      catalogue: () => ({ models: routes.map(candidate => modelView(modelOf(candidate), compactAtFor(candidate))) }),
+      catalogue: () => ({ models: routes.map(candidate => modelView(modelOf(candidate), compactAtFor(candidate), compactAtFor(candidate, ownClaudeLimitOf))) }),
       ...phoneReports({ harness, context, access, checkPermission, models, routeModel, claude, logError: dependencies.logError ?? dependencies.log }),
       // Durable's compaction policy as this harness runs it, overrides included.
       compaction: Object.freeze({ ...compaction, modelOverrides, compactAt }),
@@ -2293,6 +2333,21 @@ export async function createRuntime(config, dependencies = {}) {
           if (error?.code === 'sprite_unavailable') throw new ApiError(502, 'sprite_unavailable', error.message);
           throw new ApiError(502, 'sprite_rebase_failed', error?.message || 'sprite_rebase_failed');
         }
+      },
+      // Rails starts a new agent's computer before its first message (ComputerPrewarmJob), named as in
+      // its definition. Answered at once: a first start takes minutes (boxd-bridge.mjs, FIRST_START_MS).
+      // It is the start a turn makes (openComputer), on the machine's one connection, so a message that
+      // comes while it is under way waits on it rather than starting another. One that fails is said here
+      // and leaves nothing behind (retry: false marks no busy reason): the first message starts it again.
+      async wakeComputer(id, input) {
+        const { app, conversation } = await access(id, input);
+        const computer = validComputer(input.computer);
+        if (!computer || !MICROVMS.includes(computer.provider) || computer.held) throw new ApiError(422, 'invalid_computer');
+        if (!machinesOn(computer.provider, computer.service)) throw new ApiError(422, 'computer_unavailable');
+        await checkPermission(app, computer).catch(() => { throw new ApiError(403, 'access_denied'); });
+        openComputer(conversation.id, computer, app, { retry: false }).catch(error =>
+          log(`sidecar: computer wake for conversation ${conversation.id} failed, so its first message starts it: ${formatError(error)}`));
+        return { waking: true };
       },
       // Rails stops the conversation's Sprite, its files kept (ComputerStopJob): never while
       // its work still runs there, a helper's or a background command's included.

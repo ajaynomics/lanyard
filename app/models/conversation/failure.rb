@@ -24,7 +24,14 @@ module Conversation::Failure
     email: "I can’t use my computer right now, and the %{app} team has been told."
   }.freeze
 
+  # A run ended partway, by a person's Stop or by Rails (Conversation#end_stalled). The sidecar calls it cancelled, no
+  # failure, once it is over, but its answer never came: the thread goes on saying so (Conversation#cut_short?).
+  ABORTED = "aborted".freeze
+  STALLED = "stalled".freeze
+  CUT_SHORT = [ ABORTED, STALLED ].freeze
+
   TEXTS = {
+    ABORTED => "this answer was cut short. Send a message to carry on.",
     "compaction_failed" => "couldn’t summarize earlier messages. Type /compact to try again.",
     "compaction_refused" => "the model’s provider refused to summarize earlier messages (safety filter). Switching model may help, or type /compact to try again.",
     "rate_limited" => "the model’s usage limit is reached. Try again later, or switch subscription in settings.",
@@ -35,7 +42,7 @@ module Conversation::Failure
     MONTHLY_LIMIT => nil, # Its own words, with the support address (#monthly_limit)
     PLAN_NEEDED => nil, # I18n own_plan.thread, read when said (#text)
     TAKEN_PLAN_NEEDED => nil, # config/locales/en.yml (failure), with its workspace's link (#line)
-    "stalled" => "the agent stopped making progress, so its turn was ended. Send your message again.",
+    STALLED => "the agent stopped making progress, so its turn was ended. Send your message again.",
     "request_limit" => "this turn hit the safety stop on model requests, in case it was stuck in a loop. Send a message to carry on.",
     "request_timeout" => "the model sent nothing for five minutes, so the request was given up. Send a message to try again.",
     "gateway_not_allowed" => "this workspace can’t use the AI gateway’s models. Choose another model in the agent’s settings.",

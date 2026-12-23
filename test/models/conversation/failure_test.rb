@@ -32,7 +32,7 @@ class Conversation::FailureTest < ActiveSupport::TestCase
     end
     [ Conversation::AnswerBack::NO_SUPPORT_ADDRESS, nil ].each do |unset|
       with_setting(:app, :support_address, unset) do
-        assert_equal "Susan’s computer isn’t available.", Conversation::Failure.refusal("computer_unavailable", self_serve, agent: Agent.new(name: "Susan"))
+        assert_equal "Robin’s computer isn’t available.", Conversation::Failure.refusal("computer_unavailable", self_serve, agent: Agent.new(name: "Robin"))
         assert_equal "Your assistant’s computer isn’t available.", Conversation::Failure.refusal("computer_unavailable", self_serve, agent: Agent.new(name: ""))
       end
     end
@@ -44,8 +44,8 @@ class Conversation::FailureTest < ActiveSupport::TestCase
       assert_equal "your assistant’s computer isn’t available.", Conversation::Failure.refusal("computer_unavailable", self_serve, starts: false)
       assert_equal "myBot’s computer isn’t available.",
         Conversation::Failure.refusal("computer_unavailable", self_serve, agent: Agent.new(name: "myBot"), starts: false)
-      assert_equal "Susan’s computer isn’t available.",
-        Conversation::Failure.refusal("computer_unavailable", self_serve, agent: Agent.new(name: "Susan"), starts: false)
+      assert_equal "Robin’s computer isn’t available.",
+        Conversation::Failure.refusal("computer_unavailable", self_serve, agent: Agent.new(name: "Robin"), starts: false)
     end
   end
 

@@ -47,8 +47,8 @@
     &[data-kind="alert"] { color: var(--destructive); }
   }
 
-  /* The layout's flash (shadcn: Sonner): it pops over the page at its foot, so the page never moves for it, and stays
-     clear of the page's heading, which it lay on at the top (#241). A conversation lifts it over its composer (layout.css). */
+  /* The flash (shadcn: Sonner), over the page's foot: it moves nothing and covers no heading (#241). layout.css lifts
+     it over a composer. */
   :root:has(.toasts .flash) {
     --toast: calc(10rem + env(safe-area-inset-bottom));
     scroll-padding-bottom: var(--toast);
@@ -81,9 +81,8 @@
     &[data-align="end"] { align-items: flex-end; }
   }
 
-  /* Messages' bubbles: the person's in the accent on the right, the agent's
-     grey on the left. A long reply keeps to the bubble's width; its code and
-     tables scroll sideways inside it. */
+  /* The person's in the accent on the right, the agent's grey on the left.
+     A long reply's code and tables scroll sideways inside it. */
   .ui-bubble {
     position: relative; width: fit-content; max-width: min(85%, 38rem); min-width: 2.5rem;
     padding: var(--space-2) var(--space-3);
@@ -94,12 +93,10 @@
     &[data-variant="primary"] a { color: inherit; text-decoration-color: currentColor; }
   }
   .ui-bubble__text { white-space: pre-wrap; overflow-wrap: anywhere; }
-  /* The tail, on the last bubble of a run only: a run is the turns on one side
-     with nothing between them. */
+  /* The tail, on the last bubble of a run (one side's turns together) only. */
   .ui-message[data-align="end"]:not(:has(+ .ui-message[data-align="end"])) .ui-bubble,
   .ui-message[data-align="start"]:not(:has(+ .ui-message[data-align="start"])) .ui-bubble {
-    /* Messages' tail: the bubble's lower corner runs on into a curve that
-       hooks out to a point, in the bubble's own colour. */
+    /* The lower corner curves out to a point, in the bubble's colour. */
     &::after {
       content: ""; position: absolute; bottom: 0; inset-inline-end: -0.6875rem; width: 1.375rem; height: 1.5rem;
       background: inherit; -webkit-mask: var(--tail) no-repeat 0 0 / 100% 100%; mask: var(--tail) no-repeat 0 0 / 100% 100%;
@@ -219,7 +216,7 @@
     & dd { overflow-wrap: anywhere; }
   }
 
-  /* minmax(0, 1fr), as .ui-group: an automatic column grows to a button's unbroken words. */
+  /* As .ui-group: an automatic column outgrows it. */
   .form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
   .field { display: grid; gap: 0.375rem; align-content: start; border: 0; padding: 0; margin: 0; min-width: 0; }
   .field > label, .field > legend { font-size: 0.875rem; font-weight: 500; }
@@ -253,19 +250,21 @@
     flex: none; display: inline-grid; place-items: center; width: 2rem; height: 2rem; border-radius: 999px;
     background: var(--avatar); color: white; font-size: 0.75rem; font-weight: 600; line-height: 1; letter-spacing: 0.02em;
     &::before { content: attr(data-initials); }
+    &:has(img) { background: none; &::before { content: none; } }
+    & img { width: 100%; height: 100%; border-radius: inherit; }
     &[data-size="sm"] { width: 1.5rem; height: 1.5rem; font-size: 0.625rem; }
     &[data-colour="0"] { --avatar: var(--avatar-0); } &[data-colour="1"] { --avatar: var(--avatar-1); }
     &[data-colour="2"] { --avatar: var(--avatar-2); } &[data-colour="3"] { --avatar: var(--avatar-3); }
     &[data-colour="4"] { --avatar: var(--avatar-4); } &[data-colour="5"] { --avatar: var(--avatar-5); }
     &[data-colour="6"] { --avatar: var(--avatar-6); } &[data-colour="7"] { --avatar: var(--avatar-7); }
   }
-  /* The agent's face sits by the last bubble of its run, as in a Messages group. */
+  /* Her face, by a run's last bubble. */
   .ui-message[data-avatar="true"] {
     display: grid; grid-template-columns: 2rem minmax(0, 1fr); gap: 0 0.625rem; align-items: end;
   }
   .ui-message[data-avatar="true"]:has(+ .ui-message[data-avatar="true"]) > .ui-avatar { visibility: hidden; }
   .ui-message__body { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
-  /* The face stands at the foot of the bubble, as Messages puts it, not beside the quiet line under it. */
+  /* The face stands at the foot of the bubble, not beside the line under it. */
   .ui-message[data-avatar="true"]:has(> .ui-message__body > .message__time[data-last]:last-child) > .ui-avatar,
   .ui-message[data-avatar="true"]:has(> .ui-message__body > .message__time[data-last] + .message__actions) > .ui-avatar {
     margin-bottom: calc(var(--text-xs) * 1.55 + 0.5rem);
@@ -275,8 +274,7 @@
     .ui-message[data-avatar="true"] > .ui-avatar { width: 1.5rem; height: 1.5rem; font-size: 0.625rem; }
   }
 
-  /* Highlighted code (ApplicationHelper#markdown): the grammar's scopes, in
-     a few of the tokens' colours, so it reads in either theme. */
+  /* Highlighted code (ApplicationHelper#markdown), in the tokens' colours for either theme. */
   .syntax-highlighting {
     & .comment { color: var(--muted-foreground); font-style: italic; }
     & .keyword, & .storage { color: oklch(0.5 0.17 var(--accent-hue)); }
@@ -318,8 +316,7 @@
   .ui-dialog__body { display: grid; gap: 1.25rem; padding: 1.5rem; }
   .ui-dialog__title { margin: 0; font-size: 1.0625rem; font-weight: 600; line-height: 1.4; }
   .ui-dialog__actions { display: flex; flex-wrap: wrap-reverse; justify-content: flex-end; gap: 0.5rem; }
-  /* A phone's alert, as iOS draws one: the question in the middle, its two answers side by side, as wide as each
-     other, or one above the other when an answer is too long to share the line. */
+  /* A phone's alert: two equal answers side by side, or stacked when long. */
   @media (max-width: 599px) {
     .ui-dialog { width: min(100% - 3rem, 20rem); border-radius: 1.25rem; text-align: center; }
     .ui-dialog__actions .button { flex: 1 1 0; min-width: fit-content; white-space: nowrap; }
@@ -339,6 +336,13 @@
   .work-off { display: none; }
   [data-show-work="false"] .work { display: none; }
   [data-show-work="false"] .work-off { display: inline; }
+  /* A row or reply of nothing but work goes too, until a card or words land in it. */
+  [data-show-work="false"] :is(.tool-call-group, .ui-message[data-role="assistant"]):not(:has(
+    .ui-message__body > :not(.work, .tool-call, .tool-call-group, .message__time, .message__actions),
+    .tool-call > :not(.work, .tool-call__calls), .tool-call__calls > :not(.tool-call, .tool-call-group))) {
+    display: none;
+    & + .ui-message { margin-top: 0; }
+  }
   .ui-reasoning__content {
     margin: 0.5rem 0 0 0.375rem; padding-left: 0.75rem; border-left: 2px solid var(--border);
     & .ui-markdown { font-size: 0.875rem; color: var(--muted-foreground); }
@@ -354,10 +358,10 @@
 
   /* Top-aligned: stretched to the tallest, a wide picture would be drawn as a tall strip. */
   .ui-images { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0.5rem; }
-  /* Each picture keeps its own shape, however wide or tall, within a box; a tap opens the full size. */
+  /* Each picture keeps its own shape within a box; a tap opens the full size. */
   .ui-images__link { display: block; max-width: min(100%, 32rem); border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
   .ui-images__image { display: block; width: auto; height: auto; max-width: 100%; max-height: 32rem; }
-  /* A person's own pictures are smaller: they already know what they sent. */
+  /* A person knows what they sent: smaller. */
   .ui-message[data-align="end"] .ui-images { justify-content: flex-end; }
   .ui-message[data-align="end"] .ui-images__link { max-width: min(100%, 20rem); }
   .ui-message[data-align="end"] .ui-images__image { max-height: 12rem; }

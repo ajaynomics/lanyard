@@ -169,6 +169,8 @@ class Tool::SendEmail < Tool
         in_reply_to: arguments["in_reply_to"], files: found.map { [ it.name, it.file.download ] }, message_id: message_id, from: sender,
         body_format: arguments["format"]).deliver_now
         .tap { invocation.uploads.destroy_all }
+    rescue MailServer::NothingSent
+      raise Tool::Refusal, NOT_REACHED
     rescue *Tool::SendsMailOnce::MAY_HAVE_GONE => problem
       raise Unanswered, problem.class.name
     rescue Net::SMTPFatalError => error

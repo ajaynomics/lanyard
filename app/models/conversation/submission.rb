@@ -223,13 +223,14 @@ class Conversation::Submission < ApplicationRecord
       response = begin
         dispatch(definition)
       rescue DurableAssistants::PiDurable::Client::Error => error
-        # A sidecar from before lookup or helpers' models (mid-deploy, the roles
+        # A sidecar from before lookup, helpers' models or ownClaude (mid-deploy, the roles
         # move one at a time) refuses a key it doesn't know, before it records
         # anything. The same words go again without them; the agent goes without
         # those tools until it is updated, and helpers run on the agent's own model.
+        # A sidecar from before ownClaude has the earlier limit for every agent.
         raise if phone?
-        raise unless error.category == "invalid_definition" && (definition.key?(:lookup) || definition.key?(:helperModels))
-        definition = conversation.agent.definition(conversation.tools, helper_models: false, retained_browser: conversation.retained_browser?)
+        raise unless error.category == "invalid_definition" && definition.keys.intersect?(%i[ lookup helperModels ownClaude ])
+        definition = conversation.agent.definition(conversation.tools, helper_models: false, own_claude: false, retained_browser: conversation.retained_browser?)
         dispatch(definition)
       end unless accepted_at
       accept!(response, definition.fetch(:digest)) if response

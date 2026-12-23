@@ -1,6 +1,7 @@
 # Operator tasks on people.
 #   bin/rails users:purge EMAIL=someone@example.test [DRY_RUN=1] [EXCEPT_USER_IDS=3,4] [EXCEPT_AGENT_IDS=7]
 #   bin/rails users:purge USER_IDS=12,13 [DRY_RUN=1]
+#   bin/rails users:hide_work [CONFIRM=yes]
 namespace :users do
   # Removes a test sign-up and all only it owns (User::Purge), so the same
   # sign-in can sign up again from scratch. EMAIL names one person (refused if
@@ -53,5 +54,22 @@ namespace :users do
              User.where("lower(email) IN (?)", emails).count ] # tenancy-ok: reading back what was purged
     puts "Read back: #{left[0]} users, #{left[1]} workspaces, #{left[2]} agents, #{left[3]} users with that email"
     abort "Not all gone" if left.any?(&:positive?)
+  end
+
+  # Turns Show assistant work (Settings › You, User#show_work) off for everyone here, as it is for anyone new. Run
+  # once, by hand, on an install that wants it: no migration does this, so another install keeps each person's
+  # choice. Who turned it on themselves isn't recorded, so theirs goes too, and so would one turned on since by a
+  # later run. Prints counts only.
+  desc "Turn Show assistant work off once for everyone on this install; a dry run unless CONFIRM=yes"
+  task hide_work: :environment do
+    install = DurableAssistants.config(:app, :url)
+    showing = User.where(show_work: true) # tenancy-ok: the operator changes everyone on the install
+    total = User.count # tenancy-ok: a count for the operator
+    if ENV["CONFIRM"] == "yes"
+      changed = showing.update_all(show_work: false)
+      puts "#{install}: turned Show assistant work off for #{changed} of #{total} users; #{showing.count} still have it on"
+    else
+      puts "#{install}: would turn Show assistant work off for #{showing.count} of #{total} users (CONFIRM=yes turns it off)"
+    end
   end
 end

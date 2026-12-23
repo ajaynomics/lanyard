@@ -56,7 +56,7 @@ class TenancyScopingTest < ActiveSupport::TestCase
     Agent::CoreConnector Agent::ConnectorMove Conversation::Submission Agent::MailAccount Agent::MailAccount::Folder Agent::CalendarServer ScreenPass
     SignInLink Dispatch McpClientSecretSetup GoogleAccountStart Agent::GmailInbox Agent::GmailInbox::Receipt GmailReplyGrant
     Agent::PilotBudget Agent::PilotBudget::Reservation Agent::PilotBudget::Alert
-    Agent::VoiceCall Agent::NotificationPreference OutboundCall Credential ReceivedText Page Page::Response
+    Agent::VoiceCall Agent::NotificationPreference OutboundCall Credential ReceivedText Page Page::Response Voicemail
   ].freeze
 
   # Reached through an owner while it has one, and kept without one, stamped, after that owner goes, until a
@@ -98,6 +98,7 @@ class TenancyScopingTest < ActiveSupport::TestCase
     PhoneNumberSweepJob
     OnboardingNudgeJob
     OutboundCallPurgeJob
+    TelnyxVoicemailSweepJob
   ].freeze
 
   # Jobs whose argument is an outside provider's id, not a record of ours:
@@ -107,6 +108,7 @@ class TenancyScopingTest < ActiveSupport::TestCase
     "ConversationForgetJob" => "a deleted owner's id, whose row may be gone by the time the job runs: it reads no row, only names the conversations the sidecar forgets",
     "ApprovalTextReplyJob" => "voip.ms's id for a text to an agent's number, with what its callback said of it or read back from voip.ms (Voipms.received_text)",
     "TextReceiveJob" => "voip.ms's id for a text to an agent's number that wasn't an approval answer, with what its callback said of it or read back from voip.ms (Voipms.received_text)",
+    "TelnyxDeliveryReportJob" => "Telnyx's unique message UUID from a signed message.finalized delivery report webhook",
     "GoogleGrantRevokeJob" => "a removed Google connector's sign-in, encrypted: its record is gone, and the grant at Google spans workspaces"
   }.freeze
 

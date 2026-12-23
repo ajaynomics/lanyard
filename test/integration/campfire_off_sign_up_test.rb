@@ -38,7 +38,7 @@ class CampfireOffSignUpTest < ActionDispatch::IntegrationTest
             sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
             patch sign_up_path, params: { sign_up: { name: "Marco Example", email: EMAIL, number: "6045550199",
               emergency_notice: "1", terms: "1" } }
-            assert_redirected_to root_path
+            assert_redirected_to setup_path
             follow_redirect!
           end
           assert_response :success

@@ -1,6 +1,6 @@
-<%# Pictures a tool returned, such as a browser's screenshot. -%>
-<%# locals: (images:, alt:) -%>
-<div class="ui-images">
+<%# Pictures a person sent, or a tool returned, such as a browser's screenshot, which are work (Show assistant work). -%>
+<%# locals: (images:, alt:, work: false) -%>
+<div class="<%= class_names("ui-images", work:) %>">
   <%# In the order sent or taken, which is the attachments' own (ui/files). -%>
   <% images.attachments.sort_by(&:id).each do |image| %>
     <%= link_to rails_blob_path(image, disposition: "inline"), target: "_blank", rel: "noopener", class: "ui-images__link" do %>

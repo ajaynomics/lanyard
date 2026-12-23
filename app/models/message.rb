@@ -146,7 +146,7 @@ class Message < ApplicationRecord
     # A peer agent, a helper and Campfire's bots (agents among them) write Markdown; an email or a text is plain words.
     def markdown? = channel.in?(%w[ Concourse Campfire Helper Workflow ])
   end
-  CHANNELS = { "Concourse mail" => "Concourse", "Email" => "Email", "Text" => "Text", "Campfire" => "Campfire", "Telegram" => "Telegram", "Routine" => "Routine", "Task alarm" => "Task alarm", "Phone call" => "Phone call", "Helper" => "Helper", "Workflow" => "Workflow", "Approval" => "Approval", "Question" => "Question", "Page" => "Page", Workspace::AgentSetup::HANDOFF_CHANNEL => "Manager" }.freeze
+  CHANNELS = { "Concourse mail" => "Concourse", "Email" => "Email", "Gmail" => "Gmail", "Text" => "Text", "Voicemail" => "Voicemail", "Campfire" => "Campfire", "Telegram" => "Telegram", "Routine" => "Routine", "Task alarm" => "Task alarm", "Phone call" => "Phone call", "Helper" => "Helper", "Workflow" => "Workflow", "Approval" => "Approval", "Question" => "Question", "Page" => "Page", Workspace::AgentSetup::HANDOFF_CHANNEL => "Manager" }.freeze
   # A routine, which the person set up, comes in trusted; so does her own mail, verified as hers, which says so (ReceivedMail::OWNERS_OWN).
   RECEIVED_TRUSTED = /\A\[(Routine|Email) from ([^\n]+?)\. [^\n]*\]\n\n(.*)\z/m
   RECEIVED_UNTRUSTED = /\A\[(#{CHANNELS.keys.map { Regexp.escape(it) }.join("|")}) from ([^\n]+)\.#{Regexp.escape(Conversation::UNTRUSTED)} [^\n]*\]\n\n(.*)\z/m

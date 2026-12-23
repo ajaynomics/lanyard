@@ -3,6 +3,7 @@ require_relative "../test_helpers/agent_test_helper"
 
 # A self-serve owner's thread while her fresh Sprite starts: it says she's getting set up, until a card waits
 # on the owner. Then the card comes first, and the thread never says she's getting set up beneath it.
+# A fresh boxd computer's first start takes minutes: the thread says so in its own words, until it has started.
 class ChatWaitingTest < ApplicationSystemTestCase
   include AgentTestHelper
 
@@ -46,6 +47,34 @@ class ChatWaitingTest < ApplicationSystemTestCase
       @conversation.receive_frame(seq: seq, busy: true, tail: "", failure: nil)
       assert_selector ".chat__live[data-seq='#{seq}']", visible: :all
       assert_no_text "getting set up"
+    end
+  end
+
+  test "her fresh boxd computer's first start says her computer is being set up; once it has started, never again" do
+    with_setting(:pi_durable, :computers, %w[ sprites boxd ]) do
+      with_setting(:pi_durable, :self_serve_boxd, true) do
+        @agent.computer.update!(provider: "boxd")
+        assert @conversation.reload.setting_up?
+
+        visit conversation_path(@conversation)
+        @conversation.receive_frame(seq: 1, busy: true, tail: "", failure: nil)
+        assert_selector ".chat__live[data-seq='1']", visible: :all
+        assert_text Conversation::SETTING_UP_COMPUTER
+        assert_no_text "One moment"
+
+        # The sidecar says the image once the machine has started (Sidecar::SpriteImagesController).
+        @conversation.record_sprite_image("registry.example/agent:1")
+        @conversation.receive_frame(seq: 2, busy: true, tail: "", failure: nil)
+        assert_selector ".chat__live[data-seq='2']", visible: :all
+        assert_selector ".chat__live .ui-typing"
+        assert_no_text Conversation::SETTING_UP_COMPUTER
+
+        # A later turn, the page opened again, on a warm wake.
+        visit conversation_path(@conversation)
+        @conversation.reload.receive_frame(seq: 3, busy: true, tail: "", failure: nil)
+        assert_selector ".chat__live[data-seq='3']", visible: :all
+        assert_no_text Conversation::SETTING_UP_COMPUTER
+      end
     end
   end
 end

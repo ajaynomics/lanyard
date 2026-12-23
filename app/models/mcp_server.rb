@@ -68,6 +68,9 @@ class McpServer < ApplicationRecord
   attribute :client_id, :string
   attribute :client_secret, :string
 
+  # The connectors this one's sign-in, just finished, took the place of (SlackSignIn).
+  attr_accessor :switched_off
+
   # Both Connectors pages, and each conversation's page for its Connectors button,
   # follow a change a person can see. A token renewed before a call is not one.
   after_commit :broadcast_change, unless: -> { !destroyed? && saved_changes.except("oauth_tokens", "updated_at").none? }
@@ -293,6 +296,15 @@ class McpServer < ApplicationRecord
     { url: url, oauth_scope: entry[:scope], oauth_app: entry[:app] }.compact
   end
 
+  # The gallery as it is offered: an entry gives way to the one that replaces it (replaced_by)
+  # where the instance has that one's app. One connected before keeps working, and its own page.
+  # A self-serve owner's is only what she may connect (SelfServe::CONNECTS).
+  def self.offered_gallery(self_serve: false)
+    gallery = DurableAssistants.config(:connectors, :gallery, default: {})
+    return gallery.slice(*SelfServe::CONNECTS).reject { |key, _| key == :slack_web && !SlackSignIn.app? } if self_serve
+    gallery.reject { |_, entry| entry[:replaced_by] && instance_app?(gallery.dig(entry[:replaced_by].to_sym, :app)) }
+  end
+
   # Whether this instance has the named OAuth app.
   def self.instance_app?(name) = DurableAssistants.config(:connectors, :apps, name.to_s.to_sym, :client_id).present?
 
@@ -308,7 +320,7 @@ class McpServer < ApplicationRecord
     return refresh_google if google
     return refresh_imap if imap?
     return refresh_x if x?
-    return refresh_clio if clio?
+    return refresh_own_listing if clio? || slack?
     listed = connect(conversation:) { it.tools }.filter_map { discovered_tool(it) }
     # A server that lists its tools to anyone (Google's do) answers a
     # connector with no tokens too, and that must not undo a sign-out.
@@ -336,6 +348,7 @@ class McpServer < ApplicationRecord
     elsif imap? then Imap.new(self).call_tool(name, arguments)
     elsif x? then X.new(self).call_tool(name, arguments)
     elsif clio? then Clio.new(self).call_tool(name, arguments)
+    elsif slack? then Slack.new(self).call_tool(name, arguments)
     else
       connect(conversation: conversation || self.conversation, max_message_bytes: CALL_RESPONSE_BYTES) do |client|
         client.call_tool(name: name, arguments: arguments).fetch("result") { raise Unreachable, "#{self.name} sent no result." }
@@ -410,8 +423,12 @@ class McpServer < ApplicationRecord
   def x? = X.x?(url)
   # Clio Manage through its API, with its own OAuth app from the vault (McpServer::Clio).
   def clio? = Clio.clio?(url)
+  # Slack's Web API, signed in with the install's Slack app (McpServer::SlackSignIn).
+  def slack? = Slack.slack?(url)
+  # What a sign-in's answer calls it, on /setup too, where its connector's name means nothing yet.
+  def service = slack? ? "Slack" : name
   # Tools this app lists itself, so their flags (asks every time) are its own, not a server's claim.
-  def own_listing? = google.present? || imap? || x? || clio?
+  def own_listing? = google.present? || imap? || x? || clio? || slack?
   # Its gallery entry keeps its OAuth app in the vault (McpServer::VaultClient), and none was pasted instead.
   def vault_app? = gallery&.last&.dig(:vault).present? && client_id.blank? && oauth_client.to_h["client_id"].blank? && (vault_entry.present? || oauth_app.blank?)
   def tool_classes = listed_tools.reject { tool_off?(it.listing["name"]) }
@@ -515,6 +532,7 @@ class McpServer < ApplicationRecord
     raise Unreachable, CHAT_UNAVAILABLE if unavailable_chat?
     raise Unreachable, SelfServe::UNAVAILABLE if unavailable_in_self_serve?
     return Clio.new(self).sign_in_url if clio?
+    return SlackSignIn.new(self).sign_in_url if slack?
     # Read first: a vault that refuses stops the sign-in before the service is asked or the old one forgotten.
     authorization.client_information if vault_app? || on_instance_app?
     ordinary_oauth_write do
@@ -556,9 +574,10 @@ class McpServer < ApplicationRecord
     # no code, nothing redeemed, and never the service's own words.
     case callback_params.to_h["error"]
     when nil then nil
-    when "access_denied" then raise Unreachable, "You cancelled signing in to #{name}, so nothing was connected. You can connect it again here any time."
-    else raise Unreachable, format(SIGN_IN_BLOCKED, name: name, app: DurableAssistants.config(:app, :name))
+    when "access_denied" then raise Unreachable, "You cancelled signing in to #{service}, so nothing was connected. You can connect it again here any time."
+    else raise Unreachable, format(SIGN_IN_BLOCKED, name: service, app: DurableAssistants.config(:app, :name))
     end
+    return SlackSignIn.new(self).finish_sign_in(callback_params.to_h.stringify_keys) if slack?
     replacing = signed_in?
     MCP::Client::OAuth::Flow.new(provider: authorization.provider)
       .finish!(server_url: canonical_url, callback_params: callback_params.to_h)
@@ -568,6 +587,17 @@ class McpServer < ApplicationRecord
     Rails.logger.warn "Google connector #{id} signed in without a refresh token" if google && oauth_tokens&.dig("refresh_token").blank?
   rescue MCP::Client::OAuth::Flow::AuthorizationError => problem
     raise Unreachable, "Could not sign in to #{name}: #{problem.message}".truncate(500)
+  end
+
+  # Takes its share of one Google sign-in for several services (GoogleBundle)
+  # as its own sign-in, at its own `scope`. Replacing a Gmail sign-in ends its
+  # inbox copying and reply grants, as finish_sign_in does: it may be another account.
+  def take_google_grant(tokens, scope:)
+    refuse_while_held
+    raise Unreachable, SelfServe::UNAVAILABLE if unavailable_in_self_serve?
+    replacing = signed_in?
+    authorization.save_tokens(tokens, signed_in_now: true, granted_scope: scope)
+    end_gmail_permissions if replacing && google == :gmail
   end
 
   # Forgets the tokens, as pi's logout does. The registration stays for the
@@ -603,6 +633,7 @@ class McpServer < ApplicationRecord
       elsif imap? then Imap::TOOLS
       elsif x? then X::TOOLS
       elsif clio? then Clio::TOOLS
+      elsif slack? then Slack::TOOLS
       else tools.select { |tool| available_listing?(tool["name"]) }
       end
     end
@@ -672,9 +703,9 @@ class McpServer < ApplicationRecord
       update!(tools: X::TOOLS, refreshed_at: Time.current, refresh_error: nil, sign_in_needed: false)
     end
 
-    # Nothing to ask Clio before a call: its tools are this app's own list.
-    def refresh_clio
-      self.attributes = { tools: Clio::TOOLS, refreshed_at: Time.current }
+    # Nothing to ask Clio or Slack before a call: their tools are this app's own list.
+    def refresh_own_listing
+      self.attributes = { tools: full_listing, refreshed_at: Time.current }
       self.attributes = { refresh_error: nil, sign_in_needed: false } unless signed_out?
       move_where_it_no_longer_fits_and_save
     end

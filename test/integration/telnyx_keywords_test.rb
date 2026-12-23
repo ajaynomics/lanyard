@@ -25,7 +25,7 @@ class TelnyxKeywordsTest < ActionDispatch::IntegrationTest
     install_sidecar_settings
     install_voipms_settings
     @agent = create_user(name: "Robin").agents.sole
-    TelnyxNumber.create!(number: "8025550162", messaging_profile_id: "profile-8025550162") # given by telnyx:profiles before any agent has it
+    TelnyxNumber.create!(number: "8025550162", messaging_profile_id: "profile-8025550162", registered_at: Time.current)
     @agent.update!(phone_number: "8025550162")
     create_conversation(@agent)
     @submissions = []

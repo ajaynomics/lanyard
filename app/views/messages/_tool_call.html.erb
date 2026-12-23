@@ -25,9 +25,9 @@
     <%= render "helpers/helper", helper: (helpers ? helpers[call["id"]] : result&.conversation&.helpers&.find_by(call_id: call["id"])) ||
           Helper.new(call_id: call["id"], task: call.dig("arguments", "task").to_s, state: (result&.error ? "failed" : "running"), reason: (result&.content if result&.error)) %>
   <% else %>
-  <%# Once it has its result the step is work (Show assistant work); while it runs it shows, as the steps do. A helper's
-      line is its task, not work: it stays, and the cards under it with it. -%>
-  <%= render "ui/trace", title: title, status: (result ? (:error if result.error) : :running), open: (result&.error == true && !helper), class: ("work" if result && !helper) do %>
+  <%# The step is work (Show assistant work), and so is what it saw. A helper's line is its task, not work: it stays,
+      and the cards under it with it. -%>
+  <%= render "ui/trace", title: title, status: (result ? (:error if result.error) : :running), open: (result&.error == true && !helper), class: ("work" unless helper) do %>
     <%= render "messages/call_input", name: call["name"], arguments: call["arguments"] %>
     <%# A helper's answer and a search's findings are written for people, with links to follow. -%>
     <% if result && !result.error && (helper || call["name"] == "web_search") %>
@@ -39,5 +39,5 @@
   <%= render "messages/tool_output", call_id: call["id"], seq: seq %>
   <% end %>
   <%= render "messages/nested_calls", line_id: call["id"], kept: kept, nested: nested, invocations: invocations, seq: seq %>
-  <%= render "ui/images", images: result.images, alt: "What #{name} saw" if result&.images&.attached? %>
+  <%= render "ui/images", images: result.images, alt: "What #{name} saw", work: true if result&.images&.attached? %>
 </div>

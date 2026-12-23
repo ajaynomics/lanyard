@@ -484,6 +484,10 @@ Turning it on starts at the mailbox's current position; existing mail is
 not backfilled. If Gmail has dropped the old history, the app logs that it
 started again at the current position, without logging mail contents. A
 delivery failure leaves the history position unchanged so the app can retry.
+One email that can't be read holds up none of the others: it is tried again
+each minute, and after five tries it is left in Gmail, and a note in the
+agent's chat says so, with the day it came. The note starts no turn. A failure that may be an outage counts only when another email
+came through in the same read, so an outage gives up on nothing.
 Mail it already took is not copied again, even if Gmail lists it twice.
 
 Before reading mail, each poll checks that Gmail still reports the bound
@@ -563,6 +567,18 @@ workspace.mail_domain.destroy   # the install's domain again
   settings never change. An agent with its own mail account still sends
   through that. A notice whose sign-in can't be read (the vault down) is
   tried again every five minutes for an hour, never sent another way.
+- **When the mail server refuses us** (`MailServer`). A server that turns us
+  away as we connect with a 5xx (MXroute's block is a 554) is tried once an
+  hour from then on, for all mail together, reminders included. One that
+  can't be reached gets the quick tries first, over about five minutes. A
+  sign-in it won't take holds up that mailbox alone. The app's own mail and
+  answers by email that we know didn't go wait up to three days
+  (`MailDeliveryJob`), then go one a minute, while new mail goes at once; a
+  link, card or export that is over by then isn't sent. The error tracker
+  hears once when a server starts refusing us, by the server's name, and
+  again only after it has taken mail. Mail the server may have taken is never sent
+  again. An email an agent sends itself isn't held: its card says nothing
+  was sent.
 - **In.** Mail to an agent at its workspace's domain reaches it, from the
   install's catch-all box or the domain's own. With `imap_host`, the domain's
   catch-all box is read the moment a message lands, and each minute besides,
@@ -640,6 +656,10 @@ to read, by the server's own names (`INBOX, Sent, Drafts` unless changed).
   folder it does not have, say). The folders before it are kept.
 
 ## When the mail server doesn't answer
+
+Every way mail leaves gives its server 20 seconds to connect and 120 for each
+answer (`DurableAssistants::Email::SMTP_LIMITS`), since one may look over a big
+message for a minute or more before it says yes.
 
 A mail server can take a message and then never answer: the connection goes
 quiet, or drops, after the message was sent. Reported failed, the agent would

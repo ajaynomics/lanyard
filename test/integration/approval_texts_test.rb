@@ -941,6 +941,7 @@ class ApprovalTextsTest < ActionDispatch::IntegrationTest
   # through Telnyx from a Telnyx number.
   test "on a Telnyx number the ask goes through Telnyx, and a signed YES with the code allows the card, once, as by voip.ms" do
     signing_key = Ed25519::SigningKey.generate
+    TelnyxNumber.create!(number: @agent.phone_number, messaging_profile_id: "profile-#{@agent.phone_number}", registered_at: Time.current)
     previous = Rails.application.config.x.telnyx.dup
     Rails.application.config.x.telnyx.merge!(api_key: "SyntheticTelnyxKeyForTests", pool: [ @agent.phone_number ],
       public_key: Base64.strict_encode64(signing_key.verify_key.to_bytes))
@@ -980,6 +981,7 @@ class ApprovalTextsTest < ActionDispatch::IntegrationTest
   # signed replies are two texts, so a YES with the right code after a wrong
   # one still allows the card, never read as a repeat of the first.
   test "on a Telnyx number a signed YES with the right code after a wrong one, each its own id, allows the card" do
+    TelnyxNumber.create!(number: @agent.phone_number, messaging_profile_id: "profile-#{@agent.phone_number}", registered_at: Time.current)
     signing_key = Ed25519::SigningKey.generate
     previous = Rails.application.config.x.telnyx.dup
     Rails.application.config.x.telnyx.merge!(api_key: "SyntheticTelnyxKeyForTests", pool: [ @agent.phone_number ],

@@ -21,6 +21,10 @@ class SignUp
   KINDS = [ "Trades and construction", "Health and wellness", "Shop or bakery", "Home and yard services", "Something else entirely" ]
   TAKE_FIRST = [ "Answering client texts", "Chasing quotes", "Scheduling", "Keeping clients posted", "Supplier follow-ups", "Invoice night (please)" ]
 
+  # What each required field says left empty: the browser's own check says it too (offer_controller).
+  MISSING = { agent_name: "Give her a name, or keep Jane.", name: "We need your name for the offer.", username: "Pick a username.",
+    number: "Enter your cell number.", emergency_notice: "Tick both boxes to continue.", terms: "Tick both boxes to continue." }.freeze
+
   attribute :agent_name, :string
   attribute :name, :string
   attribute :email, :string
@@ -102,7 +106,7 @@ class SignUp
 
     def agent_named
       if agent_name.blank?
-        errors.add(:agent_name, :blank, message: "Give her a name, or keep Jane.")
+        errors.add(:agent_name, :blank, message: MISSING[:agent_name])
       elsif agent_name.squish.length > AGENT_NAME_LIMIT
         errors.add(:agent_name, :too_long, message: "Keep it to 30 characters or less.")
       end
@@ -119,7 +123,7 @@ class SignUp
     end
 
     def name_given
-      errors.add(:name, :blank, message: "We need your name for the offer.") if name.blank?
+      errors.add(:name, :blank, message: MISSING[:name]) if name.blank?
     end
 
     # The email is the one the provider verified, shown and never changed here: it decides who they are, and what an
@@ -138,7 +142,7 @@ class SignUp
     # several people's (ApprovalPhone.person_in), so one another person has confirmed does not stop a sign-up.
     def number_a_free_cell
       if number.blank?
-        errors.add(:number, :blank, message: "Enter your cell number.")
+        errors.add(:number, :blank, message: MISSING[:number])
       elsif (refusal = ApprovalPhone.refusal(number))
         errors.add(:number, :invalid, message: refusal)
       end
@@ -146,7 +150,7 @@ class SignUp
 
     def both_ticked
       %i[ emergency_notice terms ].each do |box|
-        errors.add(box, :accepted, message: "Tick both boxes to continue.") unless public_send(box)
+        errors.add(box, :accepted, message: MISSING[box]) unless public_send(box)
       end
     end
 end

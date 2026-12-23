@@ -2,13 +2,13 @@ require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 
 # A workspace with no credential of its own runs on the install's
-# plan, at Opus medium, with a nudge and no cutoff. Its own credential comes
+# plan, at Opus high, with a nudge and no cutoff. Its own credential comes
 # first; the lent plan otherwise, with no admin lending it.
 class LentByDefaultTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
 
   HAIKU = "anthropic/claude-haiku-5-5".freeze
-  OPUS = "anthropic/claude-opus-5-5".freeze
+  OPUS = "anthropic/claude-opus-5-6".freeze
 
   setup do
     install_sidecar_settings
@@ -33,7 +33,7 @@ class LentByDefaultTest < ActionDispatch::IntegrationTest
     assert @agent.can_think?
     assert @agent.basic_plan?
     assert_equal OPUS, @agent.running_model
-    assert_equal "Opus 5.5", Conversation::StatusLine.new(@conversation).short_model_name
+    assert_equal "Opus 5.6", Conversation::StatusLine.new(@conversation).short_model_name
 
     @conversation.submit("Plan my week", request_id: "typed")
 

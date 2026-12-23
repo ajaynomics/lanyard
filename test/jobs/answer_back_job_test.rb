@@ -107,6 +107,7 @@ class AnswerBackJobTest < ActiveSupport::TestCase
   # Telnyx takes fewer characters a text than voip.ms (Telnyx::TEXT_LIMIT):
   # a long answer from a Telnyx number is cut to that, and goes.
   test "a long answer back from a Telnyx number is cut to Telnyx's 1,600 characters and goes" do
+    TelnyxNumber.create!(number: @agent.phone_number, messaging_profile_id: "profile-#{@agent.phone_number}", registered_at: Time.current)
     previous = Rails.application.config.x.telnyx.dup
     Rails.application.config.x.telnyx.merge!(api_key: "SyntheticTelnyxKeyForTests", pool: [ @agent.phone_number ])
     telnyx = []

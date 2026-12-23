@@ -51,7 +51,7 @@ class TextChannelEvalTest < ActiveSupport::TestCase
     remove_sidecar_settings
   end
 
-  # Live on a live install, 22:47Z Dec 8: a 90-character answer with a curly apostrophe went as two texts, 31 + 58.
+  # Seen on a live install: a 90-character answer with a curly apostrophe went as two texts, 31 + 58.
   test "row 2b: her owner texts and her 90-character answer with an apostrophe arrives whole as one text" do
     answer = "I’ve booked the dentist for Friday at 10, and moved your call with Sam to Monday morning!!"
     travel_to(NOON) do

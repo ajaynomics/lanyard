@@ -1,6 +1,5 @@
-<%# One assistant in the directory (Agent::Card). Open covers the whole card, so a tap anywhere on it opens her thread,
-    or `open` instead: after sign-up, her card on home. -%>
-<%# locals: (card:, open: conversation_page_path(card.conversation)) -%>
+<%# One assistant in the directory (Agent::Card). Open covers the whole card, so a tap anywhere on it opens her thread. -%>
+<%# locals: (card:) -%>
 <%= tag.li class: "agent-card", id: dom_id(card.agent, :card) do %>
   <div class="agent-card__header">
     <%= agent_avatar(card.agent) %>
@@ -21,5 +20,5 @@
   <% else %>
     <p class="agent-card__week">Nothing yet this week.</p>
   <% end %>
-  <%= link_to "Open", open, class: "button agent-card__open", aria: { label: "Open #{card.name}" } %>
+  <%= link_to "Open", conversation_page_path(card.conversation), class: "button agent-card__open", aria: { label: "Open #{card.name}" } %>
 <% end %>

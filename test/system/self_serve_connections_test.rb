@@ -37,7 +37,7 @@ class SelfServeConnectionsSystemTest < ApplicationSystemTestCase
       assert_not page.has_text?("text her", wait: 0), "no text-her hint without a number at #{width}"
       assert_text "Connect takes you to Google to sign in, then back here."
       %w[ gmail calendar drive ].each { assert_selector "#gallery_#{it} button", text: "Connect" }
-      %w[ linear notion chat imap x slack github deepwiki ].each { assert_no_selector "#gallery_#{it}", wait: 0 }
+      %w[ linear notion chat imap x slack slack_web github deepwiki ].each { assert_no_selector "#gallery_#{it}", wait: 0 }
       assert_no_selector "#another_server", wait: 0
       assert_not page.has_text?("Your own app’s client ID", wait: 0), "no client ID of her own at #{width}"
       assert_not page.has_text?("every agent can use its tools", wait: 0), "no tools line at #{width}"
@@ -91,7 +91,7 @@ class SelfServeConnectionsSystemTest < ApplicationSystemTestCase
     visit conversation_connectors_path(conversation)
 
     %w[ gmail calendar drive ].each { assert_selector "#gallery_#{it} button", text: "Connect" }
-    %w[ linear notion chat imap x slack github deepwiki ].each { assert_no_selector "#gallery_#{it}", wait: 0 }
+    %w[ linear notion chat imap x slack slack_web github deepwiki ].each { assert_no_selector "#gallery_#{it}", wait: 0 }
     assert_no_selector "#another_server", wait: 0
   end
 end

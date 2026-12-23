@@ -98,8 +98,10 @@ class Tool::SendText < Tool
       agent.submissions.where(answered_back_at: 1.day.ago..).pluck(:answer_back).count { it["via"] == "Text" }
   end
 
-  def self.dispatch_words(arguments)
-    Dispatch::Words.new(noun: "text", to: arguments["to"], excerpt: arguments["body"].to_s, provider: "voip.ms", log: "the phone or voip.ms's message log")
+  def self.dispatch_words(arguments, sender: nil)
+    provider = DurableAssistants::Telnyx.number?(sender) ? "Telnyx" : "voip.ms"
+    Dispatch::Words.new(noun: "text", to: arguments["to"], excerpt: arguments["body"].to_s,
+      provider:, log: "the phone or #{provider}'s message log")
   end
 
   # The two ways `body` may have gone: with a first text's STOP line, or as it is.
@@ -164,11 +166,12 @@ class Tool::SendText < Tool
       earlier = agent.dispatches.repeated(fingerprint, by: invocation) or return
       raise Refusal, DurableAssistants::Voipms::Error::CHECK_BEFORE_RESEND if earlier.check_before_resend?
       at = Conversation.stamp(earlier.created_at, agent.time_zone)
+      carrier_name = agent.carrier == DurableAssistants::Telnyx ? "Telnyx" : "voip.ms"
       if earlier.sent?
-        raise Refusal, "This same text went to #{to} at #{at}#{" (voip.ms id #{earlier.provider_id})" if earlier.provider_id}, so it wasn't sent again."
+        raise Refusal, "This same text went to #{to} at #{at}#{" (#{carrier_name} id #{earlier.provider_id})" if earlier.provider_id}, so it wasn't sent again."
       elsif earlier.unknown?
         raise Refusal, "This same text to #{to}, sent at #{at}, may have gone and whether it did is still unknown (key #{earlier.key}), " \
-          "so it wasn't sent again. Ask your person to check the phone or voip.ms's message log and say on its card whether it went."
+          "so it wasn't sent again. Ask your person to check the phone or #{carrier_name}'s message log and say on its card whether it went."
       else
         raise Refusal, "This same text to #{to}, sent at #{at}, may have gone and is still being checked (key #{earlier.key}), " \
           "so it wasn't sent again. You'll be told here whether it went."

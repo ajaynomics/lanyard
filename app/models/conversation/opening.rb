@@ -25,10 +25,14 @@ class Conversation::Opening
   def commands_hint? = setting(:commands_hint) != false
 
   # Gmail and Calendar, each a gallery entry (config/connectors.yml), offered
-  # where the install has their app, each until the workspace has it. Those left, or nil.
+  # where the install has their app, each until the workspace has it. Those left, or nil;
+  # none to someone who signed up on the card, whom /setup has just asked (SetupsController).
   def connect_offer
-    CONNECT.except(*connected).presence if connects?
+    unconnected.presence unless SignUp.on? && @agent.workspace.self_serve?
   end
+
+  # Of Gmail and Calendar, those the install can connect and the workspace hasn't: home's card says which.
+  def unconnected = connects? ? CONNECT.except(*connected) : {}
 
   def connects?
     entries = CONNECT.keys.map { DurableAssistants.config(:connectors, :gallery, it) }

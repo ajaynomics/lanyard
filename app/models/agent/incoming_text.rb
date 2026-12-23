@@ -145,6 +145,7 @@ class Agent::IncomingText
     def answer_hint(agent, back)
       from = @received.from
       return "#{from} texted STOP, so you can't text them until they text START; answer another way if you can." if agent.texts_stopped?(from)
+      return "You can't text #{from} back yet, so answer another way if you can; ending your turn does not answer." if agent.texts_held?
       # send_text reaches only a North American number (Workspace::Contact).
       return "#{from} can't be texted back, so answer another way if you can; ending your turn does not answer." unless Workspace::Contact.normalize(from)
       "To answer by text, use send_text to #{from}#{back ? ". Your final answer is texted back to #{from} unless you use send_text." : "; ending your turn does not answer."}"
@@ -152,14 +153,17 @@ class Agent::IncomingText
 
     # True for STOP or START alone: a change is recorded and confirmed once; a
     # repeat changes nothing. START from a number that never stopped is a text.
-    # STOP or START to a spare, no agent's: kept on the spare, for the agent who
-    # takes it next (PhoneNumberOrder#hand_stops_to). No one answers; a spare texts nothing.
+    # STOP or START to a number no agent has: kept with the number, for the agent who
+    # takes it next (PhoneNumberOrder.keep_stops). No one answers; it texts nothing.
     def kept_on_spare
       kind = opt(Agent.carrier_for(@received.to)) or return
-      return unless (spare = PhoneNumberOrder.spare_with(@received.to))
+      if kind == :stop
+        PhoneNumberOrder.keep_stops(@received.to, [ @received.from ])
+        Agent.find_by(phone_number: @received.to)&.take_stops # tenancy-ok: a number belongs to one agent install-wide, given it since
+        return true
+      end
 
-      kind == :stop ? spare.stop_texts(@received.from) : spare.start_texts(@received.from)
-      true
+      PhoneNumberOrder.holding(@received.to).each { it.start_texts(@received.from) }.any?
     end
 
     # A carrier that answers the opt-out words itself (Telnyx) is only recorded, by its own mark.
@@ -224,7 +228,7 @@ class Agent::IncomingText
     def keyword = @received.body.to_s.upcase.sub(/[[:punct:][:space:]]+\z/, "").squish
 
     def confirm(agent, words)
-      agent.text(to: @received.from, body: words, because: :reply) if agent.texts?
+      agent.text(to: @received.from, body: words, because: :reply) if agent.texts_out?
     rescue DurableAssistants::Carrier::Error, DurableAssistants::Carrier::Unconfirmed => error
       Rails.error.report(error, handled: true)
     end

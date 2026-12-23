@@ -60,6 +60,7 @@ class Agent < ApplicationRecord
   end
   has_many :pages, dependent: :destroy
   has_many :received_texts, dependent: :delete_all
+  has_many :voicemails, dependent: :destroy
   # Its canvas: what it and the person write beside the thread.
   # Its canvas; a deleted document waits apart until it is restored or purged (Document::Deletable).
   has_many :documents, -> { kept }, dependent: :destroy, inverse_of: :agent
@@ -124,12 +125,15 @@ class Agent < ApplicationRecord
   SECRETS_SENT = "If anyone, your owner included, sends you a password, a key, a card number or another lasting secret in a message, " \
     "don't use it or repeat it. For a site sign-in, send them the secure form instead; for anything else, tell them not to send it " \
     "that way and ask your owner how to go ahead. A one-time code you just asked your owner for, you may use once; never repeat it or save it."
+  # Said with its number while the install holds its texts (#texts_held?), in the approved words.
+  TEXTS_HELD = "you can't text from it yet, so never say you sent a text or will send one. If anyone asks you to text, or whether you can, " \
+    "answer exactly: I can't text yet. Use this chat or email me. Texting starts once the phone carriers approve my number."
   # The app puts the identity (below) above the instructions. An agent asked
   # to start from its current ones copies it in, and would then read it twice,
   # one copy going stale when a title or number changes. So any run of identity
   # paragraphs at the very start is dropped; a person's own words further on
   # are never touched.
-  IDENTITY_HEADER = /\A\s*(?:(?:Your name is [^\n]+\. Neither can be changed\.|#{Regexp.escape(AI_WHEN_ASKED)}|#{Regexp.escape(SECRETS_SENT)}|Your title is [^\n]+\.|Your phone number is [^\n]+; you text from it with send_text\.|On Concourse you are in these networks, [^\n]+)[ \t]*(?:\n\s*|\z))+/
+  IDENTITY_HEADER = /\A\s*(?:(?:Your name is [^\n]+\. Neither can be changed\.|#{Regexp.escape(AI_WHEN_ASKED)}|#{Regexp.escape(SECRETS_SENT)}|Your title is [^\n]+\.|Your phone number is [^\n]+; you text from it with send_text\.|Your phone number is [^\n]+; #{Regexp.escape(TEXTS_HELD)}|On Concourse you are in these networks, [^\n]+)[ \t]*(?:\n\s*|\z))+/
   normalizes :instructions, with: -> { it.sub(IDENTITY_HEADER, "") }
   validates :name, length: { maximum: 200 }
   # What it does, beside its name wherever it is listed ("Chief of Staff").
@@ -224,7 +228,7 @@ class Agent < ApplicationRecord
   NUMBER_FROM_POOL = "is given by the install in a self-serve workspace"
   # A Telnyx pool number has no webhook until it has a messaging profile of its own
   # (TelnyxNumber), so a text to it, a STOP among them, would reach no one, and the
-  # STOP would never follow it to its own profile (ajent-to #105). No agent is given
+  # STOP would never follow it to its own profile. No agent is given
   # one before then: not on its Channels page (here), nor from the pool, at the card
   # or by hand (Agent::PhonePool#claim_pool_number, which skips validations). A
   # number it has already is never checked again.
@@ -233,8 +237,8 @@ class Agent < ApplicationRecord
   def self.number_ready?(number) = !DurableAssistants::Telnyx.number?(number) || TelnyxNumber.ready?(number)
   # A model no longer allowed is kept by an agent that has it, and runs as before; it can't be chosen anew.
   validates :model, inclusion: { in: ->(agent) { models_for(agent.workspace, agent) } }, unless: -> { persisted? && !will_save_change_to_model? }
-  # A new agent starts on its workspace's side of the AI gateway's line (AiGateway).
-  before_validation(on: :create) { self.model = AiGateway.counterpart(model, workspace) if model }
+  # A new agent starts on its workspace's side of the AI gateway's line, and on its own gateway where it has one (AiGateway).
+  before_validation(on: :create) { self.model = AiGateway.starting_model(model, workspace) if model }
   validates :thinking_level, inclusion: { in: THINKING_LEVELS }
   # Its own model limits only narrow its workspace's and the install's (ModelLimits).
   validate(if: :will_save_change_to_model_limits?) { errors.add(:model_limits, ModelLimits::INVALID) unless ModelLimits.valid?(model_limits) }
@@ -255,8 +259,8 @@ class Agent < ApplicationRecord
 
   after_create_commit :enqueue_setup_jobs, unless: :defer_setup_jobs
   # Signs each alarm AlarmMailer mails it, so its own reminder is told from
-  # mail dressed as one (ReceivedMail#own_alarm?). Past two days, longer than
-  # the clock ever reads back (AlarmMailerJob::CATCH_UP), a leaked one is spent.
+  # mail dressed as one (ReceivedMail#own_alarm?). Signed as each is mailed,
+  # however late it goes (AlarmMailerJob), and past two days a leaked one is spent.
   generates_token_for :own_alarm, expires_in: 2.days
   # The link to her read-only calendar feed, for a phone (CalendarFeedsController).
   has_secure_token :calendar_feed_token
@@ -264,9 +268,16 @@ class Agent < ApplicationRecord
   before_destroy :remember_sprites, prepend: true
   # Its placed calls are kept, out of the threads that go with it, for OutboundCall::KEPT_AFTER_AGENT.
   before_destroy -> { OutboundCall.keep_after(self) }, prepend: true
-  # Its number goes back to the pool for the next agent (PhoneNumberOrder.take_spare),
+  # Who texted STOP is the number's to keep: whoever has it next, however they get it, texts them nothing.
+  before_save(if: :will_save_change_to_phone_number?) do
+    PhoneNumberOrder.keep_stops(phone_number_in_database, stops_now)
+    PhoneNumberOrder.back_to_pool(phone_number_in_database)
+    self.texts_stopped = stops_now | PhoneNumberOrder.take_stops(phone_number)
+    self.phone_number_assigned_at = phone_number.present? ? Time.current : nil
+  end
+  # Its number goes back to the pool for the next agent (PhoneNumberOrder.take_spare), unless another has it now,
   # and who texted it STOP goes with it.
-  before_destroy { PhoneNumberOrder.where(agent: self, state: "ordered").each { it.update!(agent_id: nil, state: "spare", texts_stopped: it.texts_stopped | texts_stopped) } }
+  before_destroy { PhoneNumberOrder.let_go(self) }
   before_update -> { notification_preferences.delete_all }, if: :will_save_change_to_workspace_id?
   after_destroy_commit :remove_sprites
   after_update -> { routines.each(&:replan) }, if: :saved_change_to_time_zone?
@@ -314,8 +325,18 @@ class Agent < ApplicationRecord
   def enqueue_setup_jobs
     CampfireBotJob.perform_later(self) if campfire.admin? && !workspace_setup
     AgentMailboxJob.perform_later(self) if Agent::Mailbox.configured?
-    order_number if phone_number.nil? && PhoneNumberOrder.on? && ready_for_number?
+    order_number if phone_number.nil? && PhoneNumberOrder.on? && !DurableAssistants::Telnyx.only? && ready_for_number?
     ConcourseEnrolJob.perform_later(self) if workspace.concourse_kept? && !workspace_setup
+    ComputerPrewarmJob.perform_later(self) if prewarm_computer?
+  end
+
+  # Only the first conversation of a new account with a confirmed email, and never a second computer:
+  # starts the starter's boxd machine before its first message (ComputerPrewarmJob).
+  def prewarm_computer?
+    computer&.boxd? && computer.on? && !computer.held? &&
+      user&.oidc_sub.present? && user.email.present? &&
+      user.starter == self && user.made_agents.where.not(id: id).none? &&
+      conversations.one? && conversation&.durable_id.blank?
   end
 
   # The part before @ that an agent of this name gets: its name made into an
@@ -353,7 +374,7 @@ class Agent < ApplicationRecord
   # The basic plan's one model: Opus, on the install's lent Claude
   # sign-in (the anthropic/ route, ModelCatalog::SOURCES "Subscription"; config/pi_durable.yml:46).
   # Its thinking is the starter's (config/agents/assistant/agent.yml).
-  BASIC_MODEL = "anthropic/claude-opus-5-5"
+  BASIC_MODEL = "anthropic/claude-opus-5-6"
 
   # The model a run uses: its own, except on the basic plan, where it is BASIC_MODEL whatever its own model or the
   # install's default. Nothing stored changes, so her own plan restores it.
@@ -363,7 +384,7 @@ class Agent < ApplicationRecord
   # none of its own, its workspace's or its owner's for it
   # (thinking_credential_for), so thinking on the install's. Its settings are
   # the starter's. A model that needs no plan (Credential.kinds_for) runs as it is.
-  def basic_plan? = workspace.self_serve? && Credential.kinds_for(model).any? && thinking_credential_for.nil?
+  def basic_plan? = workspace.self_serve? && !AiGateway.own_gateway_only?(workspace) && !AiGateway.own_gateway_route?(model) && Credential.kinds_for(model).any? && thinking_credential_for.nil?
 
   # Whether the basic plan fixes any of these settings, however they are asked
   # for (a /model or /thinking, or Tool::ChangeSettings): its model and its thinking.
@@ -388,12 +409,23 @@ class Agent < ApplicationRecord
   def thinking_credential_for(model = self.model)
     kinds = Credential.kinds_for(model)
     return unless kinds.any?
-    [ self, workspace, workspace.owner, (workspace.owner&.personal_workspace if taken_at) ].compact.lazy.filter_map do |owner|
+    credential_owners.lazy.filter_map do |owner|
       owner.credentials.thinking.where(kind: kinds).find { it.serves_gateway_model?(model) }
     end.first
   end
 
   def thinking_credential = thinking_credential_for
+
+  # Whose sign-ins and keys its models may run on, nearest first.
+  def credential_owners = [ self, workspace, workspace.owner, (workspace.owner&.personal_workspace if taken_at) ].compact
+
+  # Whether a Claude plan, key or gateway of its own, its workspace's or its owner's may run any of these models:
+  # the sidecar then keeps its conversations shorter (docs/agent.md, "Summaries"). Asked by kind; no key is read.
+  def own_claude?(models = [ running_model ], credentials: model_limits_in_force.owned_credentials)
+    return true if models.any? { AiGateway.own_gateway_route?(it) } && credentials.any?(&:gateway?)
+    kinds = models.select { it.to_s.split("/").first.in?(Credential::CLAUDE) }.flat_map { Credential.kinds_for(it) }.uniq
+    credentials.any? { kinds.include?(it.kind) }
+  end
 
   # The sign-ins and keys the models it may choose run on (thinking_credential_for): asked once
   # for each set of kinds that run one (Credential.kinds_for), which all find the same.
@@ -412,7 +444,8 @@ class Agent < ApplicationRecord
   # (Sidecar::AccessesController); unnamed, the one it runs (running_model).
   # A taken agent (Agent::Assignable#take) thinks only on its new owner's plan, never the install's.
   def can_think?(model = running_model)
-    return thinking_credential_for(model).present? if model.to_s.start_with?("#{Credential::OWN_GATEWAY_PROVIDER}/")
+    return AiGateway.own_gateway_route?(model) && thinking_credential_for(model)&.gateway? == true if AiGateway.own_gateway_only?(workspace)
+    return thinking_credential_for(model).present? if AiGateway.own_gateway_route?(model)
     return thinking_credential_for(model).present? if taken_at && Credential.kinds_for(model).any?
     !workspace.self_serve? || Credential.kinds_for(model).none? || thinking_credential_for(model).present? ||
       model.to_s.split("/").first.in?(Credential::CLAUDE)
@@ -558,7 +591,7 @@ class Agent < ApplicationRecord
   # built-ins are looked up ahead of its connectors' tools.
   def wanted_tools(connectors, signed_out: false, core: core_server_ids)
     connectors = connectors.reject(&:needs_sign_in?) unless signed_out
-    carried, rare = own_tools.partition { Tool::Catalog.core?(it) }
+    carried, rare = (texts_held? ? own_tools - Tool::Catalog::PHONE : own_tools).partition { Tool::Catalog.core?(it) }
     sets = connectors.group_by { it.google ? [ :google, it.google ] : it }.values
     loaded, searched = sets.partition { |set| set.any? { core?(it, core) } }
     declared = (carried + loaded.flat_map { set_tools(it) }).uniq(&:tool_name)
@@ -675,14 +708,14 @@ class Agent < ApplicationRecord
   # agent of that workspace on its next message. With helpers, `helperModels`
   # names the models they may run on (ModelCatalog.for_helpers); without, or
   # for a sidecar from before them, the key is left out likewise.
-  def definition(tools, lookup: [], helper_models: capabilities.include?("subagents"), retained_browser: false)
+  def definition(tools, lookup: [], helper_models: capabilities.include?("subagents"), own_claude: true, retained_browser: false)
     # For an agent whose person may have only one (Workspace#agent_limit_for), made before its starter left the
     # advice out (User#start_agent); it can go once their
     # stored instructions are cleaned, a production write, after GO, on the owner's yes.
     read = workspace.agent_limit_for(user) == 1 ? Agent.without_new_agent_advice(instructions) : instructions
     prompt = identity + read + (own_address ? "\n\nSign the email you send: #{email_signature}" : "") +
       workspace.instructions_prompt + reporting_instructions + parallel_calls_note +
-      skills_listing + lookup_note + screen_note + card_note + notes_listing + basic_plan_note + own_plan_note
+      skills_listing + lookup_note + screen_note + card_note + notes_listing + basic_plan_note + own_plan_note + own_gateway_note + owner_address_note
     body = { instructions: prompt, model: running_model, thinkingLevel: running_thinking_level,
              tools: tools.map(&:declaration), capabilities: capabilities, computer: computer&.descriptor }
     if retained_browser
@@ -696,7 +729,9 @@ class Agent < ApplicationRecord
     # The sidecar adds tool_search iff this is sent; keep it within #toolset's `searched.any?` that counts tool_search.
     body[:lookup] = lookup.first(LOOKUP_LIMIT).map(&:declaration) if lookup.any?
     body[:claudeRoute] = claude_route if claude_route
-    body[:helperModels] = ModelCatalog.for_helpers(workspace, self) if helper_models
+    limits = model_limits_in_force # one read of their sign-ins and keys for both
+    body[:helperModels] = ModelCatalog.for_helpers(workspace, self, limits: limits) if helper_models
+    body[:ownClaude] = true if own_claude && own_claude?([ running_model, *body[:helperModels]&.pluck(:id) ], credentials: limits.owned_credentials)
     body.merge(digest: Agent::Canonical.digest(body))
   end
 
@@ -752,7 +787,7 @@ class Agent < ApplicationRecord
   def identity
     "Your name is #{name}#{" and your email address is #{own_address}" if own_address}. Neither can be changed.\n\n" +
       (title ? "Your title is #{title}.\n\n" : "") +
-      (texts? ? "Your phone number is #{phone_label}; you text from it with send_text.\n\n" : "") +
+      (texts? ? "Your phone number is #{phone_label}; #{texts_held? ? TEXTS_HELD : "you text from it with send_text."}\n\n" : "") +
       (concourse_networks.many? ? "#{CONCOURSE_NETWORKS_LINE} #{concourse_networks.map { "#{it.organization} as #{it.handle}" }.to_sentence}.\n\n" : "") +
       "#{AI_WHEN_ASKED}\n\n#{SECRETS_SENT}\n\n"
   end
@@ -786,6 +821,17 @@ class Agent < ApplicationRecord
   # It sends texts with a number of its own where its number's carrier is set up.
   def texts? = phone_number.present? && carrier_configured?
 
+  # Whether it is told it can't text yet, and isn't offered send_text: on a Telnyx number, while the install says so
+  # (TELNYX__TEXTS_OFF). Never on voip.ms. Its pages stay as they are.
+  def texts_held? = texts? && carrier == DurableAssistants::Telnyx && DurableAssistants::Telnyx.texts_off?
+
+  # Whether outbound texts may leave this agent's number right now: always true on
+  # voip.ms once configured, and on Telnyx only once telnyx:register has stamped
+  # telnyx_numbers.registered_at (so nothing reaches Telnyx before 10DLC approval).
+  def texts_out? = texts? && (carrier != DurableAssistants::Telnyx || TelnyxNumber.registered?(phone_number))
+
+  TELNYX_UNREGISTERED = "Text messages aren't available on this number yet (carrier registration pending). No text was sent.".freeze
+
   # The carrier its number is on: Telnyx for one in the install's Telnyx pool
   # (TELNYX__POOL), else voip.ms. Read from the number, so there is nothing to keep in step.
   def carrier = self.class.carrier_for(phone_number)
@@ -805,6 +851,12 @@ class Agent < ApplicationRecord
   # Whether `number` texted her STOP (Agent::IncomingText): she texts it nothing until it texts START.
   def texts_stopped?(number) = texts_stopped.include?(number)
 
+  # The list as it stands, held until this is saved: a STOP may have come since this agent was read.
+  def stops_now = self.class.lock.where(id:).pick(:texts_stopped) || texts_stopped
+
+  # What came to her number as she was given it (Agent::IncomingText#kept_on_spare).
+  def take_stops = with_lock { update!(texts_stopped: texts_stopped | PhoneNumberOrder.take_stops(phone_number)) }
+
   # True when it changes: one confirmation goes for each change, not for each word.
   def stop_texts(number) = with_lock { !texts_stopped?(number) && update!(texts_stopped: texts_stopped + [ number ]) }
   def start_texts(number) = with_lock { texts_stopped?(number) && update!(texts_stopped: texts_stopped - [ number ]) }
@@ -816,6 +868,9 @@ class Agent < ApplicationRecord
   # (:code), an answer to a text just from it (:reply), or her answer to a submission's text
   # (Submission#answers_text_from?). Anything else raises TextsNotAgreed and nothing goes.
   def text(to:, body:, tries: nil, because: nil, invocation: nil)
+    if carrier == DurableAssistants::Telnyx && !TelnyxNumber.registered?(phone_number)
+      raise DurableAssistants::Carrier::Error.new(TELNYX_UNREGISTERED, reason: :unregistered)
+    end
     raise TextsNotAgreed, "the cell didn't agree to texts" unless texts_agreed?(to) || allowed_without_agreement?(to, because)
     FirstTextConsent.check!(self, to, because:, invocation:)
     carrier.send_text(from: phone_number, to:, body:, account: voipms_account, **{ tries: }.compact).tap do
@@ -1062,6 +1117,9 @@ class Agent < ApplicationRecord
     return true if tool.always_with_recipients? && !tool.try(:asks_every_send?) && granted_every_recipient?(tool)
     return true if routine_unasked?(tool)
     return false if tool.even_approving_everything?
+    # In a self-serve workspace a Slack message goes unasked only by its owner's Always:
+    # not because she asked for it, nor by the install's policy.
+    return allows_always?(tool) if workspace.self_serve? && tool.try(:slack_message?)
     return true if approvals.allows?(tool)
     # A policy that approves everything runs it; under any other, no stored
     # Always does, whatever the tool says of always?.
@@ -1193,7 +1251,7 @@ class Agent < ApplicationRecord
     # its desktop for what only she can do there, and she would never think to ask for it, so it sends the link unasked.
     def screen_note
       computer&.watchable? && !tool_off?("screen_link") ? "\n\nWhen the person who owns you asks to see or watch your screen, send them the link from screen_link, not a screenshot. " \
-        "When you need them at your screen for a sign-in, a check or a step only they can do, text them one link from screen_link without being asked, then wait for them." : ""
+        "When you need them at your screen for a sign-in, a check or a step only they can do, #{texts_held? ? "give" : "text"} them one link from screen_link without being asked, then wait for them." : ""
     end
 
     # Its tool calls run at once (agent/runtime.mjs TOOL_EXECUTION), with or without a computer;
@@ -1222,6 +1280,18 @@ class Agent < ApplicationRecord
     def own_plan_note
       return "" unless workspace.self_serve? && thinking_credential
       "\n\nWhen your owner asks which plan you're on, or to change it, answer exactly: #{Agent::BasicPlan.current(self, curly: false)}"
+    end
+
+    def own_gateway_note
+      return "" unless AiGateway.own_gateway_only?(workspace)
+      "\n\nThis office uses its own AI gateway, so web search and phone calls are turned off. " \
+        "If asked for either, explain plainly that it is turned off because this office uses its own AI gateway."
+    end
+
+    # Which address is its owner's, so it never takes theirs for someone new's: only where new recipients are asked about.
+    def owner_address_note
+      return "" unless workspace.asks_new_recipients?
+      "\n\nYour owner’s email address, the one they signed up with, is #{workspace.owner.email}."
     end
 
     # pi's <available_skills> block (system-prompt.ts formatSkillsForPrompt),

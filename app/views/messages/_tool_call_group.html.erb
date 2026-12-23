@@ -1,6 +1,7 @@
-<%# Collapsed summary row for consecutive plain tool calls from one turn or codemode run. -%>
+<%# Collapsed summary row for consecutive plain tool calls from one turn or codemode run. All steps, but not marked
+    .work: one still running may turn into a card or a document in here, so the stylesheet hides the row by what it holds. -%>
 <%# locals: (group:, invocations: {}, results: {}, helpers: nil, seq: 0) -%>
-<%= render "ui/trace", title: group.title, status: (:running if group.running?), class: class_names("tool-call-group", work: group.work?) do %>
+<%= render "ui/trace", title: group.title, status: (:running if group.running?), class: "tool-call-group" do %>
   <% group.items.each do |item| %>
     <% case item.kind %>
     <% when :invocation %>

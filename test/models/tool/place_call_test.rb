@@ -64,6 +64,29 @@ class Tool::PlaceCallTest < ActiveSupport::TestCase
     assert_not_requested trigger
   end
 
+  test "an office, owner, assistant, or taken-over owner personal office with a saved gateway cannot place OpenAI voice calls even with gateway_only false" do
+    trigger = stub_request(:post, TRIGGER).to_return(status: 202)
+    [ @agent.workspace, @agent.workspace.owner, @agent ].each_with_index do |owner, index|
+      cred = owner.credentials.create!(kind: "gateway", name: "Gateway",
+        secret: { "key" => "gw-made-up-key-1234", "base_url" => "https://gateway.example.test" })
+      assert_not @agent.workspace.reload.gateway_only?
+      assert_not_includes tool_names(@agent.reload), "place_call", owner.class.name
+      assert placed_call(NUMBER, call_id: "gw-#{index}")[:isError], owner.class.name
+      cred.destroy!
+    end
+
+    shared = Workspace.make(name: "Client Desk", owner: @maya)
+    shared.update!(approval_policy: "everything")
+    @agent.update!(workspace: shared, taken_at: Time.current)
+    @conversation.reload
+    @maya.personal_workspace.credentials.create!(kind: "gateway", name: "Gateway",
+      secret: { "key" => "gw-made-up-key-1234", "base_url" => "https://gateway.example.test" })
+    assert_not shared.gateway_only?
+    assert_not_includes tool_names(@agent.reload), "place_call"
+    assert placed_call(NUMBER, call_id: "gw-taken")[:isError]
+    assert_not_requested trigger
+  end
+
   # Self-serve calling, outbound only: where the install has voice set up
   # (VOICE__ENABLED, the trigger and its token's file), a self-serve agent with a voip.ms number of its own has it,
   # as any agent does, and calls from that number alone.

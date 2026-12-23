@@ -10,6 +10,7 @@ import ThinkingLevelsController from "settings/thinking_levels_controller"
 import SearchListController from "settings/search_list_controller"
 import SkillFolderController from "settings/skill_folder_controller"
 import HandleController from "settings/handle_controller"
+import OfferController from "settings/offer_controller"
 import CredentialKindController from "settings/credential_kind_controller"
 import ReportingPickerController from "settings/reporting_picker_controller"
 
@@ -20,5 +21,6 @@ application.register("thinking-levels", ThinkingLevelsController)
 application.register("search-list", SearchListController)
 application.register("skill-folder", SkillFolderController)
 application.register("handle", HandleController)
+application.register("offer", OfferController)
 application.register("credential-kind", CredentialKindController)
 application.register("reporting-picker", ReportingPickerController)

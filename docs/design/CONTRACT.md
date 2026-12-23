@@ -52,10 +52,11 @@ browser ──CSRF──▶ Rails web ──SIDECAR_TOKEN──▶ sidecar      
 | `POST /v1/conversations/:id/connectors/:name/rpc` | `{computer, entry: {command, args, env, cwd}, message}` | `200 {message}`: the server's JSON-RPC reply | no; MCP has no idempotency key |
 
 `GET /v1/models` answers `200 {models: [{id, name, thinkingLevels, images,
-contextWindow, compactAt}], signedIn: [provider]}`: every model the sidecar can run now (pi-ai's catalogue for
+contextWindow, compactAt, ownClaudeCompactAt}], signedIn: [provider]}`: every model the sidecar can run now (pi-ai's catalogue for
 each provider it holds a credential for), with pi-ai's facts about it, and
 `compactAt`, the context size in tokens at which the sidecar summarizes a
-conversation on it (null when it does not). Rails
+conversation on it (null when it does not), and `ownClaudeCompactAt`, the same on
+a customer's own Claude plan, key or gateway (`ownClaude` below). Rails
 offers the models on its own allow-list that appear here, each with its own
 `thinkingLevels`, and caches the answer for ten minutes; without an answer it
 offers its whole list with every level. `signedIn` names the subscriptions
@@ -112,7 +113,8 @@ sign-in; a run on one without a key stops with `credential_missing`.
 summarized and the model works from the summary and the recent messages. It
 appears as an entry with role `summary`; the messages it replaced stay in
 `entries`. The sidecar summarizes on its own at 180,000 tokens
-(`min(180000, contextWindow − 16384)`), starting in the background 32,768 tokens earlier.
+(`min(180000, contextWindow − 16384)`; Claude
+where its window holds it, at 458,752, but not Haiku on the API key or a customer's own Claude), starting in the background 32,768 tokens earlier.
 `compactions` asks for one now (`/compact`): `instructions`, at most 4,096
 characters (`422 invalid_instructions` otherwise), say what it should keep.
 The conversation goes on while it is made; it is placed when the conversation
@@ -234,6 +236,11 @@ definition without the key has none.
 Claude calls go to first (docs/agent.md, "Claude routes"); a name the sidecar
 has not got leaves the install's order. Not a name at all is `422
 invalid_claude_route`.
+
+`ownClaude: true`, sent only when it holds, says the agent's Claude calls, or a
+helper's, may run on a customer's own plan, key or gateway: its
+conversations summarize at `ownClaudeCompactAt`. Any other value is `422
+invalid_definition`.
 
 **A computer per conversation.** Each conversation gets its own
 computer, made the first time it is used; the definition's `computer` is the

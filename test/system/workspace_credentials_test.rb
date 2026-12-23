@@ -4,14 +4,23 @@ require_relative "../test_helpers/agent_test_helper"
 # A workspace's Models page (Workspaces::CredentialsController) in a browser:
 # its owner saves a key and sees it saved, shown only by its end, and a member
 # who doesn't own the workspace finds no such page. The key is made up, and
-# saving it calls no provider.
+# the gateway a key is saved to is a stub, at a public address, that answers an
+# empty message as one does (Credential#gateway_refusal).
 class WorkspaceCredentialsTest < ApplicationSystemTestCase
   include AgentTestHelper
 
   KEY = "sk-ant-test-made-up-for-tests-0000".freeze
 
-  setup { install_sidecar_settings }
+  setup do
+    install_sidecar_settings
+    @previous_resolver = McpServer::Address.resolver
+    McpServer::Address.resolver = ->(_host) { [ "93.184.216.34" ] }
+    stub_request(:get, "https://gateway.example.test/v1/models").to_return(status: 404)
+    stub_request(:post, "https://gateway.example.test/v1/messages")
+      .to_return(status: 200, headers: { "Content-Type" => "application/json" }, body: { id: "msg_1", type: "message", model: "bedrock/claude-opus-5-6", content: [ { type: "text", text: "ok" } ] }.to_json)
+  end
   teardown do
+    McpServer::Address.resolver = @previous_resolver
     remove_sidecar_settings
     OmniAuth.config.mock_auth[:ajent] = nil
   end

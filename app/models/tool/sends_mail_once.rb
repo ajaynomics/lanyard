@@ -28,6 +28,8 @@ module Tool::SendsMailOnce
   MAY_HAVE_GONE = [ Net::ReadTimeout, Net::WriteTimeout, EOFError, Errno::ECONNRESET, Errno::EPIPE,
     Errno::ETIMEDOUT, OpenSSL::SSL::SSLError ].freeze
 
+  NOT_REACHED = "The mail server couldn't be reached or didn't let us in, so nothing was sent. Tell your person it was not sent."
+
   # The server may have taken the message: it went quiet, or dropped the
   # connection, after the message was on its way.
   class Unanswered < StandardError; end

@@ -38,16 +38,17 @@ class Agent::Onboarding
     return false unless which && at >= start + [ FIRST, SECOND ][which] && DAYTIME.cover?(at.in_time_zone(@agent.time_zone).hour)
     # Her channel: a confirmed cell that agreed to texts, else her email. A cell that texted STOP gets nothing, not mail instead.
     cell = owner.approval_phone&.then { it.number if it.textable? }
-    return false if cell ? !@agent.texts? || @agent.texts_stopped?(cell) : owner.email.blank? || !ApplicationMailer.delivers?
+    return false if cell ? !@agent.texts_out? || @agent.texts_stopped?(cell) : owner.email.blank? || !ApplicationMailer.delivers?
     return false unless User.where(id: owner.id, onboarding_nudged_at: nudged).update_all(onboarding_nudged_at: at) == 1 # tenancy-ok: her own row, reached through her agent's workspace
 
-    steps, link = self.class.joined(asks.values), link_for(asks.keys.first)
+    steps, link = self.class.joined(asks.values), setup_link
     if cell
       # Whole as one SMS while it fits, or one MMS on the same number (Voipms.send_text), so a link is never cut.
       @agent.text(to: cell, body: format(NUDGES[which], steps:, link:))
     else
       email = NUDGE_EMAILS[which]
-      WorkspaceMailer.onboarding_nudge(@agent.workspace, subject: email[:subject], body: format(email[:body], steps:, link:)).deliver_later
+      WorkspaceMailer.onboarding_nudge(@agent.workspace, subject: email[:subject], body: format(email[:body], steps:, link:),
+        expires_at: Agent::GmailConnect::LASTS.from_now).deliver_later
     end
     true
   rescue DurableAssistants::Carrier::Error, DurableAssistants::Carrier::Unconfirmed => error
@@ -60,17 +61,16 @@ class Agent::Onboarding
   private
     def owner = @agent.workspace.owner
 
-    # Her steps still to do, as she would do them.
-    def asks = ASKS.slice(*missing)
-
-    # Where she does `step`: her phone's code on /setup, signed in; Google by her link to connect Gmail with no sign-in,
-    # the short one that texts whole, lasting as the welcome email's does (Agent::GmailConnect), else the app itself
-    # where no such link can be made.
-    def link_for(step)
-      app = DurableAssistants.config(:app, :url).to_s
-      return URI.join(app, Rails.application.routes.url_helpers.setup_path).to_s if step == :phone
-      Agent::GmailConnect.link_for(@agent, Agent::GmailConnect::NAME, lasts: Agent::GmailConnect::LASTS) || app
+    # Her steps still to do, as she would do them. Skip confirming a phone while
+    # her assistant's Telnyx number isn't registered for outbound texts yet.
+    def asks
+      steps = @agent.phone_number.present? && !@agent.texts_out? ? missing - [ :phone ] : missing
+      ASKS.slice(*steps)
     end
+
+    # Where she does each step: /setup, which signs her in first. Not Google's own start, which refuses an account at
+    # any address but hers.
+    def setup_link = URI.join(DurableAssistants.config(:app, :url).to_s, Rails.application.routes.url_helpers.setup_path).to_s
 
     def done?(step)
       case step

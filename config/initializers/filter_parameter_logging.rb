@@ -15,6 +15,8 @@ Rails.application.config.filter_parameters += [
   # A text's words, sender and number in voip.ms's callback (TextWebhooksController).
   # Whole names: a partial "to" would filter all of a connector's parameters.
   /\A(?:message|from|to)\z/,
+  # Telnyx TeXML signed S3 recording URLs are publicly open links; never log them.
+  /\Arecording_?url\z/i,
   # A sign-in typed into a form for the vault (SignInLink, Tool::AskForSignIn):
   # its username, account, security answers and files are as private as its password.
   "sign_in.username", "sign_in.account", "sign_in.answers", "sign_in.files",

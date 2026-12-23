@@ -151,6 +151,13 @@ class Workspace < ApplicationRecord
   # a starter told of New agent is one whose person may make another.
   def agent_limit_for(user) = (DurableAssistants.config(:app, :self_serve_agent_limit) if self_serve? && !user&.admin?)
 
+  # Whether the first send to anyone new waits for a person here, whoever asked (Workspace::NewRecipients): in a
+  # self-serve workspace whose owner signed up at or after the install's APP__NEW_RECIPIENTS_ASK_SINCE. Nobody from before.
+  def asks_new_recipients?
+    since = DurableAssistants.config(:app, :new_recipients_ask_since)
+    self_serve? && since.present? && owner.present? && owner.created_at >= Time.iso8601(since)
+  end
+
   # Whether a contact is a member's own address or number (Workspace::Membership#contacts).
   def member_contact?(contact) = contact.present? && memberships.includes(:user).any? { it.contacts.include?(contact) }
 

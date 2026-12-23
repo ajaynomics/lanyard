@@ -9,6 +9,6 @@ class HomeController < ApplicationController
     @waiting = waits.map { it.conversation.agent_id }.tally
     # Signed up and her cell not yet confirmed: one step left, the code on /setup, or held until her number lands.
     # Once something waits on them in a self-serve workspace, that comes first and the step makes way.
-    @code_phone = Current.user.approval_phone&.then { it unless it.confirmed? } if waits.none? { it.conversation.agent.workspace.self_serve? }
+    @code_phone = Current.user.approval_phone&.then { it if it.needs_code_step? } if waits.none? { it.conversation.agent.workspace.self_serve? }
   end
 end

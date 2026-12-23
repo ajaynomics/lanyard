@@ -40,6 +40,22 @@ class OpenSignUpTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "someone new signs up with a boxd computer when self_serve_boxd and starter_computer are boxd" do
+    with_setting(:pi_durable, :computers, %w[ sprites boxd ]) do
+      with_setting(:pi_durable, :self_serve_boxd, true) do
+        with_setting(:app, :starter_computer, "boxd") do
+          sign_in_via_ajent(subject: "sub-boxd", email: "boxd.person@example.net", name: "Boxd Person", ordinary: false)
+
+          agent = User.find_by!(oidc_sub: "sub-boxd").starter # tenancy-ok: test reads the person it signed in
+          assert agent.workspace.self_serve?
+          assert agent.computer.boxd?
+          assert agent.computer.on?
+          assert_equal({ provider: "boxd", name: agent.computer.name, idleStop: true, notesFile: true }, agent.conversation.definition[:computer])
+        end
+      end
+    end
+  end
+
   test "someone the install already knows keeps an ordinary workspace, where the same connector is added" do
     sign_in_via_ajent(subject: "sub-known", email: "known.person@example.net", name: "Known Person")
 

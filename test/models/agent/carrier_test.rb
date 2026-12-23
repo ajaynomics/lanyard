@@ -17,7 +17,7 @@ class Agent::CarrierTest < ActiveSupport::TestCase
     @previous_telnyx = Rails.application.config.x.telnyx.dup
     Rails.application.config.x.telnyx.merge!(api_key: "SyntheticTelnyxKeyForTests", pool: [ "+1#{TELNYX_NUMBER}" ])
     @agent = create_user(name: "Robin").agents.sole
-    TelnyxNumber.create!(number: TELNYX_NUMBER, messaging_profile_id: "profile-#{TELNYX_NUMBER}") # given by telnyx:profiles before any agent has it
+    TelnyxNumber.create!(number: TELNYX_NUMBER, messaging_profile_id: "profile-#{TELNYX_NUMBER}", registered_at: Time.current)
     texted_before(@agent, "4165550199") # it texted her first, so hers needs no consent (Agent::FirstTextConsent)
     @forms = stub_voipms
     @voipms_send = DurableAssistants::Voipms.method(:send_text)
@@ -62,5 +62,15 @@ class Agent::CarrierTest < ActiveSupport::TestCase
   test "a test can't reach Telnyx: an unstubbed text from a Telnyx number is refused before it leaves" do
     @agent.update!(phone_number: TELNYX_NUMBER)
     assert_raises(WebMock::NetConnectNotAllowedError) { @agent.text(to: "4165550199", body: "Hi") }
+  end
+
+  test "an agent on an unregistered Telnyx number refuses outbound texts before any HTTP call" do
+    TelnyxNumber.find_by!(number: TELNYX_NUMBER).update!(registered_at: nil)
+    @agent.update!(phone_number: TELNYX_NUMBER)
+    assert @agent.texts?
+    assert_not @agent.texts_out?
+    error = assert_raises(DurableAssistants::Carrier::Error) { @agent.text(to: "4165550199", body: "Hi") }
+    assert_equal :unregistered, error.reason
+    assert_not_requested :any, /api\.telnyx\.com/
   end
 end

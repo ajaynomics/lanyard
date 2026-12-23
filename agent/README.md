@@ -270,7 +270,11 @@ Models seam, so the run stops without an answer. The conversation reports
 - **Compaction.** Durable's automatic compaction is on: block to summarise
   at `min(180000, contextWindow - 16384)` tokens, start in the background
   32768 tokens earlier, keep about 20000 recent tokens verbatim. The 180,000
-  (`COMPACT_AT_TOKENS`, chosen for cost: `docs/agent.md`, "Summaries"; the `compactAtTokens` option
+  (`COMPACT_AT_TOKENS`, chosen for cost: `docs/agent.md`, "Summaries";
+  every `anthropic/` or `anthropic-api/`
+  Claude model with a larger window but Haiku on the key defaults to
+  `458752` = `448 * 1024` via `compactAtTokens`; a definition's `ownClaude` keeps Claude at 180,000, and
+  `anthropic/claude-opus-5-6` at 300,000; the `compactAtTokens` option
   overrides all routes) becomes a per-model
   `reserveTokens` override for every route with a larger window, computed at
   boot; `GET /v1/models` reports each model's `compactAt`. The `compaction` option

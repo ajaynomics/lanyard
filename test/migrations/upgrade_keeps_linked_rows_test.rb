@@ -7,8 +7,8 @@ require "tmpdir"
 # runs on a database with a row in every table and every link set (test/test_helpers/filled_upgrade.rb). Kept for every
 # release: not one of the tests AGENTS.md has us delete once a migration has shipped.
 class UpgradeKeepsLinkedRowsTest < ActiveSupport::TestCase
-  # The last migration of the last published release, Lanyard 0.4.0. Each release moves it on: this line alone.
-  RELEASED = 20261210060000
+  # The last migration of the last published release, Lanyard 0.6.0. Each release moves it on: this line alone.
+  RELEASED = 20261220230000
   # A pet's id and its owner's.
   PETS = [ [ 1, 1 ], [ 2, 2 ] ].freeze
   self.use_transactional_tests = false

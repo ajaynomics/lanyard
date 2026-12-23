@@ -19,7 +19,6 @@ class Agent::OnboardingNudgeTest < ActiveSupport::TestCase
     @owner = create_user(name: "Robin")
     @agent = @owner.agents.sole
     @agent.update_columns(phone_number: "6475550123", time_zone: ZONE)
-    # Self-serve, so her Google link is the welcome email's, opened with no sign-in (Agent::GmailConnect.link).
     @agent.workspace.update_columns(self_serve: true)
     ApprovalPhone.create!(user: @owner, agent: @agent, number: CELL, confirmed_at: Time.current, texts_agreed_at: Time.current)
   end
@@ -33,11 +32,9 @@ class Agent::OnboardingNudgeTest < ActiveSupport::TestCase
     at(71.hours) { assert_not nudge!, "not before three days" }
     at(72.hours) { assert nudge! }
     [ 73.hours, 96.hours, 30.days ].each { |later| at(later) { assert_not nudge!, "never a third" } }
-    link = texts_to_cell.first[%r{https?://\S+/connect/google/\S+}]
-    assert link, "her link to connect Google: #{texts_to_cell.first}"
-    # The second, past one SMS, goes whole as one MMS; the link stays whole.
+    link = URI.join(DurableAssistants.config(:app, :url).to_s, "/setup").to_s
     assert_equal [ "I'm ready to start work for you. I just need you to connect your Google account: #{link}",
-                   "Still ready when you are. To get me going, connect your Google account: #{texts_to_cell.last[%r{https?://\S+}]} I won't text about this again." ],
+                   "Still ready when you are. To get me going, connect your Google account: #{link} I won't text about this again." ],
       texts_to_cell
   end
 

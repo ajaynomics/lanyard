@@ -69,8 +69,8 @@ class AnswerDeliveryJobTest < ActiveJob::TestCase
     assert_empty queued_mail
   end
 
-  test "a needs-you notice that times out the same way is still tried again" do
-    FlakyServer.problem = Net::ReadTimeout
+  test "a needs-you notice whose server never opened is tried again too" do
+    FlakyServer.problem = Net::OpenTimeout
     card = @conversation.invocations.create!(task_id: "7", call_id: "notice", tool_name: "send_email", arguments: {}, digest: "d")
     AgentMailer.needs_you(card, to: MAIL).deliver_later
 

@@ -367,28 +367,41 @@ key Telnyx signs events with (Keys & Credentials, Public Key), and
 Each pool number gets a messaging profile of its own, so a STOP to one number
 blocks that number alone, not every number on a shared profile. Run
 `bin/rails telnyx:profiles` (a dry run; `CONFIRM=yes` makes them) when a
-number joins the pool, before an agent texts from it. For each number without
-one it makes a profile (`Telnyx.give_profile`): AI opt-out detection off, so
-only the filed words block; its webhook at `https://APP/telnyx/texts`; the
-stop and start replies for Canada and the US
-(`Agent::IncomingText::TELNYX_RULES`), and no HELP rule, so HELP stays the
-app's. It moves the number onto it, checks the number is still on
-`TELNYX__CAMPAIGN_ID`, and puts it back if not. The profile is kept on a
-`TelnyxNumber` row, with the number, not the agent: whoever takes the number
-next keeps its opt-outs. A number Telnyx refused is said, the rest are still
-tried, and the run then fails, naming it; a profile already made for it is
-named, to delete before a rerun.
+number joins the pool. For each number without one it makes a profile
+(`Telnyx.give_profile`): AI opt-out detection off, so only the filed words
+block; its webhook at `https://APP/telnyx/texts`; the stop and start
+replies for Canada and the US (`Agent::IncomingText::TELNYX_RULES`), and no
+HELP rule, so HELP stays the app's. It moves the number onto that profile and
+keeps it on a `TelnyxNumber` row (`registered_at: nil`), so an agent can take
+the number immediately without waiting for 10DLC campaign approval. Once
+carriers approve `TELNYX__CAMPAIGN_ID`, run `bin/rails telnyx:register`
+(`CONFIRM=yes`) to attach each profiled number (`Telnyx.register_on_campaign`)
+and stamp `registered_at`: outbound texts and confirmation codes then turn on
+automatically with no deploy. Before `registered_at` is stamped, `Agent#text`
+refuses every outbound text from that number before any HTTP call, new sign-ups
+skip the confirmation-code step on `/setup` and omit `"I've texted you a code"`
+from the welcome email, and people can confirm their cell later in Settings.
 
 An agent whose number is in `TELNYX__POOL` sends every text through Telnyx
 (`Agent#carrier`); any other number stays on voip.ms. A new self-serve agent
 takes an unused Telnyx number before one from `VOIPMS__POOL`; with
-`TELNYX__POOL` blank it takes voip.ms's, as before. Only a Telnyx number with
-its `TelnyxNumber` row is given to an agent, at sign-up, at the card, by hand
-or on a team's Channels page (`Agent.number_ready?`): one still on the shared
-profile has no webhook, so its texts, a STOP among them, would reach no one. A Telnyx number given by hand gets no voip.ms routing or
-callback. Ordering still buys only voip.ms numbers. Telnyx's id for each text
-is kept, and a send whose answer was lost is looked up by that id; one Telnyx
-gave no id for can't be looked up, so a person says whether it went.
+`TELNYX__POOL` blank it takes voip.ms's, as before. While the carriers haven't
+approved the numbers, `TELNYX__TEXTS_OFF=true` tells each agent on one that it
+can't text yet and doesn't offer it `send_text` (`Agent#texts_held?`); blank, or
+on voip.ms, nothing changes. Setting `TELNYX__ONLY=true`
+stops new self-serve agents from ever falling back to `VOIPMS__POOL`, database
+`PhoneNumberOrder` spares, or voip.ms ordering, while existing voip.ms agents
+keep working unchanged. Only a Telnyx number with its `TelnyxNumber` row is
+given to an agent, at sign-up, at the card, by hand or on a team's Channels
+page (`Agent.number_ready?`): one still on the shared profile has no webhook,
+so its texts, a STOP among them, would reach no one. A Telnyx number given by
+hand gets no voip.ms routing or callback. Ordering still buys only voip.ms
+numbers. Telnyx's id for each text is kept, and a send whose answer was lost is
+looked up by that id; one Telnyx gave no id for can't be looked up, so a person
+says whether it went. Signed `message.finalized` delivery-failure webhooks
+(`delivery_failed`, `sending_failed`) mark the matching `Dispatch` `not_sent`
+and notify the assistant once (`TelnyxDeliveryReportJob`), and stamp
+`code_send_failed_at` on a matching pending `ApprovalPhone`.
 
 Only an event Telnyx's key signed within five minutes is read; anything else
 gets 401. That signature stands for voip.ms's read back: a text to an agent's
@@ -461,7 +474,8 @@ Use only numbers set aside for self-serve, with no previous tenant's SMS or
 voicemail forwarding. Assignment only saves the number in the app; it does not
 buy numbers, configure forwarding or enable voice. Clearing or deleting an
 agent's number makes it available for reuse, so remove a number from the pool
-before clearing or deleting it if it should not go to another agent.
+before clearing or deleting it if it should not go to another agent. A number another agent has by
+then stays with that agent, and is never offered to anyone else.
 
 ## What the app allows
 
@@ -527,8 +541,12 @@ before clearing or deleting it if it should not go to another agent.
   and reaches no thread. EXPORT or EXPORTER from the owner's confirmed cell
   starts her export ([export](export.md)). The numbers are
   kept on the agent (`agents.texts_stopped`). voip.ms keeps no opt-out list
-  on a plain number, so there this is the only one. A code the person asks for on
-  the web still goes.
+  on a plain number, so there this is the only one. The list belongs to the
+  number: when it leaves an agent, or gets a STOP while no agent has it, its row
+  in `phone_number_orders` keeps the list, and whichever agent has the number next
+  takes it, given or typed in. A number never ordered here gets a row for that
+  alone, `released`: it is offered to no one, never ordered, and no part of
+  `VOIPMS__ORDER_CAP`. A code the person asks for on the web still goes.
 
 ## Cards by text
 

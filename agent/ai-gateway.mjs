@@ -32,19 +32,29 @@ export function gatewaySettings(url, key) {
   const given = [url, key].map(value => typeof value === 'string' && value.trim() !== '');
   if (!given[0] && !given[1]) return null;
   if (!given[0] || !given[1] || !validUrl(url) || !/^[\x21-\x7e]{8,512}$/.test(key)) throw new Error('gateway_settings_incomplete');
-  return { baseUrl: url.trim().replace(/\/+$/, '').replace(/\/v1$/, ''), key };
+  return { baseUrl: url.trim().replace(/\/+$/, '').replace(/\/v1(?:\/messages)?$/, ''), key };
 }
 
 // The key goes only over https; plain http only to this machine or a
 // single-label name (a container beside it on the same Docker network).
 function validUrl(value) {
   try {
-    const url = new URL(value.trim());
+    const raw = value.trim();
+    if (raw.includes('\\')) return false;
+    const url = new URL(raw);
     const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/i.test(url.hostname);
-    return (url.protocol === 'https:' || (url.protocol === 'http:' && local)) && !url.username && !url.password && !url.search && !url.hash;
+    return (url.protocol === 'https:' || (url.protocol === 'http:' && local)) && !url.username && !url.password && !url.search && !url.hash && validPath(raw);
   } catch {
     return false;
   }
+}
+
+function validPath(raw) {
+  const match = raw.match(/^[a-z]+:\/\/[^/?#]*([^?#]*)/i);
+  const path = match ? match[1] : '';
+  if (path === '' || path === '/') return true;
+  if (path.length > 256 || path.includes('//')) return false;
+  return path.replace(/^\/|\/$/g, '').split('/').every(segment => /^[A-Za-z0-9._~-]+$/.test(segment) && segment !== '.' && segment !== '..');
 }
 
 // A workspace's own gateway may name any host (Rails' Credential checks the

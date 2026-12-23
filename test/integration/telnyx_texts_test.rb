@@ -46,6 +46,16 @@ class TelnyxTextsTest < ActionDispatch::IntegrationTest
     assert_not_requested :any, /voip\.ms|telnyx\.com/ # and nothing is sent
   end
 
+  test "while the install's Telnyx numbers can't text, a text to her says she can't text back, not how to" do
+    Rails.application.config.x.telnyx.merge!(api_key: "SyntheticTelnyxKeyForTests", pool: [ "8025550162" ], texts_off: true)
+    perform_enqueued_jobs { post_event(event("Running ten minutes late")) }
+
+    words = @submissions.sole["content"]
+    assert_includes words, "You can't text 4165550123 back yet, so answer another way if you can; ending your turn does not answer."
+    assert_no_match(/send_text|texted back/, words)
+    assert_not_requested :any, /voip\.ms|telnyx\.com/
+  end
+
   # Telnyx's retry of one event keeps its id (above); a text handed over twice under two ids is one text too.
   test "one text Telnyx hands over twice under two ids, a second apart, reaches the thread once" do
     perform_enqueued_jobs { post_event(event("Running ten minutes late", id: "in-1")) }
@@ -159,6 +169,49 @@ class TelnyxTextsTest < ActionDispatch::IntegrationTest
   test "a text with no id is dropped, so it can't clash with another" do
     assert_no_enqueued_jobs { post_event(event("Hi", id: nil)) }
     assert_response :ok
+  end
+
+  test "message.finalized delivery_failed marks the matching dispatch not_sent and notifies the assistant once" do
+    invocation = @agent.conversation.invocations.create!(task_id: "t1", call_id: "c-dlr", tool_name: "send_text",
+      arguments: { "to" => "4165550199", "body" => "Hello" }, digest: "d")
+    dispatch = Dispatch.record(invocation, tool_name: "send_text", sender: @agent.phone_number,
+      fingerprint: Dispatch.fingerprint("send_text", @agent.phone_number, "4165550199", "Hello"), provider_id: "out-dlr-1")
+    dispatch.confirm("out-dlr-1")
+
+    dlr = { data: { event_type: "message.finalized", payload: { id: "out-dlr-1",
+      from: { phone_number: "+18025550162" }, to: [ { phone_number: "+14165550199", status: "delivery_failed" } ],
+      errors: [ { code: "40001", title: "Carrier blocked" } ] } } }
+
+    2.times { perform_enqueued_jobs(only: [ TelnyxDeliveryReportJob, DispatchReportJob ]) { post_event(dlr) } }
+
+    assert_response :ok
+    assert dispatch.reload.not_sent?
+    assert_equal 1, @submissions.size, "duplicate DLR notifies the assistant only once"
+    assert_includes @submissions.sole["content"], "was not delivered by Telnyx (delivery_failed; 40001)"
+  end
+
+  test "message.finalized delivery_failed stamps code_send_failed_at on the matching pending confirmation phone" do
+    phone = ApprovalPhone.create!(user: @agent.user, agent: @agent, number: "6045550199", code: "123456",
+      code_sent_at: Time.current, code_message_id: "out-code-1", attempts: 0)
+    dlr = { data: { event_type: "message.finalized", payload: { id: "out-code-1",
+      from: { phone_number: "+18025550162" }, to: [ { phone_number: "+16045550199", status: "sending_failed" } ],
+      errors: [ { code: "40300" } ] } } }
+
+    perform_enqueued_jobs(only: TelnyxDeliveryReportJob) { post_event(dlr) }
+
+    assert_response :ok
+    assert phone.reload.code_send_failed_at.present?
+  end
+
+  test "message.finalized delivered leaves dispatch sent and pending phone unfailed" do
+    phone = ApprovalPhone.create!(user: @agent.user, agent: @agent, number: "6045550199", code: "123456",
+      code_sent_at: Time.current, code_message_id: "out-code-ok", attempts: 0)
+    dlr = { data: { event_type: "message.finalized", payload: { id: "out-code-ok",
+      from: { phone_number: "+18025550162" }, to: [ { phone_number: "+16045550199", status: "delivered" } ] } } }
+
+    assert_no_enqueued_jobs { post_event(dlr) }
+    assert_response :ok
+    assert_nil phone.reload.code_send_failed_at
   end
 
   private

@@ -13,14 +13,14 @@ class ApprovalPhoneCodeJob < ApplicationJob
   end
 
   def perform(approval_phone)
-    return if approval_phone.confirmed? || approval_phone.code.blank? || !approval_phone.agent.texts?
+    return if approval_phone.confirmed? || approval_phone.code.blank? || !approval_phone.agent.texts_out?
 
-    approval_phone.agent.text(to: approval_phone.number, body: approval_phone.code_text, because: :code)
-    approval_phone.update!(code_send_failed_at: nil)
+    message_id = approval_phone.agent.text(to: approval_phone.number, body: approval_phone.code_text, because: :code)
+    approval_phone.update!(code_send_failed_at: nil, code_message_id: message_id.to_s.presence)
     approval_phone.agent.conversation&.record_sent_text(approval_phone.code_text_masked, to: approval_phone.number,
       request_id: "approval-code:#{approval_phone.id}:#{job_id}")
   rescue DurableAssistants::Carrier::Error => error
-    raise unless error.exhausted?
+    raise unless error.exhausted? || error.reason == :unregistered
     not_sent(approval_phone, error)
   rescue DurableAssistants::Carrier::Unconfirmed => error
     Rails.error.report(error, handled: true)

@@ -1,6 +1,7 @@
 require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/caldav_test_helper"
+require_relative "../test_helpers/fake_mail_server"
 require_relative "../test_helpers/passbolt_test_helper"
 
 # A due alarm on an event or a task in a list the agent's own account owns
@@ -103,18 +104,76 @@ class AlarmMailerJobTest < ActiveJob::TestCase
     assert_equal [ "Reminder: Call the plumber" ], mails.map(&:subject)
   end
 
-  test "after a restart across the due time, what it missed in the last day comes in one message" do
+  test "after a restart across the due time, what it missed in the last seven days comes in one message" do
     caldav_put("tasks", "plumber", task_ics(summary: "Call the plumber"))
     caldav_put("tasks", "bins", task_ics(summary: "Put the bins out", due: "20261119T200000Z"))
-    caldav_put("tasks", "stale", task_ics(summary: "Two days ago", due: "20261117T193000Z"))
-    @agent.update!(alarms_read_until: ALARM - 3.days)
+    caldav_put("tasks", "stale", task_ics(summary: "Eight days ago", due: "20261111T193000Z"))
+    caldav_put("tasks", "rent", task_ics(summary: "Pay the rent", due: "20261113T193000Z"))
+    @agent.update!(alarms_read_until: ALARM - 9.days)
 
     travel_to(ALARM + 2.hours) { sweep }
 
     mail = mails.sole
-    assert_equal "2 missed reminders", mail.subject
-    assert_match(/Call the plumber.*Put the bins out/m, mail.body.to_s)
-    assert_no_match "Two days ago", mail.body.to_s
+    assert_equal "3 missed reminders", mail.subject
+    assert_match(/Pay the rent.*Call the plumber.*Put the bins out/m, mail.body.to_s)
+    assert_no_match "Eight days ago", mail.body.to_s
+  end
+
+  # It may be days late: the job may be done, or the person told, so she looks before she acts.
+  test "each missed reminder says when it was due and to check before acting; one on time says neither" do
+    caldav_put("tasks", "rent", task_ics(summary: "Pay the rent", due: "20261114T193000Z"))
+    caldav_put("tasks", "bins", task_ics(summary: "Put the bins out", due: "20261117T193000Z"))
+    caldav_put("tasks", "plumber", task_ics(summary: "Call the plumber"))
+    @agent.update!(alarms_read_until: ALARM - 6.days)
+
+    travel_to(ALARM + 30.seconds) { sweep }
+
+    late, due = mails.partition { it.subject == "2 missed reminders" }.map { it.sole.body.to_s }
+    [ [ "Pay the rent", "2026-11-14 14:15 EST" ], [ "Put the bins out", "2026-11-17 14:15 EST" ] ].zip(late.split("---")).each do |(title, at), part|
+      assert_match "This reminder is late: it was due #{at}", part
+      assert_match "It may already have been handled, so check before doing the work or messaging anyone.", part
+      assert_match title, part
+    end
+    assert_match "Call the plumber", due
+    assert_no_match(/late|already have been handled/, due)
+  end
+
+  # A daily reminder missed for five days is one thing to do, not five.
+  test "of a repeating alarm's missed times only the newest is mailed, each alarm on an item apart" do
+    caldav_put("tasks", "pills", task_ics(summary: "Take the pills", due: "20261110T193000Z", extra: "RRULE:FREQ=DAILY"))
+    caldav_put("calendar", "review", event_ics(summary: "Review", start: ":20261110T170000Z", finish: ":20261110T180000Z", extra: "RRULE:FREQ=DAILY",
+      trigger: "TRIGGER:-PT15M\nEND:VALARM\nBEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:Hour before\nTRIGGER:-PT1H"))
+    @agent.update!(alarms_read_until: ALARM - 5.days)
+
+    travel_to(ALARM + 3.hours) { sweep }
+
+    mail = mails.sole
+    assert_equal "3 missed reminders", mail.subject
+    assert_equal [ "2026-11-19 11:00 EST", "2026-11-19 11:45 EST", "2026-11-19 14:15 EST" ], mail.body.to_s.scan(/it was due (.+? EST)/).flatten
+  end
+
+  test "a repeating alarm due now is mailed alone, without the times it missed before" do
+    caldav_put("tasks", "pills", task_ics(summary: "Take the pills", due: "20261110T193000Z", extra: "RRULE:FREQ=DAILY"))
+    @agent.update!(alarms_read_until: ALARM - 5.days + 1.minute)
+
+    travel_to(ALARM + 30.seconds) { sweep }
+    travel_to(ALARM + 90.seconds) { sweep }
+
+    assert_equal [ "Reminder: Take the pills" ], mails.map(&:subject)
+  end
+
+  # A block of days: every alarm due in it, not the last day's alone.
+  test "a mail server that refuses for two days loses no alarm due meanwhile, and mails each once when it takes mail again" do
+    caldav_put("tasks", "first", task_ics(summary: "First hour"))
+    caldav_put("tasks", "last", task_ics(summary: "Second day", due: "20261121T180000Z"))
+    @agent.update!(alarms_read_until: ALARM - 1.minute)
+
+    [ 0, 1, 23, 25, 47 ].each { |hours| travel_to(ALARM + hours.hours + 30.seconds) { with_smtp_down { sweep } } }
+    assert_empty mails
+    travel_to(ALARM + 48.hours) { sweep }
+    travel_to(ALARM + 48.hours + 1.minute) { sweep }
+
+    assert_match(/First hour.*Second day/m, mails.sole.body.to_s)
   end
 
   test "a send that fails is mailed by the next read, and the next run sends nothing more" do
@@ -415,6 +474,105 @@ class AlarmMailerJobTest < ActiveJob::TestCase
     assert_raises(ActiveRecord::RecordNotSaved) { AlarmMailerJob.perform_now(stale) }
   end
 
+  # Each minute's try can keep a provider's block up: a server that refuses us is asked once an hour, for every agent together.
+  test "while the mail server blocks us one alarm is tried an hour, whichever agent's, and each goes once it takes mail again" do
+    with_three_agents_due do |server|
+      server.mode = :greeting
+      every_minute(for: 3.hours)
+      assert_includes 3..4, server.calls.size, "the first at once, then hourly: #{server.calls}"
+      assert_operator server.calls.each_cons(2).map { |one, two| two - one }.min, :>=, 59.minutes
+      assert_empty server.taken
+
+      server.mode = :takes
+      every_minute(for: 61.minutes)
+      assert_equal 3, server.taken.size
+      assert_equal 3, server.taken.uniq(&:first).size
+    end
+  end
+
+  test "a mail server away for a few minutes is still tried each minute, and hourly only once that has lasted" do
+    with_three_agents_due do |server|
+      server.mode = :hangs_up
+      every_minute(for: 3.minutes)
+      server.mode = :takes
+      every_minute(for: 1.minute)
+      assert_equal 3, server.taken.size, "a restart holds nothing up"
+    end
+
+    with_three_agents_due do |server|
+      server.mode = :hangs_up
+      every_minute(for: 3.hours)
+      assert_operator server.calls.count { it > server.calls.first + 10.minutes }, :<=, 3, "hourly from then on: #{server.calls}"
+    end
+  end
+
+  # The reminder that met the first was deleted, so no send ever said the server was well again.
+  test "a short failure days after another is not taken for a long one" do
+    with_three_agents_due do |server|
+      server.mode = :hangs_up
+      every_minute(for: 1.minute)
+      @caldav_items["tasks"].delete("plumber")
+      server.mode = :takes
+      travel 2.days
+      every_minute(for: 1.minute)
+
+      caldav_put("tasks", "bins", task_ics(summary: "Put the bins out", due: (Time.current + 16.minutes).utc.strftime("%Y%m%dT%H%M%SZ")))
+      server.mode = :hangs_up
+      every_minute(for: 2.minutes)
+      server.mode = :takes
+      every_minute(for: 1.minute)
+      assert_equal 3, server.taken.size
+    end
+  end
+
+  # "Excessive rejected recipients" is one reason a provider gives for a block: an address it refuses for good is
+  # asked once an hour, and only that agent's alarms wait.
+  test "an agent whose own address is refused is tried once an hour, and other agents' alarms go on time" do
+    with_three_agents_due do |server|
+      server.dead_address = "#{@agent.email_name}@agents.example"
+      every_minute(for: 20.minutes)
+      assert_equal 2, server.taken.size
+      assert_equal 3, server.calls.size, "the refused one tried once"
+
+      caldav_put("tasks", "bins", task_ics(summary: "Put the bins out", due: (Time.current + 16.minutes).utc.strftime("%Y%m%dT%H%M%SZ")))
+      every_minute(for: 2.minutes)
+      assert_equal 4, server.taken.size, "at once"
+      every_minute(for: 38.minutes)
+      assert_equal 5, server.calls.size, "and not again within the hour"
+    end
+  end
+
+  test "an address that works again gets its waiting alarms at the hour's try, and the next on time" do
+    with_three_agents_due do |server|
+      server.dead_address = "#{@agent.email_name}@agents.example"
+      every_minute(for: 30.minutes)
+      server.dead_address = nil
+      every_minute(for: 10.minutes)
+      assert_equal 2, server.taken.size, "not before its hour"
+      every_minute(for: 22.minutes)
+      assert_equal 3, server.taken.size
+
+      caldav_put("tasks", "bins", task_ics(summary: "Put the bins out", due: (Time.current + 16.minutes).utc.strftime("%Y%m%dT%H%M%SZ")))
+      every_minute(for: 2.minutes)
+      assert_equal 6, server.taken.size, "the limit is gone"
+    end
+  end
+
+  # The first agent tried after a block is the one whose address is dead.
+  test "after a refusal ends, one agent's dead address holds up no other agent's alarms" do
+    with_three_agents_due do |server|
+      first = Agent.with_own_calendar.order(:id).first
+      server.mode = :greeting
+      every_minute(for: 5.minutes)
+      assert_empty server.taken
+
+      server.mode = :takes
+      server.dead_address = "#{first.email_name}@agents.example"
+      every_minute(for: 61.minutes)
+      assert_equal 2, server.taken.size
+    end
+  end
+
   test "a sustained calendar failure past PollingOutage::FOR reports once" do
     cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
     @agent.update!(caldav_password: "wrong-password")
@@ -484,6 +642,30 @@ class AlarmMailerJobTest < ActiveJob::TestCase
       conversation = @conversation.reload
       input = { task_id: "instructions", call_id: "change", tool: "change_yourself", arguments: { "instructions" => "Keep the notes brief." } }
       Invocation.receive(conversation, **input, digest: Invocation.digest_for(conversation, **input))
+    end
+
+    # Two more agents beside hers, each with an alarm due now on the one calendar server.
+    def with_three_agents_due
+      cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new # the test's own is a null store, which keeps nothing
+      travel_to ALARM
+      caldav_put("tasks", "plumber", task_ics(summary: "Call the plumber"))
+      %w[ Bea Cal ].each { create_user(name: it).tap(&:reload).agents.sole.update!(caldav_username: "agent-1", caldav_password: "app-password") }
+      Agent.with_own_calendar.update_all(alarms_read_until: ALARM - 1.minute)
+      server = FakeMailServer.new
+      AlarmMailer.delivery_method, AlarmMailer.smtp_settings = :smtp, server.settings
+      yield server
+    ensure
+      AlarmMailer.delivery_method, AlarmMailer.smtp_settings = :test, ActionMailer::Base.smtp_settings
+      server.stop
+      travel_back
+      Rails.cache = cache
+    end
+
+    def every_minute(**lasting)
+      (lasting.fetch(:for) / 1.minute).to_i.times do
+        travel 1.minute
+        sweep
+      end
     end
 
     # A mail server that takes `count` messages, then refuses the rest, as one

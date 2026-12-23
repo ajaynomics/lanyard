@@ -118,6 +118,7 @@ class PhoneNumberOrder < ApplicationRecord
     return unless on?
 
     unknown.where(agent: nil).each { it.settle(voipms) } # tenancy-ok: the install's spares
+    set_aside_in_use
     self.for(nil, SPARE_PLACE, voipms:, random:) unless spare.exists? # tenancy-ok: the install's spares
     raise NotSettled, "The phone pool's ordered spare is not on the voip.ms account yet" if unknown.where(agent: nil).exists? # tenancy-ok: the install's spares
   end
@@ -129,6 +130,7 @@ class PhoneNumberOrder < ApplicationRecord
   # keeps the caller's transaction. One with the area code of the person's
   # cell comes first, then one in its province (Place.from_mobile), else the oldest.
   def self.take_spare(agent)
+    set_aside_in_use
     cell = Place.from_mobile(ApprovalPhone.where(user_id: agent.user_id).pick(:number)) # tenancy-ok: the agent's own person's cell
     province = Place::AREA_CODES.fetch(cell&.region, [])
     nearness = ->(number) { if number.first(3) == cell&.area_code then 0 elsif province.include?(number.first(3)) then 1 else 2 end }
@@ -151,6 +153,18 @@ class PhoneNumberOrder < ApplicationRecord
     transaction { spare_with(number)&.tap { it.update!(state: "ordered") }&.hand_stops_to(agent) }
   end
 
+  # A spare some agent has is no spare, however they got it: it is offered to no one, who texted it STOP is theirs to keep,
+  # and it is a spare again when they go (let_go). Its row stays.
+  def self.set_aside_in_use
+    spare.select(&:in_use?).each do |row| # tenancy-ok: the install's spares
+      transaction do
+        agent = Agent.lock.find_by(phone_number: row.number) or next # tenancy-ok: a number belongs to one agent install-wide
+        spare.where(id: row.id).update_all(state: "ordered", updated_at: Time.current) # tenancy-ok: the install's spares
+        agent.update_column(:texts_stopped, agent.texts_stopped | take_stops(row.number))
+      end
+    end
+  end
+
   # The spare with `number`. Numbers are sealed, so they are read, not queried.
   def self.spare_with(number) = spare.find { it.number == number } # tenancy-ok: the install's spares
 
@@ -162,16 +176,54 @@ class PhoneNumberOrder < ApplicationRecord
   def start_texts(recipient) = with_lock { texts_stopped?(recipient) && update!(texts_stopped: texts_stopped - [ recipient ]) }
 
   def hand_stops_to(agent)
-    agent.update!(texts_stopped: agent.texts_stopped | texts_stopped)
-    update!(texts_stopped: [])
+    with_lock do
+      agent.update!(texts_stopped: agent.texts_stopped | texts_stopped)
+      update!(texts_stopped: [])
+    end
   end
+
+  # Who texted STOP to a number is the number's to keep: whoever has it next, however they get it, texts them nothing.
+  # A number never ordered here, typed into an agent's settings, has no row until she goes and somebody stopped it; the
+  # one made then is released, so it is given to no one, and is no order, so it is no part of the cap (held).
+  KEPT_FOR_STOPS = "never ordered here; kept for who texted it STOP"
+  def kept_for_stops? = released? && detail == KEPT_FOR_STOPS
+
+  # A number's rows, whatever became of their link to an agent. Numbers are sealed, so read.
+  def self.holding(number) = number ? where.not(state: "failed").order(:id).select { it.number == number } : [] # tenancy-ok: a number is one across the install
+
+  def self.keep_stops(number, stops)
+    return if number.nil? || stops.empty?
+    row = holding(number).first || create!(number:, state: "released", detail: KEPT_FOR_STOPS)
+    row.with_lock { row.update!(texts_stopped: row.texts_stopped | stops) }
+  end
+
+  def self.take_stops(number)
+    holding(number).flat_map { |row| row.with_lock { row.texts_stopped.tap { row.update!(texts_stopped: []) if it.any? } } }.uniq
+  end
+
+  # Whether an agent has its number now, another than the one `leaving`.
+  def in_use?(leaving: nil) = Agent.where.not(id: leaving).exists?(phone_number: number) # tenancy-ok: a number belongs to one agent install-wide
+
+  # `agent` is going: her orders, one found by her number too where its link is lost, are spares again. Each, and her own
+  # number, keeps who texted her STOP, as she may have changed numbers since. Not one another agent has now: it stays that
+  # agent's, and so does its list.
+  def self.let_go(agent)
+    orders, stops = ordered.where(agent:) | holding(agent.phone_number).select(&:ordered?), agent.stops_now
+    free = orders.reject { it.in_use?(leaving: agent) }
+    [ agent.phone_number, *free.map(&:number) ].uniq.each { keep_stops(it, stops) }
+    free.each { it.update!(agent_id: nil, state: "spare") }
+  end
+
+  # An agent is given another number, or none: the one it had is a spare again where its order names no one. An order of
+  # its own stays its own until it goes (let_go), so it is never given a second.
+  def self.back_to_pool(number) = holding(number).select { it.ordered? && it.agent_id.nil? }.each { it.update!(state: "spare") }
 
   # Why `number`, named to adopt as a spare (phone_pool:adopt), can't be:
   # not among `listed`, the account's numbers, or ordered here, or an agent's.
   # nil when it can.
   def self.unadoptable(number, listed)
     if !number.in?(listed) then "not on the voip.ms account"
-    elsif all.map(&:number).include?(number) then "already ordered here" # tenancy-ok: the install's orders, across every workspace
+    elsif all.reject(&:kept_for_stops?).map(&:number).include?(number) then "already ordered here" # tenancy-ok: the install's orders, across every workspace
     elsif Agent.exists?(phone_number: number) then "an agent's number" # tenancy-ok: a number can belong to only one agent across the install
     end
   end
@@ -215,7 +267,7 @@ class PhoneNumberOrder < ApplicationRecord
 
   def self.held(voipms)
     numbers = voipms.account_numbers.to_set
-    where.not(state: "failed").to_a.count { numbers.include?(it.number) || it.created_at.after?(LISTED_WITHIN.ago) } # tenancy-ok: the install's cap, across every workspace
+    where.not(state: "failed").reject(&:kept_for_stops?).count { numbers.include?(it.number) || it.created_at.after?(LISTED_WITHIN.ago) } # tenancy-ok: the install's cap, across every workspace
   end
 
   def buy(voipms)

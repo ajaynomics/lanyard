@@ -67,8 +67,8 @@ class GoogleScopesTest < ActiveSupport::TestCase
     assert_equal "unavailable", existing.reload.status
   end
 
-  test "self-serve connects Gmail, Calendar and Drive, each at the gallery's scope" do
-    assert_equal %i[ gmail calendar drive ], McpServer::SelfServe::CONNECTS
+  test "self-serve connects Gmail, Calendar and Drive, each at the gallery's scope, and beside Google only Slack" do
+    assert_equal %i[ gmail calendar drive slack_web ], McpServer::SelfServe::CONNECTS
   end
 
   test "the union of every Google OAuth scope the app can ever request equals the exact CASA set" do

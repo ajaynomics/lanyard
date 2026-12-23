@@ -1,8 +1,8 @@
 # The sample agent's reviewed defaults. A new person gets an agent made from this file and
 # instructions.md; after that the record is the live agent and is edited in the app.
 name: Assistant
-model: anthropic/claude-opus-5-5
-thinking_level: medium
+model: anthropic/claude-opus-5-6
+thinking_level: high
 time_zone: Pacific Time (US & Canada)
 # Each new agent gets a computer of this kind, switched on, where the
 # environment offers it (PI_DURABLE__COMPUTERS); otherwise none.

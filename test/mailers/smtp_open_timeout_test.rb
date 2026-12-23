@@ -90,10 +90,12 @@ class SmtpOpenTimeoutTest < ActiveJob::TestCase
     assert_nil error.cause
   end
 
-  test "MailDeliveryJob fails loudly naming SMTP, not the address, when opening the SMTP connection times out the fifth time" do
-    WorkspaceMailer.export_ready(@user.personal_workspace).deliver_later
+  test "MailDeliveryJob holds a mail when opening the SMTP connection times out the fifth time, and after three days fails loudly naming SMTP, not the address" do
+    WorkspaceMailer.connect_link(@user.personal_workspace, "https://agents.example/connect/x", subject: "Connect Gmail").deliver_later
     error = with_timed_out_tcp(HOST) do
-      4.times { run_queued_mail }
+      5.times { run_queued_mail }
+      assert_equal 1, queued_mail.size, "held"
+      travel MailDeliveryJob::HELD_FOR + 1.minute
       assert_raises(Net::OpenTimeout) { run_queued_mail }
     end
     assert_empty queued_mail

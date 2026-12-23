@@ -401,12 +401,73 @@ watch its screen, by `screen_link` or the screen page (`Computer#watchable?`),
 but no guest pass opens it, and no card or saved sign-in goes to it yet
 (`Computer#screen?`). It has no command connectors or nightly image refresh
 yet, and goes with its agent, as a Sprite does. A self-serve workspace is
-never offered it. Every boxd machine sleeps after 15 idle minutes: one made so,
+never offered it unless `PI_DURABLE__SELF_SERVE_BOXD=true` (off by default);
+production boot refuses to start if `PI_DURABLE__COMPUTERS`,
+`PI_DURABLE__SELF_SERVE_BOXD` and `APP__STARTER_COMPUTER` are out of sync.
+To switch existing Sprites agents to boxd cleanly before removing `sprites`
+from `PI_DURABLE__COMPUTERS`, run
+`AGENT_IDS=1,2,3 DRY_RUN=1 bin/rails computers:switch_to_boxd` (then without
+`DRY_RUN=1`): it validates every agent upfront, is idempotent, stops the old
+Sprites with files kept, and never deletes anything on Sprites or boxd. Every boxd machine sleeps after 15 idle minutes: one made so,
 and one already there set so each time it is woken. Its own web address,
 `<machine>.<zone>`, needs a boxd sign-in, set once it is ready and on every
 wake; if that fails, the turn fails and the machine is kept. A machine made
 for a turn that misses its first start's 8 minutes is deleted, never one an
 earlier turn made.
+
+Every boxd machine is created in Frankfurt (`fra`, pinned in
+`agent/boxd-bridge.mjs` and never left to `BOXD_REGION` or a cluster default)
+with `isolated: true` and `ssh: false`. Just before creating a machine, the
+bridge calls `boxd.orgs.getProxyAuthDefault()` and refuses to create unless
+`enabled === true`; right after `create()` (only for a machine created by that
+call, before anything of a customer's is on it), it calls
+`boxd.machines.proxies.list(name)` and deletes the newly created machine if the
+`isDefault: true` route does not confirm `auth === true` (`proxies.setAuth(name, 'on')`
+still runs once ready and on every wake, and an existing machine is never
+deleted on refusal). Before starting, resuming, waking, or
+using any boxd machine (`wake`, `serve`, `browser`, `screen`, `desk`), the
+bridge checks that boxd's response explicitly confirms
+`networking.isolated === true`, no attached shared `networks`, `ssh === false`
+(disabled), and `fra` (when boxd reports a region). If boxd ignores any of
+those settings or does not confirm them, the bridge refuses with a clear error
+and never deletes or replaces the machine automatically.
+
+### What an isolated boxd machine can still reach
+
+From boxd's documentation (`docs.boxd.sh/use-cases/sandboxes`,
+`guides/vm-to-vm`, `guides/egress`, `guides/proxy-sign-in`,
+`guides/env-secrets`, `use-cases/agentic-saas`):
+
+- **Other computers:** An isolated machine never joins the org's default
+  private network and can never reach, or be reached by, another isolated
+  machine (private IP, `<machine>.boxd` internal DNS, or in-machine
+  `boxd machine exec`/`cp`). With no named networks assigned, it has no private
+  peers at all. It can reach **non-isolated** machines in the same region only
+  if an operator explicitly attaches a shared named network (`setNetworks` /
+  `boxd machine networks`), and—because outbound internet stays open—it can
+  still reach another machine's public HTTPS address (if proxy sign-in is off)
+  or public raw TCP/UDP port forward over the internet.
+- **The internet:** Unrestricted outbound internet by default (DNS, HTTP/HTTPS,
+  and raw TCP/UDP). `isolated: true` and egress allowlists are independent, and
+  `agent/boxd-bridge.mjs` sets no egress allowlist. If an egress allowlist is
+  added later, the hosts of any host-bound secret attached to the machine stay
+  reachable.
+- **Its own public address:** Keeps its public HTTPS address
+  (`<machine>.boxd.sh` in Frankfurt) and keeps inbound SSH enabled by default
+  unless turned off (`ssh: false` / `machines.setSsh(id, false)`). Isolation is
+  not an ingress firewall: `agent/boxd-bridge.mjs` puts the default web route
+  behind a boxd sign-in (`proxies.setAuth(name, 'on')`, admitting the owner and
+  org members on shared machines) and fails if the route stays public, while any
+  extra named proxy or raw port forward follows its own setting.
+- **The account:** boxd removes the in-machine `boxd` CLI, the metadata
+  endpoint/adapter (so automatic SDK auth and `deleteSelf()` do not work),
+  integrations and the `run` CLI, agent logins, and the laptop bridge. However,
+  boxd's org and personal **env vars and secrets** whose scope covers the
+  machine (`private`, `shared` on shared machines, or `all`) are withheld only
+  at boot and **still arrive inside `exec` and SSH sessions** (host-bound
+  secrets arrive as `bxds_` placeholders substituted on outbound HTTPS to their
+  allowed domains). Keep scoped org/account env vars and secrets empty (or
+  `unattached` only) on the boxd organization used for agent computers.
 
 ## Named computer pilot (offline)
 

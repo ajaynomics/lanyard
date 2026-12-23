@@ -47,9 +47,9 @@ class Agent::WelcomeTest < ActiveSupport::TestCase
     body = mail.body.to_s
     assert_includes body, "Hi Robin,"
     assert_match(/^Text me at \(416\) 555-0123( or email \S+, whichever is easier)?\.$/, body)
-    assert_includes body, "connect your Gmail and calendar"
+    assert_match %r{^First, connect your tools so I can get to work:\r?\nhttp://\S+/setup\r?$}, body
     assert_includes body, OFFER_EMAIL
-    assert_match %r{/conversations/#{@agent.conversation.id}}, body
+    assert_no_match %r{/conversations/}, body
     assert_no_match(/account rep|STOP|unsubscribe/i, body)
 
     @user.approval_phone.update!(confirmed_at: nil)
@@ -71,7 +71,7 @@ class Agent::WelcomeTest < ActiveSupport::TestCase
   end
 
   test "an agent whose number comes after the mobile is confirmed says hi then" do
-    confirm_mobile
+    confirm_mobile_before_number
     assert_empty sent, "no number yet: nothing texted, not even the code"
     assert_nil @user.reload.welcomed_at
 
@@ -140,8 +140,8 @@ class Agent::WelcomeTest < ActiveSupport::TestCase
     body = ActionMailer::Base.deliveries.sole.body.to_s
     assert_nil @agent.email_address
     assert_no_match(/Text me at|Email me at/, body)
-    # The greeting, then the held code's paragraph, then straight to Gmail: no line on how to reach her.
-    assert_match(/\AHi Robin,\r?\n\r?\nMy phone number is being set up\. .*\r?\nYour setup page: \S+\r?\n\r?\nFirst, connect your Gmail and calendar/, body)
+    # The greeting, then the held code's paragraph, then straight to setting up: no line on how to reach her.
+    assert_match(/\AHi Robin,\r?\n\r?\nMy phone number is being set up\. .*\r?\nYour setup page: \S+\r?\n\r?\nFirst, connect your tools so I can get to work:/, body)
   end
 
   # No cell kept (as a cell outside the US and Canada once was at sign-up): no code is held or texted, and her number may not have come yet.
@@ -150,7 +150,7 @@ class Agent::WelcomeTest < ActiveSupport::TestCase
     body = ActionMailer::Base.deliveries.last.body.to_s
     assert_nil @agent.email_address
     assert_no_match(/Text me at|Email me at/, body)
-    assert_match(/^Hi Robin,\r?\n\r?\nFirst, connect your Gmail and calendar/, body)
+    assert_match(/^Hi Robin,\r?\n\r?\nFirst, connect your tools so I can get to work:/, body)
 
     install_email_settings
     @user.update_columns(welcome_emailed_at: nil)
@@ -227,25 +227,24 @@ class Agent::WelcomeTest < ActiveSupport::TestCase
     [ picked, unpicked ].each { refute_match(/password|secure link/i, it) }
   end
 
-  # The longest app name and the longest host of the live installs (acn.test, lanyard.io.test as Acorn; josh.io.test as
-  # Lanyard Shared), together: still one GSM-7 SMS.
-  test "the confirmation stays one SMS with the longest live app name and host together" do
-    text = format(Agent::Welcome::OPT_IN, app: "Lanyard Shared", site: "lanyard.io.test")
+  # The longest app name and host together: still one GSM-7 SMS.
+  test "the confirmation stays one SMS with the longest app name and host together" do
+    text = format(Agent::Welcome::OPT_IN, app: "Example Shared", site: "example.io.test")
     assert_equal 160, text.length
     assert DurableAssistants::Voipms.sms?(text)
     assert_equal 144, format(Agent::Welcome::OPT_IN, app: "Acorn", site: "acn.test").length
   end
 
   # acn.test has no vault yet, so the email promises no texted password link.
-  test "the email links her Gmail's Google sign-in, for the person's own address, and promises no password link" do
-    connector = @user.personal_workspace.mcp_servers.create!(user: @user, name: "gmail", enabled: false,
+  # Her setup page, not Google's own start, which refuses an account at any other address.
+  test "with a Gmail connection waiting, the email's Google line goes to her setup page and starts no sign-in, and promises no password link" do
+    @user.personal_workspace.mcp_servers.create!(user: @user, name: "gmail", enabled: false,
       url: "https://gmailmcp.googleapis.com/mcp/v1", conversation: @agent.conversation,
       oauth_scope: "https://www.googleapis.com/auth/gmail.modify", oauth_client: { "client_id" => "synthetic", "client_secret" => "synthetic" })
     with_setting(:access, :emails, [ @user.email ]) do
       perform_enqueued_jobs { assert Agent::Welcome.new(@user, @agent).email }
-      token = ActionMailer::Base.deliveries.sole.body.to_s[%r{^To read and send your Gmail, sign in with Google here: http://localhost/google_account_start#(\S+)$}, 1]
-      attempt = GoogleAccountStart.find_by!(token_digest: GoogleAccountStart.preview_digest(token))
-      assert_equal [ connector, true ], [ attempt.current_connector, attempt.matches?(@user.email) ]
+      assert_match %r{^To read and send your Gmail, sign in with Google here: http://\S+/setup\r?$}, ActionMailer::Base.deliveries.sole.body.to_s
+      assert_equal 0, GoogleAccountStart.count
     end
     body = ActionMailer::Base.deliveries.sole.body.to_s
     refute_includes body, "When I need a password"
@@ -257,7 +256,7 @@ class Agent::WelcomeTest < ActiveSupport::TestCase
     @agent.update_column(:name, "J" * SignUp::AGENT_NAME_LIMIT)
     with_setting(:app, :name, "Acorn") do
       with_setting(:app, :url, "https://acn.test") do
-        confirm_mobile
+        confirm_mobile_before_number
         assert_empty sent, "no number of its own: nothing goes from any other"
         perform_enqueued_jobs { @agent.take_ordered_number("4165550123") }
       end
@@ -324,6 +323,17 @@ class Agent::WelcomeTest < ActiveSupport::TestCase
         assert phone.confirm(phone.code)
       end
       code_text
+    end
+
+    # With no number yet, ApprovalPhone.ask mints no code and texts nothing; confirm the saved phone
+    # directly so after_update_commit enqueues WelcomeJob before @agent receives its own number.
+    def confirm_mobile_before_number(text_consent: true)
+      perform_enqueued_jobs do
+        assert ApprovalPhone.ask(@user, MOBILE, agent: @agent, text_consent:)
+        phone = @user.reload.approval_phone
+        assert_nil phone.code
+        phone.update!(confirmed_at: Time.current)
+      end
     end
 
     def sent = texts_in(@forms.select { it["dst"] == MOBILE })

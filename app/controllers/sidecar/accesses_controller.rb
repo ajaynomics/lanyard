@@ -9,16 +9,17 @@ module Sidecar
       return render json: { allowed: false, paused: true } if scope.agent.paused?
       # Every model request and tool call asks here, whatever started the run.
       return render json: { allowed: false } if scope.agent.workspace.over_monthly_ceiling?
+      # A model request says whether it goes to the AI gateway, and each workspace keeps to its side (AiGateway).
+      # Every other check says it is none (`tool`); one that says neither is a model request a client workspace refuses.
+      if (refused = AiGateway.refusal(scope.agent.workspace, gateway: params[:gateway] == true,
+          model: (requested_model(scope) if params.key?(:gateway)))) && (params.key?(:gateway) || params[:tool] != true)
+        return render json: { allowed: false, refused: refused }
+      end
       # A model request with nothing to think on: a model the install's plan doesn't run, with
       # no plan of her own for it, whatever started the run (a held message, /compact, a
       # helper, a retry, a turn already going). Asked of the model the request names, which
       # its credential is picked for below.
       return render json: { allowed: false } if params.key?(:gateway) && !scope.agent.can_think?(requested_model(scope))
-      # A model request says whether it goes to the AI gateway, and each workspace keeps to its side (AiGateway).
-      # Every other check says it is none (`tool`); one that says neither is a model request a client workspace refuses.
-      if (refused = AiGateway.refusal(scope.agent.workspace, gateway: params[:gateway] == true)) && (params.key?(:gateway) || params[:tool] != true)
-        return render json: { allowed: false, refused: refused }
-      end
       permission = { allowed: true, actorId: scope.actor_id, workspaceId: scope.workspace_id, cwd: scope.cwd }
       # A model request runs on the agent's own sign-in or key for the model it names when it has one, never the install's.
       if params.key?(:gateway) && (credential = scope.agent.thinking_credential_for(requested_model(scope)))

@@ -26,6 +26,24 @@ class ConnectOfferTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # /setup, where the sign-up card sends her, has just offered Google; home's card still says what isn't connected.
+  test "someone who signed up on the card isn't asked again in her first chat, and home still says what isn't connected" do
+    with_google_app do
+      sign_in_via_ajent
+      starter.workspace.update!(self_serve: true)
+      with_setting(:app, :sign_up_card, true) do
+        ApprovalPhone.create!(user: person, agent: starter, number: "6045550199", confirmed_at: Time.current)
+        get setup_path
+        assert_select "#setup_google button", 1
+        get conversation_page_path(starter.conversation)
+        assert_select ".chat__empty .chat__suggestion"
+        assert_select ".chat__empty button", text: /Connect/, count: 0
+        get root_path
+        assert_select ".home-card__chips a", "Gmail not connected"
+      end
+    end
+  end
+
   test "Connect Gmail and Connect Calendar come first, under the greeting, as primary buttons above the things to try" do
     with_google_app do
       sign_in_via_ajent
@@ -202,8 +220,8 @@ class ConnectOfferTest < ActionDispatch::IntegrationTest
   end
 
   # Until Google verifies the app, its sign-in warns first (APP__GOOGLE_UNVERIFIED):
-  # each Connect Gmail, and the welcome email, says how to get past it.
-  test "while Google hasn't verified the app, each Connect Gmail and the welcome email say how to get past its warning" do
+  # each Connect Gmail says how to get past it, and so does the setup page the welcome email goes to.
+  test "while Google hasn't verified the app, each Connect Gmail and the setup page her welcome email opens say how to get past its warning" do
     with_google_app do
       with_setting(:app, :google_unverified, true) do
         sign_in_via_ajent
@@ -216,7 +234,9 @@ class ConnectOfferTest < ActionDispatch::IntegrationTest
         assert_select "#gallery_calendar", text: /Tap “Advanced”/, count: 0
 
         starter.update_column(:phone_number, "4165550123")
-        assert_includes WelcomeMailer.welcome(person, starter).body.to_s, line
+        assert_match %r{^http://\S+/setup\r?$}, WelcomeMailer.welcome(person, starter).body.to_s
+        get setup_path
+        assert_select "#setup_google", text: /#{Regexp.escape(line)}/
       end
     end
   end

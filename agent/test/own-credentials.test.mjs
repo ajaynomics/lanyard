@@ -12,7 +12,7 @@ import { createRuntime, failureReason, ownCredentialModels, summaryFallback } fr
 import { webSearchExtension } from '../web-search.mjs';
 import { fauxAssistantMessage as message } from './scripted-provider.mjs';
 import { railsStandIn, definition } from './rails-stand-in.mjs';
-import { privateDir } from './processes.mjs';
+import { eventually, privateDir } from './processes.mjs';
 import { createServer } from 'node:http';
 import { publicAddress, gatewayProvider, GATEWAY_PROVIDER } from '../ai-gateway.mjs';
 
@@ -86,7 +86,7 @@ async function ownGateway(t, answer) {
   const server = createServer((request, response) => {
     let body = '';
     request.on('data', chunk => { body += chunk; });
-    request.on('end', () => { requests.push({ method: request.method, path: request.url, headers: request.headers, body }); answer(request, response); });
+    request.on('end', () => { requests.push({ method: request.method, path: request.url, headers: request.headers, body }); answer(request, response, body); });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -128,6 +128,25 @@ test('the install\'s GATEWAY_HEADER names the header for a workspace\'s gateway 
   assert.equal(gateway.requests[0].headers.apikey, undefined);
 });
 
+test('a workspace gateway with a path prefix, /v1 or /v1/messages sends POST {prefix}/v1/messages', async t => {
+  for (const [suffix, expectedPath] of [
+    ['/anthropic', '/anthropic/v1/messages'],
+    ['/team/claude/v1', '/team/claude/v1/messages'],
+    ['/team/claude/v1/', '/team/claude/v1/messages'],
+    ['/team/claude/v1/messages', '/team/claude/v1/messages'],
+    ['/v1/messages', '/v1/messages']
+  ]) {
+    const gateway = await ownGateway(t, streamed);
+    const { seen, snapshot } = await turn(t, { kind: 'gateway', key: OWN_KEY, baseUrl: `${gateway.url}${suffix}` },
+      { ownModels: ownCredentialModels({ gatewayAddress: () => true }) });
+    assert.deepEqual(seen, [], 'never the install\'s models');
+    assert.ok(!snapshot.failure, `${suffix}: ${JSON.stringify(snapshot.failure)}`);
+    assert.deepEqual(gateway.requests.map(request => `${request.method} ${request.path}`), [`POST ${expectedPath}`], suffix);
+    assert.equal(gateway.requests[0].headers.apikey, OWN_KEY, suffix);
+    assert.equal(gateway.requests[0].headers['x-api-key'], undefined, suffix);
+  }
+});
+
 test('a workspace gateway with a fetched model route sends that model id to {base}/v1/messages', async t => {
   const gateway = await ownGateway(t, streamed);
   const { seen, snapshot } = await turn(t, { kind: 'gateway', key: OWN_KEY, baseUrl: gateway.url, model: 'custom/claude-opus-4-6' },
@@ -161,6 +180,15 @@ test('an own-gateway/<id> model routes through the workspace gateway and refuses
   assert.ok(!snapshot.failure, JSON.stringify(snapshot.failure));
   assert.ok(asked.some(requested => requested.gateway === false && requested.model === 'own-gateway/custom/claude-opus-4-6'), JSON.stringify(asked));
   assert.equal(JSON.parse(gateway.requests[0].body).model, 'custom/claude-opus-4-6');
+
+  // A new agent's fixed route (Rails' AiGateway.starting_model): Rails hands no model beside the address and key.
+  handed = { kind: 'gateway', key: OWN_KEY, baseUrl: gateway.url };
+  const fixed = await runtime.submit(id, { ...scope, requestId: 'fixed', content: 'hi there', definition: definition({ model: 'own-gateway/bedrock/claude-opus-5-5' }) });
+  await (await runtime.harness.submission(fixed.id, ctx)).wait(ctx);
+  assert.ok(!(await runtime.snapshot(id, scope)).failure);
+  assert.deepEqual(seen, [], 'never the install\'s models');
+  assert.equal(JSON.parse(gateway.requests.at(-1).body).model, 'bedrock/claude-opus-5-5');
+  assert.equal(gateway.requests.at(-1).headers.apikey, OWN_KEY);
 
   handed = undefined;
   const refused = await runtime.submit(id, { ...scope, requestId: 'go2', content: 'hi again', definition: definition({ model: 'own-gateway/custom/claude-opus-4-6' }) });
@@ -206,6 +234,145 @@ test('a gateway of its own that turns its key down (401 or 403) stops the turn a
     assert.equal(snapshot.failure?.reason, reason, `HTTP ${status}`);
   }
   assert.equal(failureReason({ reason: 'model_error', detail: 'own_credential_rejected' }), 'own_credential_rejected');
+});
+
+test('when an own-gateway fails later (expired key 401 or server down 503), nothing falls back to the install key and retrying succeeds once it recovers', async t => {
+  let mode = '401';
+  const gateway = await ownGateway(t, (request, response) => {
+    if (mode === '401') {
+      response.writeHead(401, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'expired' } }));
+    } else if (mode === '503') {
+      response.writeHead(503, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'down' } }));
+    } else {
+      streamed(request, response);
+    }
+  });
+  const cwd = await privateDir('omakase-own-gateway-recover-');
+  const seen = [];
+  const rails = railsStandIn();
+  const handed = { kind: 'gateway', key: OWN_KEY, baseUrl: gateway.url };
+  const runtime = await createRuntime({ storePath: join(cwd, 'state.sqlite'), limits: { frameIntervalMs: 20 } }, {
+    models: fauxModels('anthropic', seen), ownModels: ownCredentialModels({ gatewayAddress: () => true }), model: ROUTE, routes: [ROUTE],
+    invoke: rails.invoke, authorize: async requested => ({ ...requested, allowed: true, cwd, ...('gateway' in requested ? { modelCredential: handed } : {}) }) });
+  t.after(() => runtime.close());
+  const scope = { actorId: 'alice', workspaceId: 'one' };
+  const { id } = await runtime.create({ ...scope, requestId: 'create' });
+  const def = definition({ model: 'own-gateway/bedrock/claude-opus-5-5' });
+
+  const first = await runtime.submit(id, { ...scope, requestId: 'expired', content: 'hi', definition: def });
+  await (await runtime.harness.submission(first.id, ctx)).wait(ctx);
+  assert.equal((await runtime.snapshot(id, scope)).failure?.reason, 'own_credential_rejected');
+  assert.deepEqual(seen, [], 'never falls back to install key on 401');
+
+  mode = '503';
+  const second = await runtime.submit(id, { ...scope, requestId: 'down', content: 'hi again', definition: def });
+  await (await runtime.harness.submission(second.id, ctx)).wait(ctx);
+  assert.equal((await runtime.snapshot(id, scope)).failure?.reason, 'model_error');
+  assert.deepEqual(seen, [], 'never falls back to install key on 503');
+
+  mode = 'ok';
+  const third = await runtime.submit(id, { ...scope, requestId: 'recovered', content: 'try again', definition: def });
+  const done = await (await runtime.harness.submission(third.id, ctx)).wait(ctx);
+  assert.equal(done.status, 'done');
+  assert.equal((await runtime.snapshot(id, scope)).failure, null);
+  assert.deepEqual(seen, [], 'still never touches install key');
+  assert.equal(gateway.requests.at(-1).headers.apikey, OWN_KEY);
+});
+
+test('web_search on an own-gateway office says plainly it is turned off because of the office gateway, with no model or internal names', async () => {
+  const api = { conversationId: 'conv-gw', agent: async () => ({ model: { provider: 'own-gateway', modelId: 'bedrock/claude-opus-5-5' } }) };
+  let fetched = false;
+  const search = webSearchExtension({
+    credential: async () => ({ key: INSTALL_KEY }),
+    reserve: async () => ({ allowed: true }),
+    fetch: async () => { fetched = true; throw new Error('must not fetch'); },
+    timeoutMs: 5000,
+  }).tools.find(each => each.name === 'web_search');
+
+  const result = await search.execute({ query: 'weather' }, api, {});
+  assert.equal(result.isError, true);
+  assert.equal(fetched, false);
+  const text = result.output[0].text;
+  assert.equal(text, 'Web search is turned off because this office uses its own AI gateway.');
+  assert.ok(!/model|own-gateway|bedrock/i.test(text), text);
+});
+
+test('a strict gateway refusing mid-convo effort and mid-convo tool_addition with 400 still completes a full conversation: messages, a tool call, a tool change, and a summary', async t => {
+  const sse = events => events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join('');
+  let callCount = 0;
+  const gateway = await ownGateway(t, (_request, response, rawBody) => {
+    const body = JSON.parse(rawBody);
+    const hasMidConvoEffort = (body.messages ?? []).some(msg => msg && typeof msg === 'object' && 'output_config' in msg);
+    const hasToolAddition = (body.messages ?? []).some(msg =>
+      Array.isArray(msg?.content) && msg.content.some(block => block?.type === 'tool_addition' || block?.type === 'tool_removal'));
+    if (hasMidConvoEffort || hasToolAddition) {
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Extra inputs are not permitted' } }));
+      return;
+    }
+    callCount += 1;
+    const usage = { input_tokens: 10, output_tokens: 5 };
+    const wantTool = callCount === 2;
+    const events = wantTool ? [
+      ['message_start', { type: 'message_start', message: { id: `msg_${callCount}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage } }],
+      ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_gw_1', name: 'note', input: {} } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ key: 'saved' }) } }],
+      ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+      ['message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage }],
+      ['message_stop', { type: 'message_stop' }]
+    ] : [
+      ['message_start', { type: 'message_start', message: { id: `msg_${callCount}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage } }],
+      ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `Reply ${callCount}` } }],
+      ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+      ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage }],
+      ['message_stop', { type: 'message_stop' }]
+    ];
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end(sse(events));
+  });
+
+  const cwd = await privateDir('omakase-own-gateway-strict-convo-');
+  const seen = [];
+  const rails = railsStandIn();
+  const handed = { kind: 'gateway', key: OWN_KEY, baseUrl: gateway.url };
+  const runtime = await createRuntime({ storePath: join(cwd, 'state.sqlite'), limits: { frameIntervalMs: 20 }, compaction: { keepRecentTokens: 1 } }, {
+    models: fauxModels('anthropic', seen), ownModels: ownCredentialModels({ gatewayAddress: () => true }), model: ROUTE, routes: [ROUTE],
+    invoke: rails.invoke, authorize: async requested => ({ ...requested, allowed: true, cwd, ...('gateway' in requested ? { modelCredential: handed } : {}) }) });
+  t.after(() => runtime.close());
+  const scope = { actorId: 'alice', workspaceId: 'one' };
+  const { id } = await runtime.create({ ...scope, requestId: 'create' });
+  const initialTools = [{ name: 'note', description: 'Save a note', parameters: { type: 'object', additionalProperties: false, properties: { key: { type: 'string' } }, required: ['key'] } }];
+  const expandedTools = [...initialTools, { name: 'lookup', description: 'Look up a fact', parameters: { type: 'object', additionalProperties: false, properties: { q: { type: 'string' } }, required: ['q'] } }];
+
+  // Turn 1: ordinary message.
+  const t1 = await runtime.submit(id, { ...scope, requestId: 't1', content: 'Hello', definition: definition({ model: 'own-gateway/bedrock/claude-opus-5-5', tools: initialTools, capabilities: [] }) });
+  assert.equal((await (await runtime.harness.submission(t1.id, ctx)).wait(ctx)).status, 'done');
+
+  // Turn 2: triggers tool call + tool result.
+  const t2 = await runtime.submit(id, { ...scope, requestId: 't2', content: 'Save a note', definition: definition({ model: 'own-gateway/bedrock/claude-opus-5-5', tools: initialTools, capabilities: [] }) });
+  assert.equal((await (await runtime.harness.submission(t2.id, ctx)).wait(ctx)).status, 'done');
+  assert.ok(rails.calls.some(c => c.tool === 'note'), 'tool call ran');
+
+  // Turn 3: mid-conversation tool change (adds `lookup` tool).
+  const t3 = await runtime.submit(id, { ...scope, requestId: 't3', content: 'Now with another tool', definition: definition({ model: 'own-gateway/bedrock/claude-opus-5-5', tools: expandedTools, capabilities: [] }) });
+  assert.equal((await (await runtime.harness.submission(t3.id, ctx)).wait(ctx)).status, 'done');
+
+  // Summary / compaction over the strict gateway.
+  await runtime.compact(id, { ...scope, requestId: 'c1' });
+  await eventually(async () => (await runtime.entries(id, scope)).entries.some(entry => entry.role === 'summary'));
+  await eventually(async () => (await runtime.snapshot(id, scope)).compaction === null);
+
+  assert.equal((await runtime.snapshot(id, scope)).failure, null);
+  assert.deepEqual(seen, [], 'zero requests to install models');
+  assert.ok(gateway.requests.length >= 5, `expected turns + tool follow-up + summary, got ${gateway.requests.length}`);
+  for (const req of gateway.requests) {
+    assert.equal(req.headers.apikey, OWN_KEY);
+    const parsed = JSON.parse(req.body);
+    assert.ok(!(parsed.messages ?? []).some(msg => msg && typeof msg === 'object' && 'output_config' in msg), 'never mid-convo effort');
+  }
 });
 
 // Server-side request forgery: a workspace's gateway may name any host, so the

@@ -32,7 +32,7 @@ class Conversation::AnswerBack
   # message's submission (Conversation#receive); nil where it goes nowhere.
   def self.to(agent, via, contact, **thread)
     to = Workspace::Contact.normalize(contact) or return
-    return if agent.asks_every_send?(TOOLS.fetch(via)) || (via == "Text" && (!agent.texts? || agent.texts_stopped?(to)))
+    return if agent.asks_every_send?(TOOLS.fetch(via)) || (via == "Text" && (!agent.texts_out? || agent.texts_stopped?(to)))
     workspace = agent.workspace
     return if workspace.barred_member(agent, [ to ]) || agents?(to)
     { "via" => via, "to" => to, **thread.stringify_keys } if workspace.answerer_for(to) == agent || member?(workspace, to)
@@ -157,7 +157,7 @@ class Conversation::AnswerBack
   # `reminder`: her words, the first item, open with REMINDER, once, in plain text before the cut.
   def text(words, plan_line: false, reminder: false)
     agent = @submission.conversation.agent
-    return if !agent.texts? || agent.texts_stopped?(@to)
+    return if !agent.texts_out? || agent.texts_stopped?(@to)
     words = with_plan_line(words, curly: false) if plan_line
     body = Array(words).map { Message.text_body(it) }
     body[0] = "#{REMINDER}#{body[0]}" if reminder && !body[0].match?(/\A#{REMINDER.strip}/i)

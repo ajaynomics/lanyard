@@ -47,6 +47,10 @@ shared:
   <% daily_limit = Integer(daily_recipients.to_s, 10, exception: false) if daily_recipients %>
   <% raise ArgumentError, "APP__SELF_SERVE_DAILY_NEW_RECIPIENTS must be a non-negative integer or blank" if daily_recipients && (!daily_limit || daily_limit.negative?) %>
   self_serve_daily_new_recipients: <%= daily_limit.to_json %>
+  # From when someone who signs up is asked before the first send to anyone new (Workspace#asks_new_recipients?).
+  <% ask_since = Rails.app.creds.option(:app, :new_recipients_ask_since).presence&.to_s %>
+  <% raise ArgumentError, "APP__NEW_RECIPIENTS_ASK_SINCE must be a time such as 2026-12-23T20:00:00Z, or blank" if ask_since && !(ask_since.match?(/T.*(?:Z|[+-]\d\d:\d\d)\z/) && Time.iso8601(ask_since) rescue false) %>
+  new_recipients_ask_since: <%= ask_since.to_json %>
   <% agents = Rails.app.creds.option(:app, :self_serve_agent_limit).presence %>
   <% agent_limit = Integer(agents.to_s, 10, exception: false) if agents %>
   <%# Zero would refuse the starter agent a new self-serve person gets at sign-in. -%>

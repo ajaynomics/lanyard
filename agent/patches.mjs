@@ -84,8 +84,8 @@ const rawReturn = '                return view;\n            }),\n            no
 // then drop it: Durable asks for a summary in a request of its own, with another
 // system prompt, no tools, the thread flattened to text and no cache, so none of
 // it reads the cache the conversation wrote. An Anthropic model is asked instead
-// in the conversation's own request at the summary's tail, through the
-// generation's beforeRequest and beforeProviderRequest hooks, in its session
+// in the conversation's own request, as it was before the first message the
+// summary keeps, through the generation's beforeRequest and beforeProviderRequest hooks, in its session
 // and cached as the conversation is, with one user message after it asking for
 // the summary; tool choice and thinking are the conversation's. Other providers
 // keep Durable's request. So does a thread with no room left for the prompt and
@@ -100,7 +100,7 @@ const cachedSummary = [
             const prompt = cachedSummaryPrompt(task.input.instructions, now);
             const cached = model.api === "anthropic-messages" &&
                 (model.contextWindow <= 0 || estimateContext(view, [prompt]) + maxTokens <= model.contextWindow);
-            const messages = cached ? await cachedSummaryMessages(runtime, view, prompt, context) : [
+            const messages = cached ? await cachedSummaryMessages(runtime, view, cut, prompt, context) : [
 `],
   ['            const { deferred: _deferred, ...forwarded } = streamOptions;\n            const options = {\n                ...forwarded,\n                cacheRetention: "none",\n', `            const { deferred: _deferred, ...forwarded } = streamOptions;
             const options = {
@@ -136,9 +136,14 @@ function cachedSummaryPrompt(instructions, now) {
     const focus = instructions === undefined ? "" : "\\n\\nAdditional focus: " + instructions;
     return { role: "user", content: [{ type: "text", text: CACHED_SUMMARY_PROMPT + focus }], timestamp: now };
 }
-/** The conversation's request at the summary's tail, as its \`beforeRequest\` hooks leave it, then the summary prompt. */
-async function cachedSummaryMessages(runtime, view, prompt, context) {
-    let messages = view.messages;
+/**
+ * The conversation's request as it was before the first message the summary keeps, as its \`beforeRequest\` hooks leave
+ * it, then the summary prompt. What is kept stays in full after the summary, so a summary of it too would tell it twice.
+ */
+async function cachedSummaryMessages(runtime, view, cut, prompt, context) {
+    const [lead] = view.messages;
+    const replacing = summarizedMessages(view, cut);
+    let messages = lead?.role === "system" ? [lead, ...replacing.filter((message) => message !== lead)] : replacing;
     await generationHooks(runtime, "beforeRequest", async (hook) => {
         const replaced = await hook({ messages }, runtime, context);
         if (replaced !== undefined)

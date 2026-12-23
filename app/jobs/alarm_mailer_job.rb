@@ -9,10 +9,11 @@
 # (alarm_lists_held) and the others' alarms go, so one large or slow list
 # never stops every alarm the agent has.
 #
-# After downtime it reads back at most a day, and what came due more than a
-# few minutes ago goes in one message rather than one each.
+# After downtime, or a mail server that took nothing, it reads back at most a
+# week, and what came due more than a few minutes ago goes in one message
+# rather than one each: of a repeating alarm, its newest missed time alone.
 class AlarmMailerJob < ApplicationJob
-  CATCH_UP = 24.hours
+  CATCH_UP = 7.days
   LATE = 10.minutes
   TRANSIENT = [
     DurableAssistants::Caldav::Error,
@@ -39,10 +40,15 @@ class AlarmMailerJob < ApplicationJob
       # Saved before anything is mailed, so a send that fails cannot move a held list's moment on.
       hold!(agent, agent.alarm_lists_held.merge(held))
       late, due = alarms.sort_by(&:at).partition { it.at < now - LATE }
-      mailed(agent, late.last.at) { AlarmMailer.missed(agent, late).deliver_now } if late.any?
-      due.group_by(&:at).each { |at, alarms| mailed(agent, at) { alarms.each { AlarmMailer.due(agent, it).deliver_now } } }
+      late = newest(late, unless_due: due)
+      address = MailServer.new("agent/#{agent.id}")
+      raise MailServer::Refusing.new(MailServer.install) if alarms.any? && !address.refusing? && !MailServer.install.room?
+      mailed(agent, late.last.at) { deliver AlarmMailer.missed(agent, late), address } if late.any?
+      due.group_by(&:at).each { |at, alarms| mailed(agent, at) { alarms.each { deliver AlarmMailer.due(agent, it), address } } }
       advance_watermark!(agent, now)
       hold!(agent, held)
+    rescue MailServer::Refusing
+      nil # MailServer has reported it, once for all
     end
   end
 
@@ -65,12 +71,32 @@ class AlarmMailerJob < ApplicationJob
       [ alarms, held ]
     end
 
+    # Each late alarm's newest time, the earliest first; none of one that is due again now.
+    def newest(late, unless_due:)
+      late.group_by(&:repeats).except(*unless_due.map(&:repeats)).map { |_, times| times.last }.sort_by(&:at)
+    end
+
     # The watermark passes a moment only once all that fired then went, so a
     # send that fails is retried and none before it is sent again. A held
     # list's older alarm never moves it back.
     def mailed(agent, through)
       yield
       advance_watermark!(agent, through)
+    end
+
+    # Held back while the server refuses us, as all mail is (MailServer), and one an hour to an address it refuses for
+    # good, whose agent's alarms alone wait. One it may have taken is reported and never mailed again.
+    def deliver(mail, address)
+      address.ask
+      mail.deliver_now
+      address.takes_mail
+    rescue MailServer::NothingSent
+      raise
+    rescue Net::SMTPFatalError => problem
+      address.refused(problem)
+      raise
+    rescue *Tool::SendsMailOnce::MAY_HAVE_GONE => problem
+      Rails.error.report(problem, handled: true)
     end
 
     # This cursor is not an edit to the agent's settings. Approval cards pin updated_at.

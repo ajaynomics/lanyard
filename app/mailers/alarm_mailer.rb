@@ -28,11 +28,15 @@ class AlarmMailer < ApplicationMailer
     mail(to: self.class.address_of(agent), subject: "Reminder: #{alarm.title}") { it.text { render plain: alarm.text } }
   end
 
-  # Those that came due while nothing could read them, in one message.
+  # Those that came due while nothing could read or mail them, in one message.
+  # Days may have passed, so each says when it was due and to look first.
   def missed(agent, alarms)
     headers["Message-ID"] = "<alarms.#{Digest::SHA256.hexdigest(alarms.map(&:key).join).first(32)}@#{domain}>"
     headers[HEADER] = agent.generate_token_for(:own_alarm)
-    body = alarms.map { "#{Conversation.stamp(it.at, agent.time_zone)}: #{it.text}" }.join("\n\n---\n\n")
+    body = alarms.map do
+      "This reminder is late: it was due #{Conversation.stamp(it.at, agent.time_zone)}. It may already have been handled, " \
+        "so check before doing the work or messaging anyone.\n\n#{it.text}"
+    end.join("\n\n---\n\n")
     mail(to: self.class.address_of(agent), subject: "#{alarms.size} missed #{"reminder".pluralize(alarms.size)}") { it.text { render plain: body } }
   end
 

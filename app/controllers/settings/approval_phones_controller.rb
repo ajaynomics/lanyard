@@ -9,6 +9,7 @@ class Settings::ApprovalPhonesController < ApplicationController
   def create
     number = params.expect(approval_phone: [ :number ])[:number]
     if ApprovalPhone.ask(Current.user, number, agent: @agent, text_consent: params[:text_consent] == "1")
+      return redirect_to(code_screen || settings_account_path(anchor: "approval_phone"), alert: "We couldn’t text your code.", status: :see_other) unless @agent.texts_out?
       return redirect_to(code_screen, flash: { code_sent: true }, status: :see_other) if code_screen
 
       redirect_to settings_account_path(anchor: "approval_phone"), status: :see_other

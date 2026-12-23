@@ -44,7 +44,7 @@ class ModelCatalog
 
   def self.choices(including: nil, workspace: nil, agent: nil) = new(workspace, agent).choices(including: including)
   def self.matching(words, workspace: nil, agent: nil) = new(workspace, agent).matching(words)
-  def self.compact_at(id) = new.compact_at(id)
+  def self.compact_at(id, own_claude: false) = new.compact_at(id, own_claude: own_claude)
   def self.context_window(id) = new.context_window(id)
 
   # Providers whose models are offered only when the install, workspace, agent
@@ -67,8 +67,8 @@ class ModelCatalog
   # The workspace the models are for: its choices are on its side of the AI
   # gateway's line (AiGateway).
   # The agent, when there is one, for its own limits (ModelLimits).
-  def initialize(workspace = nil, agent = nil)
-    @workspace, @agent = workspace, agent
+  def initialize(workspace = nil, agent = nil, limits: nil)
+    @workspace, @agent, @limits = workspace, agent, limits
   end
 
   def choices(including: nil)
@@ -105,7 +105,7 @@ class ModelCatalog
   # The models an agent's helpers may run on: those its settings offer, each
   # by its route, name and label as they show it, for the sidecar to choose
   # from (agent/subagent.mjs chooseModel).
-  def self.for_helpers(workspace, agent = nil) = choices(workspace: workspace, agent: agent).map { { id: it.id, name: it.name, label: it.option_label } }
+  def self.for_helpers(workspace, agent = nil, limits: nil) = new(workspace, agent, limits: limits).choices.map { { id: it.id, name: it.name, label: it.option_label } }
 
   # A helper's model and thinking, by the words an agent gave (Tool::RunWorkflow),
   # read as the sidecar reads a `subagent` call's: a model by its label, its
@@ -133,9 +133,11 @@ class ModelCatalog
   end
 
   # Where the sidecar summarizes a conversation on this model, in tokens
-  # (nil when it can't say).
-  def compact_at(id)
-    value = catalogue&.dig(id, "compactAt")
+  # (nil when it can't say); sooner on Claude of the agent's own (Agent#own_claude?),
+  # unless the answer is from a sidecar before that, whose one limit is everyone's.
+  def compact_at(id, own_claude: false)
+    model = catalogue&.dig(id)
+    value = (model&.dig("ownClaudeCompactAt") if own_claude) || model&.dig("compactAt")
     value if value.is_a?(Integer) && value.positive?
   end
 

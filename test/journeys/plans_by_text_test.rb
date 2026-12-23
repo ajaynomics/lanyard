@@ -69,7 +69,7 @@ class PlansByTextJourneyTest < ActionDispatch::IntegrationTest
     assert_not_includes told, Agent::BasicPlan::OWN.split("%{credential}").first.tr("’", "'"), "never told it runs on her own plan"
   end
 
-  test "a fresh sign-up's first agent on the lent plan sends Opus at medium thinking to the sidecar" do
+  test "a fresh sign-up's first agent on the lent plan sends Opus 5.6 at high thinking to the sidecar" do
     spare, cell = "4165550199", "6045550188"
     fresh_submissions = []
     stub_request(:post, "#{SIDECAR}/v1/conversations").to_return(status: 201, body: { id: "77" }.to_json)
@@ -88,7 +88,7 @@ class PlansByTextJourneyTest < ActionDispatch::IntegrationTest
         sign_up: { agent_name: "Robin", username: "freshowner", number: "(604) 555-0188",
           emergency_notice: "1", terms: "1" }
       }
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
 
       person = User.find_by!(oidc_sub: "fresh-basic") # tenancy-ok: test reads the person it signed in
       perform_enqueued_jobs(only: ApprovalPhoneCodeJob)
@@ -101,7 +101,7 @@ class PlansByTextJourneyTest < ActionDispatch::IntegrationTest
       starter.workspace.update!(install_sign_in: true)
       assert starter.workspace.self_serve?
       assert starter.basic_plan?
-      assert_equal [ "anthropic/claude-opus-5-5", "medium" ], [ starter.model, starter.thinking_level ]
+      assert_equal [ "anthropic/claude-opus-5-6", "high" ], [ starter.model, starter.thinking_level ]
 
       id = "9801"
       @listed << { "id" => id, "date" => Time.current.utc.strftime("%Y-%m-%d %H:%M:%S"), "type" => "1",
@@ -111,8 +111,8 @@ class PlansByTextJourneyTest < ActionDispatch::IntegrationTest
       settle_jobs
 
       sent = fresh_submissions.sole
-      assert_equal "anthropic/claude-opus-5-5", sent.dig("definition", "model")
-      assert_equal "medium", sent.dig("definition", "thinkingLevel")
+      assert_equal "anthropic/claude-opus-5-6", sent.dig("definition", "model")
+      assert_equal "high", sent.dig("definition", "thinkingLevel")
 
       post "http://127.0.0.1/agent/accesses",
         params: { actorId: starter.user_id.to_s, workspaceId: starter.id.to_s, gateway: false, model: sent.dig("definition", "model") },
@@ -163,7 +163,7 @@ class PlansByTextJourneyTest < ActionDispatch::IntegrationTest
   private
     def with_fresh_basic_install(&block)
       settings = [
-        [ :pi_durable, :models, [ "local/stand-in", "anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5" ] ],
+        [ :pi_durable, :models, [ "local/stand-in", "anthropic/claude-opus-5-6", "anthropic/claude-sonnet-5-6" ] ],
         [ :app, :default_model, nil ],
         [ :app, :default_thinking_level, nil ],
         [ :app, :sign_up_card, true ],

@@ -57,6 +57,18 @@ export function shapePayload(payload) {
   return { ...payload, system: [{ type: 'text', text: header }, ...blocks] };
 }
 
+// Claude 5.6 refuses a request (400) whose history before a thinking block it is sent back has changed, as a new
+// identity changes the leading prompt (current-instructions.mjs), unless asked to drop such blocks. pi-ai asks where it
+// marks effort in the messages; a subscription's effort goes at the top level instead (runtime.mjs topLevelEffort),
+// and pi-ai then leaves this out. This is the setting and beta pi-ai's anthropic-messages.js sends.
+const BINDS_THINKING = new Set(['claude-opus-5-6', 'claude-sonnet-5-6']);
+const THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01';
+export function droppingChangedThinking(payload) {
+  if (!BINDS_THINKING.has(payload?.model) || payload.thinking?.type !== 'adaptive' || payload.thinking.block_binding) return payload;
+  return { ...payload, betas: [...new Set([...(payload.betas ?? []), THINKING_BINDING_BETA])],
+    thinking: { ...payload.thinking, block_binding: { prefix_mismatch_behavior: 'drop_block' } } };
+}
+
 // pi-ai sends a session's later turns as message-thread continuations: only
 // the new messages, built after onPayload and without `system`, which the
 // server keeps from the thread. Claude Code sends such a continuation with
@@ -92,7 +104,7 @@ export function subscriptionProvider() {
     return call(model, context, {
       ...options,
       onPayload: async (payload, model) => {
-        const shapedPayload = shapePayload((await options.onPayload?.(payload, model)) ?? payload);
+        const shapedPayload = droppingChangedThinking(shapePayload((await options.onPayload?.(payload, model)) ?? payload));
         header = Array.isArray(shapedPayload?.messages) ? headerFor(shapedPayload) : undefined;
         return shapedPayload;
       },

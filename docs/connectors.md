@@ -107,7 +107,7 @@ them when making a connector core, so signing in cannot crowd out other tools.
 A token about to expire is renewed before the call, and one the server turns
 away (401) is refreshed once by the `mcp` gem and the call tried again. That
 is all, for every connector but those whose gallery entry says
-`rotating_refresh: true`: today only Slack, whose refresh token works once.
+`rotating_refresh: true`: today only Slack's two entries, whose refresh token works once.
 GitHub and other remote connectors keep that.
 
 The built-in Google tools use a separate claim for the exact sign-in. If
@@ -836,6 +836,64 @@ marked as information, not instructions. `create_calendar_entry` asks every
 time, offers no Always, and asks even where the install approves everything.
 As with every connector, an agent reaches its tools as
 `mcp__<connector name>__<tool>`, so `mcp__clio__search_matters`.
+
+## Slack messages
+
+Slack lets only apps it lists, or a workspace's own, use its MCP server (the
+gallery's **Slack**). **Slack messages** is for any other app: it uses Slack's
+Web API (`https://slack.com/api`), answered in Rails (`McpServer::Slack`,
+`DurableAssistants::Slack`), signed in as the person, with no bot. A self-serve
+workspace connects it only with the install's app; each message asks its owner
+until she says Always and counts against her daily limit (docs/permissions.md).
+Once a person connects Slack, every agent in the workspace can read what that person can, private channels and direct
+messages included, unless it is connected for one agent alone. Where the install's Slack app is set, it
+takes the older entry's place in the gallery and in `link_to_connect`
+(`replaced_by` in `config/connectors.yml`). A connection made with the older one
+stays as it is until its person signs in to the new one. Then theirs is switched
+off, never deleted, and they are told; it keeps its sign-in, and its page turns
+it back on. A teammate's stays on.
+
+`/setup` has a **Connect Slack** button only where it can work: the install's
+client ID and secret are both set, and no
+connector there already holds the name `slack_web` that this person can't sign
+in to. It comes back to `/setup`, let in or not.
+
+Setting it up: at `https://api.slack.com/apps` make an app from
+`config/slack/app_manifest.yml`, with your install's
+`<APP__URL>/connectors/callback` as its redirect URL, and turn on public
+distribution if other Slack workspaces will connect. Set its client ID and
+secret as `CONNECTORS__SLACK__CLIENT_ID` and `CONNECTORS__SLACK__CLIENT_SECRET`,
+or paste them when adding the connector. The gallery entry's scopes and the
+manifest's are the same 35, held so by `test/config/slack_app_manifest_test.rb`.
+The tools below use 13 of them.
+Leave token rotation on: her token lasts 12 hours and its refresh token works
+once, so it renews as "Sign-in" describes for `rotating_refresh`.
+
+- `search_messages(query, count?, page?)`: channels, private channels, group
+  messages and direct messages alike.
+- `read_conversation(channel, thread_ts?, oldest?, latest?, cursor?, limit?)`:
+  15 messages unless asked.
+- `list_conversations(cursor?, limit?)`: every public channel, saying whether
+  she is a member, and the private channels, group messages and direct messages
+  she is in.
+- `get_user(user)`.
+- `send_message(channel, text, thread_ts?)` and `schedule_message(channel, text,
+  post_at, thread_ts?)`: each asks first, unless the person said Always or
+  approves everything. They reach other people, so "Ask before what reaches
+  other people" asks. The card names the channel or people, looked up in Slack
+  with her sign-in, not taken from the agent. Where Slack won't give a name, it
+  shows the id.
+- `open_conversation(users)`: a direct or group message, to read or post in. It
+  sends nothing, so it asks nobody; the message sent in it asks.
+
+A connector set to **Ask before every write** asks for all three, every time.
+
+Slack gives an app it hasn't listed about one read of a conversation a minute,
+15 messages at a time; search has more room. A wait of up to 15 seconds is
+waited out within the call. For a longer one, a read answers at once with
+`rate_limited` and `retry_after_seconds`, and a write fails saying nothing was
+done. A write Slack never answered may have gone through, and says so; it is
+never sent again on its own.
 
 ## Status
 

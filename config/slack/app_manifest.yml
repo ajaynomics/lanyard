@@ -1,0 +1,74 @@
+# An example Slack app for your install, whose address is acn.test here: one global app
+# with public distribution, made in Slack with "Create from manifest", then
+# "Activate public distribution". Its client ID and secret go nowhere in
+# this repo.
+#
+# It serves the slack_web connector (config/connectors.yml): Slack's Web API
+# at https://slack.com/api, signed in as the person with OAuth v2 user scopes
+# (McpServer::SlackSignIn), so the app needs no bot. Slack lets only listed or
+# internal apps use its hosted MCP server, so this app doesn't. The gallery
+# entry asks for exactly the scopes below (test/config/slack_app_manifest_test.rb
+# keeps the two, the redirect and token rotation one).
+display_information:
+  name: Acorn
+  description: Your assistant can use Slack for you, the way you do.
+oauth_config:
+  # Connectors::CallbacksController#show, connectors_callback_path. Another
+  # install's app names its own.
+  redirect_urls:
+    - https://acn.test/connectors/callback
+  pkce_enabled: false
+  scopes:
+    user:
+      # Find her messages in every conversation she can see. search.messages takes
+      # this one alone; Slack's search:read.* open another search, for listed apps.
+      - search:read
+      # Know which conversations there are, read their messages, and open or change one:
+      # channels, private channels, direct messages and group messages.
+      - channels:read
+      - channels:history
+      - channels:write
+      - groups:read
+      - groups:history
+      - groups:write
+      - im:read
+      - im:history
+      - im:write
+      - mpim:read
+      - mpim:history
+      - mpim:write
+      # Post or schedule her message, as her.
+      - chat:write
+      # What sits around messages. No tool uses these yet, nor the files and all but
+      # users:read of the people below: asked for now, so she signs in only once.
+      - reactions:read
+      - reactions:write
+      - pins:read
+      - pins:write
+      - bookmarks:read
+      - bookmarks:write
+      - reminders:read
+      - reminders:write
+      # Files, canvases and lists.
+      - files:read
+      - files:write
+      - canvases:read
+      - canvases:write
+      - lists:read
+      - lists:write
+      # People, by name, and the workspace they are in.
+      - users:read
+      - users:read.email
+      - users.profile:read
+      - users.profile:write
+      - usergroups:read
+      - emoji:read
+      - team:read
+settings:
+  # No events: the connector reads on request through the Web API.
+  socket_mode_enabled: false
+  org_deploy_enabled: false
+  is_mcp_enabled: false
+  # Slack's refresh tokens work once (rotating_refresh in config/connectors.yml, McpServer::Renewal).
+  token_rotation_enabled: true
+  app_level_token_rotation_enabled: false

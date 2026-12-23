@@ -53,7 +53,7 @@
     <%# Settings' own pieces load on its pages alone (layouts/settings), the canvas's with the canvas, "Share with…"'s
         and the list of agents' on theirs, a workspace's pages' and the site's (site.css, and each page's site/*.css) with them, as the screen's viewer does: a thread
         never needs them until one opens. -%>
-    <%= stylesheet_link_tag(*(app_stylesheets_paths - %w[ settings.css canvas.css share.css list.css native.css workspaces.css screen.css sign_in.css handle.css site.css home.css outside.css connectors.css setup.css ]).grep_v(%r{\Asite/}), "data-turbo-track": "reload") %>
+    <%= stylesheet_link_tag(*(app_stylesheets_paths - %w[ settings.css canvas.css share.css list.css native.css workspaces.css screen.css sign_in.css handle.css offer.css site.css home.css outside.css connectors.css ]).grep_v(%r{\Asite/}), "data-turbo-track": "reload") %>
     <%= stylesheet_link_tag "native", "data-turbo-track": "reload" if hotwire_native_app? %>
     <%# The accent's hue (APP__ACCENT_HUE, or the workspace's own: Brand), from which tokens.css derives every shade of
         it. In the head, after tokens.css, rather than on <html>: Turbo keeps <html> from page to page, but swaps a

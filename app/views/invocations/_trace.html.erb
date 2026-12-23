@@ -22,10 +22,11 @@
      else "Running #{name}…"
      end
    end %>
-<%# An ended step is work (Show assistant work); one running or waiting shows, as the steps do, and so does the line
-    above it, that an allowed action failed. A declined one is the owner's own decision, not work. -%>
+<%# A step is work (Show assistant work), running or ended: the typing dots say it is at it. One still waiting on a
+    person shows, and so does the line above it, that an allowed action failed. A declined one is the owner's own
+    decision, not work. -%>
 <% status = invocation.trace_status %>
-<%= render "ui/trace", title: title, status: (status unless status == "done"), open: (status == "error" && !invocation.denied? && !invocation.workspace.self_serve?), class: ("work" if status.in?(%w[ done error ]) && !invocation.denied?) do %>
+<%= render "ui/trace", title: title, status: (status unless status == "done"), open: (status == "error" && !invocation.denied? && !invocation.workspace.self_serve?), class: ("work" unless status == "pending" || invocation.denied?) do %>
   <%# A self-serve owner's is its title and state alone: nothing raw beneath it. -%>
   <% next if invocation.workspace.self_serve? %>
   <% if invocation.arguments.present? && !invocation.instruction_change? %>

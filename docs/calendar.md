@@ -241,14 +241,19 @@ with no address to mail gets no alarms.
   (`alarms_read_until`); a read mails every alarm since then, whether the
   agent is busy or not, and moves it past each moment only once every
   alarm that fired then went, so a failed send is retried alone. Its
-  first read starts then. After downtime it reads back at most a day, and
-  what came due more than ten minutes ago arrives in one message.
+  first read starts then. After downtime, or while the mail server took
+  nothing, it reads back at most seven days. What came due more than ten
+  minutes ago arrives in one message, each saying when it was due and to
+  check before acting; of a repeating alarm, only its newest missed time.
+  While the mail server refuses us (a 5xx at once; anything else after five
+  minutes) one alarm is tried an hour, for all agents together. An agent
+  whose own address is refused for good is tried once an hour, alone.
 - **One slow list.** Each list is read on its own, with the 15-second
   timeout. One the server does not answer in time holds back only its own
   alarms: it keeps the moment it is read again from (`alarm_lists_held`),
   the log says so at error level (agent, list and error class), and every
   other list's alarms still go and move `alarms_read_until` on. When it
-  answers again, its alarms since then go, still at most a day back. A held
+  answers again, its alarms since then go, still at most seven days back. A held
   list's older alarm never moves `alarms_read_until` back.
 - **Once.** A read of an agent at a time. A message's Message-ID is the
   alarm's own, keyed on the `VALARM` (its UID, else its place on the item)

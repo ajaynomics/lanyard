@@ -6,7 +6,7 @@ My phone number is being set up. Once it’s ready, I’ll text you a code. Type
 <% else -%>
 I’ve texted you a code. Type it on your setup page to confirm your cell. Don’t share it with anyone.
 <% end -%>
-Your setup page: <%= @code_page %>
+Your setup page: <%= @setup %>
 
 <% end -%>
 <% if @no_cell -%>
@@ -19,19 +19,11 @@ Text me at <%= @agent.phone_label %><%= " or email #{@agent.email_address}, whic
 Email me at <%= @agent.email_address %>.<%= " Once my number is ready, you can text me too." if @code_held %>
 
 <% end -%>
-<% if @connect_gmail -%>
-First, connect your Gmail so I can work your inbox:
-<%= @connect_gmail %>
-<% else -%>
-First, connect your Gmail and calendar so I can work your inbox and schedule:
-<%= @connect %>
-<% end -%>
-<% if DurableAssistants.config(:app, :google_unverified) -%>
-During early access, Google will warn that it hasn’t checked us yet. Tap “Advanced”, then the link that starts with “Go to”.
-<% end -%>
+First, connect your tools so I can get to work:
+<%= @setup %>
 
 <% if @google -%>
-To read and send your Gmail, sign in with Google here: <%= @google %>
+To read and send your Gmail, sign in with Google here: <%= @setup %>
 
 <% end -%>
 <% if @pick -%>

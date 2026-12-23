@@ -6,9 +6,10 @@ default: &default
     # The tool calls an agent is waiting on, and what moves them on, have
     # threads of their own: behind the minute's sweeps and the page's
     # broadcasts on the shared threads they waited minutes (#238). A second
-    # worker in the same job role (bin/jobs), not a new process type.
+    # worker in the same job role (bin/jobs), not a new process type. One
+    # workspace's calls take at most 3 of them (InvocationCallJob).
     - queues: calls
-      threads: 3
+      threads: 6
       processes: 1
       polling_interval: 1
     # Reading a box, and routing what it held, have threads of their own:

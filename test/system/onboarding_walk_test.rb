@@ -48,7 +48,7 @@ class OnboardingWalkTest < ApplicationSystemTestCase
     OmniAuth.config.mock_auth[:ajent] = nil
   end
 
-  test "1. sign up, the code comes by text, setup shows her card, and its Open link takes her to her card on home" do
+  test "1. sign up, the code comes by text, setup shows her badge, and its one way on opens her chat" do
     card_on do
       person = sign_up
       starter = person.starter.reload
@@ -57,19 +57,16 @@ class OnboardingWalkTest < ApplicationSystemTestCase
       sent = @texts.select { it["method"] == "sendSMS" && it["dst"] == CELL }
       assert sent.any? { it["message"].include?(@code) }, "the code went to her cell through voip.ms: #{sent.map { it["message"] }}"
 
-      # The code takes her back to /setup (Settings::ApprovalPhonesController#update), which shows her agent's card.
+      # The code takes her back to /setup (Settings::ApprovalPhonesController#update), which shows her agent's badge.
       assert_current_path setup_path
-      assert_selector "h1", text: "Check your email."
-      within ".agent-card##{dom_id(starter, :card)}" do
-        assert_selector ".agent-card__name", text: name
-        assert_text starter.phone_label
-        click_link "Open"
-      end
+      assert_selector "h1", text: /\ASay hello to /
+      assert_selector ".offer__badge .offer__name", text: name
+      assert_selector ".offer__badge", text: starter.phone_label
+      click_link "Start chatting with #{starter.name}"
 
-      # The card's Open link goes to her card on home.
-      assert_current_path root_path
-      assert_selector ".home-card##{dom_id(starter, :home)} h2", text: name
-      assert_selector ".home-card", text: starter.phone_label
+      assert_current_path conversation_page_path(starter.conversation)
+      assert_selector ".chat__title", text: name
+      assert_selector "#composer"
     end
   end
 
@@ -168,7 +165,7 @@ class OnboardingWalkTest < ApplicationSystemTestCase
       assert_only_support_addresses("the code page")
 
       person = type_code
-      assert_selector "h1", text: "Check your email."
+      assert_selector "h1", text: /\ASay hello to /
       assert_only_support_addresses("the page after the code", required: true, allowed: [ person.starter.reload.email_address ])
 
       visit root_path
@@ -278,7 +275,7 @@ class OnboardingWalkTest < ApplicationSystemTestCase
       # Within the code's ten minutes (ApprovalPhone::CODE_LASTS).
       texts_in_from_cell(starter, phone.code_to_text)
       assert phone.reload.confirmed?, "the code the screen shows, texted from her cell, confirmed it"
-      assert_selector "h1", text: "Check your email."
+      assert_selector "h1", text: /\ASay hello to /
 
       perform_enqueued_jobs(only: WelcomeJob)
       hello = texts_to_cell(starter).drop(1)
@@ -484,10 +481,8 @@ class OnboardingWalkTest < ApplicationSystemTestCase
       check "sign_up_texts" # her agent texts her cards and its hello (10DLC): she agrees
       check "sign_up_emergency_notice"
       check "sign_up_terms"
-      click_on "Sign the offer"
-      # Home, her card; the code box is on the setup page the welcome email links.
-      assert_selector ".home-card h2"
-      visit "/setup"
+      click_on "Continue"
+      assert_current_path setup_path
       starter = User.find_by!(oidc_sub: "77").starter # tenancy-ok: the test reads the person it signed in
       assert_selector "h1", text: "#{starter.name} just texted you a code."
     end

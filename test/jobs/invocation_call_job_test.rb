@@ -1,6 +1,7 @@
 require "test_helper"
 require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/mcp_test_helper"
+require_relative "../../config/job_role"
 
 # Against a real Solid Queue database: a call whose job never began is
 # queued again only when Solid Queue no longer holds a job that may run it
@@ -75,10 +76,53 @@ class InvocationCallJobTest < ActiveSupport::TestCase
     assert_nil invocation.started_at
   end
 
+  # A server can take minutes to answer, and every workspace's calls share these threads.
+  test "a workspace with three calls running leaves a thread for another's, however many more it has waiting" do
+    5.times { receive("toolu_#{it}") }
+    receive("toolu_bob", conversation: bobs_conversation)
+
+    running = claim_for_the_calls_worker
+    assert_equal 3, running.count { workspace_of(it) == @conversation.workspace }, "no fewer at once than before, and no more"
+    assert_equal 1, running.count { workspace_of(it) == bobs_conversation.workspace }, "his waits for none of hers"
+  end
+
+  test "a workspace's next call begins when one of its three ends, and no sooner" do
+    4.times { receive("toolu_#{it}") }
+    running = claim_for_the_calls_worker
+    assert_empty claim_for_the_calls_worker
+    waiting = @conversation.invocations.order(:id).last
+    assert InvocationCallJob.queued?(waiting), "it still has its job, so it is not queued a second time"
+
+    running.first.failed_with(RuntimeError.new("x"))
+    assert_equal [ waiting ], claim_for_the_calls_worker.map { invocation_of(it) }
+  end
+
+  # Solid Queue forgets who holds a place once this passes, and would then let the workspace begin three more.
+  test "a call's place is kept for longer than it can wait and run" do
+    assert_operator InvocationCallJob.concurrency_duration, :>, Invocation::QUEUE_LIMIT + Invocation::RUN_LIMIT
+  end
+
   private
-    def receive(call_id)
-      payload = invocation_payload(@conversation, tool: "mcp__wiki__search", arguments: {}, call_id: call_id)
-      Invocation.receive(@conversation, task_id: payload[:taskId], call_id: call_id, tool: "mcp__wiki__search",
+    def bobs_conversation
+      @bobs_conversation ||= create_user(name: "Bob").agents.sole.then do |agent|
+        create_mcp_server(agent, tools: [ mcp_tool("search", annotations: { readOnlyHint: true }) ])
+        create_conversation(agent)
+      end
+    end
+
+    # What production's worker for the calls queue would be running, with all its threads free.
+    def claim_for_the_calls_worker
+      @worker ||= SolidQueue::Process.create!(kind: "Worker", name: "calls", pid: 1, last_heartbeat_at: Time.current)
+      threads = DurableAssistants::JobRole.workers("production").find { it["queues"] == "calls" }.fetch("threads")
+      SolidQueue::ReadyExecution.claim("calls", threads - @worker.claimed_executions.count, @worker.id).to_a
+    end
+
+    def invocation_of(claimed) = GlobalID::Locator.locate(claimed.job.arguments["arguments"].sole["_aj_globalid"])
+    def workspace_of(claimed) = invocation_of(claimed).workspace
+
+    def receive(call_id, conversation: @conversation)
+      payload = invocation_payload(conversation, tool: "mcp__wiki__search", arguments: {}, call_id: call_id)
+      Invocation.receive(conversation, task_id: payload[:taskId], call_id: call_id, tool: "mcp__wiki__search",
         arguments: {}, digest: payload[:digest]).deep_symbolize_keys
     end
 end

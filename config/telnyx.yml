@@ -10,6 +10,14 @@ shared:
   # an agent on one texts through Telnyx, and a new self-serve agent takes a spare
   # one before voip.ms's. Blank leaves every agent on voip.ms.
   pool: <%= Array(Rails.app.creds.option(:telnyx, :pool)).join(",").split(",").map(&:strip).compact_blank.to_json %>
-  # The install's 10DLC campaign: each pool number's own messaging profile
-  # (telnyx:profiles) is checked to still be on it, and put back if not.
+  # When true, new self-serve agents never fall back to voip.ms's pool, DB spares, or ordering.
+  # Existing agents on voip.ms numbers keep texting through voip.ms unchanged.
+  only: <%= DurableAssistants.bool_setting("TELNYX__ONLY", Rails.app.creds.option(:telnyx, :only)) %>
+  # When true, an agent on a Telnyx number is told it can't text yet and isn't offered
+  # send_text (Agent#texts_held?), until carriers approve the numbers. Blank changes nothing.
+  texts_off: <%= DurableAssistants.bool_setting("TELNYX__TEXTS_OFF", Rails.app.creds.option(:telnyx, :texts_off)) %>
+  # The install's 10DLC campaign: bin/rails telnyx:register attaches each profiled
+  # pool number to it once carriers approve the campaign.
   campaign_id: <%= Rails.app.creds.option(:telnyx, :campaign_id) %>
+  # The TeXML voice connection id whose recordings TelnyxVoicemailSweepJob lists.
+  texml_connection_id: <%= Rails.app.creds.option(:telnyx, :texml_connection_id).to_json %>

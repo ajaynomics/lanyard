@@ -1,42 +1,36 @@
-<% content_for :title, "Check your email." %>
-<% content_for :head, stylesheet_link_tag("list") %>
-<%# After signing up: the first agent's card, then where its hello went (Agent::Welcome). Gmail is the next step's. -%>
-<%# locals: (home:) -%>
-<div class="page">
-  <%= render "setups/steps", steps: @steps, step: @step %>
-  <ul class="agent-directory__cards">
-    <%= render "conversations/card", card: @card, open: home %>
-  </ul>
-
-  <section>
-    <h1>Check your email.</h1>
-    <p><%= @agent.name %> just sent you an email. Reply to it and tell her what to take off your plate first.</p>
-    <%# Her texts, as they look on the phone (Agent::Welcome): none to a cell whose box wasn't ticked. -%>
-    <% if (texts = Agent::Welcome.new(Current.user, @agent).texts).any? %>
-      <p class="setup__texts-label"><%= @agent.name %> also texted you this:</p>
-      <div class="setup__texts">
-        <% texts.each do |text| %>
-          <p class="setup__bubble"><%= text %></p>
-        <% end %>
-      </div>
-    <% end %>
-    <p>Nothing yet? Check your spam folder.</p>
-    <p>Still nothing? Write to <%= mail_to DurableAssistants.config(:app, :support_address) %>.</p>
-    <%# A cell outside the US and Canada is kept nowhere (ApprovalPhone): no mobile here means none to text. -%>
-    <% unless Current.user.approval_phone %>
-      <p>She can text only US and Canadian cells. Until you add one, she works with you by email.</p>
-    <% end %>
-    <%# Only once it has both a number and an address: the line names both. -%>
-    <% if @agent.phone_label && @agent.email_address %>
-      <p>To reach <%= @agent.name %>, text <%= @agent.phone_label %> from your cell or email <%= @agent.email_address %> from <%= Current.user.email %>.</p>
-    <% end %>
-  </section>
-
-  <p>
-    <% if @connect %>
-      <%= link_to "Next", setup_path(step: "connect"), class: "button" %>
-    <% else %>
-      <%= link_to "Done", home, class: "button" %>
-    <% end %>
-  </p>
+<% content_for :title, "Say hello to #{@agent.name}." %>
+<% content_for :head, stylesheet_link_tag("offer") %>
+<% content_for :light_only, "true" %>
+<%# One setup page after signing up: her badge, what may be connected, each optional, and one way on, her chat, while her
+    computer starts: in reach at the foot of the screen, so nothing need be read or connected first. A number not here
+    yet is said and never waited for. -%>
+<%= turbo_stream_from Current.user, :setup %>
+<div class="offer">
+  <%= render "setups/badge", agent: @agent, from: Current.user.email %>
+  <h1>Say hello to <%= @agent.name %>.</h1>
+  <% if @all_set %>
+    <p id="setup_all_set"><%= SetupsController::ALL_SET %></p>
+  <% elsif @waiting_for_number %>
+    <p><%= @agent.name %> is getting her phone number. When it’s ready, she’ll text a code to <%= @phone.label %>. You don’t need to wait here.</p>
+  <% elsif @phone.nil? %>
+    <p>She can text only US and Canadian cells. Until you add one, she works with you by email.</p>
+  <% end %>
+  <%= render "setups/connections", agent: @agent, workspace: @workspace, connect: @connect %>
+  <%# Her texts, as they look on the phone (Agent::Welcome): none to a cell whose box wasn't ticked. -%>
+  <% if (texts = Agent::Welcome.new(Current.user, @agent).texts).any? %>
+    <p class="setup__texts-label"><%= @agent.name %> also texted you this:</p>
+    <div class="setup__texts">
+      <% texts.each do |text| %>
+        <p class="setup__bubble"><%= text %></p>
+      <% end %>
+    </div>
+  <% end %>
+  <details class="offer__more">
+    <summary><%= @agent.name %> just sent you an email. Not there?</summary>
+    <div class="form">
+      <p>Nothing yet? Check your spam folder.</p>
+      <p>Still nothing? Write to <%= mail_to DurableAssistants.config(:app, :support_address) %>.</p>
+    </div>
+  </details>
+  <div class="form__actions offer__onward"><%= link_to "Start chatting with #{@agent.name}", conversation_page_path(@conversation), class: "button" %></div>
 </div>

@@ -31,7 +31,7 @@
       <% if compacting %>
         <%= render "ui/shimmer", text: "Summarizing earlier messages…" %>
       <% elsif conversation.setting_up? %>
-        <%= render "ui/shimmer", text: Conversation::SETTING_UP %>
+        <%= render "ui/shimmer", text: conversation.setting_up_notice %>
       <% else %>
         <%= render "ui/typing" %>
       <% end %>

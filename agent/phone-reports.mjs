@@ -121,7 +121,7 @@ export function phoneReports({ harness, context, access, checkPermission, models
       if (app.phoneSummaryClaims?.[key]) return {};
       return withinDeadline(async signal => {
         // A model request: it says which side of the AI gateway's line it is on (runtime.mjs checkPermission).
-        await checkPermission(app, undefined, { gateway: model.provider === 'gateway' });
+        await checkPermission(app, undefined, { gateway: model.provider === 'gateway', model: input.model });
         signal.throwIfAborted();
         const claimed = await harness.commit(async tx => {
           const doc = await tx.doc(App, conversation.id);

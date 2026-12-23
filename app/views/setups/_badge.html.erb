@@ -1,0 +1,15 @@
+<%# Her staff badge as setup fills it in: her name from the sign-up card (sign_ups/edit), then her number and her email
+    address as she has them. It moves from screen to screen (offer.css), so she is the one thing that stays. -%>
+<%# locals: (agent:, from: nil) -%>
+<div class="offer__badge">
+  <%= image_tag "/brand/jane-avatar.svg", alt: "", width: 88, height: 88, class: "offer__face" %>
+  <div>
+    <p class="offer__name"><%= agent.name %></p>
+    <p class="muted"><%= agent.phone_label %></p>
+    <p class="muted"><%= agent.email_address %></p>
+  </div>
+  <%# She knows her owner only by the cell and the email they gave: `from`, that email. -%>
+  <% if from && agent.email_address %>
+    <p class="offer__email"><%= agent.phone_label ? "Text her from your own cell or email her" : "Email her" %> from <span><%= from %></span>, so she knows it’s you.</p>
+  <% end %>
+</div>

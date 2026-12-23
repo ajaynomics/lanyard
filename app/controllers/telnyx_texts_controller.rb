@@ -19,10 +19,16 @@ class TelnyxTextsController < ActionController::API
     return head :unauthorized unless event
 
     receive(event) if event.type == "message.received"
+    finalize(event) if event.type == "message.finalized"
     head :ok
   end
 
   private
+    def finalize(event)
+      return if event.id.blank? || !event.status.in?(%w[ delivery_failed sending_failed ])
+
+      TelnyxDeliveryReportJob.perform_later(event.id, status: event.status, error_code: event.error_code)
+    end
     def receive(event)
       unless event.to && Agent.exists?(phone_number: event.to) # tenancy-ok: a number belongs to one agent install-wide
         return Rails.logger.info("Telnyx text dropped: no agent has its number")

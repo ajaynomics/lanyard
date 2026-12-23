@@ -90,7 +90,7 @@ class SignUpCardHeldTest < ActionDispatch::IntegrationTest
     card_on do
       sign_in_via_ajent(subject: "77", email: "marco@example.com", name: "Marco Example")
       patch sign_up_path, params: { sign_up: { number: "6045550199", emergency_notice: "1", terms: "1" } }
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
 
       [ root_path, conversations_path, settings_path ].each do |page|
         get page

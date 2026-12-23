@@ -45,7 +45,7 @@ class ConfirmByTextSystemTest < ApplicationSystemTestCase
     # As voip.ms lists it by its id (ApprovalTextReplyJob): only a text read back confirms.
     TextReceiveJob.perform_now(1, read_back: true, from: CELL, to: NUMBER, body: @phone.code_to_text, at: Time.current)
 
-    assert_selector "h1", text: "Check your email."
+    assert_selector "h1", text: /\ASay hello to /
     assert @phone.reload.confirmed?
   end
 end

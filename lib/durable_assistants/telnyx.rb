@@ -28,9 +28,10 @@ module DurableAssistants
     # Telnyx signs "<timestamp>|<body>"; an older event is a replay.
     TOLERANCE = 5.minutes
 
-    # A text received, as the app's ten-digit numbers. `answered` is Telnyx's
+    # A text event, as the app's ten-digit numbers. `answered` is Telnyx's
     # autoresponse_type (STOP, START, HELP) when Telnyx answered the text itself, else nil.
-    Event = Data.define(:type, :id, :from, :to, :text, :answered)
+    # `status` and `error_code` carry delivery report details on message.finalized events.
+    Event = Data.define(:type, :id, :from, :to, :text, :answered, :status, :error_code)
 
     # The event in `body` when Telnyx's key signed it within TOLERANCE; else nil.
     def self.verified_event(body, signature:, timestamp:)
@@ -39,9 +40,14 @@ module DurableAssistants
 
       json = JSON.parse(body)
       payload = at(json, "data", "payload")
+      recipient = Array(at(payload, "to")).first
+      status = at(recipient, "status").then { it.to_s.presence if it.is_a?(String) }
+      error_code = Array(at(payload, "errors")).first.then { it.is_a?(Hash) ? it["code"].to_s : "" }
+        .then { it if it.match?(/\A[A-Za-z0-9_]{1,40}\z/) }
       Event.new(type: at(json, "data", "event_type"), id: at(payload, "id"), text: at(payload, "text"),
-        from: local(at(payload, "from", "phone_number")), to: local(at(Array(at(payload, "to")).first, "phone_number")),
-        answered: at(payload, "autoresponse_type").then { it.to_s.presence if it.is_a?(String) })
+        from: local(at(payload, "from", "phone_number")), to: local(at(recipient, "phone_number")),
+        answered: at(payload, "autoresponse_type").then { it.to_s.presence if it.is_a?(String) },
+        status:, error_code:)
     rescue Ed25519::VerifyError, ArgumentError, JSON::ParserError
       nil
     end
@@ -50,6 +56,12 @@ module DurableAssistants
     # one texts through Telnyx (Agent#carrier), and a new agent takes a spare
     # one before voip.ms's pool (Agent::PhonePool). Anything else is left out.
     def self.pool = Array(DurableAssistants.config(:telnyx, :pool, default: [])).filter_map { ten(it) }.uniq
+
+    # Whether new self-serve agents must never fall back to voip.ms spares/ordering (TELNYX__ONLY).
+    def self.only? = DurableAssistants.config(:telnyx, :only) == true
+
+    # Whether its agents are told they can't text yet (TELNYX__TEXTS_OFF, Agent#texts_held?).
+    def self.texts_off? = DurableAssistants.config(:telnyx, :texts_off) == true
 
     # Whether `number`, ten digits or +1, is one of the pool's.
     def self.number?(number) = (digits = ten(number)).present? && pool.include?(digits)
@@ -100,6 +112,8 @@ module DurableAssistants
 
       json = parse(response.body)
       raise refusal(code, json, key), cause: nil if json.is_a?(Hash) && !response.is_a?(Net::HTTPSuccess)
+      status = at(Array(at(json, "data", "to")).first, "status").to_s
+      return if status.in?(%w[ delivery_failed sending_failed ])
       found = at(json, "data", "id")
       return found if found.is_a?(String) && found.present?
       raise Carrier::Error.new("Telnyx returned an unreadable response.", reason: :unreadable_response, http_code: code), cause: nil
@@ -120,8 +134,9 @@ module DurableAssistants
     # blocks it alone: made with Telnyx's AI opt-out detection off, so only the
     # filed words block (Telnyx case #1044416), its events sent to the app, and
     # The stop and start replies per country (Agent::IncomingText::TELNYX_RULES).
-    # The number is moved onto it, then checked to be still on the install's
-    # 10DLC campaign, and put back if not: Telnyx doesn't say a move keeps it.
+    # The number is moved onto it without touching 10DLC campaign attachment, so
+    # numbers can be profiled and assigned before carrier approval; telnyx:register
+    # attaches them to TELNYX__CAMPAIGN_ID separately (register_on_campaign).
     # Returns the profile's id. A Carrier::Error for any step Telnyx refused;
     # past the profile's making, it names the profile left behind.
     #   developers.telnyx.com/api-reference/profiles/create-a-messaging-profile
@@ -129,7 +144,6 @@ module DurableAssistants
     #   developers.telnyx.com/docs/messaging/messages/advanced-opt-in-out
     #   developers.telnyx.com/api-reference/phone-number-campaigns/create-new-phone-number-campaign
     def self.give_profile(number)
-      campaign = setting(:campaign_id) or raise Carrier::Error.new(NO_CAMPAIGN, reason: :credentials_missing), cause: nil
       key = setting(:api_key) or raise Carrier::Error.new(NO_KEY, reason: :credentials_missing), cause: nil
       phone = e164(number)
       app = DurableAssistants.config(:app, :url).presence or raise Carrier::Error.new("Set APP__URL first. No request was sent."), cause: nil
@@ -144,12 +158,19 @@ module DurableAssistants
           api(:post, "messaging_profiles/#{profile}/autoresp_configs", key, **rule.merge(resp_text: Agent::IncomingText.fill(rule[:resp_text])))
         end
         api(:patch, "messaging_phone_numbers/#{escape(phone)}", key, messaging_profile_id: profile)
-        keep_on_campaign(phone, campaign, key)
       rescue Carrier::Error => error
         raise Carrier::Error.new("#{error.message} Profile #{profile} was made for #{phone}; delete it in Telnyx before trying again.",
           reason: error.reason, status: error.status, http_code: error.http_code), cause: nil
       end
       profile
+    end
+
+    # Attaches `number` to the install's 10DLC campaign (TELNYX__CAMPAIGN_ID),
+    # run separately from give_profile once carriers approve the campaign (telnyx:register).
+    def self.register_on_campaign(number)
+      campaign = setting(:campaign_id) or raise Carrier::Error.new(NO_CAMPAIGN, reason: :credentials_missing), cause: nil
+      key = setting(:api_key) or raise Carrier::Error.new(NO_KEY, reason: :credentials_missing), cause: nil
+      keep_on_campaign(e164(number), campaign, key)
     end
 
     # Put back on `campaign` when the number is on none (POST) or another (PUT). The

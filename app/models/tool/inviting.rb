@@ -115,6 +115,8 @@ module Tool::Inviting
 
     def deliver(invite, message_id)
       AgentMailer.invitation(agent, invite, message_id: message_id).deliver_now
+    rescue MailServer::NothingSent
+      raise Tool::Refusal, Tool::SendsMailOnce::NOT_REACHED
     rescue *Tool::SendsMailOnce::MAY_HAVE_GONE => problem
       raise Tool::SendsMailOnce::Unanswered, problem.class.name
     rescue Net::SMTPFatalError => error

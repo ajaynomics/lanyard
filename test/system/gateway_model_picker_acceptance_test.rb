@@ -65,6 +65,9 @@ class GatewayModelPickerAcceptanceTest < ApplicationSystemTestCase
         .with(headers: { "Apikey" => "gw-made-up-key-1234" })
         .to_return(status: 200, headers: { "Content-Type" => "application/json" },
           body: { data: [ { id: "bedrock/claude-sonnet-5-5" } ] }.to_json)
+      # It answers a short real message as a gateway does, so the key is saved (Credential#gateway_refusal).
+      stub_request(:post, "https://gateway.example.test/v1/messages")
+        .to_return(status: 200, headers: { "Content-Type" => "application/json" }, body: { id: "msg_1", type: "message", model: "bedrock/claude-sonnet-5-5", content: [ { type: "text", text: "ok" } ] }.to_json)
 
       with_setting(:pi_durable, :models, ALLOWED_MODELS) do
         # 0. Before setup: model picker shows empty state linking to workspace Models page.

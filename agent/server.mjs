@@ -251,6 +251,9 @@ export async function createServer(config, dependencies = {}) {
       // Its Sprite stopped, files kept (ComputerStopJob); 409 conversation_busy while its work still runs there.
       const computerStop = url.pathname.match(/^\/v1\/conversations\/(\d+)\/computer\/stop$/);
       if (computerStop && request.method === 'POST') return send(response, 200, await runtime.stopComputer(computerStop[1], await body(request)));
+      // Its computer started before the first message (ComputerPrewarmJob): accepted at once, the start going on.
+      const computerWake = url.pathname.match(/^\/v1\/conversations\/(\d+)\/computer\/wake$/);
+      if (computerWake && request.method === 'POST') return send(response, 202, await runtime.wakeComputer(computerWake[1], await body(request)));
       const match = url.pathname.match(/^\/v1\/conversations\/(\d+)(?:\/(submissions|phone-chat-submissions|wakes|continuations|entries|cancellations|helper_cancellations|helper_messages|helpers|forks|compactions|export|computer|files))?$/);
       if (!match) throw new ApiError(404, 'not_found');
       const [, id, action] = match;

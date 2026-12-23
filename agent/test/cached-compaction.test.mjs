@@ -8,11 +8,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
 import { LiveDoc } from '@earendil-works/pi-durable';
 import { createRuntime } from '../runtime.mjs';
 import { scriptedProvider, fauxAssistantMessage as message, fauxToolCall as call } from './scripted-provider.mjs';
 import { eventually, privateDir } from './processes.mjs';
+import { definition } from './rails-stand-in.mjs';
 
 const scope = { actorId: 'alice', workspaceId: 'one' };
 // Durable's summary prompt, which both of its requests carry.
@@ -30,16 +32,16 @@ function script(requests, summary) {
   });
 }
 
-async function setup(t, responses, { api, contextWindow = 100000, maxTokens = 500, compaction = COMPACTION } = {}) {
+async function setup(t, responses, { api, contextWindow = 100000, maxTokens = 500, compaction = COMPACTION, invoke = async () => ({ status: 'done', result: {} }) } = {}) {
   const cwd = await privateDir('omakase-cached-compaction-');
   const provider = scriptedProvider(responses, { ...(api ? { api } : {}), model: { contextWindow, maxTokens } });
   const runtime = await createRuntime({ storePath: join(cwd, 'state.sqlite'), limits: { maxRetries: 0, frameIntervalMs: 5 }, compaction }, {
     ...provider, routes: [provider.model], authorize: async requested => ({ ...requested, allowed: true, cwd }),
-    invoke: async () => ({ status: 'done', result: {} }), frame: async () => {} });
+    invoke, frame: async () => {} });
   t.after(() => runtime.close());
   const { id } = await runtime.create({ ...scope, requestId: 'create' });
-  const run = async (requestId, content = requestId) => {
-    const submitted = await runtime.submit(id, { ...scope, requestId, content });
+  const run = async (requestId, content = requestId, extra = {}) => {
+    const submitted = await runtime.submit(id, { ...scope, requestId, content, ...extra });
     return (await runtime.harness.submission(submitted.id, ctx)).wait(ctx);
   };
   const entries = async () => (await runtime.entries(id, scope)).entries;
@@ -124,4 +126,109 @@ test('another provider\'s model keeps Durable\'s own summary request: a summariz
   assert.match(summary.messages[0].content, /context summarization assistant/);
   assert.match(JSON.stringify(summary.messages[1]), /<conversation>/);
   assert.equal(summary.options.cacheRetention, 'none');
+});
+
+// ---- a summary covers what it replaces, and nothing that is kept in full after it ----------------
+
+// Since 18 Dec 2026 an Anthropic summary was written from the whole thread, though its newest messages
+// stay after it: the model got its last stretch of work twice.
+const RECENT = { keepRecentTokens: 1500, reserveTokens: 1500, backgroundTokens: 0 };
+const marks = text => [...new Set(text.match(/\b(?:question|answer|result)-\d+\b/g) ?? [])];
+const rolesOf = messages => messages.map(each => each.role);
+
+// Turns of a question and a long answer, some through a tool, then what one summary reads and what the next turn does.
+function working(requests, { tools = false } = {}) {
+  let n = 0;
+  return Array.from({ length: 80 }, () => context => {
+    const asked = summarising(context);
+    requests.push({ summary: asked, messages: structuredClone(context.messages) });
+    if (asked) return message('SUMMARY: earlier work');
+    if (tools && context.messages.at(-1).role !== 'toolResult') return message([call('note', { key: 'k' }, { id: `call-${++n}` })], { stopReason: 'toolUse' });
+    return message(`answer-${tools ? n : ++n} `.repeat(300));
+  });
+}
+// Every mark of the thread before the summary is in what it reads or kept after it, and none is in both.
+function assertSplit(requests, all, label) {
+  const at = requests.findLastIndex(request => request.summary), [asked, next] = [requests[at], requests[at + 1]];
+  const covered = marks(JSON.stringify(asked.messages)), kept = marks(JSON.stringify(next.messages)).filter(mark => all.includes(mark));
+  assert.ok(kept.length > 0 && covered.length > 0, `${label}: some of each`);
+  assert.deepEqual(covered.filter(mark => kept.includes(mark)), [], `${label}: nothing twice`);
+  assert.deepEqual([...covered, ...kept].sort(), [...all].sort(), `${label}: nothing lost`);
+  return { asked, next, covered, kept };
+}
+
+test('a summary is written from the messages it replaces, not those kept in full after it; nothing is lost, and the next summary does the same', async t => {
+  for (const api of [ANTHROPIC, undefined]) {
+    const requests = [], label = api ?? 'another provider';
+    const f = await setup(t, working(requests), { api, compaction: RECENT });
+    for (let n = 1; n <= 6; n++) assert.equal((await f.run(`question-${n}`)).status, 'done');
+    await f.compact();
+    await eventually(async () => (await f.entries()).some(entry => entry.role === 'summary'));
+    await f.run('question-7');
+    const first = assertSplit(requests, [1, 2, 3, 4, 5, 6].flatMap(n => [`question-${n}`, `answer-${n}`]), label);
+
+    // The second reads the first summary and what was kept beside it, then the newer messages it replaces.
+    for (let n = 8; n <= 11; n++) await f.run(`question-${n}`);
+    await f.runtime.compact(f.id, { ...scope, requestId: 'c-2' });
+    await eventually(async () => (await f.entries()).filter(entry => entry.role === 'summary').length === 2);
+    await f.run('question-12');
+    const since = [...first.kept, ...[7, 8, 9, 10, 11].flatMap(n => [`question-${n}`, `answer-${n}`])];
+    const second = assertSplit(requests, since, `${label}, second`);
+    assert.match(JSON.stringify(second.asked.messages), /SUMMARY: earlier work/);
+  }
+});
+
+test('a Claude summary request is the start of one the conversation sent, so it still reads its cache, then the prompt', async t => {
+  const requests = [];
+  const f = await setup(t, working(requests), { api: ANTHROPIC, compaction: RECENT });
+  for (let n = 1; n <= 6; n++) await f.run(`question-${n}`);
+  await f.compact();
+  await eventually(async () => (await f.entries()).some(entry => entry.role === 'summary'));
+  const read = requests.find(request => request.summary).messages.slice(0, -1);
+  assert.equal(read[0].role, 'system');
+  assert.ok(requests.some(request => !request.summary && request.messages.length === read.length && isDeepStrictEqual(request.messages, read)),
+    'exactly what a turn sent, which wrote the cache');
+});
+
+test('a cut inside one long turn never parts a tool call from its result: each pair is in the summary or kept whole', async t => {
+  const requests = [];
+  let n = 0;
+  const step = context => {
+    const asked = summarising(context);
+    requests.push({ summary: asked, messages: structuredClone(context.messages) });
+    if (asked) return message('SUMMARY: earlier work');
+    // Eleven rounds of a call and its result for one question; a second question only ends the thread.
+    return n < 11 ? message([call('note', { key: `answer-${++n}` }, { id: `call-${n}` })], { stopReason: 'toolUse' }) : message('done');
+  };
+  let made = 0;
+  const f = await setup(t, Array(40).fill(step), { api: ANTHROPIC, compaction: RECENT, invoke: async () => ({ status: 'done', result: `result-${++made} `.repeat(90) }) });
+  const say = requestId => f.run(requestId, requestId, { definition: definition({ capabilities: [] }) });
+  await say('question-1');
+  await f.compact();
+  await eventually(async () => (await f.entries()).some(entry => entry.role === 'summary'));
+  await say('question-2');
+  const rounds = Array.from({ length: 11 }, (_, index) => index + 1);
+  const { covered, kept } = assertSplit(requests, ['question-1', ...rounds.flatMap(k => [`answer-${k}`, `result-${k}`])], 'one turn');
+  for (const side of [covered, kept]) assert.deepEqual(side.filter(mark => mark.startsWith('answer')).map(mark => mark.slice(7)), side.filter(mark => mark.startsWith('result')).map(mark => mark.slice(7)));
+  assert.ok(covered.includes('answer-1') && kept.includes('answer-11'), 'the cut is inside the turn');
+});
+
+test('a summary begun while a tool runs reads no result without its call', async t => {
+  const requests = [], held = Promise.withResolvers(), started = Promise.withResolvers();
+  let calls = 0;
+  const f = await setup(t, working(requests, { tools: true }), { api: ANTHROPIC, compaction: RECENT,
+    invoke: async () => { if (++calls === 6) { started.resolve(); await held.promise; } return { status: 'done', result: `result-${calls} `.repeat(60) }; } });
+  const say = requestId => f.run(requestId, requestId, { definition: definition({ capabilities: [] }) });
+  for (let n = 1; n <= 5; n++) assert.equal((await say(`question-${n}`)).status, 'done');
+  t.after(() => held.resolve());
+  const sixth = say('question-6');
+  await started.promise;
+  await f.compact();
+  await eventually(async () => requests.some(request => request.summary));
+  held.resolve();
+  assert.equal((await sixth).status, 'done');
+  const { messages } = requests.find(request => request.summary);
+  const made = messages.flatMap(each => each.role === 'assistant' ? each.content.filter(block => block.type === 'toolCall').map(block => block.id) : []);
+  assert.deepEqual(messages.filter(each => each.role === 'toolResult').map(each => each.toolCallId), made, `${rolesOf(messages)}`);
+  assert.doesNotMatch(JSON.stringify(messages), /question-6|history ends before this call completed/);
 });

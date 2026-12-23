@@ -43,7 +43,7 @@
   <% end %>
 
   <% connectors = workspace.mcp_servers.select { it.conversation_id.nil? && !(it.install && workspace.self_serve?) } %>
-  <% unconnected = (Conversation::Opening.new(agent).connect_offer || {}).keys.map(&:to_s) - connectors.map(&:name) %>
+  <% unconnected = Conversation::Opening.new(agent).unconnected.keys.map(&:to_s) - connectors.map(&:name) %>
   <% office = workspace.self_serve? ? {} : workspace.install_entries.except(*connectors.filter_map(&:install)) %>
   <ul class="home-card__chips">
     <% connectors.each do |connector| %>

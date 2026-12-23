@@ -23,6 +23,7 @@ class WorkspaceMailer < ApplicationMailer
   # To its owner, the link to her export (WorkspaceExportJob), signed for her
   # alone, for a day.
   def export_ready(workspace)
+    return unless workspace.export_ready?
     @workspace = workspace
     @url = export_url(workspace.generate_token_for(:export), **workspace.brand.url_options)
     domain = workspace.mail_domain
@@ -32,14 +33,17 @@ class WorkspaceMailer < ApplicationMailer
 
   # To its owner, an agent's connect link (Tool::LinkToConnect), from the install, never from the agent's own mailbox.
   # Her onboarding follow-up, for an owner with no confirmed cell (Agent::Onboarding#nudge!).
-  def onboarding_nudge(workspace, subject:, body:)
+  def onboarding_nudge(workspace, subject:, body:, expires_at: nil)
+    return if expires_at&.past?
     domain = workspace.mail_domain
     mail(to: workspace.owner.email, subject: subject, **{ from: domain&.app_from, delivery_method_options: domain&.delivery_options }.compact) do
       it.text { render plain: "#{body}\n" }
     end
   end
 
-  def connect_link(workspace, link, subject:)
+  # Held past its time (MailDeliveryJob), the link opens nothing, so it isn't sent.
+  def connect_link(workspace, link, subject:, expires_at: nil)
+    return if expires_at&.past?
     domain = workspace.mail_domain
     mail(to: workspace.owner.email, subject: subject, **{ from: domain&.app_from, delivery_method_options: domain&.delivery_options }.compact) do
       it.text { render plain: "#{link}\n" }

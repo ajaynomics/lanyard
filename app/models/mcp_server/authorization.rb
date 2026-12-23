@@ -34,15 +34,16 @@ class McpServer::Authorization
 
   # A fresh Gmail sign-in can replace the account even without signing out
   # first (an outside sign-in link). It cannot inherit a conversation grant.
-  # `signed_in_now`: from a sign-in just finished, which keeps the scope it asked for.
-  def save_tokens(tokens, renewing: false, signed_in_now: @signed_in_now)
+  # `signed_in_now`: from a sign-in just finished, which keeps the scope it asked for
+  # (`granted_scope`, a Google sign-in for several services names each one's: McpServer::GoogleBundle).
+  def save_tokens(tokens, renewing: false, signed_in_now: @signed_in_now, granted_scope: @granted_scope)
     # A new direct Google sign-in is distinct even if the provider reuses its tokens.
     tokens = tokens.merge("_google_sign_in" => SecureRandom.uuid) if tokens && @server.google && !renewing
     @server.ordinary_oauth_write do
       @server.gmail_reply_grants.delete_all if tokens && !renewing && @server.conversation_id? && @server.google == :gmail
       # New tokens end any claim on the old refresh token (McpServer::Renewal); a connector never claimed has none to end.
       @server.update!(oauth_tokens: token_attributes(tokens, signed_in_now:), refresh_claim: nil, refresh_claimed_at: nil,
-        **(tokens && @granted_scope ? { oauth_scope: @granted_scope } : {}))
+        **(tokens && granted_scope ? { oauth_scope: granted_scope } : {}))
     end
   end
 

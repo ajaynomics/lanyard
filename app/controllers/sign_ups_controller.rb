@@ -21,8 +21,7 @@ class SignUpsController < ApplicationController
     if @sign_up.save
       Current.user.take_time_zone(params[:time_zone]) ||
         Current.user.take_time_zone(PhoneNumberOrder::Place.time_zone(Current.user.approval_phone&.number))
-      flash[:notice] = "Signed. Check your email for what comes next."
-      refresh_or_redirect_to root_path, status: :see_other
+      refresh_or_redirect_to setup_path, status: :see_other
     else
       render :edit, status: :unprocessable_entity
     end

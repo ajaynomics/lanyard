@@ -82,10 +82,15 @@ class Computer < ApplicationRecord
 
   # The kinds of computer this environment may use (config/pi_durable.yml).
   # The sidecar refuses one it cannot provide as well. A self-serve agent's
-  # is a Sprite or nothing: never a shell on a machine of the install's.
+  # is a Sprite (or boxd when PI_DURABLE__SELF_SERVE_BOXD is true) or nothing:
+  # never a shell on a machine of the install's.
+  def self.self_serve_providers
+    DurableAssistants.config(:pi_durable, :self_serve_boxd, default: false) ? %w[ sprites boxd ] : %w[ sprites ]
+  end
+
   def self.providers(agent = nil)
     kinds = DurableAssistants.config(:pi_durable, :computers, default: []) - [ ConfiguredSsh::KIND ]
-    return kinds & [ "sprites" ] if agent&.workspace&.self_serve?
+    return kinds & self_serve_providers if agent&.workspace&.self_serve?
     ConfiguredSsh.descriptor(agent) ? kinds + [ ConfiguredSsh::KIND ] : kinds
   end
 
@@ -99,7 +104,7 @@ class Computer < ApplicationRecord
   # grants don't depend on it.
   def name = self.class.with_install_prefix(super)
 
-  def on? = state == "on" && (sprites? || !self_serve?)
+  def on? = state == "on" && (!self_serve? || self.class.self_serve_providers.include?(provider))
 
   # A self-serve agent's Sprite sleeps after 15 minutes idle, so an awake one
   # frees its place under the install's cap on awake computers; every other

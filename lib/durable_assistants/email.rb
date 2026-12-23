@@ -38,9 +38,15 @@ module DurableAssistants
 
     def self.inbox? = configured? && setting(:imap_address).present?
 
+    # Seconds to connect to a mail server, then to wait on any one answer from it, for every way mail leaves here. Mail's
+    # own 5 is too short for the last one: a server may look over a big message for a minute or more before its yes, and
+    # given up on, the mail may have gone and no one knows (Tool::SendsMailOnce). Kept under a call's
+    # Invocation::RUN_LIMIT, with room for the upload before it and the look in the Sent folder after.
+    SMTP_LIMITS = { open_timeout: 20, read_timeout: 120 }.freeze
+
     def self.smtp_settings(smtp = Rails.application.config.x.mail)
       { address: smtp[:smtp_address], port: smtp[:smtp_port], user_name: smtp[:smtp_user_name],
-        password: smtp[:smtp_password], authentication: :plain, enable_starttls: true,
+        password: smtp[:smtp_password], authentication: :plain, enable_starttls: true, **SMTP_LIMITS,
         **(smtp[:domain].present? ? { domain: smtp[:domain] } : {}) }
     end
 

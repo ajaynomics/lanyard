@@ -25,20 +25,21 @@ class SignUpUsernameTest < ApplicationSystemTestCase
     User.create!(oidc_sub: "robin-old", email: "robin@example.com", username: "taken") # tenancy-ok: another person, install-wide
     with_setting(:app, :sign_up_card, true) do
       sign_in_via_ajent(subject: "77", email: "marco@example.com", name: "Marco Example", ordinary: false)
+      find("summary", text: "Your username").click
       assert_field "sign_up_username", with: "marcoexample"
 
       fill_in "sign_up_username", with: "taken"
       fill_in "sign_up_number", with: "(604) 555-0199"
       check "sign_up_emergency_notice"
       check "sign_up_terms"
-      click_on "Sign the offer"
+      click_on "Continue"
       assert_selector "#sign_up_username_error", exact_text: "@taken is taken"
 
       fill_in "sign_up_username", with: "fern"
       check "sign_up_emergency_notice"
       check "sign_up_terms"
-      click_on "Sign the offer"
-      assert_selector ".home-card h2"
+      click_on "Continue"
+      assert_current_path setup_path
 
       person = User.find_by!(oidc_sub: "77") # tenancy-ok: the test reads the person it signed in
       assert_equal "fern", person.username

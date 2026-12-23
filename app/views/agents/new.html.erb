@@ -56,12 +56,12 @@
             placeholder: "Plans our trips: flights, hotels and the calendar." %>
       <p class="field__hint">This becomes the start of its instructions. You can also just tell it in your first message. Each one keeps its own notes.</p>
     </div>
-    <%# Its model is on its workspace's side of the AI gateway's line (AiGateway.counterpart). -%>
+    <%# Its model is on its workspace's side of the AI gateway's line, or on its own gateway (AiGateway.starting_model). -%>
     <% if (last = Current.user.model_source) %>
       <% if Current.user.workspaces.map { AiGateway.client?(it) }.uniq.many? && !@from %>
         <p class="field__hint">Uses a model its workspace offers. Change it later in its settings, or with /model in its thread.</p>
       <% else %>
-        <% id = AiGateway.counterpart(last.model, @workspace) %>
+        <% id = AiGateway.starting_model(last.model, @workspace) %>
         <% model = ModelCatalog.choices(including: id, workspace: @workspace).find { it.id == id } %>
         <p class="field__hint">Uses <%= model&.label || id %><%= ", like #{last}" if id == last.model %>. Change it later in its settings, or with /model in its thread.</p>
       <% end %>

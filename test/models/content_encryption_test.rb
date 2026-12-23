@@ -97,7 +97,8 @@ class ContentEncryptionTest < ActiveSupport::TestCase
     Agent::VoiceCall::Report => { transcript: "Synthetic caller words", summary: "Synthetic call summary",
       diagnostics: { "generations" => { "41" => { "speech" => [ 42, 1 ] } } } },
     Invocation => { saved_sign_in_check: { "challenge" => "ab" * 32 } },
-    OutboundCall => { purpose: "Synthetic call purpose", transcript: [ { "at" => 0, "speaker" => "other", "words" => "Synthetic words" } ] }
+    OutboundCall => { purpose: "Synthetic call purpose", transcript: [ { "at" => 0, "speaker" => "other", "words" => "Synthetic words" } ] },
+    Voicemail => { from_number: "4165550123", transcript: "Synthetic voicemail transcript" }
   }.freeze
 
   # A model declaring content, as the models do once each is listed above.
@@ -377,6 +378,7 @@ class ContentEncryptionTest < ActiveSupport::TestCase
       when "ApprovalPhone" then { user_id: example(User).id, agent_id: example(Agent).id, number: "6045550199" }
       when "ApprovalText" then { invocation_id: example(Invocation).id, user_id: example(User).id, agent_id: example(Agent).id, code: "1234", version: "synthetic-version", expires_at: 1.hour.from_now }
       when "PhoneNumberOrder" then { agent_id: example(Agent).id }
+      when "Voicemail" then { agent_id: example(Agent).id, recording_sid: "rec-synthetic-1" }
       else raise "No synthetic row for #{model}"
       end
     end

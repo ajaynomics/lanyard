@@ -1,11 +1,11 @@
-<%# A self-serve owner's page is Connections, in the approved words: Gmail and Google Calendar, and no tools. -%>
+<%# A self-serve owner's page is Connections, in the approved words: Google's and Slack, and no tools. -%>
 <% self_serve = Current.workspace.self_serve? %>
 <% content_for :title, "Connections · Settings" %>
 <%= turbo_stream_from Current.user, :connectors %>
 
 <header class="settings__header"><h1>Connections</h1></header>
 <% if self_serve %>
-  <p class="muted">Let her use your Google account. She reads on her own. What she checks with you first is set under “Before she acts” in Your account.</p>
+  <p class="muted">Let her use your <%= McpServer::SlackSignIn.app? ? "Google and Slack accounts" : "Google account" %>. She reads on her own. What she checks with you first is set under “Before she acts” in Your account.</p>
 <% else %>
 <p class="muted">
   Services every one of <%= Current.workspace.personal? ? "your" : "#{Current.workspace}’s" %> agents can use. Anything the service marks as read-only runs at once. Anything else asks you first.

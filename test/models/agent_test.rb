@@ -244,21 +244,21 @@ class AgentTest < ActiveSupport::TestCase
 
   test "an install's default model and thinking level win over the starter file's" do
     settings = YAML.safe_load_file(Rails.root.join("config/agents/assistant/agent.yml"))
-    assert_equal [ "anthropic/claude-opus-5-5", "medium" ], settings.values_at("model", "thinking_level")
+    assert_equal [ "anthropic/claude-opus-5-6", "high" ], settings.values_at("model", "thinking_level")
 
     with_setting(:app, :default_model, "anthropic/claude-sonnet-5-5") do
       with_setting(:app, :default_thinking_level, "high") do
         assert_equal [ "anthropic/claude-sonnet-5-5", "high" ], create_user(name: "Marco").agents.sole.values_at(:model, :thinking_level)
       end
     end
-    assert_equal [ "local/stand-in", "medium" ], create_user(name: "Robin").agents.sole.values_at(:model, :thinking_level), "unset, the file's as before"
+    assert_equal [ "local/stand-in", "high" ], create_user(name: "Robin").agents.sole.values_at(:model, :thinking_level), "unset, the file's as before"
   end
 
-  test "a new agent with no install default runs Opus at medium" do
-    with_setting(:pi_durable, :models, [ "local/stand-in", "anthropic/claude-opus-5-5", "anthropic/claude-haiku-5-5" ]) do
+  test "a new agent with no install default runs Opus 5.6 at high" do
+    with_setting(:pi_durable, :models, [ "local/stand-in", "anthropic/claude-opus-5-6", "anthropic/claude-haiku-5-5" ]) do
       with_setting(:app, :default_model, nil) do
         with_setting(:app, :default_thinking_level, nil) do
-          assert_equal [ "anthropic/claude-opus-5-5", "medium" ], create_user(name: "Nia").agents.sole.values_at(:model, :thinking_level)
+          assert_equal [ "anthropic/claude-opus-5-6", "high" ], create_user(name: "Nia").agents.sole.values_at(:model, :thinking_level)
         end
       end
     end

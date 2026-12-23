@@ -22,7 +22,7 @@ class AgentMailer < ApplicationMailer
     agent = card.conversation.agent
     if (scope = params[:notice_scope])
       audience = Push::Audience.find(agent.workspace.memberships, scope)
-      return unless audience&.agent == agent && audience.user.email == to && audience.mails?(card)
+      return unless audience&.agent == agent && audience.user.email == to && audience.mails?(card) && card.answerable?
     end
 
     title = card.card_title.presence

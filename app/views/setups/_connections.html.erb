@@ -1,0 +1,117 @@
+<%# Optional connections on /setup: Google (combined bundle when present, else the starter's Gmail link), Slack
+    where its Connect can work (McpServer::SlackSignIn.on_setup) and the workspace's own AI. Nothing here waits for or calls the computer or sidecar. -%>
+<%# locals: (agent: nil, workspace: nil, connect: :unset) -%>
+<% agent ||= @agent %>
+<% workspace ||= @workspace || agent&.workspace %>
+<% connect = @connect if connect == :unset %>
+<% google_bundle_path = (google_bundle_sign_in_path(workspace_id: workspace.id) if respond_to?(:google_bundle_sign_in_path) && workspace && McpServer.instance_app?("google")) %>
+<% slack = McpServer::SlackSignIn.on_setup(workspace, Current.user) if workspace %>
+<% can_manage_ai = workspace.present? && workspace.owned_by?(Current.user) %>
+<% if google_bundle_path || connect || slack || can_manage_ai %>
+  <section id="setup_connections" aria-labelledby="setup_connections_title">
+    <h2 id="setup_connections_title">Optional connections</h2>
+    <p class="muted">Your assistant uses these to work for you. You can disconnect any time.</p>
+
+    <% if google_bundle_path %>
+      <% connected_google = McpServer::GoogleBundle.connected_kinds(Current.user, workspace) %>
+      <div class="ui-card" id="setup_google">
+        <h3 class="ui-card__title">Google</h3>
+        <p class="muted">Connect Gmail, Google Calendar and Google Drive so <%= agent&.name || "your assistant" %> can work with your email, calendar and files.</p>
+        <% if connected_google.any? %>
+          <p id="setup_google_connected"><strong>Connected:</strong> <%= connected_google.map { McpServer::GoogleBundle::LABELS.fetch(it) }.to_sentence %>.</p>
+        <% end %>
+        <% if connected_google.size < McpServer::GoogleBundle::KINDS.size %>
+          <div class="ui-card__actions">
+            <%= button_to "Connect Google", google_bundle_path, params: { return_to: setup_path }, class: "button", form: { data: { turbo: false } } %>
+          </div>
+          <%= render "connectors/google_unverified" %>
+        <% end %>
+      </div>
+    <% elsif connect %>
+      <div class="ui-card" id="setup_google">
+        <h3 class="ui-card__title">Gmail</h3>
+        <p class="muted">Connect your Gmail so <%= agent&.name || "your assistant" %> can work your inbox.</p>
+        <div class="ui-card__actions">
+          <%= button_to "Connect Gmail", connect, class: "button", form: { data: { turbo: false } } %>
+        </div>
+        <%= render "connectors/google_unverified" %>
+      </div>
+    <% end %>
+
+    <% if slack %>
+      <div class="ui-card" id="setup_slack">
+        <h3 class="ui-card__title">Slack</h3>
+        <p class="muted">Connect Slack so <%= agent&.name || "your assistant" %> can search, read and send your messages, direct messages included.</p>
+        <% if slack == :connected %>
+          <p id="setup_slack_connected"><strong>Connected:</strong> Slack.</p>
+        <% else %>
+          <div class="ui-card__actions">
+            <%= button_to "Connect Slack", connectors_path(workspace_id: workspace.id), class: "button", form: { data: { turbo: false } },
+                  params: { connector: { name: McpServer::SlackSignIn::NAME, gallery: McpServer::SlackSignIn::NAME }, return_to: setup_path } %>
+          </div>
+        <% end %>
+      </div>
+    <% end %>
+
+    <% if can_manage_ai %>
+      <% credentials = workspace.credentials.order(:kind) %>
+      <% credential = Credential.new(kind: Workspaces::CredentialsController::OFFERED.first) %>
+      <% gateway = credential.gateway? %>
+      <% kind_labels = { "claude_sub" => "Claude plan (paid)", "anthropic_key" => "Claude API key", "gateway" => "Gateway" } %>
+      <% kind_options = Workspaces::CredentialsController::OFFERED.map { [ kind_labels.fetch(it, Credential.named(it)), it ] } %>
+      <% has_alert = respond_to?(:flash) && flash[:alert].present? %>
+      <%= tag.details id: "setup_ai", class: "ui-card", open: (credentials.any? || has_alert) do %>
+        <summary class="ui-card__title">Use your own Claude plan or AI gateway</summary>
+        <p class="muted">Optional: connect your own Claude plan, key or gateway. Your assistants switch to it from their next message.</p>
+        <% if credentials.any? %>
+          <ul id="setup_credentials">
+            <% credentials.each do |saved| %>
+              <li>
+                <strong><%= saved.label %></strong>
+                <span class="muted">ends in <%= saved.hint %></span>
+                <%= button_to "Remove", workspace_credential_path(workspace, saved), method: :delete, params: { return_to: setup_path },
+                      class: "button", form_class: "inline",
+                      data: { variant: "outline", size: "sm", turbo_confirm: "Remove your #{saved.phrase}? Your assistants stop using it from their next message." } %>
+              </li>
+            <% end %>
+          </ul>
+        <% end %>
+        <%= form_with model: credential, url: workspace_credentials_path(workspace), method: :post, class: "form",
+              data: { turbo: false, controller: "credential-kind" } do |form| %>
+          <%= hidden_field_tag :return_to, setup_path %>
+          <div class="field">
+            <%= form.label :kind, "What you’re adding", for: "setup_credential_kind" %>
+            <%= form.select :kind, kind_options, {}, id: "setup_credential_kind", class: "input",
+                  data: { credential_kind_target: "kind", action: "credential-kind#show" } %>
+          </div>
+          <%= tag.div class: "field", hidden: !gateway, data: { credential_kind_target: "gateway" } do %>
+            <%= form.label :base_url, "Gateway address", for: "setup_credential_base_url" %>
+            <%= form.text_field :base_url, value: nil, id: "setup_credential_base_url", class: "input", autocomplete: "off",
+                  placeholder: "https://", aria: { describedby: "setup_credential_base_url_hint" } %>
+            <p class="field__hint" id="setup_credential_base_url_hint">Your gateway’s address, starting https://. Your assistants send each message through it, with the key below.</p>
+          <% end %>
+          <div class="field">
+            <%= form.label :secret, "Token or key", for: "setup_credential_secret" %>
+            <%= secret_field form, :secret, value: nil, id: "setup_credential_secret", class: "input", spellcheck: false, required: true,
+                  placeholder: gateway ? "The gateway’s key" : "sk-ant-…", data: { credential_kind_target: "secret" } %>
+            <p class="field__hint">Saving a new one replaces the old one.</p>
+            <%= tag.details class: "field__hint", hidden: gateway, data: { credential_kind_target: "claude" } do %>
+              <summary>How to get your Claude token (about 5 minutes, needs a paid Claude plan)</summary>
+              <ol>
+                <li>On a Mac, open Terminal. On Windows, open PowerShell.</li>
+                <li>Install Claude’s tool. Mac: paste <code>curl -fsSL https://claude.ai/install.sh | bash</code> and press Return. Windows: paste <code>irm https://claude.ai/install.ps1 | iex</code> and press Enter.</li>
+                <li>Open a new window. Paste <code>claude setup-token</code> and press Return.</li>
+                <li>Your browser opens. Sign in to Claude and approve.</li>
+                <li>Copy the code that starts with sk-ant-oat and paste it above.</li>
+              </ol>
+              <p><%= link_to "Anthropic’s guide", "https://code.claude.com/docs/en/authentication" %></p>
+              <p>No Terminal? Use a Claude API key instead. Anthropic bills you for what she uses.</p>
+            <% end %>
+          </div>
+          <div class="form__actions"><%= form.submit "Save", class: "button" %></div>
+        <% end %>
+      <% end %>
+      <%= javascript_import_module_tag "settings" %>
+    <% end %>
+  </section>
+<% end %>

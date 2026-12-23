@@ -262,7 +262,7 @@ class ConversationTest < ActiveSupport::TestCase
     streams = capture_turbo_stream_broadcasts(@conversation) do
       @conversation.messages.create!(entry_key: "2", entry_id: 2, role: "toolResult", content: "built", tool_name: "bash", tool_call_id: "call_b")
     end
-    assert_operator streams.sole.to_html[/_output" class="tool-call__output" data-seq="(\d+)"/, 1].to_i, :>, 7
+    assert_operator streams.sole.to_html[/_output" class="tool-call__output work" data-seq="(\d+)"/, 1].to_i, :>, 7
     assert_not_includes streams.sole.to_html, "compiling"
   end
 

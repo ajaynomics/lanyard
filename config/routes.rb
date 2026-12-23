@@ -345,6 +345,8 @@ Rails.application.routes.draw do
     end
   end
   resource :mcp_client_secret_setup, only: %i[ show create ], format: false
+  # One Google sign-in for Gmail, Calendar and Drive, back at connectors/callback (McpServer::GoogleBundle).
+  resource :google_bundle_sign_in, only: :create, module: "connectors"
   # One of the install's connectors (wiki, CRM) turned on in the workspace, by name.
   resources :office_connectors, only: :create
   # Her welcome email's link to connect her Gmail, with no sign-in to the app (Agent::GmailConnect).
@@ -379,6 +381,10 @@ Rails.application.routes.draw do
   get "sms/:token", to: "text_webhooks#create", as: :text_webhook
   # Telnyx's signed text events.
   post "telnyx/texts", to: "telnyx_texts#create", format: false
+  # Telnyx's signed TeXML voicemail call, hangup action, and recording callbacks.
+  post "telnyx/calls", to: "telnyx/calls#create", as: :telnyx_calls, format: false
+  post "telnyx/calls/hangup", to: "telnyx/calls#hangup", as: :telnyx_calls_hangup, format: false
+  post "telnyx/recordings", to: "telnyx/recordings#create", as: :telnyx_recordings, format: false
   # An agent's read-only calendar, for a phone to subscribe to: the link's token is the whole claim.
   get "calendars/:token.ics", to: "calendar_feeds#show", as: :calendar_feed, format: false
   # The voice gateway posts a placed call's transcript here, with the call trigger's bearer.

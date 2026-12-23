@@ -54,9 +54,9 @@ class McpServer::RenewalTest < ActiveSupport::TestCase
     @user&.destroy!
   end
 
-  test "only Slack's gallery entry is marked rotating; the rest renew as the gem does" do
+  test "only Slack's gallery entries are marked rotating; the rest renew as the gem does" do
     gallery = Rails.application.config_for(:connectors)[:gallery]
-    assert_equal %i[ slack ], gallery.select { |_, entry| entry[:rotating_refresh] }.keys
+    assert_equal %i[ slack slack_web ], gallery.select { |_, entry| entry[:rotating_refresh] }.keys
     assert McpServer.new(**McpServer.gallery_attributes(:slack)).rotating_refresh?
     assert_not McpServer.new(**McpServer.gallery_attributes(:github)).rotating_refresh?
     assert_not McpServer.new(**McpServer.gallery_attributes(:gmail)).rotating_refresh?

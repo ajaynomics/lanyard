@@ -210,8 +210,8 @@ class ReleaseHeadlessDefaultTest < ApplicationSystemTestCase
                 check "sign_up_texts" # her cards come to her cell by text (10DLC): she agrees
                 check "sign_up_emergency_notice"
                 check "sign_up_terms"
-                click_on "Sign the offer"
-                assert_selector ".home-card h2"
+                click_on "Continue"
+                assert_current_path setup_path
 
                 mara = User.find_by!(oidc_sub: "owner-mara") # tenancy-ok: the person this test signed up
                 perform_enqueued_jobs(except: PhoneNumberOrderJob) { mara.starter.take_ordered_number(HER_ASSISTANTS_NUMBER) }
@@ -220,7 +220,7 @@ class ReleaseHeadlessDefaultTest < ApplicationSystemTestCase
                 wait_for_settled_turbo
                 fill_in "Code", with: mara.approval_phone.reload.code
                 click_on "Confirm my cell"
-                assert_selector "h1", text: "Check your email."
+                assert_selector "h1", text: /\ASay hello to /
                 mara.starter
               end
             end

@@ -65,6 +65,7 @@ module Agent::Assignable
 
     def assign_refusal(person, email, by:)
       if !owned_by?(by) then "Only #{workspace.owner} can assign #{name}."
+      elsif AiGateway.own_gateway_only?(workspace) then "#{name} can’t be assigned while this office uses its own AI gateway."
       elsif person.nil? || !Admission.admits?(person.email) then "#{email.to_s.strip} hasn’t signed in here yet. Once they have, assign #{name} again."
       elsif person == by then "#{name} is yours already."
       elsif assignee then "#{name} is assigned to #{assignee} already. Unassign them first."

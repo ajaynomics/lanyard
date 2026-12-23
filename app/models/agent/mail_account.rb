@@ -95,7 +95,7 @@ class Agent::MailAccount < ApplicationRecord
     refuse_sending!
     entry = sign_in
     { address: smtp_host, port: smtp_port, domain: address.split("@").last, user_name: entry.username, password: entry.password,
-      authentication: :plain, **encryption }
+      authentication: :plain, **encryption, **DurableAssistants::Email::SMTP_LIMITS }
   end
 
   def inspect = "#<#{self.class.name} #{address} #{read_only? ? "read only from #{imap_host}" : "via #{smtp_host}:#{smtp_port}"}>"

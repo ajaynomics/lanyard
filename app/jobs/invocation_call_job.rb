@@ -10,6 +10,13 @@ class InvocationCallJob < ApplicationJob
   queue_as :calls
   discard_on ActiveJob::DeserializationError
 
+  # Every workspace shares the calls queue's threads, so one whose servers are
+  # slow takes at most half. A call holds its place while it waits for a thread
+  # (at most Invocation::QUEUE_LIMIT) and while it runs (past RUN_LIMIT it is
+  # taken for lost, but nothing ends it). Solid Queue forgets who holds one
+  # `duration` after a call last took or left one, and the limit then lapses.
+  limits_concurrency to: 3, key: ->(invocation) { invocation.workspace }, duration: 1.hour
+
   # Whether Solid Queue still holds a job for this call that may yet run: not
   # finished, and not failed. Another adapter (tests, development) cannot be
   # asked, so its job is taken to be there, and the call waits it out. The

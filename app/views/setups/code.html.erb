@@ -1,11 +1,9 @@
 <% content_for :title, "#{@phone.agent.name} just texted you a code." %>
 <% content_for :head, stylesheet_link_tag("handle") %>
 <%# Signed up, her number here: the code she texted from it, typed back (ApprovalPhone#confirm). -%>
-<%# locals: (home:, skippable: false) -%>
-<%= render "setups/steps", steps: @steps, step: @step %>
+<%# locals: (skip:, skippable: false) -%>
 <section class="handle">
   <div class="handle__intro">
-    <p>FORM NH-1 · CONFIRM YOUR CELL</p>
     <h1><%= @phone.agent.name %> just texted you a code.</h1>
     <p id="setup_code_hint">It went to <%= @phone.label %>. Type it below.</p>
   </div>
@@ -38,7 +36,7 @@
           class: "button", data: { variant: "link" }, form_class: "inline" %>
     <%# Headed, she can leave this for later; headless, her agent's words go to this cell, so it stays. -%>
     <% if skippable %>
-      <p><%= link_to "Skip for now", home, class: "button", data: { variant: "ghost" } %></p>
+      <p><%= link_to "Skip for now", skip, class: "button", data: { variant: "ghost" } %></p>
       <p><small>Texts from <%= @phone.agent.name %> start once your cell is confirmed.</small></p>
     <% end %>
   </div>

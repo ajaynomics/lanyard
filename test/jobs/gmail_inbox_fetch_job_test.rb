@@ -29,6 +29,9 @@ class GmailInboxFetchJobTest < ActiveJob::TestCase
       end
     end
     stub_request(:get, "#{SIDECAR}/v1/conversations/#{@conversation.durable_id}/entries").to_return(body: { entries: [], cursor: nil, more: false }.to_json)
+    # A note kept in her chat, which starts no run (agent/phone-reports.mjs).
+    @notes = []
+    stub_request(:post, "#{SIDECAR}/v1/conversations/#{@conversation.durable_id}/phone-reports").to_return { |request| @notes << JSON.parse(request.body); { body: "{}" } }
   end
 
   teardown { remove_sidecar_settings }
@@ -96,6 +99,309 @@ class GmailInboxFetchJobTest < ActiveJob::TestCase
       assert_empty @submissions
       assert_empty inbox.receipts
     end
+  end
+
+  # Core #1724: one unreadable email held up everything behind it, for as long as it stayed unreadable.
+  test "one email that can't be read holds up none behind it, and after a few tries is left in Gmail" do
+    with_cache do
+      inbox = create_inbox(history_id: "101")
+      profile
+      history("101", ids: %w[ bad g1 g2 ], cursor: "110")
+      bad = garbled("bad")
+      came("bad", Time.utc(2026, 12, 12, 18))
+      %w[ g1 g2 ].each { stub_message(it, rfc_id: "#{it}@example.net") }
+
+      poll(inbox)
+      assert_equal %w[ g1 g2 ].map { "email:#{@agent.id}:#{it}@example.net" }, @submissions.pluck("requestId")
+      assert_equal "101", inbox.reload.history_id, "it is tried again from here"
+
+      (Agent::GmailInbox::Source::TRIES - 2).times { poll(inbox.reload) }
+      assert_equal "101", inbox.reload.history_id
+      report = capture_errors { poll(inbox.reload) }.select { it[:error].message.include?("left in Gmail") }.sole
+      assert_equal({ gmail_inbox_id: inbox.id, agent_id: @agent.id }, report[:context].slice(:gmail_inbox_id, :agent_id))
+      assert_equal "110", inbox.reload.history_id, "the read goes on without it"
+      assert_requested bad, times: Agent::GmailInbox::Source::TRIES
+      assert_equal 2, @submissions.size, "the others came once"
+
+      history("110", ids: %w[ bad ], cursor: "111")
+      poll(inbox.reload)
+      assert_equal "111", inbox.reload.history_id
+      assert_requested bad, times: Agent::GmailInbox::Source::TRIES
+    end
+  end
+
+  test "her chat is told of an email left in Gmail, once, with the day it came, and no turn is started" do
+    with_cache do
+      inbox = create_inbox(history_id: "101")
+      profile
+      history("101", ids: %w[ bad good ], cursor: "110")
+      garbled("bad")
+      came("bad", Time.utc(2026, 12, 12, 18))
+      stub_message("good", rfc_id: "good@example.net")
+      (Agent::GmailInbox::Source::TRIES - 1).times { poll(inbox.reload) }
+      assert_empty @notes, "not while it is still being tried"
+      poll(inbox.reload)
+
+      message = Message.new(conversation: @conversation, role: "user", content: @notes.sole["content"])
+      assert_equal "One email from 12 December couldn’t be read, so it wasn’t copied. It’s still in your Gmail.", message.incoming.body
+      assert_equal "Gmail", message.incoming.channel
+      assert_equal 1, @submissions.size, "only the good email is sent to her"
+    end
+  end
+
+  test "several left in Gmail together are one note, and with no day known it names none" do
+    with_cache do
+      inbox = create_inbox(history_id: "101")
+      profile
+      history("101", ids: %w[ b1 b2 good ], cursor: "110")
+      %w[ b1 b2 ].each { garbled(it) }
+      came("b1", Time.utc(2026, 12, 12, 18))
+      came("b2", Time.utc(2026, 12, 14, 18))
+      stub_message("good", rfc_id: "good@example.net")
+      Agent::GmailInbox::Source::TRIES.times { poll(inbox.reload) }
+      assert_includes @notes.sole["content"], "2 emails from 12 December to 14 December couldn’t be read, so they weren’t copied. They’re still in your Gmail."
+
+      history("110", ids: %w[ b3 later ], cursor: "120")
+      garbled("b3")
+      came("b3", nil)
+      stub_message("later", rfc_id: "later@example.net")
+      Agent::GmailInbox::Source::TRIES.times { poll(inbox.reload) }
+      assert_includes @notes.last["content"], "One email couldn’t be read, so it wasn’t copied."
+    end
+  end
+
+  # The sidecar keeps a request id once (agent/phone-reports.mjs), so the same words need an id of their own.
+  test "a second email left in Gmail the same day is a second note, though it says the same" do
+    with_cache do
+      inbox = create_inbox(history_id: "101")
+      profile
+      history("101", ids: %w[ bad1 g1 ], cursor: "110")
+      history("110", ids: %w[ bad2 g2 ], cursor: "120")
+      %w[ bad1 bad2 ].each { |id| garbled(id); came(id, Time.utc(2026, 12, 12, 18)) }
+      %w[ g1 g2 ].each { stub_message(it, rfc_id: "#{it}@example.net") }
+      (Agent::GmailInbox::Source::TRIES * 2).times { poll(inbox.reload) }
+
+      assert_equal 1, @notes.pluck("content").uniq.size
+      assert_equal 2, @notes.pluck("requestId").uniq.size
+    end
+  end
+
+  test "an email isn't given up on until her chat has the note" do
+    with_cache do
+      inbox = create_inbox(history_id: "101")
+      profile
+      history("101", ids: %w[ bad good ], cursor: "110")
+      garbled("bad")
+      came("bad", Time.utc(2026, 12, 12, 18))
+      stub_message("good", rfc_id: "good@example.net")
+      down = stub_request(:post, "#{SIDECAR}/v1/conversations/#{@conversation.durable_id}/phone-reports").to_return(status: 503, body: "{}")
+      (Agent::GmailInbox::Source::TRIES + 1).times { poll(inbox.reload) }
+      assert_equal "101", inbox.reload.history_id
+      assert_equal %w[ good ], inbox.receipts.pluck(:gmail_message_id)
+
+      remove_request_stub(down)
+      poll(inbox.reload)
+      assert_equal 1, @notes.size
+      assert_equal "110", inbox.reload.history_id
+      assert_equal %w[ bad good ], inbox.receipts.pluck(:gmail_message_id).sort
+    end
+  end
+
+  test "several that can't be read, first in line, hold up none behind them" do
+    with_cache do
+      inbox = create_inbox(history_id: "101")
+      profile
+      bad = %w[ b1 b2 b3 b4 ]
+      history("101", ids: [ *bad, "good" ], cursor: "110")
+      bad.each { garbled(it) }
+      stub_message("good", rfc_id: "good@example.net")
+      2.times { poll(inbox.reload) }
+
+      assert_equal [ "email:#{@agent.id}:good@example.net" ], @submissions.pluck("requestId")
+    end
+  end
+
+  test "an email she sent herself does not count as one coming through while Gmail fails on the others" do
+    with_cache do
+      inbox = create_inbox(history_id: "101")
+      profile
+      history("101", ids: %w[ sent g1 g2 ], cursor: "110")
+      stub_message("sent", rfc_id: "sent@example.net", labels: %w[ INBOX SENT ])
+      %w[ g1 g2 ].each { failing(it); came(it, nil) }
+      (Agent::GmailInbox::Source::TRIES + 3).times { poll(inbox.reload) }
+      assert_empty inbox.receipts.pluck(:gmail_message_id)
+      assert_equal "101", inbox.reload.history_id
+    end
+  end
+
+  # Review 607 on #1728.
+  [ 1, 3 ].each do |waiting|
+    test "Gmail failing after one email came through costs none of the #{waiting} still waiting" do
+      with_cache do
+        inbox = create_inbox(history_id: "101")
+        profile
+        ids = [ "first", *(1..waiting).map { "g#{it}" } ]
+        history("101", ids: ids, cursor: "110")
+        stub_message("first", rfc_id: "first@example.net")
+        down = ids.drop(1).map { |id| failing(id) }
+        (Agent::GmailInbox::Source::TRIES + 3).times { poll(inbox.reload) }
+        assert_empty @notes
+        assert_equal %w[ first ], inbox.receipts.pluck(:gmail_message_id)
+
+        down.each { remove_request_stub(it) }
+        ids.drop(1).each { stub_message(it, rfc_id: "#{it}@example.net") }
+        poll(inbox.reload)
+        assert_equal ids.map { "email:#{@agent.id}:#{it}@example.net" }, @submissions.pluck("requestId")
+        assert_equal "110", inbox.reload.history_id
+      end
+    end
+  end
+
+  { "that can't be read" => :garbled, "Gmail fails on" => :failing }.each do |what, stub|
+    test "a dozen emails #{what}, first in line, hold up none behind them, on this page or the next" do
+      with_cache do
+        inbox = create_inbox(history_id: "101")
+        profile
+        bad = (1..12).map { "b#{it}" }
+        history("101", ids: [ *bad, "good" ], cursor: "109", next_page: "more")
+        history("101", ids: %w[ next ], cursor: "110", page: "more")
+        history("110", cursor: "110")
+        bad.each { |id| send(stub, id); came(id, nil) }
+        %w[ good next ].each { stub_message(it, rfc_id: "#{it}@example.net") }
+        6.times { poll(inbox.reload) }
+
+        assert_equal %w[ good next ].map { "email:#{@agent.id}:#{it}@example.net" }, @submissions.pluck("requestId")
+      end
+    end
+
+    test "three emails #{what} on the first page hold up none on the next" do
+      with_cache do
+        inbox = create_inbox(history_id: "101")
+        profile
+        bad = %w[ b1 b2 b3 ]
+        history("101", ids: bad, cursor: "109", next_page: "more")
+        history("101", ids: %w[ next ], cursor: "110", page: "more")
+        bad.each { |id| send(stub, id); came(id, nil) }
+        stub_message("next", rfc_id: "next@example.net")
+        3.times { poll(inbox.reload) }
+
+        assert_equal [ "email:#{@agent.id}:next@example.net" ], @submissions.pluck("requestId")
+      end
+    end
+  end
+
+  test "a fault that would stop any email, her conversation's or the app's own, costs none" do
+    [ Conversation::Mismatch, NoMethodError ].each_with_index do |fault, n|
+      with_cache do
+        inbox = @agent.reload.gmail_inbox || create_inbox(history_id: "101")
+        inbox.update!(history_id: "10#{n}")
+        profile
+        history("10#{n}", ids: [ "g#{n}" ], cursor: "110")
+        stub_message("g#{n}", rfc_id: "g#{n}@example.net")
+        received = ReceivedMail.instance_method(:deliver_to)
+        ReceivedMail.define_method(:deliver_to) { |*, **| raise fault }
+        (Agent::GmailInbox::Source::TRIES + 1).times { begin poll(inbox.reload) rescue NoMethodError end }
+        assert_empty inbox.receipts.where(gmail_message_id: "g#{n}"), fault.name
+
+        ReceivedMail.define_method(:deliver_to, received)
+        poll(inbox.reload)
+        assert_equal "email:#{@agent.id}:g#{n}@example.net", @submissions.last["requestId"]
+      ensure
+        ReceivedMail.define_method(:deliver_to, received) if received
+      end
+    end
+  end
+
+  test "an email that makes the app itself fail holds up none behind it, and is left in Gmail only as others come through" do
+    with_cache do
+      inbox = create_inbox(history_id: "101")
+      profile
+      history("101", ids: %w[ odd good ], cursor: "110")
+      stub_message("odd", rfc_id: "odd@example.net")
+      came("odd", nil)
+      stub_message("good", rfc_id: "good@example.net")
+      received = ReceivedMail.instance_method(:deliver_to)
+      ReceivedMail.define_method(:deliver_to) { |*args, **options| message_id == "odd@example.net" ? raise(ArgumentError, "bad bytes") : received.bind_call(self, *args, **options) }
+
+      tries = Agent::GmailInbox::Source::TRIES
+      tries.times { begin poll(inbox.reload) rescue ArgumentError end }
+      assert_equal [ "email:#{@agent.id}:good@example.net" ], @submissions.pluck("requestId")
+      assert_equal "101", inbox.reload.history_id, "alone, it is tried on"
+
+      later = (2..tries).map { "good#{it}" }
+      later.each { stub_message(it, rfc_id: "#{it}@example.net") }
+      later.each.with_index(1) do |_, count|
+        history("101", ids: [ "odd", "good", *later.first(count) ], cursor: "110")
+        begin poll(inbox.reload) rescue ArgumentError end
+      end
+      assert_equal tries, @submissions.size
+      assert_equal "110", inbox.reload.history_id
+    ensure
+      ReceivedMail.define_method(:deliver_to, received) if received
+    end
+  end
+
+  test "an email whose Message-ID is too long for her thread holds up none behind it" do
+    with_cache do
+      inbox = create_inbox(history_id: "101")
+      profile
+      history("101", ids: %w[ long good ], cursor: "110")
+      stub_message("long", rfc_id: "#{"x" * 1_100}@example.net")
+      came("long", nil)
+      stub_message("good", rfc_id: "good@example.net")
+      Agent::GmailInbox::Source::TRIES.times { poll(inbox.reload) }
+
+      assert_equal [ "email:#{@agent.id}:good@example.net" ], @submissions.pluck("requestId")
+      assert_equal "110", inbox.reload.history_id
+    end
+  end
+
+  test "while her own server is down, no email is given up on" do
+    with_cache do
+      inbox = create_inbox(history_id: "101")
+      profile
+      ids = %w[ g1 g2 g3 g4 ]
+      history("101", ids: ids, cursor: "110")
+      history("110", cursor: "110")
+      ids.each { stub_message(it, rfc_id: "#{it}@example.net") }
+      down = stub_request(:post, "#{SIDECAR}/v1/conversations/#{@conversation.durable_id}/submissions").to_return(status: 503, body: { error: "unavailable" }.to_json)
+      (Agent::GmailInbox::Source::TRIES * 2).times { poll(inbox.reload) }
+
+      assert_equal ids.map { "email:#{@agent.id}:#{it}@example.net" }, @conversation.submissions.order(:id).pluck(:request_id), "each is kept for the sweep to send"
+      remove_request_stub(down)
+    end
+  end
+
+  test "when no email can be read, none is given up on, however long it lasts" do
+    with_cache do
+      inbox = create_inbox(history_id: "101")
+      profile
+      history("101", ids: %w[ g1 g2 g3 g4 ], cursor: "110")
+      down = stub_request(:get, %r{\A#{Regexp.escape(GMAIL)}/messages/}).to_return(status: 503, body: "{}")
+      (Agent::GmailInbox::Source::TRIES * 2).times { poll(inbox.reload) }
+
+      assert_equal "101", inbox.reload.history_id
+      assert_empty inbox.receipts
+      assert_requested down, times: Agent::GmailInbox::Source::TRIES * 2 * Agent::GmailInbox::Source::OUTAGE
+
+      remove_request_stub(down)
+      %w[ g1 g2 g3 g4 ].each { stub_message(it, rfc_id: "#{it}@example.net") }
+      poll(inbox.reload)
+      assert_equal 4, @submissions.size, "all of it comes once Gmail is back"
+      assert_equal "110", inbox.reload.history_id
+    end
+  end
+
+  test "an email deleted for good before it was read is passed over at once" do
+    inbox = create_inbox(history_id: "101")
+    profile
+    history("101", ids: %w[ gone good ], cursor: "110")
+    stub_request(:get, "#{GMAIL}/messages/gone").with(query: { format: "raw" }).to_return(status: 404, body: "{}")
+    stub_message("good", rfc_id: "good@example.net")
+    poll(inbox)
+
+    assert_equal [ "email:#{@agent.id}:good@example.net" ], @submissions.pluck("requestId")
+    assert_equal "110", inbox.reload.history_id
   end
 
   test "a message Gmail gives no labels is copied, and an odd message id stays one path segment" do
@@ -387,6 +693,24 @@ class GmailInboxFetchJobTest < ActiveJob::TestCase
   end
 
   private
+    # What a read remembers of an email that failed is in the cache, which tests otherwise go without.
+    def with_cache
+      cache, Rails.cache = Rails.cache, ActiveSupport::Cache::MemoryStore.new
+      yield
+    ensure
+      Rails.cache = cache
+    end
+
+    # When Gmail took it, asked for alone; nil for one Gmail won't say.
+    def came(id, at)
+      stub_request(:get, "#{GMAIL}/messages/#{id}").with(query: { format: "minimal" })
+        .to_return(at ? { body: { internalDate: (at.to_i * 1000).to_s }.to_json } : { status: 500, body: "{}" })
+    end
+
+    def failing(id) = stub_request(:get, "#{GMAIL}/messages/#{id}").with(query: { format: "raw" }).to_return(status: 503, body: "{}")
+
+    def garbled(id) = stub_request(:get, "#{GMAIL}/messages/#{id}").with(query: { format: "raw" }).to_return(body: { raw: "not*base64" }.to_json)
+
     def capture_errors
       reported = []
       subscriber = Struct.new(:events) do

@@ -34,7 +34,7 @@ class Conversation::StatusLine
   def context_tokens = (conversation.context_tokens unless summarised?)
   def summarised? = conversation.summarised_since_last_reply?
   def context_window = ModelCatalog.context_window(agent.running_model)
-  def compact_at = ModelCatalog.compact_at(agent.running_model)
+  def compact_at = ModelCatalog.compact_at(agent.running_model, own_claude: agent.own_claude?)
 
   # How full the context is, of the model's whole window where it is known,
   # else of the point where earlier messages are summarized.

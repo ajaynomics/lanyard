@@ -21,7 +21,8 @@ class Workspace::ApprovalPolicy
   # A choice the workspace may no longer make (one saved before it was refused) counts as none.
   def self.of(workspace)
     choice = workspace.approval_policy
-    new(choices_for(workspace).key?(choice) ? choice : install_default, self_serve: workspace.self_serve?)
+    new(choices_for(workspace).key?(choice) ? choice : install_default, self_serve: workspace.self_serve?,
+      asks_new_recipients: workspace.asks_new_recipients?)
   end
 
   # What its owner may choose. Whoever signs up makes a self-serve workspace,
@@ -33,8 +34,8 @@ class Workspace::ApprovalPolicy
 
   attr_reader :name
 
-  def initialize(name, self_serve: false)
-    @name, @self_serve = name, self_serve
+  def initialize(name, self_serve: false, asks_new_recipients: false)
+    @name, @self_serve, @asks_new_recipients = name, self_serve, asks_new_recipients
   end
 
   # Whether a call of `tool` runs unasked under this policy alone. "allow" is
@@ -49,7 +50,11 @@ class Workspace::ApprovalPolicy
   # card would only ask her again. A stranger's ask still asks, and what asks
   # even where everything is approved, or every time, or is paid for, never
   # reaches here (Agent#allows?, Invocation#begin_work).
+  #
+  # First of all, where new recipients are asked about (Workspace#asks_new_recipients?),
+  # a call that reaches one is left to a person's yes, whoever asked for it.
   def allows?(tool)
+    return false if @asks_new_recipients && Workspace::NewRecipients.new(tool).any?
     return true if @self_serve && !tool.every_time? && tool.owners_ask?
 
     case name

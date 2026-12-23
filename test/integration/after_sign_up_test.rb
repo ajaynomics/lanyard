@@ -12,16 +12,14 @@ class AfterSignUpTest < ActionDispatch::IntegrationTest
     assert_redirected_to sign_in_path
   end
 
-  test "the agent's card, then to check the phone and email, with no Gmail or Calendar to connect" do
+  test "her badge, then to say hello, with no Gmail or Calendar to connect" do
     sign_in_via_ajent
     get "/setup"
 
     assert_response :success
-    assert_select "li#card_agent_#{starter.id}" do
-      assert_select ".agent-card__name", starter.name
-    end
-    assert_select "h1", "Check your email."
-    assert_select "p", "#{starter.name} just sent you an email. Reply to it and tell her what to take off your plate first."
+    assert_select ".offer__badge .offer__name", starter.name
+    assert_select "h1", /\ASay hello to /
+    assert_select "summary", "#{starter.name} just sent you an email. Not there?"
     assert_select "p", "Nothing yet? Check your spam folder."
     assert_select "form[action=?]", connectors_path(workspace_id: starter.workspace_id), count: 0
   end
@@ -54,26 +52,28 @@ class AfterSignUpTest < ActionDispatch::IntegrationTest
     assert_no_match(/start with \+1/, response.body)
   end
 
-  test "Open on her card goes to her card on home, not her thread" do
+  test "its one way on opens her chat, never her card on home" do
     sign_in_via_ajent
     get "/setup"
 
-    assert_select "li#card_agent_#{starter.id} a.agent-card__open[href=?]", root_path(anchor: "home_agent_#{starter.id}"), text: "Open"
-    assert_select "a[href=?]", conversation_path(starter.conversation), count: 0
+    chat = conversation_page_path(starter.conversation)
+    assert_select "main a[href=?]", chat, count: 1, text: "Start chatting with #{starter.name}"
+    assert_select "a[href=?]", root_path(anchor: "home_agent_#{starter.id}"), count: 0
   end
 
-  test "how to reach the agent: its number from their cell, or its address from the email they signed up with" do
+  test "how to reach the agent is on her badge: her address, and her number once she has one" do
     with_setting(:mail, :domain, "agents.example.com") do
       with_setting(:mail, :smtp_address, "smtp.example.com") do
         sign_in_via_ajent(email: "marco@example.com", name: "Marco Example")
         starter.update_columns(name: "Jane", email_name: "jane")
         get "/setup"
-        assert_select "p", { text: /To reach/, count: 0 }, "not before Jane has a number"
+        assert_equal [ "Jane", "jane@agents.example.com" ], css_select(".offer__badge div p").map { it.text.squish }.compact_blank
+        assert_select ".offer__email", "Email her from marco@example.com, so she knows it’s you."
 
         starter.update_column(:phone_number, "5550100162")
         get "/setup"
-        assert_select "p", "To reach Jane, text (555) 010-0162 from your cell or email jane@agents.example.com from marco@example.com."
-        assert_operator response.body.index("Reply to it and tell her"), :<, response.body.index("To reach Jane")
+        assert_equal [ "Jane", "(555) 010-0162", "jane@agents.example.com" ], css_select(".offer__badge div p").map { it.text.squish }
+        assert_select ".offer__email", "Text her from your own cell or email her from marco@example.com, so she knows it’s you."
       end
     end
   end

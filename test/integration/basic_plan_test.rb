@@ -12,7 +12,7 @@ class BasicPlanTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
 
   HAIKU = "anthropic/claude-haiku-5-5".freeze
-  OPUS = "anthropic/claude-opus-5-5".freeze
+  OPUS = "anthropic/claude-opus-5-6".freeze
   SONNET = "anthropic/claude-sonnet-5-5".freeze
   LIMITS = { "haiku" => "off", "sonnet" => "off", "fable" => "off" }.freeze
 
@@ -25,11 +25,11 @@ class BasicPlanTest < ActionDispatch::IntegrationTest
   end
   teardown { remove_sidecar_settings }
 
-  test "a starter on the install's lent plan runs Opus at medium, and on her own Claude plan her own settings" do
+  test "a starter on the install's lent plan runs Opus 5.6 at high, and on her own Claude plan her own settings" do
     @agent.update_columns(model: HAIKU, thinking_level: "high")
 
     on_the_basic_plan({}) do
-      assert_equal [ OPUS, "medium" ], ran(@agent)
+      assert_equal [ OPUS, "high" ], ran(@agent)
       @workspace.credentials.create!(kind: "claude_sub", name: "Claude sign-in", secret: { "key" => "sk-ant-oat01-#{"a" * 40}" })
       assert_equal [ HAIKU, "high" ], ran(@agent.reload)
     end

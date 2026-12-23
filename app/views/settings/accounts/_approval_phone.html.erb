@@ -21,7 +21,7 @@
   <% elsif self_serve %>
     <%= render "settings/accounts/cell", phone: phone, agent: agent %>
   <% else %>
-    <% if phone %>
+    <% if phone&.code.present? %>
       <%= form_with model: phone, url: settings_approval_phone_path, method: :patch do |form| %>
         <ul class="ui-group__rows">
           <li class="ui-row">

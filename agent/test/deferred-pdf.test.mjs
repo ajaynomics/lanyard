@@ -61,7 +61,7 @@ async function computer(t) {
 }
 
 for (const [name, source, tool] of [
-  ['Donna Docs found file', 'found', 'mcp__donna_docs__find_document'],
+  ['Robin Docs found file', 'found', 'mcp__robin_docs__find_document'],
   ['held attachment', 'held', undefined],
   ['Gmail get_attachment', 'single', 'mcp__gmail__get_attachment'],
   ['Gmail get_attachment under a renamed connector', 'single', 'mcp__work_mail__get_attachment']

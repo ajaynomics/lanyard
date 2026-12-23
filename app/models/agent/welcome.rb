@@ -7,7 +7,7 @@
 # (ApprovalPhone#textable?). It answers her typing back the code, so it goes at once.
 class Agent::Welcome
   # Filled in as Agent::IncomingText's keyword answers are (.fill); one plain GSM-7 SMS.
-  # 160 with the longest live app name and host together (Lanyard Shared, lanyard.io.test).
+  # 160 with the longest app name and host together.
   OPT_IN = "%{app}: you'll get texts from your assistant at %{site}. Msg frequency varies. " \
     "Msg & data rates may apply. Reply HELP for help, STOP to opt out.".freeze
 
@@ -48,7 +48,7 @@ class Agent::Welcome
   private
     def due?
       phone = user.approval_phone
-      agent.user_id == user.id && phone&.textable? && agent.texts?
+      agent.user_id == user.id && phone&.textable? && agent.texts_out?
     end
 
     # Once per person, whichever of the two ways gets here first.

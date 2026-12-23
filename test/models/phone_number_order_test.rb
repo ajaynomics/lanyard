@@ -281,6 +281,95 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
     assert_equal "6045550101", @owner.made_agents.find_by!(name: "Wren").phone_number
   end
 
+  # Core #1731: the order still named the first agent, so deleting it offered a number in use to the next sign-up.
+  test "an agent deleted leaves its ordered number with the agent who has it now, and it is a spare once that one goes" do
+    PhoneNumberOrder.create!(number: "6045550101", state: "spare")
+    first, second = unnumbered_agent, unnumbered_agent("Pip")
+    here { ordering_on { assert first.take_spare_number } }
+    first.update_column(:phone_number, nil) # as an admin moves it, by its settings
+    second.update_column(:phone_number, "6045550101")
+
+    first.destroy!
+    assert_equal [ [ nil, "6045550101", "ordered" ] ], PhoneNumberOrder.pluck(:agent_id, :number, :state)
+    assert_equal "6045550101", second.reload.phone_number
+
+    second.destroy!
+    assert_equal [ [ nil, "6045550101", "spare" ] ], PhoneNumberOrder.pluck(:agent_id, :number, :state)
+  end
+
+  test "a number whose order names no one is a spare again when the agent who has it is given another" do
+    PhoneNumberOrder.create!(number: "6045550101", state: "ordered")
+    agent = unnumbered_agent
+    agent.update_column(:phone_number, "6045550101")
+    agent.workspace.update_column(:self_serve, false) # an admin types it in, which a self-serve workspace refuses
+
+    agent.reload.update!(phone_number: "6045550102")
+
+    assert_equal [ "6045550101" ], PhoneNumberOrder.spare.map(&:number)
+  end
+
+  # The row made for its STOPs names no one either, but was never an order (keep_stops).
+  test "a number typed in by hand and never ordered is no spare when its agent is given another, though somebody stopped it" do
+    agent = unnumbered_agent
+    agent.update_columns(phone_number: "6045550101", texts_stopped: [ "4165550188" ])
+    agent.workspace.update_column(:self_serve, false)
+
+    agent.reload.update!(phone_number: "6045550102")
+
+    assert_equal [ [ "6045550101", "released", [ "4165550188" ] ] ], PhoneNumberOrder.pluck(:number, :state, :texts_stopped)
+    assert_empty PhoneNumberOrder.spare
+  end
+
+  test "an agent whose own order it is keeps its order when it is given another number, and the pool doesn't offer it" do
+    PhoneNumberOrder.create!(number: "6045550101", state: "spare")
+    agent = unnumbered_agent
+    here { ordering_on { assert agent.take_spare_number } }
+    agent.workspace.update_column(:self_serve, false)
+
+    agent.reload.update!(phone_number: "6045550102")
+
+    assert_equal [ [ agent.id, "6045550101", "ordered" ] ], PhoneNumberOrder.pluck(:agent_id, :number, :state)
+  end
+
+  test "a spare another agent has already is passed over, and the sign-up is given the next" do
+    PhoneNumberOrder.create!(number: "6045550101", state: "spare")
+    PhoneNumberOrder.create!(number: "4165550100", state: "spare")
+    unnumbered_agent("Pip").update_column(:phone_number, "6045550101")
+
+    here { ordering_on { assert unnumbered_agent.take_spare_number } }
+
+    assert_equal "4165550100", @owner.made_agents.find_by!(name: "Scout").phone_number
+    assert_equal "6045550101", @owner.made_agents.find_by!(name: "Pip").phone_number
+    assert_not PhoneNumberOrder.spare_with("6045550101"), "nor is it offered again"
+  end
+
+  # Saved by hand before a number typed in brought its list with it (#1730).
+  test "a spare in use hands who texted it STOP to the agent who has it, at a sign-up and at a refill, and its row stays" do
+    { "6045550101" => -> { unnumbered_agent.take_spare_number }, "6045550102" => -> { refill } }.each do |number, passes|
+      row = PhoneNumberOrder.create!(number:, state: "spare", texts_stopped: [ "4165550188" ])
+      PhoneNumberOrder.create!(number: number.sub("604", "416"), state: "spare")
+      pip = unnumbered_agent("Pip #{number.last}")
+      pip.update_columns(phone_number: number, texts_stopped: [ "4165550177" ])
+
+      here { ordering_on { passes.call } }
+
+      assert_equal %w[ 4165550177 4165550188 ], pip.reload.texts_stopped.sort
+      assert_equal [ "ordered", [] ], row.reload.then { [ it.state, it.texts_stopped ] }
+    end
+  end
+
+  test "with its only spare in use, the pool buys another" do
+    PhoneNumberOrder.create!(number: "6045550101", state: "spare")
+    unnumbered_agent("Pip").update_column(:phone_number, "6045550101")
+    @voipms.held << "6045550101"
+    everywhere(number("4165550100"))
+
+    here { ordering_on { refill } }
+
+    assert_equal [ "4165550100" ], @voipms.ordered
+    assert_equal [ "4165550100" ], PhoneNumberOrder.spare.map(&:number)
+  end
+
   test "with no spare in the cell's province, the oldest spare is given, as before" do
     PhoneNumberOrder.create!(number: "4165550100", state: "spare")
     PhoneNumberOrder.create!(number: "6475550101", state: "spare")
@@ -782,6 +871,39 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
     assert_equal first.id, spare.reload.agent_id
   end
 
+  # A number never ordered here, typed into an agent's settings: its row, made as she goes, holds only who texted it STOP.
+  test "numbers kept only for their STOPs are no part of the cap: one place left and fourteen of them, a sign-up still gets its number" do
+    PhoneNumberOrder.create!(number: "4165550100", state: "spare")
+    kept = (10..23).map { "41655502#{it}" }.each { kept_for_stops it }
+    @voipms.held.push("4165550100", *kept)
+    everywhere(number("4165550101"))
+
+    assert_equal 1, PhoneNumberOrder.held(@voipms), "what it was before their rows were made"
+    agent = unnumbered_agent
+    here { ordering_on(cap: 2) { order(agent, ontario) } }
+
+    assert_equal [ "4165550101" ], @voipms.ordered
+    assert_equal "4165550101", agent.reload.phone_number
+    assert_equal 2, PhoneNumberOrder.held(@voipms), "the one ordered counts"
+  end
+
+  test "a number kept only for its STOPs is never ordered again, though voip.ms lists it as free" do
+    kept_for_stops "4165550100"
+    everywhere(number("4165550100"))
+
+    here { ordering_on { order(unnumbered_agent, ontario) } }
+
+    assert_empty @voipms.ordered
+  end
+
+  test "a number kept only for its STOPs is no spare for a sign-up, and is asked of voip.ms by nothing" do
+    kept = kept_for_stops("4165550100")
+
+    assert_nil PhoneNumberOrder.take_spare(unnumbered_agent)
+    assert_equal [ "released", nil ], [ kept.reload.state, kept.agent_id ]
+    assert_empty @voipms.calls
+  end
+
   test "an agent whose own order is under way takes no spare: it keeps one number" do
     spare = PhoneNumberOrder.create!(number: "4165550100", state: "spare")
     agent = unnumbered_agent
@@ -802,6 +924,11 @@ class PhoneNumberOrderTest < ActiveSupport::TestCase
           end
         end
       end
+    end
+
+    def kept_for_stops(number)
+      unnumbered_agent("Wren").tap { it.update_columns(phone_number: number, texts_stopped: [ "6045550199" ]) }.destroy!
+      PhoneNumberOrder.all.find { it.number == number } || flunk("no row keeps #{number}'s STOPs")
     end
 
     def refill = PhoneNumberOrder.refill(@voipms, random: Random.new(1))

@@ -323,6 +323,13 @@ module DurableAssistants
         request("POST", "#{path(id)}/computer/stop", access, { computer:, service: }.compact, 1.megabyte, STOP_READ_TIMEOUT)
       end
 
+      # Starts the conversation's computer before its first message (ComputerPrewarmJob), named as in its
+      # definition (Computer#descriptor). Answered at once, `{ "waking" => true }`: a first start takes
+      # minutes, and the sidecar finishes it, or says why not, on its own.
+      def wake_computer(access, id, computer:)
+        request("POST", "#{path(id)}/computer/wake", access, computer: computer)
+      end
+
       def rebase_computer(access, id, computer:, image:, service: nil)
         request("POST", "#{path(id)}/computer/rebase", access, { computer:, image:, service: }.compact, 1.megabyte, REBASE_READ_TIMEOUT)
       end

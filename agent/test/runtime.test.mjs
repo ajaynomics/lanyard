@@ -996,7 +996,7 @@ test('runDefinition logs notesFor failures through logError with class and id on
 
 // A held computer is neither woken nor read (openComputer): its notes go unread
 // by design, as with a Sprite still waking (notes_timeout), so it is a warning,
-// never a notes_read_failed report (GlitchTip ajent-to 2430; rebuilds #1105).
+// never a notes_read_failed report.
 test('runDefinition logs a held computer\'s unread notes as a warning and reports nothing', async t => {
   const reported = [], logged = [];
   const f = await fixture(t, [message('first')], {

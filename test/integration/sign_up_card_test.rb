@@ -13,7 +13,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
 
   EMAIL = "Marco.Smith+x@example.com"
   EMERGENCY = "I understand Durable Assistants can’t call 911 or other emergency services."
-  TERMS = "I choose the English version of the Terms. I agree to them and to the Privacy Policy, and I’m using Durable Assistants for my business."
+  TERMS = "I choose the English version of the Terms. I agree to them and to the Privacy Policy, and I’m using Durable Assistants for work (a business, my job, or as a PA)."
   LINE = "Required. We’ll text you a code to confirm it’s yours. US and Canadian cells only for now."
   # The approved words for 10DLC, and the hint: optional and unticked.
   TEXTS = "Yes, Durable Assistants may text me: approval requests, account notices and messages from my assistant at localhost. " \
@@ -41,7 +41,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       end
 
       assert_select "label", text: "I understand Office Helper can’t call 911 or other emergency services."
-      assert_select "label", text: "I choose the English version of the Terms. I agree to them and to the Privacy Policy, and I’m using Office Helper for my business."
+      assert_select "label", text: "I choose the English version of the Terms. I agree to them and to the Privacy Policy, and I’m using Office Helper for work (a business, my job, or as a PA)."
       assert_select "a[href='mailto:help@office.example']", "Talk to us."
     end
   end
@@ -54,8 +54,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       assert_select "h1", "Shortest hiring process you’ll ever run."
       assert_select "form input:not([type=hidden]):not([type=checkbox]):not([type=submit])", count: 9
       # The name and email are the account's: shown, not asked again.
-      assert_select "#sign_up_name.handle__given", "Marco Example"
-      assert_select "#sign_up_email.handle__given", "marco.smith+x@example.com"
+      assert_select "#sign_up_as", "Marco Example, marco.smith+x@example.com"
       assert_select "input[name='sign_up[name]'], input[name='sign_up[email]']", count: 0
       assert_select "label[for=sign_up_number]", "Your cell"
       assert_select "input[type=tel][name='sign_up[number]'][required]"
@@ -64,21 +63,22 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       assert_select "input[type=checkbox][checked]", count: 0
       assert_select "label", text: EMERGENCY
       assert_select "label", text: TERMS
-      assert_select "input[type=submit][value='Sign the offer']"
+      assert_select "input[type=submit][value='Continue']"
       assert_select "[required][name*=business], [required][name*=take_first], [required][name*=day_one]", count: 0
     end
   end
 
-  test "the card asks first what to call her, with her name filled in, and says what it is for" do
+  test "the card asks first what to call her, with her name filled in, and says so in the first email she sends" do
     card_on do
       with_setting(:app, :starter_name, "Jane") do
         sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
 
-        assert_select "p", "No interviews. No references. No awkward “so where do you see yourself in five years.” Fill out one form and she texts you hello."
+        assert_select "h1 + p", "No interviews. No references. No awkward “so where do you see yourself in five years.” Fill out one form and she texts you hello."
+        assert_select "h1 + p + p", "For the position of: your new office assistant."
         assert_equal "sign_up_agent_name", css_select("form input:not([type=hidden])").first["id"]
         assert_select "label[for=sign_up_agent_name]", "What should we call her?"
         assert_select "input[name='sign_up[agent_name]'][value='Jane'][required]:not([placeholder])"
-        assert_select "#sign_up_agent_name_hint", "Jane, or any name you like. It’s also how her email address starts."
+        assert_select "#sign_up_agent_name_hint", "Her first email to you: “I’m Jane, your new assistant”"
       end
     end
   end
@@ -88,7 +88,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
       patch sign_up_path, params: card(agent_name: "Robin")
 
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
       starter = signed_in.starter
       assert_equal "Robin", starter.name
       assert_equal "robin.marcosmith", starter.email_name
@@ -112,7 +112,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
       patch sign_up_path, params: card(agent_name: "Robin", username: "fern")
 
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
       assert_equal "fern", signed_in.username
       assert_equal "robin.fern", signed_in.starter.email_name
     end
@@ -157,7 +157,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       patch sign_up_path, params: card(agent_name: "Robin", username: "fern")
 
       assert taken
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
       assert_equal "fern", signed_in.username
       assert_match(/\Arobin\d*\.fern\z/, signed_in.starter.email_name)
     end
@@ -181,12 +181,10 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
     card_on do
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
 
-      assert_select "p#sign_up_reach.handle__hint", LINE
+      assert_select "p#sign_up_reach.field__hint", LINE
       assert_equal 1, css_select("body").text.scan(LINE).size
-      assert_select "input#sign_up_number[aria-describedby=sign_up_reach]"
-      # The cell's hint describes the cell only, not the email above it.
-      assert_select "#sign_up_email.handle__given"
-      assert_select "#sign_up_email[aria-describedby]", count: 0
+      assert_select "input#sign_up_number[aria-describedby~=sign_up_reach]"
+      # The cell's hint describes the cell only.
       assert_select "[aria-describedby~=sign_up_reach]", count: 1
       assert_select "#sign_up_abroad, [data-handle-target=abroad], [data-action*='handle#abroad']", count: 0
       assert_no_match(/Your assistant texts you here|You’ll work with your assistant by text|start with \+1/, response.body)
@@ -197,13 +195,33 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
     card_on do
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
 
-      assert_select "label.handle__agreement", text: TEXTS do
+      assert_select "label.choice", text: TEXTS do
         assert_select "input#sign_up_texts[type=checkbox][name='sign_up[texts]']:not([required]):not([checked])"
         assert_select "a[href='/terms']", "Terms"
         assert_select "a[href='/privacy']", "Privacy"
       end
-      assert_select "p#sign_up_texts_hint.handle__hint", TEXTS_HINT
+      assert_select "p#sign_up_texts_hint.field__hint", TEXTS_HINT
       assert_select "input#sign_up_texts[aria-describedby=sign_up_texts_hint]"
+    end
+  end
+
+  # The box starts unticked for everyone; only her own tick, on the card just refused, is kept.
+  test "a refused card keeps the texts box as she left it: ticked if she ticked it, else unticked" do
+    card_on do
+      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+      assert_select "#sign_up_texts:not([checked])", 1
+
+      patch sign_up_path, params: card(number: "(604) 555", texts: "1")
+      assert_response :unprocessable_entity
+      assert_select "#sign_up_texts[checked]", 1
+      assert_nil signed_in.approval_phone, "nothing is agreed until the card is taken"
+
+      patch sign_up_path, params: card(number: "(604) 555")
+      assert_response :unprocessable_entity
+      assert_select "#sign_up_texts:not([checked])", 1
+
+      get edit_sign_up_path
+      assert_select "#sign_up_texts:not([checked])", 1
     end
   end
 
@@ -212,7 +230,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
       freeze_time do
         patch sign_up_path, params: card(texts: "1")
-        assert_redirected_to root_path
+        assert_redirected_to setup_path
         assert_equal Time.current, signed_in.approval_phone.texts_agreed_at
       end
     end
@@ -222,7 +240,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
     card_on do
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
       patch sign_up_path, params: card
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
       assert_equal "6045550199", signed_in.approval_phone.number
       assert_nil signed_in.approval_phone.texts_agreed_at
     end
@@ -262,9 +280,9 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
 
       assert_select "a[href='/terms']", "Terms"
       assert_select "a[href='/privacy']", "Privacy Policy"
-      assert_select "p.handle__terms-fr", "The Terms are also in French: Conditions en français."
-      assert_select "p.handle__terms-fr a[href='/terms/fr'][lang='fr-CA']", "Conditions en français"
-      assert_select "p.handle__terms-fr ~ input[type=submit]", 1, "before the button"
+      assert_select "p.offer__terms-fr", "The Terms are also in French: Conditions en français."
+      assert_select "p.offer__terms-fr a[href='/terms/fr'][lang='fr-CA']", "Conditions en français"
+      assert_operator response.body.index("offer__terms-fr"), :<, response.body.index('type="submit" name="commit"'), "before the button"
     end
   end
 
@@ -278,7 +296,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
         assert_enqueued_with(job: PhoneNumberOrderJob, args: [ starter, { country: "CA", region: "BC", area_code: "604" } ]) do
           patch sign_up_path, params: card(name: "Marco Q. Example", number: "(604) 555-0199")
         end
-        assert_redirected_to root_path
+        assert_redirected_to setup_path
 
         person.reload
         assert_equal "Marco Example", person.name, "the account's name, shown and not asked again, whatever is sent"
@@ -303,7 +321,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       assert_no_match(/street address/i, css_select("form").text)
 
       patch sign_up_path, params: card(address: "12 Main St, Toronto ON M5V 3L9")
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
       assert_nil User.connection.select_value(User.where(id: signed_in.id).select(:address).to_sql) # tenancy-ok: the test reads the person it signed in
     end
   end
@@ -319,15 +337,14 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "signing the card goes home to her card, not into /setup, and says the next step is in their email" do
+  test "signing the card goes straight to /setup" do
     card_on do
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
       patch sign_up_path, params: card
 
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
       follow_redirect!
-      assert_select ".home-card h2", signed_in.starter.name
-      assert_select ".flash__message", "Signed. Check your email for what comes next."
+      assert_select "h1", /\ASay hello to /
     end
   end
 
@@ -373,7 +390,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       starter = signed_in.starter
 
       perform_enqueued_jobs(only: ApprovalPhoneCodeJob) { patch sign_up_path, params: card(number: "(604) 555-0199") }
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
 
       assert_equal "4165550100", starter.reload.phone_number
       assert_equal [ starter.id, "ordered" ], spare.reload.slice(:agent_id, :state).values
@@ -391,7 +408,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       starter = signed_in.starter
 
       log = capture_log { patch sign_up_path, params: card(number: "(604) 555-0199") }
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
 
       assert_nil starter.reload.phone_number
       assert signed_in.approval_phone.held?
@@ -448,7 +465,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
       patch sign_up_path, params: card(number: "(604) 555-0199")
 
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
       assert_equal "6045550199", signed_in.approval_phone.number
       assert robin.approval_phone.reload.confirmed?, "hers stays confirmed"
     end
@@ -461,8 +478,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
 
       assert_response :unprocessable_entity
       assert_equal 1, response.body.scan("Use a 10-digit Canadian or US cell number.").size
-      assert_select ".handle__field:has(#sign_up_number) .field__error", count: 0
-      assert_select ".handle__field + #sign_up_number_error", "Use a 10-digit Canadian or US cell number."
+      assert_select "input#sign_up_number[aria-invalid=true][autofocus] + #sign_up_number_error", "Use a 10-digit Canadian or US cell number."
       assert_select "input#sign_up_number[value='(604) 555']"
     end
   end
@@ -529,7 +545,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
             end
           end
           assert_response :unprocessable_entity, number
-          assert_select ".handle__field + #sign_up_number_error", refusal
+          assert_select "input#sign_up_number + #sign_up_number_error", refusal
           assert_equal 1, response.body.scan("We can text only US and Canadian cells").size, number
           assert_select "input#sign_up_number[value=?]", number
           person.reload
@@ -550,7 +566,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
         sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
         patch sign_up_path, params: card(number: number)
 
-        assert_redirected_to root_path
+        assert_redirected_to setup_path
         assert_equal "marcosmith", signed_in.username
         assert_equal number.delete("^0-9").delete_prefix("1"), signed_in.approval_phone.number
         assert signed_in.approval_phone.held?
@@ -572,26 +588,15 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
       person, starter = signed_in, signed_in.starter
       perform_enqueued_jobs(except: PhoneNumberOrderJob) { patch sign_up_path, params: card }
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
       assert_empty texts_in(@texts), "nothing texted before a screen asks"
 
       get "/setup"
-      waiting = "#{starter.name} is getting her phone number."
-      assert_select "title", /\A#{Regexp.escape(waiting)}/
-      assert_select "h1", waiting
-      assert_select ".handle__intro p", count: 2
-      assert_select "p", "When it’s ready, she’ll text a code to (604) 555-0199, and a box to type it in will appear here."
-      assert_select "p", "You can close this page. The link to come back is in your email."
-      assert_select "meta[http-equiv=refresh]"
+      assert_select "title", /\ASay hello to /
+      assert_select "h1", /\ASay hello to /
+      assert_select "p", "#{starter.name} is getting her phone number. When it’s ready, she’ll text a code to (604) 555-0199. You don’t need to wait here."
+      assert_select "meta[http-equiv=refresh]", count: 0
       assert_empty texts_in(@texts)
-
-      travel 91.seconds do
-        get "/setup"
-        assert_select ".handle__intro p", count: 2
-        assert_select "p", "Still setting up her number. The code will come by text either way."
-        assert_select "p", "You can close this page. The link to come back is in your email."
-        assert_no_match(/a box to type it in/, response.body, "replaced, not added to")
-      end
 
       perform_enqueued_jobs(except: PhoneNumberOrderJob) { starter.take_ordered_number("4165550123") }
       assert_equal [ person.reload.approval_phone.code_text ], texts_in(@texts), "the number landing texts the code from it"
@@ -615,7 +620,38 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       assert person.approval_phone.reload.confirmed?
       assert_equal 0, texts_in(@texts).count { it.include?("you'll get texts from your assistant") }, "no hello without texting consent"
       follow_redirect!
-      assert_select "h1", "Check your email."
+      assert_select "h1", /\ASay hello to /
+    end
+  end
+
+  # Never while her code is still to be typed, skipped for now or
+  # waiting on her number.
+  ALL_SET = "You’re all set. Next, connect your tools or start chatting."
+
+  test "she is told she is all set once her code is typed, and not before: not on the code screen, nor when she skips it" do
+    card_on do
+      PhoneNumberOrder.create!(number: "4165550100", state: "spare")
+      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+      perform_enqueued_jobs(only: ApprovalPhoneCodeJob) { patch sign_up_path, params: card }
+      follow_redirect!
+      assert_select "input[name='approval_phone[code]']"
+      assert_select "#flash .flash", count: 0
+      get setup_path(skip_code: 1)
+      assert_select "#setup_all_set", count: 0
+
+      patch settings_approval_phone_path, params: { approval_phone: { code: signed_in.approval_phone.code }, setup: 1 }
+      follow_redirect!
+      assert_select "#setup_all_set", ALL_SET
+    end
+  end
+
+  test "while her assistant's number, and so her code, is still to come, nothing says she is all set" do
+    card_on do
+      sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
+      patch sign_up_path, params: card
+      follow_redirect!
+      assert_includes response.body, "is getting her phone number"
+      assert_select "#setup_all_set", count: 0
     end
   end
 
@@ -642,9 +678,8 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
       person = signed_in
       perform_enqueued_jobs(only: ApprovalPhoneCodeJob) { patch sign_up_path, params: card(agent_name: "Robin") }
-      follow_redirect!
 
-      assert_select ".flash__message", "Signed. Check your email for what comes next."
+      get root_path
       assert_select ".home__step p", "One step left: type the code Robin texted to (604) 555-0199."
       assert_select ".home__step a[href=?]", setup_path, text: "Enter the code"
 
@@ -663,7 +698,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
       patch sign_up_path, params: card(agent_name: "Robin")
       assert signed_in.approval_phone.held?
-      follow_redirect!
+      get root_path
 
       assert_select ".home-card h2", "Robin"
       assert_select ".home__step p", "Robin is getting her phone number. When it’s ready, she’ll text (604) 555-0199 a code. Type it in here to finish."
@@ -771,7 +806,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       patch sign_up_path, params: card(business_name: "Marco Renovations", business_kind: "Trades and construction",
         take_first: [ "", "Scheduling", "Chasing quotes", "Not one of ours" ], day_one: "Deposits are 50%. Never book on a Friday.")
 
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
       starter = signed_in.starter
       assert_equal({ "business_name" => "Marco Renovations", "business_kind" => "Trades and construction",
         "take_first" => [ "Chasing quotes", "Scheduling" ], "day_one" => "Deposits are 50%. Never book on a Friday." }, starter.intake)
@@ -787,7 +822,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       instructions = signed_in.starter.instructions
       patch sign_up_path, params: card(business_name: "", business_kind: "", take_first: [ "" ], day_one: " ")
 
-      assert_redirected_to root_path
+      assert_redirected_to setup_path
       starter = signed_in.starter
       assert_equal({}, starter.intake.to_h)
       assert_equal instructions, starter.instructions
@@ -795,17 +830,16 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "the card reads as written: the offer, each label in order, the pills, and no em dash or \"agent\"" do
+  test "the card reads as written: each label in order, the picks, and no em dash or \"agent\"" do
     card_on do
       with_setting(:app, :starter_name, "Jane") do
         sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
 
-        assert_select "p", "FORM NH-1 · STEP 2 OF 2"
-        assert_select "p", "For the position of: your new office assistant."
-        labels = css_select("form .handle__label").map { it.text.squish }
-        assert_equal [ "What should we call her?", "Your name (the boss)", "Business name (optional)", "What kind of business? (optional)",
-          "Your email", "Your username", "Your cell", "What should she take off your plate first? (optional, pick any)",
-          "Anything she should know on day one? (optional)" ], labels
+        assert_select "p", { text: /STEP 2 OF 2/i, count: 0 }
+        labels = css_select("form .field > label:not(.choice), form legend, form summary").map { it.text.squish }
+        assert_equal [ "What should we call her?", "Your cell", "Tell her about your business (optional)", "Business name", "What kind of business?",
+          "What should she take off your plate first? (pick any)", "Anything she should know on day one?",
+          "Your username @marcoexample", "Your username" ], labels
         assert_select "input[name='sign_up[business_name]'][placeholder='Marco Renovations']"
         assert_equal SignUp::KINDS, css_select("input[type=radio][name='sign_up[business_kind]']").map { it["value"] }
         assert_equal SignUp::TAKE_FIRST, css_select("input[type=checkbox][name='sign_up[take_first][]']").map { it["value"] }
@@ -813,7 +847,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
         assert_select "p", "She asks before doing anything new. You can take any job back, any time. No card to start."
         assert_select "a[href='mailto:support@example.com']", "Talk to us."
 
-        words = css_select(".handle").text
+        words = css_select(".offer").text
         assert_no_match(/\u2014/, words)
         assert_no_match(/\bagents?\b|\bAI\b|claude|gpt|gemini/i, words)
       end
@@ -836,16 +870,15 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
         assert_equal bubbles, css_select(".setup__bubble").map { it.text.squish }, "texts: #{texts.inspect}"
         assert_equal (bubbles.any? ? [ "#{starter.name} also texted you this:" ] : []),
           css_select(".setup__texts-label").map { it.text.squish }, "the line above them, ticked only"
-        assert_select "title", /\ACheck your email\./
-        assert_select "h1", "Check your email."
+        assert_select "title", /\ASay hello to /
+        assert_select "h1", /\ASay hello to /
       end
       User.find_by!(oidc_sub: "77").destroy! # tenancy-ok: the test's own person, signed up again unticked
     end
   end
 
-  # The card is paper whatever the system says, each tick box is a tap target with its words, and the boss's name is
-  # signed on the line as it is typed (handle_controller).
-  test "the card is light only, each tick box sits inside its words, and their name is signed on the line" do
+  # The card is paper whatever the system says, and each tick box is a tap target with its words.
+  test "the card is light only, and each tick box sits inside its words" do
     card_on do
       sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
 
@@ -856,9 +889,6 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
         assert_select "label[for=sign_up_#{box}]", text: words do
           assert_select "input[type=checkbox][id=sign_up_#{box}][required]"
         end
-      end
-      assert_select ".handle__signed", text: /Signed/ do
-        assert_select "[data-handle-target=signature]", "Marco Example"
       end
     end
   end
@@ -1003,7 +1033,7 @@ class SignUpCardTest < ActionDispatch::IntegrationTest
       card_on do
         sign_in_via_ajent(subject: "77", email: EMAIL, name: "Marco Example")
         patch sign_up_path, params: params
-        assert_redirected_to root_path
+        assert_redirected_to setup_path
         signed_in.starter.reload.time_zone
       end
     end

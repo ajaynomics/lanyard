@@ -16,7 +16,7 @@ class WaitlistMailerTest < ActionMailer::TestCase
   test "says they're in, links sign-in, and names the account rep" do
     entry = WaitlistEntry.create!(email: "let-in@example.net", admitted_at: Time.current)
 
-    with_setting(:app, :account_rep_name, "Boris") do
+    with_setting(:app, :account_rep_name, "Robin") do
       with_setting(:app, :support_address, "rep@example.test") do
         mail = WaitlistMailer.admitted(entry)
 
@@ -24,7 +24,7 @@ class WaitlistMailerTest < ActionMailer::TestCase
         assert_equal "You’re in", mail.subject
         body = mail.body.to_s
         assert_includes body, "/sign_in"
-        assert_includes body, "Boris, your account rep, will check in as needed. Reach Boris anytime at rep@example.test."
+        assert_includes body, "Robin, your account rep, will check in as needed. Reach Robin anytime at rep@example.test."
       end
     end
   end

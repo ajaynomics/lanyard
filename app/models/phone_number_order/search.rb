@@ -41,6 +41,7 @@ class PhoneNumberOrder::Search
     def pick(listed)
       numbers = listed.reject { it["sms"].to_s == "0" }.map { it["did"].to_s }.grep(Agent::PHONE_NUMBER).uniq
       taken = Agent.where(phone_number: numbers).pluck(:phone_number) # tenancy-ok: a number can belong to only one agent across the install
-      (numbers - taken).sample(random: @random)
+      released = PhoneNumberOrder.released.map(&:number) # tenancy-ok: the install's, one a carrier has back and lists again
+      (numbers - taken - released).sample(random: @random)
     end
 end

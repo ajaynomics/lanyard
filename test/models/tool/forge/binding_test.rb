@@ -9,10 +9,10 @@ class Tool::Forge::BindingTest < ActiveSupport::TestCase
   setup { @agent = create_user.agents.sole }
 
   test "fits? checks String type, byte length limit, and pattern" do
-    assert Tool::Forge::Binding.fits?("flint", Tool::Forge::Binding::NAMESPACE, limit: 64)
+    assert Tool::Forge::Binding.fits?("slate", Tool::Forge::Binding::NAMESPACE, limit: 64)
     assert Tool::Forge::Binding.fits?("a" * 64, Tool::Forge::Binding::NAMESPACE, limit: 64)
     assert_not Tool::Forge::Binding.fits?("a" * 65, Tool::Forge::Binding::NAMESPACE, limit: 64)
-    assert_not Tool::Forge::Binding.fits?(:flint, Tool::Forge::Binding::NAMESPACE, limit: 64)
+    assert_not Tool::Forge::Binding.fits?(:slate, Tool::Forge::Binding::NAMESPACE, limit: 64)
     assert_not Tool::Forge::Binding.fits?("-bad", Tool::Forge::Binding::NAMESPACE, limit: 64)
     assert_not Tool::Forge::Binding.fits?("ab\u00e9", /\A.+\z/, limit: 3)
   end

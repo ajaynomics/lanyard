@@ -55,10 +55,9 @@ class SignUpCodeFlowTest < ApplicationSystemTestCase
         check "sign_up_texts"
         check "sign_up_emergency_notice"
         check "sign_up_terms"
-        click_on "Sign the offer"
+        click_on "Continue"
 
-        # The one step to flip if signing goes straight to /setup: `assert_current_path setup_path`.
-        go_home_then_follow_the_email_to_setup
+        assert_current_path setup_path
 
         person = User.find_by!(oidc_sub: "77") # tenancy-ok: the test reads the person it signed in
         starter = person.starter.reload
@@ -71,7 +70,7 @@ class SignUpCodeFlowTest < ApplicationSystemTestCase
         wait_for_settled_turbo
         fill_in "Code", with: code
         click_on "Confirm my cell"
-        assert_selector "h1", text: "Check your email."
+        assert_selector "h1", text: /\ASay hello to /
         assert person.approval_phone.reload.confirmed?
 
         # Due now and in the next few seconds, never at the next 08:00.

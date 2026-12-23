@@ -25,6 +25,7 @@ class ConnectorEvalsTest < ActionDispatch::IntegrationTest
     calendar: "list_calendars",
     drive: "search_files",
     clio: "search_matters",
+    slack: "search_messages",
     deepwiki: "read_wiki_structure"
   }.freeze
 
@@ -78,6 +79,16 @@ class ConnectorEvalsTest < ActionDispatch::IntegrationTest
       oauth_tokens: { "access_token" => "clio-token", "refresh_token" => "r", "expires_at" => 1.hour.from_now.to_i }) }
 
     assert_equal [ 11 ], read(connector, "search_matters", query: "lease")["matters"].pluck("id")
+  end
+
+  test "slack: search_messages finds a message" do
+    stub_request(:post, "#{DurableAssistants::Slack::API}/search.messages")
+      .with(body: hash_including("query" => "lease"), headers: { "Authorization" => "Bearer slack-token" })
+      .to_return(headers: JSON_HEADERS, body: { ok: true, messages: { matches: [ { ts: "1.0", text: "The lease is signed", channel: { id: "C1", name: "office" } } ] } }.to_json)
+    connector = connected_before_self_serve { @user.mcp_servers.create!(name: "slack_web", **McpServer.gallery_attributes(:slack_web),
+      oauth_tokens: { "access_token" => "slack-token", "refresh_token" => "r", "expires_at" => 1.hour.from_now.to_i }) }
+
+    assert_equal [ [ "office", "The lease is signed" ] ], read(connector, "search_messages", query: "lease")["messages"].map { it.values_at("channel_name", "text") }
   end
 
   test "deepwiki: read_wiki_structure answers about a repository" do

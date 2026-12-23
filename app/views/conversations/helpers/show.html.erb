@@ -2,8 +2,9 @@
 <% turbo_refreshes_with method: :morph, scroll: :preserve %>
 
 <%= turbo_stream_from @conversation, "helper_#{@helper.id}", channel: WorkspaceStreamsChannel %>
+<%# Show assistant work (Settings › You), as the thread's page says it (conversations/show). -%>
 <%= tag.div class: "chat-layout", style: sidebar_width_style,
-      data: { controller: "panel sidebar-resize", sidebar_resize_min_value: sidebar_widths.min, sidebar_resize_max_value: sidebar_widths.max,
+      data: { show_work: Current.user.show_work?, controller: "panel sidebar-resize", sidebar_resize_min_value: sidebar_widths.min, sidebar_resize_max_value: sidebar_widths.max,
               action: "turbo:before-cache@document->panel#closeNow keydown@document->sidebar-resize#shortcut" } do %>
   <dialog id="agents_panel" class="chat-panel" aria-label="Agents" data-panel-target="dialog"
           data-action="click->panel#closeOnBackdrop cancel->panel#cancel turbo:click->panel#closeNow pointerdown->panel#grab pointermove->panel#drag pointerup->panel#release pointercancel->panel#release">

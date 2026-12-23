@@ -211,7 +211,7 @@ class Agent::PhonePoolTest < ActiveSupport::TestCase
 
   # A Telnyx number still on the shared messaging profile has no webhook: a text
   # to it, a STOP among them, would reach no one, and the STOP would never follow
-  # it to its own profile (ajent-to #105, 21 Dec). bin/rails telnyx:profiles
+  # it to its own profile. bin/rails telnyx:profiles
   # gives it one, and only then may an agent take it, at sign-up or the card.
   test "a Telnyx spare is taken only once it has a messaging profile of its own" do
     TelnyxNumber.create!(number: TELNYX_SPARE, messaging_profile_id: "profile-spare")
@@ -280,6 +280,32 @@ class Agent::PhonePoolTest < ActiveSupport::TestCase
 
       assert_equal TELNYX_SPARE, agent.reload.phone_number
       assert_empty forms, "no setDIDRouting or setSMS for a number voip.ms doesn't hold"
+    end
+  end
+
+  test "with TELNYX__ONLY=true new self-serve agents never take voip.ms pool or DB spares, while existing voip.ms agents stay untouched" do
+    existing = other_owner.start_agent("Existing")
+    existing.update!(phone_number: FIRST)
+    spare = PhoneNumberOrder.create!(number: SECOND, state: "spare")
+    TelnyxNumber.create!(number: TELNYX_SPARE, messaging_profile_id: "profile-spare")
+
+    with_setting(:telnyx, :only, true) do
+      with_setting(:telnyx, :pool, [ TELNYX_SPARE ]) do
+        with_setting(:voipms, :pool, [ "2125550109" ]) do
+          first = @owner.start_agent("Scout")
+          assert_equal TELNYX_SPARE, first.reload.phone_number
+          assert_equal DurableAssistants::Telnyx, first.carrier
+
+          second = @owner.start_agent("Pip")
+          assert_nil second.reload.phone_number
+          assert_no_enqueued_jobs(only: PhoneNumberOrderJob) { assert_not second.take_spare_number }
+          assert_nil second.reload.phone_number
+          assert spare.reload.spare?, "DB voip.ms spare is never handed out when TELNYX__ONLY is on"
+
+          assert_equal FIRST, existing.reload.phone_number
+          assert_equal DurableAssistants::Voipms, existing.carrier
+        end
+      end
     end
   end
 

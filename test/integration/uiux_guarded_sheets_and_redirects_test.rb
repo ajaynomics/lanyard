@@ -126,7 +126,7 @@ class UiuxGuardedSheetsAndRedirectsTest < ActionDispatch::IntegrationTest
     assert flash[:alert].present?
   end
 
-  test "SignUpsController#update refreshes historical location on Hotwire Native and redirects to root on web" do
+  test "SignUpsController#update refreshes historical location on Hotwire Native and redirects to setup on web" do
     install_voipms_settings
     stub_voipms
     with_setting(:app, :sign_up_card, true) do
@@ -137,13 +137,11 @@ class UiuxGuardedSheetsAndRedirectsTest < ActionDispatch::IntegrationTest
               sign_in_via_ajent(subject: "native-su", email: "native.su@example.com", name: "Native User")
               patch sign_up_path, params: sign_up_params("native.su@example.com"), headers: APP
               assert_redirected_to turbo_refresh_historical_location_url
-              assert_equal "Signed. Check your email for what comes next.", flash[:notice]
 
               sign_in_via_ajent(subject: "web-su", email: "web.su@example.com", name: "Web User")
               patch sign_up_path, params: sign_up_params("web.su@example.com")
-              assert_redirected_to root_path
+              assert_redirected_to setup_path
               assert_response :see_other
-              assert_equal "Signed. Check your email for what comes next.", flash[:notice]
             end
           end
         end

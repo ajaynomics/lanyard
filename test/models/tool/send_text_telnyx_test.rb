@@ -16,7 +16,7 @@ class Tool::SendTextTelnyxTest < ActiveSupport::TestCase
     Rails.application.config.x.telnyx.merge!(api_key: "SyntheticTelnyxKeyForTests", pool: [ "6475550123" ])
     @maya = create_user(name: "Maya")
     @agent = @maya.agents.sole
-    TelnyxNumber.create!(number: "6475550123", messaging_profile_id: "profile-6475550123") # given by telnyx:profiles before any agent has it
+    TelnyxNumber.create!(number: "6475550123", messaging_profile_id: "profile-6475550123", registered_at: Time.current)
     @agent.update!(phone_number: "6475550123")
     @conversation = create_conversation(@agent)
     texted_before(@agent, "4165550199") # not a stranger, so Always applies (Tool::SendText)
@@ -99,6 +99,22 @@ class Tool::SendTextTelnyxTest < ActiveSupport::TestCase
     assert_equal 23434, outcome[:result][:id]
     assert_equal [ "z" * 2048 ], texts_in(@forms)
     assert_requested :post, MESSAGES, times: 1
+  end
+
+  test "a Telnyx dispatch names Telnyx in its words and repeat refusals, and a delivery_failed lookup is not confirmed as sent" do
+    dispatch = dispatch_for("out-dlr")
+    assert_equal "Telnyx", dispatch.words.provider
+    assert_equal "the phone or Telnyx's message log", dispatch.words.log
+
+    dispatch.confirm("out-dlr")
+    outcome = run_call("repeat", "to" => "4165550199", "body" => "Hi")
+    assert outcome[:isError]
+    assert_includes outcome[:result][:error], "Telnyx id out-dlr"
+    assert_not_includes outcome[:result][:error], "voip.ms"
+
+    stub_request(:get, "#{MESSAGES}/out-dlr").to_return(status: 200,
+      body: { data: { id: "out-dlr", to: [ { phone_number: "+14165550199", status: "delivery_failed" } ] } }.to_json)
+    assert_nil Tool::SendText.find_dispatched(dispatch)
   end
 
   private

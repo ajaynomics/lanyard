@@ -48,9 +48,10 @@
   <% text = message.content.gsub(/\[tool: [\w-]+\]/, "").strip %>
   <%# The checklist's calls are the live view's (conversations/_live), never lines of their own. -%>
   <% calls = message.tool_calls.reject { it["name"] == Message::STEPS_TOOL } %>
-  <%# A reply that failed, or ended with no words and nothing done, says so: the status that explained it is
-      gone by the next message. A stopped one (no error, nothing in it) leaves nothing to show. -%>
-  <% unanswered = text.blank? && calls.none? && (message.error || (message.thinking.present? && message.tool_calls.none?)) %>
+  <%# A reply that failed, whatever it had written or begun, or ended with no words and nothing done, says so: the
+      status that explained it is gone by the next message. A stopped one (no error, nothing in it) leaves nothing
+      to show here; the status says it (conversations/_status). -%>
+  <% unanswered = message.error || (text.blank? && message.thinking.present? && message.tool_calls.none?) %>
   <% if text.present? || message.thinking.present? || calls.any? || unanswered %>
     <%= render "ui/message", align: :start, role: "assistant", avatar: message.conversation.agent, id: dom_id(message), data: { entry_id: message.entry_id, at: message.created_at.iso8601 } do %>
       <%= render "ui/reasoning", text: message.thinking, work: true if message.thinking.present? %>
@@ -81,7 +82,7 @@
 <% when "toolResult" %>
   <%# A result shows in its call's place; on its own only when that call is not on the page. -%>
   <% unless invocations.key?(message.tool_call_id) || placed.include?(message.tool_call_id) || message.tool_name == Message::STEPS_TOOL %>
-    <%= render "ui/message", align: :start, role: "tool", id: dom_id(message), data: { entry_id: message.entry_id } do %>
+    <%= render "ui/message", align: :start, role: "tool", class: "work", id: dom_id(message), data: { entry_id: message.entry_id } do %>
       <%= render "ui/trace", title: "#{message.error ? 'Failed' : 'Ran'} #{message.tool_name.to_s.humanize(capitalize: false)}", status: (:error if message.error), class: "work" do %>
         <%= render "ui/code_block", code: message.content.truncate(4_000) %>
       <% end %>

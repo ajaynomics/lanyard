@@ -34,15 +34,15 @@ class SignUpTest < ApplicationSystemTestCase
       fill_in "sign_up_number", with: "(604) 555-0199"
       check "sign_up_emergency_notice"
       check "sign_up_terms"
-      click_on "Sign the offer"
-      assert_selector ".home-card h2"
-      visit "/setup"
-      assert_selector "h1", text: "#{User.find_by!(oidc_sub: "77").starter.name} is getting her phone number." # tenancy-ok: the test reads the person it signed in
+      click_on "Continue"
+      assert_current_path setup_path
+      assert_text "#{User.find_by!(oidc_sub: "77").starter.name} is getting her phone number." # tenancy-ok: the test reads the person it signed in
 
       person = User.find_by!(oidc_sub: "77") # tenancy-ok: the test reads the person it signed in
       perform_enqueued_jobs(except: PhoneNumberOrderJob) { person.starter.take_ordered_number("4165550123") }
       assert_equal [ person.approval_phone.reload.code_text ], texts_in(@texts), "the number landing texts the code from it"
 
+      visit "/setup"
       assert_title "#{person.starter.name} just texted you a code."
       assert_selector "h1", text: "#{person.starter.name} just texted you a code."
       perform_enqueued_jobs(only: ApprovalPhoneCodeJob)
@@ -52,8 +52,31 @@ class SignUpTest < ApplicationSystemTestCase
       fill_in "Code", with: code
       click_on "Confirm my cell"
 
-      assert_selector "h1", text: "Check your email."
+      assert_selector "h1", text: /\ASay hello to /
       assert person.approval_phone.reload.confirmed?
+    end
+  end
+
+  # Someone's assistant has no business of their own to name.
+  test "sign up as a PA: the Terms box says for work, a business, a job or as a PA; with no business named, signing makes the account" do
+    card_on do
+      sign_in_via_ajent(subject: "77", email: "marco@example.com", name: "Marco Example", ordinary: false)
+      wait_for_settled_turbo
+
+      find("summary", text: "Tell her about your business (optional)").click
+      assert_equal "", find_field("Business name").value
+      assert_no_checked_field "sign_up[business_kind]"
+      fill_in "sign_up_number", with: "(604) 555-0199"
+      check "sign_up_emergency_notice"
+      check "I agree to them and to the Privacy Policy, and I’m using Durable Assistants for work (a business, my job, or as a PA)."
+      click_on "Continue"
+
+      assert_current_path setup_path
+      person = User.find_by!(oidc_sub: "77") # tenancy-ok: the test reads the person it signed in
+      assert person.username.present?
+      assert person.terms_accepted_at.present?
+      assert_equal "en", person.terms_locale
+      assert_equal({}, person.starter.intake.to_h)
     end
   end
 
@@ -72,8 +95,7 @@ class SignUpTest < ApplicationSystemTestCase
     page.current_window.resize_to(390, 844)
     page.driver.browser.execute_cdp("Emulation.setTimezoneOverride", timezoneId: "America/Toronto")
     zone = zone_after_signing("(604) 555-0199") do |starter|
-      assert_selector ".home-card h2", text: starter.name
-      assert_text "Signed. Check your email for what comes next."
+      assert_current_path setup_path
     end
     assert_equal "Eastern Time (US & Canada)", zone
 
@@ -95,13 +117,12 @@ class SignUpTest < ApplicationSystemTestCase
       fill_in "sign_up_number", with: "647555"
       check "sign_up_emergency_notice"
       check "sign_up_terms"
-      click_on "Sign the offer"
+      click_on "Continue"
 
       assert_text "Use a 10-digit Canadian or US cell number.", count: 1
-      assert_no_selector ".handle__field .field__error"
-      assert_selector ".handle__field + #sign_up_number_error", text: "Use a 10-digit Canadian or US cell number."
+      assert_selector "#sign_up_number + #sign_up_number_error", text: "Use a 10-digit Canadian or US cell number."
       assert_equal "647555", find_field("sign_up_number").value
-      box = page.evaluate_script("document.getElementById('sign_up_number').closest('.handle__field').getBoundingClientRect().bottom")
+      box = page.evaluate_script("document.getElementById('sign_up_number').getBoundingClientRect().bottom")
       error = page.evaluate_script("document.getElementById('sign_up_number_error').getBoundingClientRect().top")
       assert_operator error, :>=, box, "the error sits below the field's box"
     end
@@ -126,8 +147,8 @@ class SignUpTest < ApplicationSystemTestCase
         fill_in "sign_up_number", with: number
         check "sign_up_emergency_notice"
         check "sign_up_terms"
-        click_on "Sign the offer"
-        assert_selector ".home-card h2"
+        click_on "Continue"
+        assert_current_path setup_path
 
         starter = User.find_by!(oidc_sub: "77").starter # tenancy-ok: the test reads the person it signed in
         yield starter if block_given?

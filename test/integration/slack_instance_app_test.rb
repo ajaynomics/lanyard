@@ -21,8 +21,8 @@ class SlackInstanceAppTest < ActionDispatch::IntegrationTest
       assert_raises(WebMock::NetConnectNotAllowedError) { mk("u").sign_in_url }
       stub!
       get connectors_path
-      assert_select "#gallery_slack [name='connector[client_id]']:not([required])"
-      assert_select "#gallery_slack [name='connector[vault_entry]']", 0
+      assert_select "#gallery_slack_web [name='connector[client_id]']:not([required])"
+      assert_select "#gallery_slack_web [name='connector[vault_entry]']", 0
       assert !response.body.include?(SEC)
       x, b = go("s"), go("a")
       assert [ x, b ].all? { it.signed_in? && it.on_instance_app? } && !x.vault_app? && x.rotating_refresh? && x.oauth_tokens["access_token"] != b.oauth_tokens["access_token"]
@@ -58,7 +58,7 @@ class SlackInstanceAppTest < ActionDispatch::IntegrationTest
       v, p = mk("v", vault_entry: "S"), mk("p", client_id: "o", client_secret: "s")
       assert v.vault_app? && !v.on_instance_app? && !p.vault_app? && !p.on_instance_app? && q(p.sign_in_url)["client_id"] == "o"
       w, s = @u.personal_workspace, Tool::LinkToConnect
-      assert s.services(w).include?("slack") && w.update_column(:self_serve, true) && !s.services(w).include?("slack")
+      assert s.services(w).include?("slack_web") && w.update_column(:self_serve, true) && s.services(w).grep(/slack/) == [ "slack_web" ]
     end
   end
 
@@ -73,6 +73,31 @@ class SlackInstanceAppTest < ActionDispatch::IntegrationTest
     assert mk("v", vault_entry: "S").persisted?
     assert mk("p", client_id: "o", client_secret: "s").persisted?
     with_app { assert mk("i").persisted? }
+  end
+
+  test "with the instance's Slack app, only the new Slack is offered, to a person or by an agent's link; without it, both entries are" do
+    services = -> { Tool::LinkToConnect.services(Workspace.find(@u.personal_workspace.id)) }
+    get connectors_path
+    assert_select "#gallery_slack", 1
+    assert_select "#gallery_slack_web", 1
+    with_app do
+      get connectors_path
+      assert_select "#gallery_slack", 0
+      assert_select "#gallery_slack_web", 1
+      assert_equal [ "slack_web" ], services.call.grep(/slack/)
+    end
+  end
+
+  test "a connection made with the old Slack stays, signed in and on its own page, where the old one is no longer offered" do
+    stub!
+    old = mk("slack", client_id: "o", client_secret: "s", oauth_tokens: { "access_token" => "old-token" })
+    with_app do
+      get connectors_path
+      assert_select "a[href=?]", connector_path(old)
+      get connector_path(old)
+      assert_response :success
+      assert_select "form[action=?]", connector_sign_in_path(old)
+    end
   end
 
   test "client_information guards" do

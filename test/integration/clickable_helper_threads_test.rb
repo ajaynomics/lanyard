@@ -42,6 +42,18 @@ class ClickableHelperThreadsTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "a helper's own page goes by the person's Show assistant work, as the thread does" do
+    helper = @conversation.helpers.create!(call_id: "call_helper_w", task: "Compare fares", state: "done", answer: "The morning one.", finished_at: Time.current,
+      calls: [ { "callId" => "c1", "name" => "read_file", "arguments" => { "path" => "fares.csv" }, "status" => "done" } ], call_count: 1)
+
+    get conversation_helper_path(@conversation, helper)
+    assert_select ".chat-layout[data-show-work=false] .tool-call > .ui-trace.work"
+
+    @user.update!(show_work: true)
+    get conversation_helper_path(@conversation, helper)
+    assert_select ".chat-layout[data-show-work=true]"
+  end
+
   test "finished helper thread renders its answer and hides steer composer" do
     helper = @conversation.helpers.create!(
       call_id: "call_helper_2",

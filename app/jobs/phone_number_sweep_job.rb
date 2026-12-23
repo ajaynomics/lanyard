@@ -6,7 +6,7 @@
 # (PhoneNumberOrder.for).
 class PhoneNumberSweepJob < ApplicationJob
   def perform
-    return unless PhoneNumberOrder.on?
+    return unless PhoneNumberOrder.on? && !DurableAssistants::Telnyx.only?
 
     Agent.waiting_for_number.find_each { PhoneNumberOrderJob.perform_later(it, nil) if it.ready_for_number? } # tenancy-ok: the clock reads every self-serve agent
   end

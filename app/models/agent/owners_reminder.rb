@@ -18,7 +18,7 @@ module Agent::OwnersReminder
 
   def self.sealed?(agent, item) = item.custom_property(PROPERTY).any? { verifier.verified(it.to_s) == words(agent, item) }
 
-  # The seal lasts as long as the clock reads back, as her own alarm's token does (Agent, :own_alarm).
+  # Made as the mail goes, and lasts as long as her own alarm's token does (Agent, :own_alarm).
   def self.mail_seal(message_id) = mail_verifier.generate(message_id, expires_in: 2.days)
 
   def self.mail?(message_id, seal) = seal.present? && mail_verifier.verified(seal) == message_id

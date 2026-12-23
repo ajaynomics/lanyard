@@ -8,6 +8,8 @@ require_relative "../test_helpers/voipms_test_helper"
 # typing dots, until the sidecar says the Sprite started (Conversation::SpriteImage).
 # Only an agent that has never had a Sprite is getting set up: one whose Sprite
 # started in another thread is set up, though this thread's own never started.
+# A boxd computer's first start pulls its image for minutes, so its thread says
+# so in its own words.
 class ConversationSettingUpTest < ActiveSupport::TestCase
   include AgentTestHelper, VoipmsTestHelper
   include ActionCable::TestHelper
@@ -120,6 +122,33 @@ class ConversationSettingUpTest < ActiveSupport::TestCase
 
     @agent.computer.update_columns(held_at: nil, state: "off")
     assert_not @conversation.reload.setting_up?
+  end
+
+  test "while its fresh boxd computer starts, the thread says the computer is being set up and texts once; once started, the typing dots" do
+    with_setting(:pi_durable, :computers, %w[ sprites boxd ]) do
+      @agent.computer.update!(provider: "boxd", state: "on")
+      @agent.update!(phone_number: "6475550123")
+      forms = stub_voipms
+
+      assert @conversation.reload.setting_up?
+      frame = working_frame
+      assert_includes frame, Conversation::SETTING_UP_COMPUTER
+      assert_not_includes frame, "One moment"
+
+      @conversation.text_setting_up(to: "6045550199")
+      assert_equal [ Conversation::SETTING_UP ], texts_in(forms), "a text keeps the words it had"
+
+      @conversation.record_sprite_image("registry.example/agent:1")
+      assert_not @conversation.reload.setting_up?
+      frame = working_frame
+      assert_not_includes frame, Conversation::SETTING_UP_COMPUTER
+      assert_includes frame, "ui-typing"
+    end
+  end
+
+  test "a Sprite's first start keeps its own words, not the boxd computer's" do
+    assert @conversation.setting_up?
+    assert_not_includes working_frame, Conversation::SETTING_UP_COMPUTER
   end
 
   private

@@ -105,6 +105,24 @@ class ComputerBoxdTest < ActiveJob::TestCase
     end
   end
 
+  test "a self-serve workspace gets boxd only when PI_DURABLE__SELF_SERVE_BOXD is true, and its computer is on only while it is" do
+    with_setting(:pi_durable, :computers, %w[ sprites boxd ]) do
+      @agent.workspace.update!(self_serve: true)
+      @agent.reload
+
+      assert_not @agent.build_computer(provider: "boxd", state: "on").valid?, "off by default"
+
+      with_setting(:pi_durable, :self_serve_boxd, true) do
+        assert_equal %w[ sprites boxd ], Computer.providers(@agent)
+        computer = @agent.create_computer!(provider: "boxd", state: "on")
+        assert computer.on?
+        assert_equal({ provider: "boxd", name: computer.name, idleStop: true, notesFile: true }, computer.descriptor)
+      end
+
+      assert_not @agent.computer.reload.on?, "turning self_serve_boxd back off fails closed"
+    end
+  end
+
   test "a boxd agent's machines are removed on boxd when it is deleted" do
     with_setting(:pi_durable, :computers, %w[ sprites boxd ]) do
       @agent.create_computer!(provider: "boxd", state: "on")

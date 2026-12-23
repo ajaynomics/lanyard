@@ -30,6 +30,10 @@ production: &schedule
   phone_number_sweep:
     class: PhoneNumberSweepJob
     schedule: every 10 minutes
+  # Voicemail recordings Telnyx still holds whose webhook was missed (TelnyxVoicemailSweepJob).
+  telnyx_voicemail_sweep:
+    class: TelnyxVoicemailSweepJob
+    schedule: every 10 minutes
   # Busy conversations: a lost final frame settles, a stalled run ends (Conversation#recover).
   conversation_recovery:
     class: ConversationRecoveryJob

@@ -26,8 +26,8 @@ async function daemonPath() {
   return { PATH: `${dir}:${dirname(process.execPath)}:/usr/bin:/bin` };
 }
 
-async function boxdRuntime(t, config, turn = [message('done')], machineEnv = {}, computerRetryMs = []) {
-  const api = await boxdStandIn({ machineEnv });
+async function boxdRuntime(t, config, turn = [message('done')], machineEnv = {}, computerRetryMs = [], standInOpts = {}) {
+  const api = await boxdStandIn({ machineEnv, ...standInOpts });
   // boxd-bridge.mjs reads these from the environment it inherits.
   const saved = { BOXD_BASE_URL: process.env.BOXD_BASE_URL, BOXD_API_KEY: process.env.BOXD_API_KEY, SPRITES_IMAGE: process.env.SPRITES_IMAGE };
   Object.assign(process.env, { BOXD_BASE_URL: api.url, BOXD_API_KEY: api.token, SPRITES_IMAGE: api.image });
@@ -116,7 +116,7 @@ test('Rails\' platform reaches the lookup and removal routes', async t => {
     { method, headers: { authorization: 'Bearer sidecar-token-0123456789' } });
   assert.equal((await (await route('GET')).json()).state, 'missing');
   assert.equal((await route('DELETE')).status, 200);
-  assert.deepEqual(api.log, [`getVm ss-b8-c${id}`, `getVm ss-b8-c${id}`]);
+  assert.deepEqual(api.log, ['listRegions', `getVm ss-b8-c${id}`, 'listRegions', `getVm ss-b8-c${id}`]);
 });
 
 // browser_upload runs through the machine's shell and its screen's browser, and
@@ -181,4 +181,38 @@ test('runtime.screen reaches a boxd machine on boxd, and refuses a platform it d
   const pipe = await runtime.screen(id, scope, 'ss-b2', undefined, undefined, undefined, false, undefined, 'boxd');
   t.after(() => pipe.kill());
   assert.ok(api.log.some(call => call.endsWith(` ss-b2-c${id}`)), `woken on boxd: ${api.log.join(', ')}`);
+});
+
+test('a turn refuses a non-isolated boxd machine without starting, deleting, replacing, or retrying it', async t => {
+  const { api, runtime, id, logs } = await boxdRuntime(t, api => ({ boxd: { token: api.token, image: api.image }, limits: { maxRetries: 0 } }),
+    [message('never')], await daemonPath(), [1, 1]);
+  const name = `ss-b9-c${id}`;
+  await api.seed(name, { status: 'stopped', bootTimeMs: 1500, isolated: false });
+  const sub = await runtime.submit(id, { ...scope, requestId: 'unisolated', content: 'hi',
+    definition: definition({ computer: { provider: 'boxd', name: 'ss-b9' } }) });
+  await (await runtime.harness.submission(sub.id, ctx)).wait(ctx);
+  assert.deepEqual((await runtime.snapshot(id, scope)).failure, { reason: 'computer_unavailable' });
+  const said = logs.join('');
+  assert.doesNotMatch(said, /trying again/);
+  assert.equal(said.match(new RegExp(`boxd machine ${name} is not isolated`, 'g'))?.length, 1, said);
+  assert.equal(api.log.filter(call => call === `getVm ${name}`).length, 1, api.log.join(', '));
+  assert.equal(api.machines.get(name).status, 'stopped', 'never started');
+  assert.ok(api.machines.has(name), 'never deleted');
+  assert.ok(!api.log.some(call => /^(startVm|resumeVm|wakeVm|createVm|destroyVm|exec) /.test(call)), api.log.join(', '));
+});
+
+test('a turn whose newly created boxd machine has a public default route deletes it once and does not loop', async t => {
+  const { api, runtime, id, logs } = await boxdRuntime(t, api => ({ boxd: { token: api.token, image: api.image }, limits: { maxRetries: 0 } }),
+    [message('never')], await daemonPath(), [1, 1], { proxyAuthDefault: true, defaultProxyPublic: true });
+  const name = `ss-b9-c${id}`;
+  const sub = await runtime.submit(id, { ...scope, requestId: 'public-route', content: 'hi',
+    definition: definition({ computer: { provider: 'boxd', name: 'ss-b9' } }) });
+  await (await runtime.harness.submission(sub.id, ctx)).wait(ctx);
+  assert.deepEqual((await runtime.snapshot(id, scope)).failure, { reason: 'computer_unavailable' });
+  const said = logs.join('');
+  assert.doesNotMatch(said, /trying again/);
+  assert.match(said, new RegExp(`boxd machine ${name}'s default web route did not confirm a boxd sign-in at creation`));
+  assert.equal(api.machines.has(name), false, 'newly created public machine deleted');
+  assert.equal(api.log.filter(call => call === `createVm ${name}`).length, 1, 'created once, no loop');
+  assert.equal(api.log.filter(call => call === `destroyVm ${name}`).length, 1, 'deleted once, no loop');
 });

@@ -17,10 +17,11 @@ class Tool::LinkToConnect < Tool
   argument :service, :string, min_length: 1, max_length: 40, description: "The service's short name, such as gmail, or computer."
 
   # Gallery entries one Connect button adds (config/connectors.yml): not a
-  # mailbox, which asks for its server, nor one needing an app the install
-  # lacks, nor in a self-serve workspace one it refuses (McpServer::SelfServe).
+  # mailbox, which asks for its server, nor one another replaces here
+  # (McpServer.offered_gallery), nor one needing an app the install lacks,
+  # nor in a self-serve workspace one it refuses (McpServer::SelfServe).
   def self.services(workspace)
-    DurableAssistants.config(:connectors, :gallery, default: {}).filter_map do |key, entry|
+    McpServer.offered_gallery.filter_map do |key, entry|
       next if entry[:imap] || (entry[:app] && !McpServer.instance_app?(entry[:app]))
       key.to_s unless workspace.mcp_servers.new(McpServer.gallery_attributes(key)).unavailable_in_self_serve?
     end
@@ -81,14 +82,14 @@ class Tool::LinkToConnect < Tool
         return "Sent the link to your phone" if agent.text(to: phone, body: link).present?
       end
       raise Refusal, "There is no phone or email to send it to." unless owner.email.present? && ApplicationMailer.delivers?
-      WorkspaceMailer.connect_link(agent.workspace, link, subject: "Connect #{label(service)}").deliver_later
+      WorkspaceMailer.connect_link(agent.workspace, link, subject: "Connect #{label(service)}", expires_at: LASTS.from_now).deliver_later
       "Sent the link to your email"
     rescue DurableAssistants::Carrier::Unconfirmed
       raise Refusal, "The text may not have gone. Ask your owner whether it came before sending another."
     end
 
     def textable?(phone)
-      agent.texts? && Agent::PHONE_NUMBER.match?(agent.phone_number) && Agent::PHONE_NUMBER.match?(phone) &&
+      agent.texts_out? && Agent::PHONE_NUMBER.match?(agent.phone_number) && Agent::PHONE_NUMBER.match?(phone) &&
         !agent.workspace.barred_member(agent, [ phone ]) && !agent.texts_stopped?(phone)
     end
 

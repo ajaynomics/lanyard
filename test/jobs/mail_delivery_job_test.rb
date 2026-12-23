@@ -4,24 +4,27 @@ require_relative "../test_helpers/agent_test_helper"
 require_relative "../test_helpers/email_test_helper"
 
 # A "needs you" mail was lost when the SMTP server took too long to answer
-# (Net::ReadTimeout, GlitchTip 2484): nothing tried it again. MailDeliveryJob
-# now tries a timed-out mail again under the same Message-ID, its job's id, so a
-# server that had accepted the first try still shows one mail; after the last try it raises.
+# (GlitchTip 2484): nothing tried it again. MailDeliveryJob tries a mail whose
+# session never opened again, under the same Message-ID, its job's id. One the
+# server went quiet on may have gone, and is never handed over again.
+# What a refusing server does is in test/integration/refused_mail_test.rb.
 class MailDeliveryJobTest < ActiveJob::TestCase
   include AgentTestHelper
   include EmailTestHelper
 
-  # A mail server that answers too slowly the first `slow` times, then takes
-  # the mail into Action Mailer's test deliveries. It opens no connection.
+  # A mail server too slow to open a session the first `slow` times, or, with
+  # `problem`, to answer for the mail, then takes the mail into Action Mailer's
+  # test deliveries. It opens no connection.
   class SlowServer
     cattr_accessor :slow, default: 0
     cattr_accessor :tried, default: []
+    cattr_accessor :problem, default: Net::OpenTimeout
 
     def initialize(settings) = @settings = settings
 
     def deliver!(mail)
       tried << mail.message_id
-      raise Net::ReadTimeout, "the server took too long to answer" if (self.slow -= 1) >= 0
+      raise problem, "the server took too long" if (self.slow -= 1) >= 0
       ActionMailer::Base.deliveries << mail
     end
   end
@@ -31,7 +34,7 @@ class MailDeliveryJobTest < ActiveJob::TestCase
   setup do
     install_email_settings
     ActionMailer::Base.deliveries.clear
-    SlowServer.tried = []
+    SlowServer.tried, SlowServer.problem = [], Net::OpenTimeout
     # Each mailer's own: another test may have set one on AgentMailer itself.
     @delivery_methods = MAILERS.index_with(&:delivery_method)
     MAILERS.each { it.delivery_method = :slow_server }
@@ -48,7 +51,7 @@ class MailDeliveryJobTest < ActiveJob::TestCase
     assert_empty @opened, "nothing in a test reaches a mail server"
   end
 
-  test "a read timeout is tried again later, under the same Message-ID, its job's" do
+  test "a server too slow to open is tried again later, under the same Message-ID, its job's" do
     SlowServer.slow = 1
     AgentMailer.needs_you(@card, to: "alice@example.test").deliver_later
     job_id = queued_mail.sole["job_id"]
@@ -85,10 +88,19 @@ class MailDeliveryJobTest < ActiveJob::TestCase
     AgentMailer.needs_you(@card, to: "alice@example.test").deliver_later
 
     4.times { run_queued_mail }
-    assert_raises(Net::ReadTimeout) { run_queued_mail }
+    assert_raises(Net::OpenTimeout) { run_queued_mail }
     assert_equal 5, SlowServer.tried.size
     assert_equal 1, SlowServer.tried.uniq.size
     assert_empty ActionMailer::Base.deliveries
+    assert_empty queued_mail
+  end
+
+  test "a mail the server went quiet on may have gone, so it is not handed over again" do
+    SlowServer.slow, SlowServer.problem = 1, Net::ReadTimeout
+    AgentMailer.needs_you(@card, to: "alice@example.test").deliver_later
+
+    assert_raises(Net::ReadTimeout) { run_queued_mail }
+    assert_equal 1, SlowServer.tried.size
     assert_empty queued_mail
   end
 

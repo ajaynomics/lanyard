@@ -80,7 +80,7 @@ default) sets no limit. It must be at least 1, since a new self-serve person
 gets a starter agent at sign-in.
 
 `APP__SELF_SERVE_DAILY_NEW_RECIPIENTS` caps the total new recipients for
-`send_email`, `send_text`, `place_call`, `concourse_send` and calendar invitations across
+`send_email`, `send_text`, `place_call`, `concourse_send`, Slack messages and calendar invitations across
 all agents in a self-serve workspace. It resets at midnight UTC. To, Cc and
 Bcc count; repeats to known recipients don't. A reply counts as any first
 send does, even to someone who wrote first. On Concourse each address
@@ -112,7 +112,7 @@ unchanged. Blank (the default) sets no ceiling; a set value is at least 1.
 
 #### Channels and connectors
 
-Email, texts and calls are a self-serve workspace's only ways to send to people,
+Email, texts, calls and Slack messages are a self-serve workspace's only ways to send to people,
 and Concourse in a shared one (below); Google Calendar's events can email
 their guests. Anything else that
 sends to people is not available, even if it was set up
@@ -131,7 +131,8 @@ it up says so or refuses.
 | Campfire | Not available | Posts in the install's rooms; no bot is made for a new agent. |
 | Concourse | In a shared workspace, where the install has its own caller (`CONCOURSE__INSTALL_CLIENT_ID`): its organization and the `concourse_` tools. Not in a personal one; never the browser join or `join_concourse`. | Each new `concourse_send` recipient counts against the daily limit. Joining any other organization would reach outside it. |
 | `call_api_with_saved_key` | Not available | A saved key can call any API, a messaging one included. |
-| Google Chat, Slack, X, Linear, Notion, GitHub | Not available | Each posts, comments or messages as the person. |
+| Slack messages | Available where the install has its Slack app: find, read and send | `search_messages`, `read_conversation`, `list_conversations`, `open_conversation`, `get_user`, `send_message`, `schedule_message`. Each message asks its owner first, even one she asked for and whatever the install allows, until she answers Always. Each new conversation (a channel, a direct message or a group message) counts as one against the daily limit, before anything is sent. |
+| Google Chat, Slack (its own MCP server), X, Linear, Notion, GitHub | Not available | Each posts, comments or messages as the person. |
 | Google Calendar | Read, add and change events | `list_calendars`, `list_events`, `get_event`, `create_event`, `update_event`; signs in for the gallery's Calendar scope. Not `respond_to_event` or `delete_event`. Guests are emailed only when `send_updates` says so, and the person is asked first every time; those emails don't count against the daily limit. |
 | Google Drive | Find, read, make, edit, rename and upload files | Every tool but `share_file`; signs in for the gallery's Drive scope, all of Drive. Sharing emails people outside the cap. |
 | Clio Manage | Read only | Every tool but `create_calendar_entry`. |
@@ -191,6 +192,16 @@ holds for that run until anything else comes in, from anyone. A stranger's
 text or mail, or anything else that starts a run, still asks as above, by
 card and by YES with a code to her confirmed phone. Payments and what asks
 every time, or even where everything is approved, still ask when she asked.
+
+Someone who signed up at or after `APP__NEW_RECIPIENTS_ASK_SINCE` is also asked
+before the first `send_email`, `send_text`, `place_call` or `calendar_save_event`
+invitation to anyone new, even when she asked for it (`Workspace::NewRecipients`).
+One new address in To, Cc or Bcc is enough. Only a person's yes makes someone
+known, to that tool: a call she allowed, by any assistant in her office, or an
+**Always**. That they wrote first, or were once written to without a card,
+doesn't. People in her office are never new. A text to someone who never texted
+the assistant still asks each time. Blank (the default), nobody is asked this,
+and accounts from before the time never are; moving the time back covers them.
 
 Under every policy, what asks even where everything is approved still asks
 (`Tool.asks` with `even_approving_everything:`, `McpServer::Google::EVERY_TIME`,

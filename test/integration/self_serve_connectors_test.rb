@@ -188,7 +188,7 @@ class SelfServeConnectorsTest < ActionDispatch::IntegrationTest
     assert_includes Tool::LinkToConnect.services(Workspace.find(@workspace.id)), "deepwiki"
   end
 
-  HIDDEN = %w[ linear notion chat imap x slack github deepwiki ].freeze
+  HIDDEN = %w[ linear notion chat imap x slack slack_web github deepwiki ].freeze
 
   test "a self-serve owner's Connections page offers Gmail, Google Calendar and Google Drive only" do
     @workspace.update!(self_serve: true)

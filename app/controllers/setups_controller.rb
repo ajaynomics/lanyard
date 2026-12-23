@@ -1,38 +1,28 @@
-# After signing up, one step to a page (15 Dec 2026: "more web app style set up steps"). Which steps there are,
-# and which is done, comes from her records: her cell (while it isn't confirmed, a wait for her number then the box for
-# the code it texts, ApprovalPhone#text_held_code), then her first agent's card and a check of her phone and email for
-# its hello (Agent::Welcome), then, where her welcome email offers it (Agent::GmailConnect), Gmail, which she can skip.
-# Then home. Without a first agent she can still reach, home.
+# After signing up, one setup page (/setup): confirm the cell code if her number is ready (with Skip for now
+# going straight into the setup page unless headless), otherwise show the setup page right away without
+# looping on "getting her phone number" and without waiting for the computer.
 class SetupsController < ApplicationController
+  ALL_SET = "You’re all set. Next, connect your tools or start chatting."
+
   def show
     @agent = Current.user.agents.find_by(id: Current.user.starter)
     return redirect_to root_path, status: :see_other unless @agent&.conversation
 
+    @conversation = @agent.conversation
+    @workspace = @agent.workspace
     @phone = Current.user.approval_phone
     @connect = Agent::GmailConnect.link(@agent)
-    @steps = [ ("Confirm your cell" if @phone), "Meet #{@agent.name}", ("Connect Gmail (optional)" if @connect) ].compact
-    if @phone && !@phone.confirmed?
-      @step = 0
+    skippable = !Delivery.for(@workspace, @agent).headless?
+
+    if @phone&.needs_code_step? && @phone.agent.phone_number.present? && !(skippable && params[:skip_code] == "1")
       @phone.text_held_code(@phone.agent)
-      # Said on the page, not as toasts.
       @code_error, @code_sent = flash[:code_error], flash[:code_sent]
       flash.delete(:code_error).delete(:code_sent)
-      return render(:waiting) unless @phone.agent.phone_number
-      return render(:code, locals: { home:, skippable: !Delivery.for(@agent.workspace, @agent).headless? })
+      return render(:code, locals: { skip: setup_path(skip_code: 1), skippable: })
     end
 
-    @step = @phone ? 1 : 0
-    if @connect && params[:step] == "connect"
-      @step += 1
-      return render(:connect, locals: { home: })
-    end
-
-    waiting = Current.user.needs_you.count { it.conversation.agent_id == @agent.id }
-    @card = Agent::Card.new(@agent.conversation, waiting: waiting, week: Agent::Week.new(Current.user).items_for(@agent))
-    render locals: { home: }
+    # Said once nothing more is asked of her: not while her code is skipped for now or waits on her number.
+    @all_set = @phone.present? && !@phone.needs_code_step?
+    @waiting_for_number = @phone.present? && !@phone.confirmed? && @phone.agent.phone_number.nil?
   end
-
-  private
-    # Her agent's card on home, where every step ends.
-    def home = root_path(anchor: helpers.dom_id(@agent, :home))
 end

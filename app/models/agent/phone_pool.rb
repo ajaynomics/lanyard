@@ -45,6 +45,11 @@ module Agent::PhonePool
     return false unless ready_for_number?
     return true if assign_pool_number
 
+    if DurableAssistants::Telnyx.only?
+      ask_for_number_by_hand
+      return false
+    end
+
     number = PhoneNumberOrder.take_spare(self)
     ActiveRecord.after_all_transactions_commit { PhoneNumberOrderJob.perform_later(nil, nil) } if PhoneNumberOrder.on?
     return claim_pool_number(number) if number
@@ -101,7 +106,8 @@ module Agent::PhonePool
     # with its own profile first (claim_pool_number), then voip.ms's (voipms.pool).
     # With no Telnyx numbers ready, voip.ms's alone.
     def assign_pool_number
-      pool = [ *DurableAssistants::Telnyx.pool, *DurableAssistants.config(:voipms, :pool, default: []) ].map(&:to_s).grep(Agent::PHONE_NUMBER).uniq
+      voipms_pool = DurableAssistants::Telnyx.only? ? [] : DurableAssistants.config(:voipms, :pool, default: [])
+      pool = [ *DurableAssistants::Telnyx.pool, *voipms_pool ].map(&:to_s).grep(Agent::PHONE_NUMBER).uniq
       return true if pool.any? { claim_pool_number(it) }
 
       Rails.logger.info "Agent #{id}: phone pool is #{pool.empty? ? "empty" : "exhausted"}"
@@ -127,10 +133,18 @@ module Agent::PhonePool
       # The unique index decides who wins. A savepoint lets a lost claim try
       # the next number without rolling back the new agent.
       # update_column, not update!: in a self-serve workspace the pool is the only path that sets a number, which the model refuses (#842).
-      Agent.transaction(requires_new: true) { update_column(:phone_number, number) }
+      # So who texted that number STOP is taken here too, as saving one does (Agent).
+      Agent.transaction(requires_new: true) do
+        update_columns(
+          phone_number: number,
+          phone_number_assigned_at: Time.current,
+          texts_stopped: stops_now | PhoneNumberOrder.take_stops(number)
+        )
+      end
     rescue ActiveRecord::RecordNotUnique
       self.phone_number = nil
-      clear_attribute_changes([ :phone_number ])
+      self.phone_number_assigned_at = nil
+      clear_attribute_changes([ :phone_number, :phone_number_assigned_at ])
       false
     end
 end

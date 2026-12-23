@@ -16,7 +16,7 @@ class SubscriptionsController < ApplicationController
     @subscriptions = Subscription.all
     @api_keys = ApiKey.all
     @lent = Workspace.where(install_sign_in: true).order(:id) + Agent.where(install_sign_in: true).order(:id) # tenancy-ok: an admin sees whom the install lends its sign-in, across the install
-    @gateway_workspaces = Workspace.where(gateway_only: true).order(:id) # tenancy-ok: an admin sees every workspace it put on the gateway
+    @gateway_workspaces = Workspace.where(gateway_only: true).order(:id).reject { AiGateway.own_gateway_enabled_only?(it) } # tenancy-ok: an admin sees every workspace it put on the install gateway
   end
 
   def destroy

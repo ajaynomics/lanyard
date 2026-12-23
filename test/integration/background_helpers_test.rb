@@ -109,6 +109,23 @@ class BackgroundHelpersTest < ActionDispatch::IntegrationTest
     assert_equal sent.last["digest"], @conversation.reload.definition_digest
   end
 
+  # Mid-deploy again: a sidecar from before `ownClaude` refuses the key, and has the earlier limit for everyone, so it needs no telling.
+  test "a sidecar that refuses ownClaude gets the same message again without it" do
+    sent = []
+    stub_request(:post, "#{SIDECAR}/v1/conversations/12/submissions").to_return do |request|
+      sent << JSON.parse(request.body)["definition"]
+      sent.last.keys.intersect?(%w[ ownClaude ]) ? { status: 422, body: { error: "invalid_definition" }.to_json } : { status: 202, body: { id: 1 }.to_json }
+    end
+    stub_request(:get, "#{SIDECAR}/v1/models").to_return(body: { signedIn: [ "anthropic" ], models: [ { id: "anthropic/claude-sonnet-5-5", name: "Claude Sonnet 5.5", thinkingLevels: [ "off" ] } ] }.to_json)
+    @agent.update_columns(model: "anthropic/claude-sonnet-5-5")
+    @agent.credentials.create!(kind: "anthropic_key", name: "Claude API key", secret: { "key" => "sk-ant-api03-made-up-for-tests-only-wxyz" })
+
+    @conversation.submit("Any news?", request_id: "m-1")
+
+    assert_equal [ true, nil ], sent.map { it["ownClaude"] }
+    assert_equal sent.last["digest"], @conversation.reload.definition_digest
+  end
+
   test "a helper that finished takes no message, whether Rails or the sidecar knew first" do
     report state: "running"
     helper = @conversation.helpers.sole

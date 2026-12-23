@@ -3,9 +3,8 @@ import { Controller } from "@hotwired/stimulus"
 // The username form (usernames/edit): as a username is typed, or a suggestion
 // tapped, the page asks again with it and its check frame says whether it is free.
 // It sends the browser's time zone with it, which the first claim gives the agent.
-// On the sign-up card, their name is signed on the line as they type it.
 export default class extends Controller {
-  static targets = [ "input", "frame", "zone", "signature" ]
+  static targets = [ "input", "frame", "zone" ]
   static values = { url: String }
 
   connect() {
@@ -17,10 +16,6 @@ export default class extends Controller {
     this.timer = setTimeout(() => {
       this.frameTarget.src = `${this.urlValue}?${new URLSearchParams({ username: this.inputTarget.value })}`
     }, 200)
-  }
-
-  sign(event) {
-    this.signatureTarget.textContent = event.target.value
   }
 
   pick(event) {

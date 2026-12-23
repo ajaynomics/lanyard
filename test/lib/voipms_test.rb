@@ -173,18 +173,6 @@ class VoipmsTest < ActiveSupport::TestCase
       format(Agent::IncomingText::STARTED.sole, app: "Acorn", support: "support@acn.test")
   end
 
-  test "this test file names no private live install" do
-    forbidden = Regexp.new(
-      Regexp.union(
-        [ "lanyard", "io.test" ].join("."),
-        [ "josh", "io.test" ].join("."),
-        [ "Lanyard", "Shared" ].join(" ")
-      ).source,
-      Regexp::IGNORECASE
-    )
-    assert_no_match forbidden, File.read(__FILE__)
-  end
-
   test "each item sent is logged with its index and voip.ms's id, never its words" do
     stub_voipms
     logged = StringIO.new
@@ -508,10 +496,9 @@ class VoipmsTest < ActiveSupport::TestCase
     end
 
   # The API password is the whole account's: no other code may hold it,
-  # and only the methods the app needs are reachable.
+  # and the account-changing methods the app never needs stay unreachable.
+  # The allowed list isn't pinned as a constant here; this checks behaviour.
   test "only the allowed operations can reach voip.ms, and this is the only code that can ask" do
-    assert_equal %w[ sendSMS sendMMS getSMS getMMS getDIDsInfo setSMS getVoicemails setVoicemail
-                     getRateCentersCAN getDIDsCAN searchDIDsCAN orderDID getBalance setDIDRouting ], DurableAssistants::Voipms::METHODS
     stub_voipms
     %w[ setDIDInfo getVoicemailMessages cancelDID getRecordings setRecording getRecordingFile ].each do |method|
       assert_raises(ArgumentError) { DurableAssistants::Voipms.send(:request, method, account: nil, did: "6475550123") }

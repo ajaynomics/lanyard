@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.2].define(version: 2026_12_20_230000) do
+ActiveRecord::Schema[8.2].define(version: 2026_12_23_000001) do
   create_table "account_memberships", force: :cascade do |t|
     t.integer "account_id", null: false
     t.integer "user_id", null: false
@@ -249,6 +249,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_20_230000) do
     t.text "passbolt_private_key"
     t.text "passbolt_passphrase"
     t.string "phone_number"
+    t.datetime "phone_number_assigned_at"
     t.string "caldav_username"
     t.text "caldav_password"
     t.integer "mail_to_agent_id"
@@ -353,7 +354,9 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_20_230000) do
     t.datetime "updated_at", null: false
     t.datetime "code_send_failed_at"
     t.datetime "texts_agreed_at"
+    t.string "code_message_id"
     t.index ["agent_id"], name: "index_approval_phones_on_agent_id"
+    t.index ["code_message_id"], name: "index_approval_phones_on_code_message_id"
     t.index ["number"], name: "index_approval_phones_on_number"
     t.index ["user_id"], name: "index_approval_phones_on_user_id", unique: true
   end
@@ -575,6 +578,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_20_230000) do
     t.index ["fingerprint"], name: "index_dispatches_on_fingerprint"
     t.index ["invocation_id"], name: "index_dispatches_on_invocation_id", unique: true
     t.index ["key"], name: "index_dispatches_on_key", unique: true
+    t.index ["provider_id"], name: "index_dispatches_on_provider_id"
   end
 
   create_table "document_versions", force: :cascade do |t|
@@ -1168,6 +1172,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_20_230000) do
     t.string "messaging_profile_id", null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.datetime "registered_at"
     t.index ["number"], name: "index_telnyx_numbers_on_number", unique: true
   end
 
@@ -1230,6 +1235,26 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_20_230000) do
     t.index ["oidc_sub"], name: "index_users_on_oidc_sub", unique: true
     t.index ["username"], name: "index_users_on_username", unique: true
     t.check_constraint "when_missed IN ('app', 'text', 'email')", name: "user_when_missed"
+  end
+
+  create_table "voicemails", force: :cascade do |t|
+    t.integer "agent_id", null: false
+    t.string "recording_sid", null: false
+    t.string "call_session_id"
+    t.string "call_sid"
+    t.string "from_number"
+    t.integer "duration_seconds"
+    t.text "transcript"
+    t.string "transcription_status"
+    t.integer "transcription_attempts", default: 0, null: false
+    t.datetime "recorded_at"
+    t.datetime "telnyx_deleted_at"
+    t.datetime "delivered_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["agent_id"], name: "index_voicemails_on_agent_id"
+    t.index ["call_session_id"], name: "index_voicemails_on_call_session_id", unique: true, where: "call_session_id IS NOT NULL"
+    t.index ["recording_sid"], name: "index_voicemails_on_recording_sid", unique: true
   end
 
   create_table "waitlist_entries", force: :cascade do |t|
@@ -1616,6 +1641,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_12_20_230000) do
   add_foreign_key "text_parts", "agents", on_delete: :cascade
   add_foreign_key "text_parts", "dispatches", on_delete: :nullify
   add_foreign_key "uploads", "conversations"
+  add_foreign_key "voicemails", "agents", on_delete: :cascade
   add_foreign_key "watches", "users", on_delete: :cascade
   add_foreign_key "workflow_runs", "workflows", on_delete: :cascade
   add_foreign_key "workflow_steps", "workflow_runs", column: "run_id", on_delete: :cascade

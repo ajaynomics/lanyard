@@ -1,14 +1,14 @@
 # Telnyx upkeep the operator runs.
 #
 #   bin/rails telnyx:profiles [CONFIRM=yes]
+#   bin/rails telnyx:register [CONFIRM=yes]
 #   bin/rails telnyx:campaign_payload BRAND_ID=...
 namespace :telnyx do
   # Each Telnyx pool number without a messaging profile of its own gets one
-  # (Telnyx.give_profile), kept on a TelnyxNumber row, so a rerun skips it.
-  # Only a number with its row is given to an agent (TelnyxNumber.ready_pool).
-  # A number Telnyx refused keeps no row: the rest are still tried, then the
-  # run fails, naming it. Says what it would do unless CONFIRM=yes. Run it when
-  # a number joins TELNYX__POOL.
+  # (Telnyx.give_profile), kept on a TelnyxNumber row with registered_at nil, so
+  # a rerun skips it and an agent can take the number immediately before 10DLC
+  # approval. A number Telnyx refused keeps no row: the rest are still tried,
+  # then the run fails, naming it. Says what it would do unless CONFIRM=yes.
   desc "Give each Telnyx pool number a messaging profile of its own; a dry run unless CONFIRM=yes"
   task profiles: :environment do
     write = ENV["CONFIRM"] == "yes"
@@ -28,6 +28,33 @@ namespace :telnyx do
       puts "#{number}: refused: #{error.message}"
     end
     abort "Telnyx refused #{refused.to_sentence}, which #{refused.one? ? "has" : "have"} no profile of #{refused.one? ? "its" : "their"} own, so no agent takes #{refused.one? ? "it" : "them"}. Fix it in Telnyx and run this again." if refused.any?
+  end
+
+  # Attaches each profiled Telnyx pool number not yet registered onto the install's
+  # 10DLC campaign (TELNYX__CAMPAIGN_ID) and stamps registered_at so outbound texts
+  # and confirmation codes turn on with no deploy. Dry run unless CONFIRM=yes.
+  desc "Register each profiled Telnyx pool number on the install's 10DLC campaign; a dry run unless CONFIRM=yes"
+  task register: :environment do
+    write = ENV["CONFIRM"] == "yes"
+    refused = []
+    DurableAssistants::Telnyx.pool.each do |number|
+      row = TelnyxNumber.find_by(number:)
+      if row.nil?
+        puts "#{number}: has no profile yet (run bin/rails telnyx:profiles CONFIRM=yes first)"
+      elsif row.registered_at.present?
+        puts "#{number}: registered on campaign already"
+      elsif write
+        DurableAssistants::Telnyx.register_on_campaign(number)
+        row.update!(registered_at: Time.current)
+        puts "#{number}: registered on campaign"
+      else
+        puts "#{number}: would register on campaign (CONFIRM=yes registers it)"
+      end
+    rescue DurableAssistants::Carrier::Error => error
+      refused << number
+      puts "#{number}: refused: #{error.message}"
+    end
+    abort "Telnyx refused campaign registration for #{refused.to_sentence}. Fix it in Telnyx and run this again." if refused.any?
   end
 
   # The 10DLC campaign filing for BRAND_ID, from the app's live words (Telnyx::CampaignPayload),

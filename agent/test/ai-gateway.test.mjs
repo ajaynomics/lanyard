@@ -35,10 +35,16 @@ test('both settings or neither: one alone, or a bad one, stops the boot', () => 
   assert.equal(gatewaySettings(undefined, undefined), null);
   assert.equal(gatewaySettings('', ' '), null);
   assert.deepEqual(gatewaySettings(URL_, KEY), { baseUrl: 'https://gateway.example.test', key: KEY });
+  assert.deepEqual(gatewaySettings('https://gateway.example.test/v1/messages/', KEY), { baseUrl: 'https://gateway.example.test', key: KEY });
+  assert.deepEqual(gatewaySettings('https://gateway.example.test/anthropic/', KEY), { baseUrl: 'https://gateway.example.test/anthropic', key: KEY });
+  assert.deepEqual(gatewaySettings('https://gateway.example.test/team/claude/v1', KEY), { baseUrl: 'https://gateway.example.test/team/claude', key: KEY });
+  assert.deepEqual(gatewaySettings('https://gateway.example.test/team/claude/v1/messages/', KEY), { baseUrl: 'https://gateway.example.test/team/claude', key: KEY });
   for (const [url, key] of [[URL_, ''], ['', KEY], ['ftp://gateway.example.test', KEY], ['https://u:p@gateway.example.test', KEY],
-    ['https://gateway.example.test?k=1', KEY], [URL_, 'short'], [URL_, 'has space in it'],
+    ['https://gateway.example.test?k=1', KEY], ['https://gateway.example.test/team/../other', KEY],
+    ['https://gateway.example.test//anthropic', KEY], ['https://gateway.example.test/team/%2e%2e/other', KEY],
+    ['https://gateway.example.test/team\\other', KEY], [URL_, 'short'], [URL_, 'has space in it'],
     // The key never goes over plain http to another host.
-    ['http://gateway.example.test', KEY], ['http://10.0.0.9:8000', KEY], ['http://gateway.internal', KEY]])
+    ['http://gateway.example.test', KEY], ['http://gateway.example.test/anthropic', KEY], ['http://10.0.0.9:8000', KEY], ['http://gateway.internal', KEY]])
     assert.throws(() => gatewaySettings(url, key), /gateway_settings_incomplete/, `${url} ${key}`);
   for (const local of ['http://localhost:8000', 'http://127.0.0.1:8000', 'http://[::1]:8000', 'http://gateway:8000'])
     assert.equal(gatewaySettings(local, KEY).baseUrl, local, `${local}: this machine, or a container beside it`);

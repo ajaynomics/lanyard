@@ -120,7 +120,10 @@ class ConnectorsController < ApplicationController
     end
 
     # Where the form was: a connector that was not added has no page of its own.
-    def added_from = conversation ? conversation_connectors_path(conversation) : workspace_connectors_path(Current.workspace)
+    def added_from
+      return setup_path if returning_to_setup?
+      conversation ? conversation_connectors_path(conversation) : workspace_connectors_path(Current.workspace)
+    end
 
     def from_conversation
       Current.workspace.conversations.find(params[:conversation_id]) if params[:conversation_id].present?

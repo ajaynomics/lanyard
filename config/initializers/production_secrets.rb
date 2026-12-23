@@ -37,6 +37,18 @@ module ProductionSecrets
     if config.mail&.[](:smtp_address).present? && !deliverable_sender?(config.app&.[](:mailer_from))
       missing << "config.x.app.mailer_from (set APP__MAILER_FROM or MAIL__DOMAIN, not @localhost; see config/app.yml)"
     end
+    starter = config.app&.[](:starter_computer).presence
+    computers = Array(config.pi_durable&.[](:computers))
+    self_serve_boxd = config.pi_durable&.[](:self_serve_boxd) == true
+    if self_serve_boxd && !computers.include?("boxd")
+      missing << "config.x.pi_durable.computers must include boxd when PI_DURABLE__SELF_SERVE_BOXD is true (see config/pi_durable.yml)"
+    end
+    if starter.present? && !computers.include?(starter)
+      missing << "config.x.app.starter_computer (#{starter}) must be listed in PI_DURABLE__COMPUTERS (see config/app.yml, config/pi_durable.yml)"
+    end
+    if starter == "boxd" && !self_serve_boxd
+      missing << "config.x.pi_durable.self_serve_boxd must be true when APP__STARTER_COMPUTER is boxd (see config/pi_durable.yml, config/app.yml)"
+    end
     missing
   end
 

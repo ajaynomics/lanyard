@@ -120,12 +120,6 @@
   }
 }
 
-/* After signing up (setups/show): her first two texts, as bubbles from her. */
-@layer app {
-  .setup__texts { display: grid; gap: .4rem; justify-items: start; margin-block: 1rem; }
-  .setup__bubble { max-inline-size: 22rem; margin: 0; padding: .6rem .9rem; border-radius: 1.1rem 1.1rem 1.1rem .3rem; background: var(--bubble); color: var(--bubble-foreground); }
-}
-
 /* Below the sidebar's width the list has one bar of its own, so nothing is kept clear for .app-header. Unlayered, as the token is. */
 @media (max-width: 959px) {
   :root:has(.conversation-filters) { --header-height: 0px; }

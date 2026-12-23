@@ -225,6 +225,7 @@ export function webSearchExtension({ credential, reserve, timeoutMs, fetch, clau
       const search = route?.provider === 'anthropic' || route?.provider === API_KEY_PROVIDER ? searchAnthropic
         : route?.provider === CHATGPT_PROVIDER ? searchCodex
         : route?.provider === GOOGLE_AI_ULTRA_PROVIDER ? searchGoogleAiUltra : undefined;
+      if (route?.provider === 'own-gateway') return fail('Web search is turned off because this office uses its own AI gateway.');
       if (!search) return fail("Web search is not available for this agent's model.");
       let permission;
       try {

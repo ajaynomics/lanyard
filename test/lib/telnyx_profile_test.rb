@@ -3,10 +3,12 @@ require "test_helper"
 # One Telnyx messaging profile per number, so a STOP to one
 # assistant's number blocks that number alone, not every number on a shared
 # profile. Telnyx.give_profile(number) makes the profile, sets its opt-out and
-# opt-in rules in the approved words, moves the number onto it, and checks the
-# number is still on the install's 10DLC campaign (TELNYX__CAMPAIGN_ID), putting
-# it back when it isn't. Every request here is a WebMock stub
-# at a fictional number; the campaign id is a stand-in, never a real one.
+# opt-in rules in the approved words, and moves the number onto it without
+# touching 10DLC registration (so numbers can be assigned before campaign
+# approval). Telnyx.register_on_campaign(number) attaches the number to the
+# install's 10DLC campaign (TELNYX__CAMPAIGN_ID) separately once approved.
+# Every request here is a WebMock stub at a fictional number; the campaign id
+# is a stand-in, never a real one.
 class TelnyxProfileTest < ActiveSupport::TestCase
   Telnyx = DurableAssistants::Telnyx
   API = "https://api.telnyx.com/v2"
@@ -33,8 +35,8 @@ class TelnyxProfileTest < ActiveSupport::TestCase
     Rails.application.config.x.telnyx.replace(@previous)
   end
 
-  test "a number gets a profile of its own, AI opt-out detection off, its webhook the app's, and is moved onto it" do
-    on_campaign(CAMPAIGN)
+  test "a number gets a profile of its own, AI opt-out detection off, its webhook the app's, and is moved onto it without touching 10DLC" do
+    Rails.application.config.x.telnyx.delete(:campaign_id)
 
     assert_equal "profile-1", with_setting(:app, :url, "https://ajent.example.test") { Telnyx.give_profile(NUMBER) }
 
@@ -45,11 +47,10 @@ class TelnyxProfileTest < ActiveSupport::TestCase
     assert_includes created["whitelisted_destinations"], "CA"
     moved = @requests.find { it.method == :patch }
     assert_equal "profile-1", body_of(moved)["messaging_profile_id"]
+    assert_empty @requests.select { campaign?(it) }, "profile creation never attaches a 10DLC campaign"
   end
 
   test "its opt-out and opt-in rules are the filed texts, per country, every filed word, and no HELP rule" do
-    on_campaign(CAMPAIGN)
-
     with_setting(:app, :name, "Acorn") { with_setting(:app, :support_address, "support@acn.test") { Telnyx.give_profile(NUMBER) } }
 
     rules = @requests.select { it.uri.path == "/v2/messaging_profiles/profile-1/autoresp_configs" }.map { body_of(it) }
@@ -70,52 +71,50 @@ class TelnyxProfileTest < ActiveSupport::TestCase
     end
   end
 
-  test "a number not on the install's campaign after the move is put back on it, once, after the move" do
+  test "register_on_campaign attaches a number not yet on the install's campaign, once" do
     stub_request(:get, CAMPAIGNS).to_return(status: 404, body: { errors: [ { code: "10005" } ] }.to_json)
     attached = { phoneNumber: "+1#{NUMBER}", campaignId: CAMPAIGN, assignmentStatus: "ASSIGNED" }.to_json
     stub_request(:post, CAMPAIGNS).to_return(status: 200, body: attached)
     stub_request(:put, CAMPAIGNS).to_return(status: 200, body: attached)
 
-    Telnyx.give_profile(NUMBER)
+    Telnyx.register_on_campaign(NUMBER)
 
     attaches = campaign_writes
     assert_equal [ :post ], attaches.map(&:method), "attached once, as a new link"
     assert_equal({ "phoneNumber" => "+1#{NUMBER}", "campaignId" => CAMPAIGN }, body_of(attaches.sole).slice("phoneNumber", "campaignId"))
-    order = @requests.map { [ it.method, it.uri.path ] }
-    assert_operator order.index { it.first == :patch }, :<, order.index { it.first == :get }, "the campaign is read after the move"
   end
 
-  test "a number on another campaign is put on the install's" do
+  test "register_on_campaign moves a number on another campaign onto the install's" do
     on_campaign("another-campaign")
     stub_request(:post, CAMPAIGNS).to_return(status: 200, body: { campaignId: CAMPAIGN }.to_json)
     stub_request(:put, CAMPAIGNS).to_return(status: 200, body: { campaignId: CAMPAIGN }.to_json)
 
-    Telnyx.give_profile(NUMBER)
+    Telnyx.register_on_campaign(NUMBER)
 
     assert_equal [ :put ], campaign_writes.map(&:method), "moved once, to the install's"
   end
 
-  test "a number already on the install's campaign is not attached again" do
+  test "register_on_campaign does not attach a number already on the install's campaign" do
     on_campaign(CAMPAIGN)
 
-    Telnyx.give_profile(NUMBER)
+    Telnyx.register_on_campaign(NUMBER)
 
     assert_equal 1, @requests.count { it.method == :get && campaign?(it) }, "the campaign was read"
     assert_empty campaign_writes
   end
 
-  test "an attach Telnyx refuses raises, loudly" do
+  test "register_on_campaign raises loudly when Telnyx refuses the attach" do
     stub_request(:get, CAMPAIGNS).to_return(status: 404, body: { errors: [ { code: "10005" } ] }.to_json)
     stub_request(:post, CAMPAIGNS).to_return(status: 422, body: { errors: [ { code: "10015" } ] }.to_json)
     stub_request(:put, CAMPAIGNS).to_return(status: 422, body: { errors: [ { code: "10015" } ] }.to_json)
 
-    assert_raises(DurableAssistants::Carrier::Error) { Telnyx.give_profile(NUMBER) }
+    assert_raises(DurableAssistants::Carrier::Error) { Telnyx.register_on_campaign(NUMBER) }
   end
 
-  test "with no campaign configured nothing is made: it raises before any request" do
+  test "register_on_campaign raises before any request when no campaign is configured" do
     Rails.application.config.x.telnyx.delete(:campaign_id)
 
-    assert_raises(DurableAssistants::Carrier::Error) { Telnyx.give_profile(NUMBER) }
+    assert_raises(DurableAssistants::Carrier::Error) { Telnyx.register_on_campaign(NUMBER) }
     assert_empty @requests
   end
 

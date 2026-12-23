@@ -1,8 +1,10 @@
 <%# locals: (conversation:) -%>
 <%# What needs the person: waiting on them, or why a run stopped. While the agent works the header says nothing:
-    the typing dots and the composer's stop square say it (the composer reads data-status, layout.css). -%>
-<div id="<%= dom_id(conversation, :status) %>" class="chat__status" data-status="<%= conversation.shown_status %>">
-  <% case conversation.shown_status %>
+    the typing dots and the composer's stop square say it (the composer reads data-status, layout.css).
+    An answer cut short goes on saying so once its run is over (Conversation#cut_short?). -%>
+<% shown = conversation.shown_status == "idle" && conversation.cut_short? ? "error" : conversation.shown_status %>
+<div id="<%= dom_id(conversation, :status) %>" class="chat__status" data-status="<%= shown %>">
+  <% case shown %>
   <% when "waiting" %>
     <%# A helper's card can wait after the agent's own run stopped on an error; both are said. -%>
     <% stopped = (failure_text(conversation.failure, conversation) if conversation.execution_status == "error" && conversation.failure.present?) %>

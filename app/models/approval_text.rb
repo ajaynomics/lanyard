@@ -62,7 +62,7 @@ class ApprovalText < ApplicationRecord
     when :question then invocation.answerable?
     else invocation.asks == :approval && Invocation::Card.new(invocation).small?
     end
-    texted && user.when_missed_text? && invocation.agent.texts? && invocation.agent.voipms_account.nil? &&
+    texted && user.when_missed_text? && invocation.agent.texts_out? && invocation.agent.voipms_account.nil? &&
       user.approval_phone&.textable? == true && Delivery.sends_on?(user, invocation.agent)
   end
 

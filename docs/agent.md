@@ -532,7 +532,22 @@ fails an outside call left running a day after its run ended
 
 The sidecar summarises a long conversation on its own at 180,000 tokens,
 starting in the background at about 147k, and `/compact` asks for a summary at
-any time (`agent/README.md`, Run policy).
+any time (`agent/README.md`, Run policy). Every Claude model
+whose window holds it summarises at 458,752 instead, starting at about 426k
+(`compactAtTokens`). A Claude model with a 200,000 window (Haiku 4.5, Opus 4.5)
+stays at 180,000, and so do the AI gateway's and Haiku 5.5 on the install's API
+key, which costs five times as much above 100,000 tokens.
+
+An agent with a Claude plan, key or gateway of a customer's own for its model
+(`Agent#own_claude?`) keeps the earlier limits, 180,000 and Opus 5.6's 300,000, for
+its helpers too: a longer context would raise their bill, or run their plan down
+faster. An `own-gateway/` model is not in the
+sidecar's list, so it has only Durable's limit, 16,384 below its window.
+
+Moved to a model with a lower limit, a longer thread is summarised before its
+next answer. But one longer than the new model's whole window (200,000 on Haiku
+4.5, 272,000 on GPT-6.2 Astra) can be too long for it to summarise: its messages
+then fail until it is moved back.
 
 The private Pi Durable 1.6.1 patch leaves legacy post-call transcripts in
 history and exports but excludes them from generation and new summaries.
@@ -554,9 +569,10 @@ alone: it is not a new message from the person, and work in progress carries
 on without a report. The line is the same each time, so the cached prefix holds.
 
 Why 180,000: every model call reads the whole context again, mostly from the
-prompt cache at a tenth of the input price, so the re-read is most of an
-agent's cost. A summary costs a full-price read of what it summarises, its
-output, and a rewrite of the cache after it. Over 14,670 replies of nine agents
+prompt cache at a tenth of the input price (a twentieth on Claude 5.5 and 5.6), so the
+re-read is most of an agent's cost. A summary costs a read of what it summarises,
+its output, and a rewrite of the cache after it. The costs here are estimates,
+made at a tenth of the price. Over 14,670 replies of nine agents
 (an install's copy, 8 to 12 November 2026), a summary came every 105 calls or
 so, at about 234k tokens, and left about 67k (instructions and tools, the
 summary and the recent messages); the context grew about 1,600 tokens a call.
@@ -564,6 +580,13 @@ With summaries near 150k instead, the average call reads about 110k tokens
 instead of 150k and a summary comes about every 50 calls; counting the summaries,
 a call costs about 5 to 8% less. That is close to the cheapest point: below
 about 130k the extra summaries cost more than the smaller calls save.
+
+Why more on Claude: an agent with many tools restarts at about 120,000
+after a summary, not 67k. One measured on 21 December 2026 restarted at 107k to
+129k and grew about 3,200 tokens a call, so at 180,000 it summarised about every
+five minutes. At 300,000 a summary should come about every 45 calls instead of
+nine (an estimate). Each call reads more, but at a twentieth of the price. At
+458,752 summaries are rarer still.
 
 The summary is a request to the conversation's own model. A provider may
 refuse it for safety (Anthropic's `refusal`, say), however ordinary the

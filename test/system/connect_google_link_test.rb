@@ -117,56 +117,50 @@ class ConnectGoogleLinkTest < ApplicationSystemTestCase
   end
 
   private
-    # Signed in as Robin, her cell confirmed: /setup ("Check your email."), then its Gmail step, whose button is
-    # the email's link's own POST, so one press reaches Google (friction #3).
+    # Signed in as Robin, her cell confirmed: one /setup page ("Say hello to …"), with her Connect Google button
+    # right on the page as the Google bundle POST, so one press reaches Google.
     def post_code_connect_at(width, height)
       page.current_window.resize_to(width, height)
       admitted do
         sign_in_via_ajent(subject: @user.oidc_sub, email: @user.email, name: @user.name)
         ApprovalPhone.create!(user: @user, agent: @agent, number: "6045550199", confirmed_at: Time.current)
         visit setup_path
-        assert_selector "h1", text: "Check your email."
-        assert_no_link "Connect Gmail"
-        click_on "Next"
+        assert_selector "h1", text: /\ASay hello to /
+        assert_no_link "Connect Google"
 
-        within "section", text: "connect your Gmail" do
-          assert_selector "h1", text: "Connect your Gmail."
-          assert_text "Optional: connect your Gmail so Bari can work your inbox."
-          assert_no_link "Connect Gmail"
-          action = find_button("Connect Gmail").ancestor("form")[:action]
-          assert_match %r{\A/connect/google/[^/]+\z}, URI(action).path
-          assert_no_selector "a[href*='/conversations/']"
+        within "#setup_google" do
+          assert_text "Connect Gmail, Google Calendar and Google Drive so Bari can work with your email, calendar and files."
+          assert_no_link "Connect Google"
+          action = find_button("Connect Google").ancestor("form")[:action]
+          assert_equal google_bundle_sign_in_path(workspace_id: @agent.workspace_id), URI(action).request_uri
         end
         save_screenshot(Rails.root.join("tmp/screenshots/setup-connect-#{width}.png"))
 
-        google = at_googles_door { click_on "Connect Gmail" }
+        google = at_googles_door { click_on "Connect Google" }
         assert_includes Rack::Utils.parse_query(google.query)["scope"].to_s.split, GMAIL_SCOPE
       end
     end
 
     def admitted(&) = with_setting(:access, :emails, [ @user.email ], &)
 
-    # The connect link in her welcome email, as the path her phone opens.
-    def welcome_connect_path
-      body = WelcomeMailer.welcome(@user, @agent.reload).body.to_s
-      link = body[/connect your Gmail[^\n]*\n(\S+)/, 1]
-      assert link, "the welcome has a connect link"
-      assert_no_match %r{/conversations/}, link
-      URI(link).path
-    end
+    # Her link to connect Gmail, as welcome emails sent before 23 Dec 2026 carry it, as the path her phone opens.
+    def welcome_connect_path = URI(Agent::GmailConnect.link(@agent.reload)).path
 
     DOOR = "/google-sign-in-door".freeze
 
     # Google's sign-in address, while the block runs, is a page on this test server that doesn't exist: where the
     # browser lands, with the query the app sent, is read there and nothing leaves the machine.
     def at_googles_door(reached: true, &)
-      stub_const(DurableAssistants::Google::AccountGrant, :AUTHORIZE, "#{Capybara.current_session.server.base_url}#{DOOR}") do
-        yield
-        if reached
-          assert_current_path DOOR, ignore_query: true
-          return URI(page.current_url)
-        else
-          assert_no_current_path DOOR, ignore_query: true
+      door_url = "#{Capybara.current_session.server.base_url}#{DOOR}"
+      stub_const(DurableAssistants::Google::AccountGrant, :AUTHORIZE, door_url) do
+        stub_const(McpServer::GoogleBundle, :SIGN_IN_PAGE, door_url) do
+          yield
+          if reached
+            assert_current_path DOOR, ignore_query: true
+            return URI(page.current_url)
+          else
+            assert_no_current_path DOOR, ignore_query: true
+          end
         end
       end
     end

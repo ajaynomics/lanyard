@@ -7,7 +7,6 @@ class Message::ToolCallGroup
 
   Group = Data.define(:items) do
     def running? = items.any? { it.state == :running }
-    def work? = !running?
 
     def title
       summary = items.map(&:label).tally.map { |label, count| count > 1 ? "#{label} ×#{count}" : label }.join(", ")

@@ -1,5 +1,6 @@
 # Renews the access token of a connector whose refresh token is good once
-# (`rotating_refresh` in config/connectors.yml: Slack's), before it expires
+# (`rotating_refresh` in config/connectors.yml: Slack's, through its MCP server
+# or its Web API), before it expires
 # or after the server turns it away (HttpTransport). Any other connector
 # renews as the `mcp` gem does (McpServer#renew).
 #
@@ -69,7 +70,7 @@ class McpServer::Renewal
   # True when the connector holds an access token to send. `rejected` is one
   # the server just refused, which is renewed even before it expires.
   def renew(rejected: nil)
-    refresh if claim(rejected)
+    (@server.slack? ? refresh_slack : refresh) if claim(rejected)
     return true if usable?(rejected)
     raise McpServer::SignInNeeded, "#{@server.name} needs you to sign in again." if claimed? && !under_way?
     raise McpServer::Renewing, "#{@server.name}'s sign-in is being renewed; try again in a few seconds."
@@ -109,6 +110,22 @@ class McpServer::Renewal
       @sent ? settle(refresh_claimed_at: nil) : settle(refresh_claim: nil, refresh_claimed_at: nil)
     rescue McpServer::Unreachable
       # The app's vault is read before anything is sent, so the token is unspent.
+      settle(refresh_claim: nil, refresh_claimed_at: nil)
+      raise
+    end
+
+    # Slack's Web API sign-in renews at oauth.v2.access with the connector's app
+    # (DurableAssistants::SlackOauth), keeping her team and id with the new tokens.
+    def refresh_slack
+      fresh = DurableAssistants::SlackOauth.refresh(McpServer::SlackSignIn.new(@server).client, @tokens["refresh_token"])
+      settle(refresh_claim: nil, refresh_claimed_at: nil, oauth_tokens: @authorization.token_attributes(@tokens.merge(fresh)))
+    rescue DurableAssistants::SlackOauth::GrantRefused
+      raise McpServer::SignInNeeded, "#{@server.name} needs you to sign in again." if digest(@server.reload.oauth_tokens) == @claim
+    rescue DurableAssistants::SlackOauth::Error => error
+      Rails.error.report(RuntimeError.new("Slack connector #{@server.id} token renewal failed (#{error.class.name})"), handled: true, context: { mcp_server_id: @server.id })
+      error.is_a?(DurableAssistants::SlackOauth::Unsent) ? settle(refresh_claim: nil, refresh_claimed_at: nil) : settle(refresh_claimed_at: nil)
+    rescue McpServer::Unreachable
+      # No app to send it with, so the token is unspent.
       settle(refresh_claim: nil, refresh_claimed_at: nil)
       raise
     end

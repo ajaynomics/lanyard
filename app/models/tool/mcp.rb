@@ -73,6 +73,9 @@ class Tool::Mcp
   def asks_every_write? = server.asks_every_write? && !read_only?
   def every_time? = even_approving_everything?
   def always? = !every_time?
+  # A tool whose every call reaches other people, as a message in Slack does: it asks where the person
+  # approves all but that (Workspace::ApprovalPolicy). A server's own claim is never kept (McpServer#discovered_tool).
+  def reaches_others? = listing["reaches_others"] == true
   # An event tool that asks every time when a call reaches other people (McpServer::Google#reaches_others?).
   def asks_with_guests? = server.own_listing? && listing["asks_with_guests"] == true
   # A share that asks every time when it reaches outside the account's own domain.
@@ -133,6 +136,7 @@ class Tool::Mcp
     # An event or share that asks nobody on its own still asks, every time, when this call reaches someone else.
     def asks = @tool.asks || (:approval if even_approving_everything?)
     def even_approving_everything? = @tool.asks_every_time_for?(arguments)
+    def reaches_others? = @tool.reaches_others?
     # A draft's id says nothing of what it holds, and the agent can change the
     # draft after the card is made, so the card shows the draft itself.
     # A call with files shows their names and sizes, bound to their bytes.
@@ -141,13 +145,19 @@ class Tool::Mcp
       @tool.server.google.present? && @tool.listing["name"].in?(%w[ delete_draft trash_threads delete_event move_file ])
     end
 
-    def previews? = attaching? || (@tool.server.google.present? && (@tool.listing["name"] == "send_draft" || google_delete?))
-    def preview_required? = previews? && !google_delete?
+    # A message posted or scheduled in Slack, which in a self-serve workspace asks its own way (Agent#allows?).
+    def slack_message? = @tool.server.slack? && reaches_others?
+    # A write in Slack names its conversation and people by ids alone, so its card shows their names, as a move's does.
+    def slack_write? = @tool.server.slack? && @tool.listing["name"].in?(McpServer::Slack::WRITES)
+
+    def previews? = attaching? || slack_write? || (@tool.server.google.present? && (@tool.listing["name"] == "send_draft" || google_delete?))
+    def preview_required? = previews? && !google_delete? && !slack_write?
 
     def preview
       unless @tool.files_argument
         name = @tool.listing["name"]
         zone = ActiveSupport::TimeZone[agent.time_zone] || ActiveSupport::TimeZone["UTC"]
+        return McpServer::Slack.new(@tool.server).preview(arguments, zone: zone) if slack_write?
         return McpServer::Google.new(@tool.server, conversation: conversation, tool: name).preview(name, arguments, zone: zone)
       end
 
@@ -164,10 +174,15 @@ class Tool::Mcp
       invocation.preview&.dig("title") || McpServer::Google.delete_fallback(@tool.listing["name"], arguments)["title"]
     end
 
-    def self_serve_title(_arguments) = approval_title(_arguments)
+    def self_serve_title(arguments)
+      return (@tool.listing["name"] == "schedule_message" ? "Schedule this Slack message?" : "Send this Slack message?") if slack_message?
+      approval_title(arguments)
+    end
 
     def details(values)
       return invocation.preview&.dig("fields") || {} if google_delete?
+      # Until the names come, the call as it was made (Invocation#details).
+      return invocation.preview&.dig("fields") if slack_write?
       return unless @tool.wiki_upload? && invocation.preview
       values.slice("name", "content_type").merge(invocation.preview.slice("attachments"))
     end

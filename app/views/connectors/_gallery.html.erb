@@ -2,9 +2,8 @@
 <%# Adding a connector may go straight to the service's sign-in page, on another site: no Turbo. -%>
 <%# One already added under the service's name stays offered: another account needs a name of its own. -%>
 <% self_serve = Current.workspace.self_serve? %>
-<%# A self-serve owner connects Gmail, Google Calendar and Google Drive only, with the instance's app (McpServer::SelfServe::CONNECTS). -%>
-<% gallery = DurableAssistants.config(:connectors, :gallery, default: {}) %>
-<% gallery = gallery.slice(*McpServer::SelfServe::CONNECTS) if self_serve %>
+<%# A self-serve owner connects Gmail, Google Calendar, Google Drive and Slack only, with the instance's apps (McpServer::SelfServe::CONNECTS). -%>
+<% gallery = McpServer.offered_gallery(self_serve: self_serve) %>
 <% if gallery.any? %>
   <section class="ui-group" aria-labelledby="gallery_title">
     <h2 class="ui-group__title" id="gallery_title"><%= self_serve ? "Add one" : "Add a connection" %></h2>
@@ -47,7 +46,7 @@
         </li>
       <% end %>
     </ul>
-    <p class="ui-group__help">Connect takes you to <%= self_serve ? "Google" : "the service" %> to sign in, then back here.</p>
+    <p class="ui-group__help">Connect takes you to <%= !self_serve ? "the service" : gallery.key?(:slack_web) ? "Google or Slack" : "Google" %> to sign in, then back here.</p>
   </section>
 <% end %>
 

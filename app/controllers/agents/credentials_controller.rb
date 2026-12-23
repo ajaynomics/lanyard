@@ -19,5 +19,37 @@ module Agents
       end
 
       def saved(credential) = credential.saved_for(@agent)
+
+      def removed(credential)
+        return "Removed your #{credential.phrase}." unless credential.gateway?
+        if AiGateway.own_gateway_only?(@agent.workspace)
+          "Removed your gateway. #{@agent.name} now uses your office’s gateway."
+        elsif AiGateway.confined?(@agent.workspace)
+          "Removed your gateway. This office stays on gateway models only."
+        else
+          "Removed your gateway. #{@agent.name} now runs on Acorn’s AI again, from the next message."
+        end
+      end
+
+      def own_gateway_enables_confinement? = false
+
+      def current_model_for_gateway = @agent.model
+
+      def snapshot_previous_models
+        carried = @agent.credentials.gateway.thinking.first&.secret
+        prior = carried.is_a?(Hash) && carried["previous_models"].is_a?(Hash) ? carried["previous_models"].dup : {}
+        prior[@agent.id.to_s] ||= @agent.model unless AiGateway.own_gateway_route?(@agent.model)
+        prior
+      end
+
+      def activate_gateway(credential)
+        verified = credential.verified_gateway_model
+        return unless verified
+        @agent.update!(model: "#{Credential::OWN_GATEWAY_PROVIDER}/#{verified}")
+      end
+
+      def deactivate_gateway(previous_models, lift_confinement: false)
+        restore_agent_model(@agent, previous_models&.dig(@agent.id.to_s))
+      end
   end
 end

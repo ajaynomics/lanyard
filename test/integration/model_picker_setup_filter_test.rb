@@ -8,7 +8,7 @@ require_relative "../test_helpers/agent_test_helper"
 class ModelPickerSetupFilterTest < ActionDispatch::IntegrationTest
   include AgentTestHelper
 
-  OPUS = { id: "anthropic/claude-opus-5-5", name: "Claude Opus 5.5", thinkingLevels: %w[ off low medium high ] }.freeze
+  OPUS = { id: "anthropic/claude-opus-5-6", name: "Claude Opus 5.6", thinkingLevels: %w[ off low medium high ] }.freeze
   SONNET = { id: "anthropic/claude-sonnet-5-5", name: "Claude Sonnet 5.5", thinkingLevels: %w[ off low medium high ] }.freeze
   HAIKU = { id: "anthropic/claude-haiku-5-5", name: "Claude Haiku 5.5", thinkingLevels: %w[ off low medium ] }.freeze
   OPUS_API = { id: "anthropic-api/claude-opus-5-5", name: "Claude Opus 5.5", thinkingLevels: %w[ off low medium high ] }.freeze

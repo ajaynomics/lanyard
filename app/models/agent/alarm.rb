@@ -151,10 +151,12 @@ class Agent::Alarm
   # due time. Each repeat is its own; however many times one is mailed, the
   # agent reads it once.
   def key
-    which = alarm ? alarm.uid.presence || item.alarms.index(alarm) : "due"
     occurs = self.class.moment(item.recurrence_id, agent.time_zone) || occurrence || at
-    "#{agent.id}.#{Digest::SHA256.hexdigest("#{list}/#{id}/#{which}@#{occurs.utc.iso8601}").first(32)}"
+    "#{agent.id}.#{Digest::SHA256.hexdigest("#{repeats}@#{occurs.utc.iso8601}").first(32)}"
   end
+
+  # The same alarm at every time it repeats.
+  def repeats = "#{list}/#{id}/#{alarm ? alarm.uid.presence || item.alarms.index(alarm) : "due"}"
 
   def title = item.summary.to_s.squish.presence || "(no title)"
 

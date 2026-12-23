@@ -10,7 +10,13 @@ class Subscriptions::GatewayWorkspacesController < ApplicationController
 
   def create
     workspace = Workspace.find(params.expect(:workspace_id)) # tenancy-ok: an admin chooses any workspace
-    workspace.update!(gateway_only: true)
+    Workspace.transaction do
+      workspace.credentials.gateway.find_each do |credential|
+        next unless credential.enabled_gateway_only?
+        credential.update!(secret: credential.secret.merge("enabled_gateway_only" => false))
+      end
+      workspace.update!(gateway_only: true)
+    end
     redirect_to subscriptions_path, status: :see_other, notice: "#{workspace}’s assistants now use the gateway’s models alone."
   end
 

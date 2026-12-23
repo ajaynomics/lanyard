@@ -45,8 +45,8 @@ class SignUpTextsBoxTest < ApplicationSystemTestCase
       assert_checked_field "sign_up_texts"
       check "sign_up_emergency_notice"
       check "sign_up_terms"
-      click_on "Sign the offer"
-      assert_selector ".home-card h2"
+      click_on "Continue"
+      assert_current_path setup_path
       assert User.find_by!(oidc_sub: "77").approval_phone.texts_agreed_at # tenancy-ok: the test reads the person it signed in
     end
   end

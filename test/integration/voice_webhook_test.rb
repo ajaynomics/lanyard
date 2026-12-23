@@ -1058,6 +1058,39 @@ class VoiceWebhookTest < ActionDispatch::IntegrationTest
     assert_match "a client workspace's agent uses only the AI gateway", output.string
   end
 
+  test "a call to an agent whose office, owner, assistant, or taken-over personal office has a saved gateway is rejected even with gateway_only false" do
+    [ @agent.workspace, @agent.workspace.owner, @agent ].each_with_index do |owner, index|
+      cred = owner.credentials.create!(kind: "gateway", name: "Gateway",
+        secret: { "key" => "gw-made-up-key-1234", "base_url" => "https://gateway.example.test" })
+      assert_not @agent.workspace.reload.gateway_only?
+      session_id = "live_gw_#{index}"
+      accept = stub_request(:post, "#{LIVE}/#{session_id}/accept")
+      reject = stub_request(:post, "#{LIVE}/#{session_id}/reject")
+
+      perform_enqueued_jobs { deliver event(session: session_id, id: "evt_gw_#{index}"), delivery: "gw_#{index}" }
+
+      assert_not_requested accept
+      assert_requested reject, times: 1
+      assert_equal "rejected", @agent.voice_calls.find_by!(session_id:).outcome
+      cred.destroy!
+    end
+
+    owner = @agent.workspace.owner
+    shared = Workspace.make(name: "Client Desk", owner: owner)
+    @agent.update!(workspace: shared, taken_at: Time.current)
+    owner.personal_workspace.credentials.create!(kind: "gateway", name: "Gateway",
+      secret: { "key" => "gw-made-up-key-1234", "base_url" => "https://gateway.example.test" })
+    assert_not shared.gateway_only?
+    accept = stub_request(:post, "#{LIVE}/live_gw_taken/accept")
+    reject = stub_request(:post, "#{LIVE}/live_gw_taken/reject")
+
+    perform_enqueued_jobs { deliver event(session: "live_gw_taken", id: "evt_gw_taken"), delivery: "gw_taken" }
+
+    assert_not_requested accept
+    assert_requested reject, times: 1
+    assert_equal "rejected", @agent.voice_calls.find_by!(session_id: "live_gw_taken").outcome
+  end
+
   test "an offer for no agent, or one that conflicts, is rejected, but never a recorded session" do
     reject = stub_request(:post, "#{LIVE}/live_other/reject").with(body: { status_code: 603 }.to_json)
     with_setting(:voice, :agent_id, 0) { deliver event(session: "live_other", id: "evt_other"), status: :not_found }

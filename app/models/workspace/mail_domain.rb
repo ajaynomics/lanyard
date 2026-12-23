@@ -62,7 +62,7 @@ class Workspace::MailDomain < ApplicationRecord
   def delivery_options
     entry = sign_in
     { address: smtp_host, port: smtp_port, domain: domain, user_name: entry.username, password: entry.password,
-      authentication: :plain, **encryption }
+      authentication: :plain, **encryption, **DurableAssistants::Email::SMTP_LIMITS }
   end
 
   # The app's own mail for the workspace (WorkspaceMailer): the install's

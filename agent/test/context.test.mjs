@@ -62,6 +62,24 @@ test('a large window blocks at 180,000 tokens; a background summary starts about
   assert.equal(compactAtTokens('google-ai-ultra/gemini-4-neon', 100000), 100000);
 });
 
+test('one rule: every Claude model on the install\'s own plan or key whose window holds 458,752 tokens summarises there; a smaller one, and Haiku on the key, stay at 180,000', () => {
+  for (const model of ['anthropic/claude-opus-5-6', 'anthropic/claude-haiku-5-5', 'anthropic-api/claude-sonnet-5-6', 'anthropic/claude-made-up-9'])
+    assert.equal(compactAtTokens(model, undefined, 1000000), 458752, model);
+  // Haiku 5.5's price is five times higher above 100,000 tokens: on the key, that is paid by use.
+  assert.equal(compactAtTokens('anthropic-api/claude-haiku-5-5', undefined, 1000000), 180000);
+  for (const window of [200000, 458752]) assert.equal(compactAtTokens('anthropic/claude-haiku-4-5', undefined, window), 180000, `${window}`);
+  for (const model of ['gateway/bedrock/claude-opus-5-5', 'own-gateway/claude-opus-5-6', 'openai-codex/gpt-6.2-sol']) assert.equal(compactAtTokens(model, undefined, 1000000), 180000, model);
+  assert.equal(compactAtTokens('anthropic/claude-opus-5-6', 100000, 1000000), 100000, 'a set limit wins');
+});
+
+test('on a customer\'s own Claude: Opus 5.6 at 300,000, every other model not listed at 180,000; a set limit wins', () => {
+  assert.equal(compactAtTokens('anthropic/claude-opus-5-6'), 300000);
+  assert.equal(compactAtTokens({ provider: 'anthropic', modelId: 'claude-opus-5-6' }), 300000);
+  for (const model of ['own-gateway/claude-opus-5-6', 'own-gateway/anthropic/claude-opus-5-6', 'gateway/claude-opus-5-6', 'anthropic-api/claude-opus-5-6',
+    'anthropic/claude-sonnet-5-6', 'anthropic/claude-opus-5-5', 'google-ai-ultra/gemini-4-hydrogen']) assert.equal(compactAtTokens(model), 180000, model);
+  for (const configured of [100000, 400000]) assert.equal(compactAtTokens('anthropic/claude-opus-5-6', configured), configured);
+});
+
 test('the harness runs each route\'s override, and GET /v1/models says where each model summarises', async t => {
   const f = await setup(t, [], { model: { contextWindow: 1048576 } });
   assert.deepEqual(f.runtime.compaction.modelOverrides, { 'fixture/scripted': { reserveTokens: 868576 } });
@@ -98,37 +116,56 @@ test('a thread past 180,000 tokens is summarised before its next request, which 
   }
 });
 
-test('every Claude route the sidecar serves, subscription and API key alike, blocks at 180,000', async t => {
+test('every Claude route the sidecar serves, subscription and API key alike, blocks at 458,752, but one with a 200,000 window at 180,000, and the gateway\'s at 180,000', async t => {
   const cwd = await privateDir('omakase-context-routes-');
   const server = await createServer({ storePath: join(cwd, 'state.sqlite'), sidecarToken: 'synthetic-sidecar-token-123', railsToken: 'different-rails-token',
     claudeSubscription: { file: join(cwd, 'claude.json'), vaultKey: 'a'.repeat(64), environment: 'test' },
-    googleAiUltraClientId: 'made-up-client.example.test', googleAiUltraClientSecret: 'made-up-client-secret' },
+    googleAiUltraClientId: 'made-up-client.example.test', googleAiUltraClientSecret: 'made-up-client-secret',
+    gatewayUrl: 'https://gateway.example.test', gatewayKey: 'made-up-gateway-key' },
   { authorize: async requested => ({ ...requested, allowed: true, cwd }), invoke: async () => ({ status: 'done', result: {} }) });
   t.after(() => server.close());
   const { modelOverrides } = server.runtime.compaction;
   for (const provider of ['anthropic', 'anthropic-api']) {
-    assert.deepEqual(modelOverrides[`${provider}/claude-opus-5-5`], { reserveTokens: 820000 }, provider);
-    assert.deepEqual(modelOverrides[`${provider}/claude-sonnet-5-5`], { reserveTokens: 820000 }, provider);
+    assert.deepEqual(modelOverrides[`${provider}/claude-opus-5-5`], { reserveTokens: 541248 }, provider);
+    assert.deepEqual(modelOverrides[`${provider}/claude-sonnet-5-5`], { reserveTokens: 541248 }, provider);
     assert.deepEqual(modelOverrides[`${provider}/claude-haiku-4-5`], { reserveTokens: 20000 }, provider);
   }
-  const views = Object.fromEntries(server.runtime.catalogue().models.map(model => [model.id, model.compactAt]));
-  assert.equal(views['anthropic-api/claude-opus-5-5'], 180000);
-  assert.equal(views['anthropic/claude-haiku-4-5'], 180000);
+  const models = server.runtime.catalogue().models, views = Object.fromEntries(models.map(model => [model.id, model.compactAt]));
+  const claude = models.filter(model => /^anthropic(-api)?\//.test(model.id));
+  assert.ok(claude.length > 30);
+  for (const model of claude) assert.equal(model.compactAt, model.contextWindow === 1000000 && model.id !== 'anthropic-api/claude-haiku-5-5' ? 458752 : 180000, model.id);
+  // What Rails' context meter reads is where the harness blocks, on the install's own Claude and on a customer's.
+  assert.deepEqual(modelOverrides['anthropic/claude-opus-5-6'], { reserveTokens: 541248 });
+  const own = Object.fromEntries(models.map(model => [model.id, model.ownClaudeCompactAt]));
+  assert.deepEqual([own['anthropic/claude-opus-5-6'], own['anthropic/claude-opus-5-5'], own['anthropic-api/claude-opus-5-6'], own['anthropic/claude-haiku-4-5']], [300000, 180000, 180000, 180000]);
+  assert.equal(views['gateway/bedrock/claude-opus-5-5'], 180000);
   assert.deepEqual(modelOverrides['google-ai-ultra/gemini-4-neon'], { reserveTokens: 589824 });
   assert.equal(views['google-ai-ultra/gemini-4-neon'], 458752);
   assert.deepEqual(modelOverrides['google-ai-ultra/gemini-4-hydrogen'], { reserveTokens: 868576 });
   assert.equal(views['google-ai-ultra/gemini-4-hydrogen'], 180000);
 });
 
-test('gemini-4-neon auto-compacts at 458,752 tokens (not 180,000 or 458,751), while Anthropic stays at 180,000 (not 179,999)', async t => {
+test('gemini-4-neon and a large Claude model auto-compact at 458,752 tokens (not 458,751); a small Claude model, and any on a customer\'s own plan, key or gateway, where they did', async t => {
   const cases = [
     { provider: 'google-ai-ultra', modelId: 'gemini-4-neon', contextWindow: 1048576, tokens: 180000, compacted: false },
     { provider: 'google-ai-ultra', modelId: 'gemini-4-neon', contextWindow: 1048576, tokens: 458751, compacted: false },
     { provider: 'google-ai-ultra', modelId: 'gemini-4-neon', contextWindow: 1048576, tokens: 458752, compacted: true },
-    { provider: 'anthropic', modelId: 'claude-opus-5-5', contextWindow: 1000000, tokens: 179999, compacted: false },
-    { provider: 'anthropic', modelId: 'claude-opus-5-5', contextWindow: 1000000, tokens: 180000, compacted: true },
+    { provider: 'anthropic', modelId: 'claude-opus-5-6', contextWindow: 1000000, tokens: 458751, compacted: false },
+    { provider: 'anthropic', modelId: 'claude-opus-5-6', contextWindow: 1000000, tokens: 458752, compacted: true },
+    { provider: 'anthropic', modelId: 'claude-haiku-4-5', contextWindow: 200000, tokens: 179999, compacted: false },
+    { provider: 'anthropic', modelId: 'claude-haiku-4-5', contextWindow: 200000, tokens: 180000, compacted: true },
+    // Rails says when the agent's Claude calls run on a customer's own plan, key or gateway (Agent#definition).
+    { provider: 'anthropic', modelId: 'claude-opus-5-5', contextWindow: 1000000, tokens: 179999, compacted: false, ownClaude: true },
+    { provider: 'anthropic', modelId: 'claude-opus-5-5', contextWindow: 1000000, tokens: 180000, compacted: true, ownClaude: true },
+    { provider: 'anthropic', modelId: 'claude-opus-5-6', contextWindow: 1000000, tokens: 299999, compacted: false, ownClaude: true },
+    { provider: 'anthropic', modelId: 'claude-opus-5-6', contextWindow: 1000000, tokens: 300000, compacted: true, ownClaude: true },
+    // Said too of an agent on GPT or Gemini whose helpers may run on that Claude: its own limit is its model's.
+    { provider: 'google-ai-ultra', modelId: 'gemini-4-neon', contextWindow: 1048576, tokens: 458751, compacted: false, ownClaude: true, helper: 'anthropic/claude-opus-5-5' },
+    { provider: 'google-ai-ultra', modelId: 'gemini-4-neon', contextWindow: 1048576, tokens: 458752, compacted: true, ownClaude: true, helper: 'anthropic/claude-opus-5-5' },
+    { provider: 'openai-codex', modelId: 'gpt-6.2-sol', contextWindow: 500000, tokens: 179999, compacted: false, ownClaude: true, helper: 'anthropic/claude-opus-5-5' },
+    { provider: 'openai-codex', modelId: 'gpt-6.2-sol', contextWindow: 500000, tokens: 180000, compacted: true, ownClaude: true, helper: 'anthropic/claude-opus-5-5' },
   ];
-  for (const { provider, modelId, contextWindow, tokens, compacted } of cases) {
+  for (const { provider, modelId, contextWindow, tokens, compacted, ownClaude, helper } of cases) {
     const cwd = await privateDir('omakase-context-model-');
     const seen = [];
     const dispatch = (model, context) => {
@@ -146,22 +183,49 @@ test('gemini-4-neon auto-compacts at 458,752 tokens (not 180,000 or 458,751), wh
     };
     const api = { id: `fixture-${provider}`, stream: dispatch, streamSimple: dispatch };
     const models = createModels();
-    models.setProvider(createProvider({ id: provider, name: provider, baseUrl: 'http://127.0.0.1:9', api, auth: { apiKey: { resolve: () => ({ auth: {}, source: 'fixture' }) } },
+    const offer = (provider, modelId, contextWindow) => models.setProvider(createProvider({ id: provider, name: provider, baseUrl: 'http://127.0.0.1:9', api, auth: { apiKey: { resolve: () => ({ auth: {}, source: 'fixture' }) } },
       models: [{ id: modelId, name: modelId, provider, api: api.id, reasoning: true, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: 8192 }] }));
+    offer(provider, modelId, contextWindow);
+    const routes = [{ provider, modelId }];
+    if (helper) { offer(...helper.split('/'), 1000000); routes.push({ provider: 'anthropic', modelId: 'claude-opus-5-5' }); }
     const runtime = await createRuntime(
       { storePath: join(cwd, 'state.sqlite'), limits: { maxRetries: 0, frameIntervalMs: 5 }, compaction: { backgroundTokens: 0, keepRecentTokens: 1 } },
-      { models, model: { provider, modelId }, authorize: async requested => ({ ...requested, allowed: true, cwd }), invoke: async () => ({ status: 'done', result: {} }) });
+      { models, model: { provider, modelId }, routes, authorize: async requested => ({ ...requested, allowed: true, cwd }), invoke: async () => ({ status: 'done', result: {} }) });
     t.after(() => runtime.close());
     const { id } = await runtime.create({ ...scope, requestId: 'create' });
-    const run = async (requestId, content) => (await runtime.harness.submission((await runtime.submit(id, { ...scope, requestId, content })).id, ctx)).wait(ctx);
+    const run = async (requestId, content) => (await runtime.harness.submission((await runtime.submit(id, { ...scope, requestId, content,
+      definition: definition({ model: `${provider}/${modelId}`, tools: [], capabilities: [], ownClaude,
+        ...(helper ? { helperModels: [{ id: helper, name: 'Helper', label: 'Helper' }] } : {}) }) })).id, ctx)).wait(ctx);
     assert.equal((await run('turn-1', 'first question')).status, 'done');
     assert.equal((await run('turn-2', 'second question')).status, 'done');
-    const label = `${provider}/${modelId} at ${tokens}`;
+    const label = `${provider}/${modelId} at ${tokens}${ownClaude ? ', their own' : ''}`;
     const measured = (await (await runtime.harness.conversation(id, ctx)).context(ctx)).messages.at(-1).usage.totalTokens;
     assert.equal(measured, tokens, `${label}: exact measured context`);
     assert.equal((await run('turn-3', 'x')).status, 'done');
     assert.equal(seen.some(summarising), compacted, `${label}: compacted`);
+    if (helper) assert.deepEqual((await (await runtime.harness.conversation(id, ctx)).agent(ctx)).compaction, { modelOverrides: { [helper]: { reserveTokens: 820000 } } }, `${label}: only its helpers' Claude`);
   }
+});
+
+test('a customer\'s own Claude keeps its limit for its helpers and copies too, and leaves it when their sign-in goes', async t => {
+  const model = 'anthropic/claude-opus-5-5', own = { modelOverrides: { [model]: { reserveTokens: 820000 } } };
+  let helper;
+  const { models } = scriptedProvider([message('one'), message(fauxToolCall('subagent', { task: 'look' }, { id: 'help' }), { stopReason: 'toolUse' }), message('found'),
+    context => { helper = context.messages.at(-1).details.conversationId; return message('two'); }, message('three')],
+    { provider: 'anthropic', model: { id: 'claude-opus-5-5', contextWindow: 1000000 } });
+  const f = await setup(t, [], { deps: { models, model: { provider: 'anthropic', modelId: 'claude-opus-5-5' } } });
+  const kept = async id => (await (await f.runtime.harness.conversation(id, ctx)).agent(ctx)).compaction;
+  const say = (requestId, ownClaude) => f.run(requestId, requestId, { definition: definition({ model, tools: [], capabilities: ['subagents'], ownClaude }) });
+  assert.equal((await say('on the install\'s')).status, 'done');
+  assert.equal(await kept(f.id), undefined);
+  assert.equal((await say('on her own plan', true)).status, 'done');
+  assert.deepEqual(await kept(f.id), own);
+  assert.deepEqual(await kept(helper), own);
+  const at = (await (await f.runtime.harness.conversation(f.id, ctx)).entries({ order: 'descending' }, 1, undefined, ctx)).items[0].id;
+  assert.deepEqual(await kept((await f.runtime.fork(f.id, { ...scope, requestId: 'copy', at })).id), own);
+  assert.equal((await say('hers removed')).status, 'done');
+  assert.equal(await kept(f.id), undefined);
+  for (const ownClaude of [false, 'yes']) await assert.rejects(say(`bad ${ownClaude}`, ownClaude), /invalid_definition/);
 });
 
 test('/compact is repeatable by request id, refuses changed or overlong instructions, and passes the instructions to the summary', async t => {

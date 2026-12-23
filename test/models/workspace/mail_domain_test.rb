@@ -44,7 +44,7 @@ class Workspace::MailDomainTest < ActiveSupport::TestCase
 
     assert_equal "Scout <scout@field.example.net>", mail[:from].to_s
     assert_equal({ address: SERVER, port: 587, domain: "field.example.net", user_name: "maya", password: PASSWORD, authentication: :plain,
-      tls: false, ssl: false, enable_starttls: :always, enable_starttls_auto: false }, mail.delivery_method.settings.except(:location, :arguments))
+      tls: false, ssl: false, enable_starttls: :always, enable_starttls_auto: false, open_timeout: 20, read_timeout: 120 }, mail.delivery_method.settings.except(:location, :arguments))
     assert_includes passbolt_calls, "get resource"
   end
 

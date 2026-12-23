@@ -3,12 +3,14 @@ module AvatarsHelper
   # fixed set of colours (tokens.css, --avatar-0 to 7), chosen by its id so it
   # never changes. The initials are CSS content, not text, so the agent's name
   # beside it reads once, to a screen reader and in a link. Decorative: the
-  # name is always beside it. A photo, when an agent has one, would take the
-  # circle's place here.
+  # name is always beside it. Jane has her drawing instead (public/brand); one
+  # renamed, her initials.
   AVATAR_COLOURS = 8
 
   def agent_avatar(agent, size: nil)
-    tag.span class: "ui-avatar", aria: { hidden: true }, data: { initials: initials(agent.name), colour: agent.id.to_i % AVATAR_COLOURS, size: size }
+    tag.span class: "ui-avatar", aria: { hidden: true }, data: { initials: initials(agent.name), colour: agent.id.to_i % AVATAR_COLOURS, size: size } do
+      image_tag "/brand/jane-avatar.svg", alt: "", width: 32, height: 32 if agent.name == "Jane"
+    end
   end
 
   # Her face as home's card shows it: Jane has her drawing (public/brand); any other, or Jane renamed, her initials.

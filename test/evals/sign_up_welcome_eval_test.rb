@@ -47,13 +47,14 @@ class SignUpWelcomeEvalTest < ActionDispatch::IntegrationTest
     assert_outbound sms: [ code, signed_up ], mail: [ welcome_mail ]
   end
 
-  test "a signed Gmail link whose token holds ten digits names no phone number in the welcome" do
+  # Its connect link is /setup, the same for everyone: no signed token goes out in it.
+  test "the welcome carries no signed Google link, and the only phone number in it is hers" do
     token_for = Agent::GmailConnect.method(:token_for)
     Agent::GmailConnect.define_singleton_method(:token_for) { |agent| "Zq0913956270xY#{token_for.(agent)}" }
     sign_up
 
     body = sent_mail.sole.body.to_s
-    assert_match "/Zq0913956270xY", body, "the link holds the digits"
+    assert_no_match(/Zq0913956270xY/, body)
     assert welcome_mail[:body].(body), body
   ensure
     Agent::GmailConnect.define_singleton_method(:token_for, token_for)

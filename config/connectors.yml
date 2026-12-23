@@ -22,6 +22,8 @@
 # "rotating_refresh" means its refresh token works once and a new one comes
 # with each renewal, so a renewal claims it first and never sends it twice
 # (McpServer::Renewal). Leave it off a service whose refresh tokens last.
+# "replaced_by" names the entry offered in its place where the instance has
+# that one's app (McpServer.offered_gallery). One connected before stays.
 #
 # Gmail's scope is fixed at gmail.modify, which reads, drafts, sends, labels,
 # archives and moves to Trash. No tool deletes mail for good.
@@ -35,6 +37,8 @@ shared:
     google:
       client_id: <%= Rails.app.creds.option(:connectors, :google__client_id).to_json %>
       client_secret: <%= Rails.app.creds.option(:connectors, :google__client_secret).to_json %>
+    # One Slack app for every workspace (config/slack/app_manifest.yml). Its
+    # redirect URL is <APP__URL>/connectors/callback.
     slack:
       client_id: <%= Rails.app.creds.option(:connectors, :slack__client_id).to_json %>
       client_secret: <%= Rails.app.creds.option(:connectors, :slack__client_secret).to_json %>
@@ -96,9 +100,21 @@ shared:
       url: https://mcp.slack.com/mcp
       description: Search and send messages in any Slack workspace.
       app: slack
+      replaced_by: slack_web
       own_client: true
       vault: true
       vault_host: slack.com
+      rotating_refresh: true
+    # Slack's Web API, signed in as the person with OAuth v2 (McpServer::SlackSignIn),
+    # for an app Slack hasn't listed, which its MCP server above refuses. Its user
+    # scopes are config/slack/app_manifest.yml's, which a test keeps equal.
+    slack_web:
+      label: Slack messages
+      url: https://slack.com/api
+      description: Search, read and send your Slack messages, direct messages included.
+      self_serve_description: Finds, reads and sends your Slack messages, direct messages included.
+      app: slack
+      scope: search:read channels:read channels:history channels:write groups:read groups:history groups:write im:read im:history im:write mpim:read mpim:history mpim:write chat:write reactions:read reactions:write pins:read pins:write bookmarks:read bookmarks:write reminders:read reminders:write files:read files:write canvases:read canvases:write lists:read lists:write users:read users:read.email users.profile:read users.profile:write usergroups:read emoji:read team:read
       rotating_refresh: true
     github:
       label: GitHub

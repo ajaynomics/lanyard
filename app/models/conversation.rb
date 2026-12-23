@@ -343,21 +343,27 @@ class Conversation < ApplicationRecord
   end
 
 
-  # Its agent's Sprite is on and has never yet started, in any thread: a new
-  # person's first message waits while it is made (Conversation::SpriteImage
-  # records the start). The thread says so meanwhile (conversations/_live).
-  # Once one thread's has started, the agent is set up: another thread's
-  # first turn, or one that needs no computer, is just at work.
+  # Its agent's Sprite or boxd machine is on and has never yet started, in any
+  # thread: a new person's first message waits while it is made
+  # (Conversation::SpriteImage records the start). The thread says so meanwhile
+  # (conversations/_live). Once one thread's has started, the agent is set up:
+  # another thread's first turn, or one that needs no computer, is just at work.
   def setting_up?
     computer = agent.computer
-    computer.present? && computer.on? && computer.sprites? && !computer.held? && agent.conversations.with_sprite_image.none?
+    computer.present? && computer.on? && (computer.sprites? || computer.boxd?) && !computer.held? && agent.conversations.with_sprite_image.none?
   end
 
   SETTING_UP = "She's getting set up. One moment.".freeze
 
+  # A boxd computer's first start pulls its image, which takes minutes (agent/boxd-bridge.mjs).
+  SETTING_UP_COMPUTER = "I'm setting up your computer. This happens once and can take about five minutes.".freeze
+
+  # What the thread says while it sets up; a text says SETTING_UP whatever the computer.
+  def setting_up_notice = agent.computer&.boxd? ? SETTING_UP_COMPUTER : SETTING_UP
+
   # Says so, once, by text to the person who wrote while it sets up.
   def text_setting_up(to:)
-    return if agent.texts_stopped?(to)
+    return if !agent.texts_out? || agent.texts_stopped?(to)
     return unless setting_up? && with_lock { setting_up_texted_at.nil? && update!(setting_up_texted_at: Time.current) }
 
     agent.text(to: to, body: SETTING_UP, because: :reply)
@@ -386,6 +392,15 @@ class Conversation < ApplicationRecord
   rescue DurableAssistants::PiDurable::Client::Error, Mismatch => error
     Rails.error.report(error, handled: true, context: { conversation_id: id })
     false
+  end
+
+  # The app's own note in this thread, `via` naming what it is about: the person sees it and the model reads it at its
+  # next turn, but it starts none. `about` is what it tells of: the same words about it again, a retry's, are kept once.
+  def note(text, from:, via:, about:)
+    admit!
+    body = "[#{via} from #{from}.#{UNTRUSTED} It needs no reply.]\n\n#{text}"
+    client.post_phone_report(access, durable_id, request_id: "note:#{Digest::SHA256.hexdigest([ *about, body ].to_json)}", content: body)
+    pull
   end
 
   # Whether opening the screen brings the computer back from cold storage,
@@ -518,13 +533,19 @@ class Conversation < ApplicationRecord
 
   # A reply with words, the newest the agent has made, says it works again
   # after a run that stopped on an error: the failure goes, that run is over,
-  # and the header says so, whatever frame the sidecar sent or missed.
+  # and the header says so, whatever frame the sidecar sent or missed. What a
+  # run cut short had written ends it too, but the thread goes on saying it was
+  # cut short: only a reply that ended properly takes that away.
   def recover_by(reply)
     return if reply.error || reply.content.blank? || (failure.nil? && execution_status != "error")
 
-    update!(failure: nil)
+    update!(failure: nil) unless cut_short? && !reply.ended_properly?
     broadcast_status unless settle(execution: execution_status == "error" ? "idle" : nil)
   end
+
+  # Its last run was ended partway (Failure::CUT_SHORT), so its answer never came. Kept until the next run starts or
+  # a reply finishes, though the sidecar, and so the lists, have the thread idle by then.
+  def cut_short? = failure.in?(Failure::CUT_SHORT)
 
   # The copy is a projection: drop it and pull it again.
   def resync!
@@ -544,6 +565,8 @@ class Conversation < ApplicationRecord
     failure = state.dig("failure", "reason")
     retrying = state["status"] == "error" && retrying_computer?(failure)
     update!(failure: retrying ? nil : stopped_why(failure)) if %w[ error blocked ].include?(state["status"])
+    # Stopped, and the frame that said so never came. Why Rails ended it, where it did, stands.
+    update!(failure:) if state["status"] == "cancelled" && failure == Failure::ABORTED && !cut_short?
     if state["usage"]
       meter(state["usage"])
       update!(usage: Usage.from(state["usage"]))
